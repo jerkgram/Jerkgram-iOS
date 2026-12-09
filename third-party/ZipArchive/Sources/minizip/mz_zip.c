@@ -1832,9 +1832,12 @@ static int32_t mz_zip_entry_open_int(void *handle, uint8_t raw, int16_t compress
 #ifdef HAVE_WZAES
         if (zip->file_info.aes_version)
         {
-            mz_stream_wzaes_create(&zip->crypt_stream);
-            mz_stream_wzaes_set_password(zip->crypt_stream, password);
-            mz_stream_wzaes_set_encryption_mode(zip->crypt_stream, zip->file_info.aes_encryption_mode);
+            if (!mz_stream_wzaes_create(&zip->crypt_stream))
+                err = MZ_MEM_ERROR;
+            else {
+                mz_stream_wzaes_set_password(zip->crypt_stream, password);
+                mz_stream_wzaes_set_encryption_mode(zip->crypt_stream, zip->file_info.aes_encryption_mode);
+            }
         }
         else
 #endif
@@ -1861,21 +1864,27 @@ static int32_t mz_zip_entry_open_int(void *handle, uint8_t raw, int16_t compress
                 verify2 = (uint8_t)((zip->file_info.crc >> 24) & 0xff);
             }
 
-            mz_stream_pkcrypt_create(&zip->crypt_stream);
-            mz_stream_pkcrypt_set_password(zip->crypt_stream, password);
-            mz_stream_pkcrypt_set_verify(zip->crypt_stream, verify1, verify2);
+            if (!mz_stream_pkcrypt_create(&zip->crypt_stream))
+                err = MZ_MEM_ERROR;
+            else {
+                mz_stream_pkcrypt_set_password(zip->crypt_stream, password);
+                mz_stream_pkcrypt_set_verify(zip->crypt_stream, verify1, verify2);
+            }
 #endif
         }
+        // A requested cryptographic stream must never become an unchecked raw stream.
+        if (err == MZ_OK && zip->crypt_stream == NULL)
+            err = MZ_SUPPORT_ERROR;
     }
 
     if (err == MZ_OK)
     {
-        if (zip->crypt_stream == NULL)
-            mz_stream_raw_create(&zip->crypt_stream);
-
-        mz_stream_set_base(zip->crypt_stream, zip->stream);
-
-        err = mz_stream_open(zip->crypt_stream, NULL, zip->open_mode);
+        if (zip->crypt_stream == NULL && !mz_stream_raw_create(&zip->crypt_stream))
+            err = MZ_MEM_ERROR;
+        if (err == MZ_OK) {
+            mz_stream_set_base(zip->crypt_stream, zip->stream);
+            err = mz_stream_open(zip->crypt_stream, NULL, zip->open_mode);
+        }
     }
 
     if (err == MZ_OK)
@@ -1896,6 +1905,8 @@ static int32_t mz_zip_entry_open_int(void *handle, uint8_t raw, int16_t compress
 #endif
         else
             err = MZ_PARAM_ERROR;
+        if (err == MZ_OK && zip->compress_stream == NULL)
+            err = MZ_MEM_ERROR;
     }
 
     if (err == MZ_OK)
@@ -2191,7 +2202,19 @@ int32_t mz_zip_entry_read_close(void *handle, uint32_t *crc32, int64_t *compress
     if (zip == NULL || mz_zip_entry_is_open(handle) != MZ_OK)
         return MZ_PARAM_ERROR;
 
-    mz_stream_close(zip->compress_stream);
+    int32_t compress_close = mz_stream_close(zip->compress_stream);
+#ifdef HAVE_WZAES
+    /* The compression stream does not close its base. Finalize and propagate
+     * the authenticated AES reader before any descriptor seek or stream deletion.
+     * Keep legacy raw/non-AES close semantics unchanged. */
+    if (zip->file_info.aes_version && (zip->file_info.flag & MZ_ZIP_FLAG_ENCRYPTED) &&
+        !zip->entry_raw && zip->crypt_stream != NULL) {
+        int32_t crypt_close = mz_stream_close(zip->crypt_stream);
+        err = compress_close != MZ_OK ? compress_close : crypt_close;
+    }
+#else
+    (void)compress_close;
+#endif
 
     mz_zip_print("Zip - Entry - Read Close\n");
 
@@ -2204,7 +2227,7 @@ int32_t mz_zip_entry_read_close(void *handle, uint32_t *crc32, int64_t *compress
 
     mz_stream_get_prop_int64(zip->compress_stream, MZ_STREAM_PROP_TOTAL_IN, &total_in);
 
-    if ((zip->file_info.flag & MZ_ZIP_FLAG_DATA_DESCRIPTOR) &&
+    if (err == MZ_OK && (zip->file_info.flag & MZ_ZIP_FLAG_DATA_DESCRIPTOR) &&
         ((zip->file_info.flag & MZ_ZIP_FLAG_MASK_LOCAL_INFO) == 0) &&
         (crc32 != NULL || compressed_size != NULL || uncompressed_size != NULL))
     {
@@ -2262,7 +2285,7 @@ int32_t mz_zip_entry_write_close(void *handle, uint32_t crc32, int64_t compresse
     if (zip == NULL || mz_zip_entry_is_open(handle) != MZ_OK)
         return MZ_PARAM_ERROR;
 
-    mz_stream_close(zip->compress_stream);
+    int32_t compress_close = mz_stream_close(zip->compress_stream);
 
     if (!zip->entry_raw)
         crc32 = zip->entry_crc32;
@@ -2280,6 +2303,12 @@ int32_t mz_zip_entry_write_close(void *handle, uint32_t crc32, int64_t compresse
     {
         mz_stream_set_base(zip->crypt_stream, zip->stream);
         err = mz_stream_close(zip->crypt_stream);
+#ifdef HAVE_WZAES
+        if (zip->file_info.aes_version && compress_close != MZ_OK)
+            err = compress_close;
+#else
+        (void)compress_close;
+#endif
 
         mz_stream_get_prop_int64(zip->crypt_stream, MZ_STREAM_PROP_TOTAL_OUT, &compressed_size);
     }

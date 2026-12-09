@@ -15,6 +15,7 @@ public struct JerkgramLocalAppearanceSnapshot: Equatable {
     public var emojiUnlocked: Bool { eligible && masterEnabled && settings.emojiEnabled }
     public var colorsUnlocked: Bool { eligible && masterEnabled && settings.colorsEnabled }
     public var active: Bool
+    public var storageReadable: Bool = false
     public var activityGeneration: Int64 = 0
     public var expiredAt: Int32 = 0
     public var appearanceUser: TelegramUser?
@@ -67,9 +68,13 @@ public final class JerkgramLocalAppearanceStore {
         ) |> deliverOnMainQueue).start(next: { [weak self] preferences, peer in
             guard let self else { return }
             var next = self.snapshot
-            let stored = preferences.values[Self.key]?.get(JerkgramLocalAppearanceSettings.self)
-            if let stored, stored.isValid, stored.owner == self.owner, stored.peer == self.peerId.toInt64(), stored.testing == self.testing, stored.revision >= next.settings.revision {
-                next.settings = stored
+            let entry = preferences.values[Self.key]
+            next.storageReadable = entry == nil
+            if let stored = entry?.get(JerkgramLocalAppearanceSettings.self), stored.isValid, stored.owner == self.owner, stored.peer == self.peerId.toInt64(), stored.testing == self.testing {
+                next.storageReadable = true
+                // Preserve a pending newer edit; an imported higher revision
+                // will be observed and invalidates stale optimistic callbacks.
+                if stored.revision >= next.settings.revision { next.settings = stored }
             }
             if case let .user(user)? = peer { next.ownUser = user } else { next.ownUser = nil }
             self.publish(next)
@@ -125,7 +130,7 @@ public final class JerkgramLocalAppearanceStore {
     @discardableResult public func update(expectedGeneration: Int64? = nil, _ transform: (inout JerkgramLocalAppearanceSettings) -> Void) -> Bool {
         precondition(Thread.isMainThread)
         var next = snapshot
-        guard next.eligible, expectedGeneration.map({ $0 == next.activityGeneration }) ?? true, next.settings.revision < Int64.max else { return false }
+        guard next.eligible, next.storageReadable, expectedGeneration.map({ $0 == next.activityGeneration }) ?? true, next.settings.revision < Int64.max else { return false }
         let original = next.settings; transform(&next.settings)
         guard next.settings.owner == owner, next.settings.peer == peerId.toInt64(), next.settings.testing == testing, next.settings.isValid else { return false }
         if next.settings == original { return true }
@@ -144,11 +149,59 @@ public final class JerkgramLocalAppearanceStore {
                 state.peerId == ownPeerId, state.isTestingEnvironment == testing,
                 let user = transaction.getPeer(ownPeerId) as? TelegramUser, user.botInfo == nil else { return }
             transaction.updatePreferencesEntry(key: Self.key, { current in
-                if let current = current?.get(JerkgramLocalAppearanceSettings.self), current.owner == stored.owner, current.revision > stored.revision { return PreferencesEntry(current) }
+                if let current {
+                    guard let existing = current.get(JerkgramLocalAppearanceSettings.self), existing.isValid,
+                          existing.owner == stored.owner, existing.peer == stored.peer, existing.testing == stored.testing,
+                          existing.revision < stored.revision else { return current }
+                }
                 return PreferencesEntry(stored)
             })
         }.start())
         return true
+    }
+
+    /// The archive uses an exact authorized account transaction rather than
+    /// a possibly stale UI snapshot. Missing data is distinguished from a
+    /// failed/foreign decode and no other peer's settings are transferred.
+    public enum ArchiveReadResult {
+        case missing
+        case value(JerkgramLocalAppearanceBackup)
+        case unavailable
+    }
+
+    public static func portableBackup(account: Account, admission: JerkgramArchiveFolderAdmission) -> Signal<ArchiveReadResult, NoError> {
+        return account.postbox.transaction { transaction -> ArchiveReadResult in
+            return admission.execute { () -> ArchiveReadResult in
+            guard account.jerkgramArchiveAccessAllowed(), let state = transaction.getState() as? AuthorizedAccountState,
+                  state.peerId == account.peerId, state.isTestingEnvironment == account.testingEnvironment else { return .unavailable }
+            guard let entry = transaction.getPreferencesEntry(key: Self.key) else { return .missing }
+            guard let value = entry.get(JerkgramLocalAppearanceSettings.self), value.isValid,
+                  value.owner == account.id.int64, value.peer == account.peerId.toInt64(), value.testing == account.testingEnvironment else { return .unavailable }
+            return .value(JerkgramLocalAppearanceBackup(settings: value))
+            } ?? .unavailable
+        }
+    }
+
+    public static func restorePortableBackup(account: Account, backup: JerkgramLocalAppearanceBackup, admission: JerkgramArchiveFolderAdmission) -> Signal<Bool, NoError> {
+        return account.postbox.transaction { transaction -> Bool in
+            return admission.execute { () -> Bool in
+            guard account.jerkgramArchiveAccessAllowed(), let state = transaction.getState() as? AuthorizedAccountState,
+                  state.peerId == account.peerId, state.isTestingEnvironment == account.testingEnvironment,
+                  let user = transaction.getPeer(account.peerId) as? TelegramUser, user.botInfo == nil else { return false }
+            let previous: JerkgramLocalAppearanceSettings?
+            if let entry = transaction.getPreferencesEntry(key: Self.key) {
+                guard let value = entry.get(JerkgramLocalAppearanceSettings.self), value.isValid,
+                      value.owner == account.id.int64, value.peer == account.peerId.toInt64(), value.testing == account.testingEnvironment else { return false }
+                previous = value
+            } else { previous = nil }
+            let revision = previous?.revision ?? 0
+            if let previous, JerkgramLocalAppearanceBackup(settings: previous) == backup { return true }
+            guard revision < Int64.max, let next = backup.restored(recordId: account.id.int64,
+                accountPeerId: account.peerId.toInt64(), testing: account.testingEnvironment, revision: revision + 1) else { return false }
+            transaction.updatePreferencesEntry(key: Self.key, { _ in PreferencesEntry(next) })
+            return true
+            } ?? false
+        }
     }
 
     public func project(_ peer: EnginePeer?, snapshot state: JerkgramLocalAppearanceSnapshot? = nil, now: Int32? = nil) -> EnginePeer? {

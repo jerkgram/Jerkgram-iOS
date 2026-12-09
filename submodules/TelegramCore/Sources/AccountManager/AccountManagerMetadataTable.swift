@@ -185,6 +185,7 @@ private enum MetadataKey: Int64 {
     case currentAuthAccount = 1
     case accessChallenge = 2
     case version = 3
+    case mediaEncryptionKey = 4
 }
 
 final class AccountManagerMetadataTable<Attribute: AccountRecordAttribute>: Table {
@@ -198,6 +199,23 @@ final class AccountManagerMetadataTable<Attribute: AccountRecordAttribute>: Tabl
         return result
     }
     
+    func getMediaEncryptionKey() -> MediaBoxEncryptionKey? {
+        guard let value = self.valueBox.get(self.table, key: self.key(.mediaEncryptionKey)), value.length == 4 + 32 else {
+            return nil
+        }
+        var id: UInt32 = 0
+        value.read(&id, offset: 0, length: 4)
+        return MediaBoxEncryptionKey(id: id, key: value.readData(length: 32))
+    }
+
+    func setMediaEncryptionKey(_ key: MediaBoxEncryptionKey) {
+        let buffer = WriteBuffer()
+        var id: UInt32 = key.id
+        buffer.write(&id, offset: 0, length: 4)
+        buffer.write(key.key)
+        self.valueBox.set(self.table, key: self.key(.mediaEncryptionKey), value: buffer)
+    }
+
     func getVersion() -> Int32? {
         if let value = self.valueBox.get(self.table, key: self.key(.version)) {
             var id: Int32 = 0
@@ -239,6 +257,24 @@ final class AccountManagerMetadataTable<Attribute: AccountRecordAttribute>: Tabl
         }
     }
     
+    /// Strictly decode the legacy record pointers during missing-snapshot
+    /// reconstruction; absent entries are distinct from malformed entries.
+    func preservingMigrationPointers() -> (current: AccountRecordId?, auth: AuthAccountRecord<Attribute>?)? {
+        var current: AccountRecordId?
+        var auth: AuthAccountRecord<Attribute>?
+        if let value = self.valueBox.get(self.table, key: self.key(.currentAccountId)) {
+            guard value.length == 8 else { return nil }
+            var id: Int64 = 0
+            value.read(&id, offset: 0, length: 8)
+            current = AccountRecordId(rawValue: id)
+        }
+        if let value = self.valueBox.get(self.table, key: self.key(.currentAuthAccount)) {
+            guard let decoded = try? AdaptedPostboxDecoder().decode(AuthAccountRecord<Attribute>.self, from: value.makeData()) else { return nil }
+            auth = decoded
+        }
+        return (current, auth)
+    }
+
     func setCurrentAuthAccount(_ record: AuthAccountRecord<Attribute>?, operations: inout [AccountManagerMetadataOperation<Attribute>]) {
         if let record = record {
             let data = try! AdaptedPostboxEncoder().encode(record)

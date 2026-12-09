@@ -182,7 +182,7 @@ int32_t mz_crypt_aes_encrypt(void *handle, uint8_t *buf, int32_t size)
 
     aes->error = CCCryptorUpdate(aes->crypt, buf, size, buf, size, &data_moved);
 
-    if (aes->error != kCCSuccess)
+    if (aes->error != kCCSuccess || data_moved != (size_t)size)
         return MZ_HASH_ERROR;
 
     return size;
@@ -200,7 +200,7 @@ int32_t mz_crypt_aes_decrypt(void *handle, uint8_t *buf, int32_t size)
 
     aes->error = CCCryptorUpdate(aes->crypt, buf, size, buf, size, &data_moved);
 
-    if (aes->error != kCCSuccess)
+    if (aes->error != kCCSuccess || data_moved != (size_t)size)
         return MZ_HASH_ERROR;
 
     return size;

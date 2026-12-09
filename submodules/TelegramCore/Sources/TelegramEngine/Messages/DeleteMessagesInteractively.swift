@@ -1,4 +1,5 @@
 import Foundation
+import JerkgramCore
 import Postbox
 import SwiftSignalKit
 internal import TelegramApi
@@ -68,6 +69,15 @@ func _internal_deleteMessagesInteractively(account: Account, messageIds: [Messag
 }
     
 func deleteMessagesInteractively(transaction: Transaction, stateManager: AccountStateManager?, postbox: Postbox, messageIds initialMessageIds: [MessageId], type: InteractiveMessagesDeletionType, deleteAllInGroup: Bool = false, removeIfPossiblyDelivered: Bool, accountPeerId: PeerId? = nil) {
+    let captureTicket = accountPeerId.flatMap { JerkgramCaptureRecorder.captureTicket(storageOwner: postbox, accountPeerId: $0.toInt64()) }
+    let supplementaryAuthorized: Bool = {
+        guard !postbox.jerkgramHistoryIsMainProcess, let accountPeerId,
+              let state = transaction.getState() as? AuthorizedAccountState,
+              state.peerId == accountPeerId, !state.isTestingEnvironment else { return false }
+        return true
+    }()
+    let historyGeneration = JerkgramCaptureRecorder.nativeHistoryGeneration(captureTicket)
+        ?? jerkgramNativeHistoryGeneration(transaction: transaction)
     var messageIds: [MessageAndThreadId] = []
     if deleteAllInGroup {
         var tempIds: [MessageId] = initialMessageIds
@@ -108,8 +118,17 @@ func deleteMessagesInteractively(transaction: Transaction, stateManager: Account
         }
     }
     
+    // A sending copy kept for its Cloud id (`DeferredCloudIds.swift`) is the server's message by that id: the Cloud id is
+    // deleted with it, on the server and here, so an answer still carrying it does not bring it back.
+    for id in messageIds.map(\.messageId) {
+        let referenceId = sentMessageReferenceId(transaction: transaction, messageId: id)
+        if referenceId != id && !messageIds.contains(where: { $0.messageId == referenceId }) {
+            messageIds.append(MessageAndThreadId(messageId: referenceId, threadId: nil))
+        }
+    }
+
     var uniqueIds: [Int64: PeerId] = [:]
-    
+
     for (peerAndThreadId, peerMessageIds) in messagesIdsGroupedByPeerId(messageIds) {
         let peerId = peerAndThreadId.peerId
         let threadId = peerAndThreadId.threadId
@@ -168,26 +187,39 @@ func deleteMessagesInteractively(transaction: Transaction, stateManager: Account
         if let accountPeerId = accountPeerId, let message = transaction.getMessage(messageId) {
             let isGhostBaseDeleted = ((message.attributes.first(where: { $0 is GhostBaseMessageAttribute }) as? GhostBaseMessageAttribute)?.isDeleted) ?? false
             let isOwnMessage = (message.author?.id == accountPeerId) || !message.flags.contains(.Incoming)
-            if isOwnMessage && !isGhostBaseDeleted {
-                ghostBaseScheduleDeletedMediaPreservation(
-                    mediaBox: postbox.mediaBox,
-                    message: message
-                )
+            if isOwnMessage && !isGhostBaseDeleted,
+               (captureTicket != nil ? JerkgramCaptureRecorder.nativeHistoryIsCurrent(captureTicket) : supplementaryAuthorized),
+               JerkgramRetentionRuntime.shouldCapture(accountPeerId: accountPeerId.toInt64(),
+                   chatPeerId: messageId.peerId.toInt64(), isSecretChat: messageId.peerId.namespace == Namespaces.Peer.SecretChat,
+                   legacyToggleKey: "jerkgram.Messages.SaveDeleted") {
+                let ownerPeer = accountPeerId.toInt64()
+                let mediaBox = postbox.mediaBox
+                transaction.afterCommit {
+                    ghostBaseScheduleDeletedMediaPreservation(accountPeerId: ownerPeer, mediaBox: mediaBox,
+                        message: message, captureTicket: captureTicket, supplementaryAuthorized: supplementaryAuthorized)
+                }
                 transaction.updateMessage(messageId, update: { currentMessage in
                     var updatedAttributes = currentMessage.attributes
-                    if let existingIndex = updatedAttributes.firstIndex(where: { $0 is GhostBaseMessageAttribute }), let existingAttribute = updatedAttributes[existingIndex] as? GhostBaseMessageAttribute {
-                        updatedAttributes[existingIndex] = existingAttribute.withUpdatedDeleted(isDeleted: true, deletedAt: currentMessage.timestamp)
+                    if let existingIndex = updatedAttributes.firstIndex(where: { $0 is GhostBaseMessageAttribute }),
+                       let existingAttribute = updatedAttributes[existingIndex] as? GhostBaseMessageAttribute,
+                       historyGeneration == nil || existingAttribute.historyGeneration == historyGeneration {
+                        updatedAttributes[existingIndex] = existingAttribute.withUpdatedDeleted(isDeleted: true, deletedAt: currentMessage.timestamp,
+                            observedAtMs: Int64(Date().timeIntervalSince1970 * 1000))
                     } else {
+                        updatedAttributes.removeAll(where: { $0 is GhostBaseMessageAttribute })
                         updatedAttributes.append(GhostBaseMessageAttribute(
                             originalText: currentMessage.text,
                             editHistoryTexts: [],
                             editHistoryDates: [],
                             isDeleted: true,
                             deletedAt: currentMessage.timestamp,
-                            originalEntities: currentMessage.textEntitiesAttribute?.entities ?? []
+                            originalEntities: currentMessage.textEntitiesAttribute?.entities ?? [],
+                            historyGeneration: historyGeneration,
+                            deletedObservedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
                         ))
                     }
     
+                    jerkgramIndexNativeHistoryCandidate(transaction: transaction, id: currentMessage.id)
                     let storeForwardInfo = currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init)
                     return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: currentMessage.tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: updatedAttributes, media: currentMessage.media))
                 })
@@ -263,6 +295,17 @@ func _internal_clearHistoryInteractively(postbox: Postbox, peerId: PeerId, threa
                 }
             
                 _internal_clearHistory(transaction: transaction, mediaBox: postbox.mediaBox, peerId: peerId, threadId: threadId, namespaces: .not(Namespaces.Message.allNonRegular))
+                if threadId == nil, let topIndex = topIndex, topIndex.id.id >= 1 {
+                    // The whole cleared range is recorded as recently deleted, as `removeMessagesInRange` records one
+                    // (the owner's ruling on M6b's P2): the clear removes only what is stored, and a fill in flight
+                    // can bring older messages never stored here, which must not be written under the cleared top.
+                    // Nothing is left in the range to remove.
+                    transaction.deleteMessagesInRange(peerId: peerId, namespace: Namespaces.Message.Cloud, minId: 1, maxId: topIndex.id.id, forEachMedia: nil)
+                    // Nothing up to the cleared top is missing now: the anchor rises to it, so the cleared placeholder
+                    // stored there, or the chat's next store above it, holes nothing below over the cleared history (an
+                    // anchor below the account's own message, renamed in place, did).
+                    raiseHistoryAnchor(transaction: transaction, peerId: peerId, to: topIndex.id.id)
+                }
                 if let cachedData = transaction.getPeerCachedData(peerId: peerId) as? CachedChannelData, let migrationReference = cachedData.migrationReference {
                     cloudChatAddClearHistoryOperation(transaction: transaction, peerId: migrationReference.maxMessageId.peerId, threadId: threadId, explicitTopMessageId: MessageId(peerId: migrationReference.maxMessageId.peerId, namespace: migrationReference.maxMessageId.namespace, id: migrationReference.maxMessageId.id + 1), minTimestamp: nil, maxTimestamp: nil, type: CloudChatClearHistoryType(type))
                     _internal_clearHistory(transaction: transaction, mediaBox: postbox.mediaBox, peerId: migrationReference.maxMessageId.peerId, threadId: threadId, namespaces: .all)

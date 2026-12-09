@@ -53,6 +53,10 @@ class ThemeSettingsChatPreviewItem: ListViewItem, ItemListItem {
     let dateTimeFormat: PresentationDateTimeFormat
     let nameDisplayOrder: PresentationPersonNameOrder
     let messageItems: [ChatPreviewMessageItem]
+    // Settings adapters may supply real Message values while the native
+    // wallpaper, bubble, neighbour, mask and layout pipeline stays shared.
+    var previewMessages: [EngineMessage]?
+    var configurePreviewNode: ((EngineMessage, ListViewItemNode) -> Void)?
     
     init(context: AccountContext, systemStyle: ItemListSystemStyle = .legacy, theme: PresentationTheme, componentTheme: PresentationTheme, strings: PresentationStrings, sectionId: ItemListSectionId, fontSize: PresentationFontSize, chatBubbleCorners: PresentationChatBubbleCorners, wallpaper: TelegramWallpaper, dateTimeFormat: PresentationDateTimeFormat, nameDisplayOrder: PresentationPersonNameOrder, messageItems: [ChatPreviewMessageItem]) {
         self.context = context
@@ -156,6 +160,11 @@ class ThemeSettingsChatPreviewItemNode: ListViewItemNode {
             let peerId = EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(1))
             let otherPeerId = EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(2))
             var items: [ListViewItem] = []
+            if let previewMessages = item.previewMessages {
+                for message in previewMessages.reversed() {
+                    items.append(item.context.sharedContext.makeChatMessagePreviewItem(context: item.context, messages: [message], theme: item.componentTheme, strings: item.strings, wallpaper: item.wallpaper, fontSize: item.fontSize, chatBubbleCorners: item.chatBubbleCorners, dateTimeFormat: item.dateTimeFormat, nameOrder: item.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: currentBackgroundNode, availableReactions: nil, accountPeer: nil, isCentered: false, isPreview: true, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false, activateGiftMessageInput: nil))
+                }
+            } else {
             for messageItem in item.messageItems.reversed() {
                 var peers = EngineSimpleDictionary<EnginePeer.Id, EngineRawPeer>()
                 var messages = EngineSimpleDictionary<EngineMessage.Id, EngineRawMessage>()
@@ -170,8 +179,9 @@ class ThemeSettingsChatPreviewItemNode: ListViewItemNode {
                 items.append(item.context.sharedContext.makeChatMessagePreviewItem(context: item.context, messages: [EngineMessage(message)], theme: item.componentTheme, strings: item.strings, wallpaper: item.wallpaper, fontSize: item.fontSize, chatBubbleCorners: item.chatBubbleCorners, dateTimeFormat: item.dateTimeFormat, nameOrder: item.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: currentBackgroundNode, availableReactions: nil, accountPeer: nil, isCentered: false, isPreview: true, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false, activateGiftMessageInput: nil))
             }
             
+            }
             var nodes: [ListViewItemNode] = []
-            if let messageNodes = currentNodes {
+            if let messageNodes = currentNodes, messageNodes.count == items.count {
                 nodes = messageNodes
                 for i in 0 ..< items.count {
                     let itemNode = messageNodes[i]
@@ -202,6 +212,12 @@ class ThemeSettingsChatPreviewItemNode: ListViewItemNode {
                 nodes = messageNodes
             }
             
+            if let previewMessages = item.previewMessages {
+                let messages = Array(previewMessages.reversed())
+                for (index, node) in nodes.enumerated() {
+                    item.configurePreviewNode?(messages[index], node)
+                }
+            }
             var contentSize = CGSize(width: params.width, height: 4.0 + 4.0)
             for node in nodes {
                 contentSize.height += node.frame.size.height
@@ -217,6 +233,10 @@ class ThemeSettingsChatPreviewItemNode: ListViewItemNode {
                     
                     strongSelf.containerNode.frame = CGRect(origin: CGPoint(), size: contentSize)
                     
+                    strongSelf.accessibilityElementsHidden = item.previewMessages == nil
+                    for previous in strongSelf.messageNodes ?? [] where !nodes.contains(where: { $0 === previous }) {
+                        previous.removeFromSupernode()
+                    }
                     strongSelf.messageNodes = nodes
                     var topOffset: CGFloat = 4.0
                     for node in nodes {

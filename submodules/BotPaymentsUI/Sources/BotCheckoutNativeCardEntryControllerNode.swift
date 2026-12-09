@@ -319,6 +319,14 @@ final class BotCheckoutNativeCardEntryControllerNode: ViewControllerTracingNode,
                 url = "https://tgb.smart-glocal.com/cds/v1/tokenize/card"
             }
 
+            guard let parsedUrl = URL(string: url), BotCardTokenizationTransport.allows(parsedUrl) else {
+                self.isVerifying = false
+                self.updateDone()
+                self.present(textAlertController(context: self.context, title: nil, text: self.strings.Login_UnknownError,
+                    actions: [TextAlertAction(type: .defaultAction, title: self.strings.Common_OK, action: {})]), nil)
+                return
+            }
+
             let jsonPayload: [String: Any] = [
                 "card": [
                     "number": cardData.number,
@@ -327,10 +335,6 @@ final class BotCheckoutNativeCardEntryControllerNode: ViewControllerTracingNode,
                     "security_code": "\(cardData.code)"
                 ] as [String: Any]
             ]
-
-            guard let parsedUrl = URL(string: url) else {
-                return
-            }
 
             var request = URLRequest(url: parsedUrl)
             request.httpMethod = "POST"
@@ -341,7 +345,7 @@ final class BotCheckoutNativeCardEntryControllerNode: ViewControllerTracingNode,
             }
             request.httpBody = requestBody
 
-            let session = URLSession.shared
+            let session = BotCardTokenizationTransport.session
             let dataTask = session.dataTask(with: request, completionHandler: { [weak self] data, response, error in
                 Queue.mainQueue().async {
                     guard let strongSelf = self else {
@@ -353,7 +357,9 @@ final class BotCheckoutNativeCardEntryControllerNode: ViewControllerTracingNode,
                     }
 
                     do {
-                        guard let data = data else {
+                        guard error == nil, let http = response as? HTTPURLResponse,
+                              (200 ..< 300).contains(http.statusCode), let responseURL = http.url,
+                              BotCardTokenizationTransport.sameOrigin(parsedUrl, responseURL), let data = data else {
                             throw ReponseError.generic
                         }
 

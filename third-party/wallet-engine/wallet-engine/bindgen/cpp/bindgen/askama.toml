@@ -1,5 +1,0 @@
-[general]
-dirs = ["src/bindings/cpp/templates"]
-
-[[syntax]]
-name = "cpp"

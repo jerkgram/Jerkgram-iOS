@@ -15,7 +15,7 @@ public struct JerkgramCanonicalLocator: Codable, Equatable {
     }
 }
 
-public struct JerkgramTimeMachineIndexRecord: Codable, Equatable {
+public struct JerkgramCanonicalEventIndexRecord: Codable, Equatable {
     public let accountPeerId: Int64
     public let chatPeerId: Int64
     public let eventId: JerkgramEventId

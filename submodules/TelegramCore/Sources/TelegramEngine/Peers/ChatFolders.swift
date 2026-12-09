@@ -67,6 +67,7 @@ public extension ExportedChatFolderLink {
 }
 
 func _internal_exportChatFolder(account: Account, filterId: Int32, title: String, peerIds: [PeerId]) -> Signal<ExportedChatFolderLink, ExportChatFolderError> {
+    guard filterId >= 0 else { return .fail(.generic) }
     return account.postbox.transaction { transaction -> [Api.InputPeer] in
         return peerIds.compactMap(transaction.getPeer).compactMap(apiInputPeer)
     }
@@ -155,6 +156,7 @@ func _internal_exportChatFolder(account: Account, filterId: Int32, title: String
 }
 
 func _internal_getExportedChatFolderLinks(account: Account, id: Int32) -> Signal<[ExportedChatFolderLink]?, NoError> {
+    guard id >= 0 else { return .single([]) }
     let accountPeerId = account.peerId
     return account.network.request(Api.functions.chatlists.getExportedInvites(chatlist: .inputChatlistDialogFilter(.init(filterId: id))))
     |> map(Optional.init)

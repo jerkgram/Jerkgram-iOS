@@ -301,7 +301,7 @@ final class ThemeGridControllerNode: ASDisplayNode {
             return UITracingLayerView()
         })
         
-        self.backgroundColor = presentationData.theme.list.itemBlocksBackgroundColor
+        self.updateGridSurface(theme: presentationData.theme)
         
         self.gridNode.addSubnode(self.backgroundNode)
         self.gridNode.addSubnode(self.bottomBackgroundNode)
@@ -322,7 +322,6 @@ final class ThemeGridControllerNode: ASDisplayNode {
         
         self.addSubnode(self.gridNode)
         self.gridNode.addSubnode(self.maskNode)
-        self.maskNode.image = PresentationResourcesItemList.cornersImage(presentationData.theme, top: true, bottom: true, glass: true)
         
         let previousEntries = Atomic<[ThemeGridControllerEntry]?>(value: nil)
         let interaction = ThemeGridControllerInteraction(openWallpaper: { [weak self] wallpaper in
@@ -596,6 +595,7 @@ final class ThemeGridControllerNode: ASDisplayNode {
                 
                 transition.updateFrame(node: strongSelf.resetItemNode, frame: CGRect(origin: CGPoint(x: 0.0, y: gridLayout.contentSize.height + 35.0), size: resetLayout.contentSize))
                 transition.updateFrame(node: strongSelf.resetDescriptionItemNode, frame: CGRect(origin: CGPoint(x: 0.0, y: gridLayout.contentSize.height + 35.0 + resetLayout.contentSize.height), size: resetDescriptionLayout.contentSize))
+                PresentationResourcesItemList.updateTranslucentRowCorners(strongSelf.resetItemNode)
                 
                 let maskSideInset = strongSelf.leftOverlayNode.frame.maxX
                 strongSelf.maskNode.frame = CGRect(origin: CGPoint(x: maskSideInset, y: strongSelf.separatorNode.frame.minY + UIScreenPixel), size: CGSize(width: layout.size.width - sideMargins.left - sideMargins.right, height: gridLayout.contentSize.height + 10.0))
@@ -666,10 +666,16 @@ final class ThemeGridControllerNode: ASDisplayNode {
         }
     }
     
+    private func updateGridSurface(theme: PresentationTheme) {
+        let translucent = theme.list.blocksBackgroundColor.cgColor.alpha == 0.0
+        self.backgroundColor = translucent ? .clear : theme.list.itemBlocksBackgroundColor
+        self.maskNode.image = translucent ? nil : PresentationResourcesItemList.cornersImage(theme, top: true, bottom: true, glass: true)
+    }
+
     func updatePresentationData(_ presentationData: PresentationData) {
         self.presentationData = presentationData
         
-        self.backgroundColor = presentationData.theme.list.itemBlocksBackgroundColor
+        self.updateGridSurface(theme: presentationData.theme)
         self.searchDisplayController?.updatePresentationData(self.presentationData)
         
         self.leftOverlayNode.backgroundColor = presentationData.theme.list.blocksBackgroundColor
@@ -879,6 +885,9 @@ final class ThemeGridControllerNode: ASDisplayNode {
         
         self.leftOverlayNode.frame = CGRect(x: 0.0, y: -buttonOffset, width: listInsets.left, height: buttonTopInset + colorLayout.contentSize.height + galleryLayout.contentSize.height + 10000.0)
         self.rightOverlayNode.frame = CGRect(x: layout.size.width - listInsets.right, y: -buttonOffset, width: listInsets.right, height: buttonTopInset + colorLayout.contentSize.height + galleryLayout.contentSize.height + 10000.0)
+        PresentationResourcesItemList.updateTranslucentRowCorners(self.colorItemNode)
+        PresentationResourcesItemList.updateTranslucentRowCorners(self.galleryItemNode)
+        PresentationResourcesItemList.updateTranslucentRowCorners(self.removeItemNode)
         
         insets.top += spacing + buttonInset
         listInsets.top = insets.top + 4.0

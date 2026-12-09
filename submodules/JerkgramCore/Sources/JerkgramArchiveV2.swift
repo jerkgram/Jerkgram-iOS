@@ -1,21 +1,79 @@
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
+
+public struct JerkgramGhostExceptionsSnapshot: Codable, Equatable {
+    public let version: Int
+    public let peers: [String: [String: Bool]]
+    public init(peers: [String: [String: Bool]]) { self.version = 1; self.peers = peers }
+    public func validate() throws {
+        let allowed: Set<String> = ["jerkgram.GhostMode.ReadMessages", "jerkgram.GhostMode.TypingActions", "jerkgram.GhostMode.HideRecording", "jerkgram.GhostMode.HideUploading", "jerkgram.GhostMode.HideStickerActivity", "jerkgram.GhostMode.HideGameActivity", "jerkgram.GhostMode.HideEmojiActivity"]
+        guard self.version == 1, self.peers.count <= 100000 else { throw JerkgramArchiveValidationError.sizeMismatch("ghost-exceptions") }
+        for (key, flags) in self.peers {
+            guard let peer = Int64(key), String(peer) == key, peer != 0,
+                  !flags.isEmpty, Set(flags.keys).isSubset(of: allowed) else { throw JerkgramArchiveValidationError.unsafePath("ghost-exceptions") }
+        }
+    }
+}
 
 public struct JerkgramSettingsSnapshot: Codable, Equatable {
     public let accountPeerId: Int64
     public var toggles: [String: Bool]
     public var integerValues: [String: Int64]
     public var stringValues: [String: String]
+    public var ghostExceptions: JerkgramGhostExceptionsSnapshot?
+    public var ghostSettingsVersion: Int?
+    public var localChatFolders: Data?
+    /// Installation-wide user choices, separate from account projection.
+    public var globalToggles: [String: Bool]?
+    public var localAppearance: Data?
+    public var localSavedTags: Data?
 
     public init(
         accountPeerId: Int64,
         toggles: [String: Bool] = [:],
         integerValues: [String: Int64] = [:],
-        stringValues: [String: String] = [:]
+        stringValues: [String: String] = [:],
+        ghostExceptions: JerkgramGhostExceptionsSnapshot? = nil,
+        ghostSettingsVersion: Int? = nil,
+        localChatFolders: Data? = nil,
+        globalToggles: [String: Bool]? = nil,
+        localAppearance: Data? = nil,
+        localSavedTags: Data? = nil
     ) {
         self.accountPeerId = accountPeerId
         self.toggles = toggles
         self.integerValues = integerValues
         self.stringValues = stringValues
+        self.ghostExceptions = ghostExceptions
+        self.ghostSettingsVersion = ghostSettingsVersion
+        self.localChatFolders = localChatFolders
+        self.globalToggles = globalToggles
+        self.localAppearance = localAppearance
+        self.localSavedTags = localSavedTags
+    }
+
+    /// Missing values in an older/partial archive are not a request to reset
+    /// settings introduced by a newer client. The exact-replace store contract
+    /// remains available for rollback; archive admission merges first.
+    public func mergingPortableValues(from incoming: JerkgramSettingsSnapshot) throws -> JerkgramSettingsSnapshot {
+        guard incoming.accountPeerId == accountPeerId else {
+            throw JerkgramArchiveValidationError.unavailableAccount(incoming.accountPeerId)
+        }
+        var result = self
+        result.toggles.merge(incoming.toggles) { _, new in new }
+        result.integerValues.merge(incoming.integerValues) { _, new in new }
+        result.stringValues.merge(incoming.stringValues) { _, new in new }
+        if let exceptions = incoming.ghostExceptions { result.ghostExceptions = exceptions }
+        if let version = incoming.ghostSettingsVersion { result.ghostSettingsVersion = version }
+        if let folders = incoming.localChatFolders { result.localChatFolders = folders }
+        if let appearance = incoming.localAppearance { result.localAppearance = appearance }
+        if let tags = incoming.localSavedTags { result.localSavedTags = tags }
+        if let toggles = incoming.globalToggles {
+            result.globalToggles = (result.globalToggles ?? [:]).merging(toggles) { _, new in new }
+        }
+        return result
     }
 }
 
@@ -97,6 +155,35 @@ public enum JerkgramArchiveV2 {
     public static let maximumPayloadCount = 256
     public static let maximumUncompressedBytes: Int64 = 2 * 1_073_741_824
 
+    public static func validateManifestVersion(_ manifest: JerkgramArchiveManifestV2) throws {
+        guard manifest.schemaVersion == self.schemaVersion else {
+            throw JerkgramArchiveValidationError.unsupportedVersion(manifest.schemaVersion)
+        }
+    }
+
+    public static func validateAccountPayloads(
+        accountPeerId: Int64,
+        settings: JerkgramSettingsSnapshot,
+        retention: JerkgramRetentionConfiguration,
+        events: [JerkgramCanonicalEvent]
+    ) throws {
+        if let version = settings.ghostSettingsVersion {
+            guard version == 1 else { throw JerkgramArchiveValidationError.unsupportedVersion(version) }
+        } else if settings.ghostExceptions != nil || settings.toggles["jerkgram.GhostMode.Enabled"] != nil {
+            throw JerkgramArchiveValidationError.unsupportedVersion(0)
+        }
+        try settings.ghostExceptions?.validate()
+        guard settings.accountPeerId == accountPeerId else {
+            throw JerkgramArchiveValidationError.unavailableAccount(settings.accountPeerId)
+        }
+        guard retention.accountPeerId == accountPeerId else {
+            throw JerkgramArchiveValidationError.unavailableAccount(retention.accountPeerId)
+        }
+        if let foreign = events.first(where: { $0.accountPeerId != accountPeerId }) {
+            throw JerkgramArchiveValidationError.unavailableAccount(foreign.accountPeerId)
+        }
+    }
+
     public static func validateRelativePath(_ value: String) throws {
         let components = value.split(separator: "/", omittingEmptySubsequences: false)
         guard !value.isEmpty, !value.hasPrefix("/"),
@@ -110,9 +197,7 @@ public enum JerkgramArchiveV2 {
         manifest: JerkgramArchiveManifestV2,
         payloads: [String: Data]
     ) throws {
-        guard manifest.schemaVersion == self.schemaVersion else {
-            throw JerkgramArchiveValidationError.unsupportedVersion(manifest.schemaVersion)
-        }
+        try self.validateManifestVersion(manifest)
         let descriptors = manifest.accounts.flatMap(\.payloads)
         guard descriptors.count <= self.maximumPayloadCount else {
             throw JerkgramArchiveValidationError.sizeMismatch("payload-count")
@@ -180,8 +265,15 @@ public enum JerkgramArchiveV1Migrator {
     }
 }
 
-// Foundation-only SHA-256 keeps JerkgramCore usable from TelegramCore without
-// adding a platform crypto dependency.
+// Production uses the platform implementation. The historical Foundation
+// implementation remains solely for portable host compatibility fixtures.
+#if canImport(CryptoKit)
+public enum JerkgramSHA256 {
+    public static func hex(_ data: Data) -> String {
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+#else
 public enum JerkgramSHA256 {
     private static let constants: [UInt32] = [
         0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -231,3 +323,4 @@ public enum JerkgramSHA256 {
         return (value >> count) | (value << (32 - count))
     }
 }
+#endif

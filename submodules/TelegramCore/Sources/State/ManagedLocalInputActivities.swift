@@ -142,7 +142,7 @@ private func actionFromActivity(_ activity: PeerInputActivity?) -> Api.SendMessa
 }
 
 private func requestActivity(postbox: Postbox, network: Network, accountPeerId: PeerId, peerId: PeerId, threadId: Int64?, activity: PeerInputActivity?) -> Signal<Void, NoError> {
-    if let activity, JerkgramActivityGhostRuntime.shouldSuppress(activity) {
+    if let activity, JerkgramActivityGhostRuntime.shouldSuppress(accountPeerId: accountPeerId, peerId: peerId, activity) {
         return .complete()
     }
 

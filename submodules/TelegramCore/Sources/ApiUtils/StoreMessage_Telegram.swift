@@ -5,24 +5,16 @@ internal import TelegramApi
 
 public func tagsForStoreMessage(incoming: Bool, attributes: [MessageAttribute], media: [Media], textEntities: [MessageTextEntity]?, isPinned: Bool) -> (MessageTags, GlobalMessageTags) {
     var isSecret = false
-    var isUnconsumedPersonalMention = false
-    var hasUnseenReactions = false
     var richText: RichTextMessageAttribute?
     for attribute in attributes {
         if let timerAttribute = attribute as? AutoclearTimeoutMessageAttribute {
-            if timerAttribute.timeout > 0 && (timerAttribute.timeout <= 60 || timerAttribute.timeout == viewOnceTimeout) {
+            if timerAttribute.timeout > 0 {
                 isSecret = true
             }
         } else if let timerAttribute = attribute as? AutoremoveTimeoutMessageAttribute {
-            if timerAttribute.timeout > 0 && (timerAttribute.timeout <= 60 || timerAttribute.timeout == viewOnceTimeout) {
+            if timerAttribute.timeout > 0 && isMediaViewTimer(timeout: timerAttribute.timeout, countdownBeginTime: timerAttribute.countdownBeginTime, media: media) {
                 isSecret = true
             }
-        } else if let mentionAttribute = attribute as? ConsumablePersonalMentionMessageAttribute {
-            if !mentionAttribute.consumed {
-                isUnconsumedPersonalMention = true
-            }
-        } else if let attribute = attribute as? ReactionsMessageAttribute, attribute.hasUnseen {
-            hasUnseenReactions = true
         } else if let attribute = attribute as? RichTextMessageAttribute {
             richText = attribute
         }
@@ -31,20 +23,11 @@ public func tagsForStoreMessage(incoming: Bool, attributes: [MessageAttribute], 
     var tags = MessageTags()
     var globalTags = GlobalMessageTags()
     
-    if isUnconsumedPersonalMention {
-        tags.insert(.unseenPersonalMessage)
-    }
-    if hasUnseenReactions {
-        tags.insert(.unseenReaction)
-    }
-    
-    if isPinned {
+if isPinned {
         tags.insert(.pinned)
     }
     
-    var hasUnseenPollVotes: Bool = false
-    
-    for attachment in media {
+for attachment in media {
         if let _ = attachment as? TelegramMediaImage {
             if !isSecret {
                 tags.insert(.photoOrVideo)
@@ -115,9 +98,7 @@ public func tagsForStoreMessage(incoming: Bool, attributes: [MessageAttribute], 
             tags.insert(.liveLocation)
         } else if let poll = attachment as? TelegramMediaPoll {
             tags.insert(.polls)
-            if poll.results.hasUnseenVotes == true {
-                hasUnseenPollVotes = true
-            }
+            let _ = poll
         }
     }
     if let textEntities = textEntities, !textEntities.isEmpty && !tags.contains(.webPage) {
@@ -133,11 +114,7 @@ public func tagsForStoreMessage(incoming: Bool, attributes: [MessageAttribute], 
         }
     }
     
-    if hasUnseenPollVotes {
-        tags.insert(.unseenPollVote)
-    }
-    
-    if let attribute = richText {
+if let attribute = richText {
         //TODO:rewrite to take all media
         for media in attribute.instantPage.allMedia() {
             switch media {
@@ -195,44 +172,6 @@ public func tagsForStoreMessage(incoming: Bool, attributes: [MessageAttribute], 
     }
     
     return (tags, globalTags)
-}
-
-
-private func jerkgramBuild133FilteredActivityTags(
-    accountPeerId: PeerId,
-    chatPeerId: PeerId,
-    authorId: PeerId?,
-    attributes: [MessageAttribute],
-    tags: MessageTags
-) -> MessageTags {
-    var tags = tags
-
-    // Api.Message does not carry the TelegramChannelInfo required to
-    // distinguish a supergroup from a broadcast channel. Filter only legacy
-    // groups here; supergroups are filtered later where the full Message peer
-    // is available. Private chats and broadcast channels remain stock.
-    guard chatPeerId.namespace == Namespaces.Peer.CloudGroup else {
-        return tags
-    }
-
-    if tags.contains(.unseenPersonalMessage),
-       JerkgramBlockedReactionPolicy.hideBlockedMessages(accountPeerId: accountPeerId),
-       let authorId,
-       authorId != accountPeerId,
-       JerkgramBlockedReactionPolicy.isBlocked(accountPeerId: accountPeerId, peerId: authorId) {
-        tags.remove(.unseenPersonalMessage)
-    }
-
-    if tags.contains(.unseenReaction),
-       let attribute = attributes.first(where: { $0 is ReactionsMessageAttribute }) as? ReactionsMessageAttribute,
-       !JerkgramBlockedReactionPolicy.hasVisibleUnseenReactionInGroup(
-            accountPeerId: accountPeerId,
-            attribute: attribute
-       ) {
-        tags.remove(.unseenReaction)
-    }
-
-    return tags
 }
 
 func apiMessagePeerId(_ messsage: Api.Message) -> PeerId? {
@@ -351,6 +290,10 @@ func apiMessagePeerIds(_ message: Api.Message) -> [PeerId] {
             switch action {
             case .messageActionChannelCreate, .messageActionChatDeletePhoto, .messageActionChatEditPhoto, .messageActionChatEditTitle, .messageActionEmpty, .messageActionPinMessage, .messageActionHistoryClear, .messageActionGameScore, .messageActionPaymentSent, .messageActionPaymentSentMe, .messageActionPhoneCall, .messageActionScreenshotTaken, .messageActionCustomAction, .messageActionBotAllowed, .messageActionSecureValuesSent, .messageActionSecureValuesSentMe, .messageActionContactSignUp, .messageActionGroupCall, .messageActionSetMessagesTTL, .messageActionGroupCallScheduled, .messageActionSetChatTheme, .messageActionChatJoinedByRequest, .messageActionWebViewDataSent, .messageActionWebViewDataSentMe, .messageActionGiftPremium, .messageActionGiftStars, .messageActionTopicCreate, .messageActionTopicEdit, .messageActionSuggestProfilePhoto, .messageActionSetChatWallPaper, .messageActionGiveawayLaunch, .messageActionGiveawayResults, .messageActionBoostApply, .messageActionRequestedPeerSentMe, .messageActionStarGift, .messageActionStarGiftUnique, .messageActionPaidMessagesRefunded, .messageActionPaidMessagesPrice, .messageActionTodoCompletions, .messageActionTodoAppendTasks, .messageActionSuggestedPostApproval, .messageActionGiftTon, .messageActionGramTransfer, .messageActionWalletTonConnectRequest, .messageActionSuggestedPostSuccess, .messageActionSuggestedPostRefund, .messageActionSuggestBirthday, .messageActionStarGiftPurchaseOffer, .messageActionStarGiftPurchaseOfferDeclined, .messageActionNoForwardsToggle, .messageActionNoForwardsRequest, .messageActionPollAppendAnswer, .messageActionPollDeleteAnswer, .messageActionNoPaidMessagesTokenUsed:
                     break
+                case .messageActionStarGiftOnchainOffer:
+                    break
+                case .messageActionBotInvite:
+                    break
                 case let .messageActionManagedBotCreated(messageActionManagedBotCreated):
                     let botId = messageActionManagedBotCreated.botId
                     result.append(PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(botId)))
@@ -421,50 +364,13 @@ func apiMessagePeerIds(_ message: Api.Message) -> [PeerId] {
 }
 
 func apiEphemeralMessagePeerIds(_ message: Api.EphemeralMessage) -> [PeerId] {
-    switch message {
-    case let .ephemeralMessage(messageData):
-        let (_, _, fromId, peerId, receiverId, _, _, _, _, _, _, replyTo) = (messageData.flags, messageData.id, messageData.fromId, messageData.peerId, messageData.receiverId, messageData.topMsgId, messageData.date, messageData.message, messageData.entities, messageData.media, messageData.replyMarkup, messageData.replyTo)
-        var result: [PeerId] = []
-
-        func appendUnique(_ peerId: PeerId) {
-            if !result.contains(peerId) {
-                result.append(peerId)
-            }
-        }
-
-        if let peerId {
-            appendUnique(peerId.peerId)
-        }
-        appendUnique(fromId.peerId)
-        if receiverId != 0 {
-            appendUnique(PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(receiverId)))
-        }
-        if let replyTo {
-            switch replyTo {
-            case let .messageReplyHeader(messageReplyHeaderData):
-                if let replyToPeerId = messageReplyHeaderData.replyToPeerId {
-                    appendUnique(replyToPeerId.peerId)
-                }
-                if let replyFrom = messageReplyHeaderData.replyFrom {
-                    switch replyFrom {
-                    case let .messageFwdHeader(messageFwdHeaderData):
-                        if let fromId = messageFwdHeaderData.fromId {
-                            appendUnique(fromId.peerId)
-                        }
-                        if let savedFromPeer = messageFwdHeaderData.savedFromPeer {
-                            appendUnique(savedFromPeer.peerId)
-                        }
-                        if let savedFromId = messageFwdHeaderData.savedFromId {
-                            appendUnique(savedFromId.peerId)
-                        }
-                    }
-                }
-            case let .messageReplyStoryHeader(messageReplyStoryHeaderData):
-                appendUnique(messageReplyStoryHeaderData.peer.peerId)
-            }
-        }
-        return result
+    // Only the chat is required. Ephemeral messages are not returned by getDifference,
+    // so a missing sender (e.g. a bot the user never opened, sent via updateShort without
+    // users) must not fail state verification (ReplayRejection.verify, "missing peers"), or the message is lost.
+    if let peerId = message.peerId {
+        return [peerId]
     }
+    return []
 }
 
 func apiMessageAssociatedMessageIds(_ message: Api.Message) -> (replyIds: ReferencedReplyMessageIds, generalIds: [MessageId])? {
@@ -1459,7 +1365,9 @@ extension StoreMessage {
                     attributes.append(ReactionsMessageAttribute(apiReactions: reactions))
                 }
                 
-                if let replies = replies {
+                // A non-regular message (scheduled, quick reply, ...) has no replies; the server has sent a group's
+                // scheduled message with a large count, which the bubble showed beside the time.
+                if let replies = replies, !Namespaces.Message.allNonRegular.contains(namespace) {
                     let recentRepliersPeerIds: [PeerId]?
                     switch replies {
                     case let .messageReplies(messageRepliesData):
@@ -1555,14 +1463,7 @@ extension StoreMessage {
                 
                 let isPinned = (flags & (1 << 24)) != 0
                 
-                let (jerkgramBuild133RawTags, globalTags) = tagsForStoreMessage(incoming: storeFlags.contains(.Incoming), attributes: attributes, media: medias, textEntities: entitiesAttribute?.entities, isPinned: isPinned)
-                let tags = jerkgramBuild133FilteredActivityTags(
-                    accountPeerId: accountPeerId,
-                    chatPeerId: peerId,
-                    authorId: authorId,
-                    attributes: attributes,
-                    tags: jerkgramBuild133RawTags
-                )
+                let (tags, globalTags) = tagsForStoreMessage(incoming: storeFlags.contains(.Incoming), attributes: attributes, media: medias, textEntities: entitiesAttribute?.entities, isPinned: isPinned)
                 
                 storeFlags.insert(.CanBeGroupedIntoFeed)
                 
@@ -1700,14 +1601,7 @@ extension StoreMessage {
                     attributes.append(AutoremoveTimeoutMessageAttribute(timeout: ttlPeriod, countdownBeginTime: date))
                 }
                 
-                let (jerkgramBuild133RawTags, globalTags) = tagsForStoreMessage(incoming: storeFlags.contains(.Incoming), attributes: attributes, media: media, textEntities: nil, isPinned: false)
-                let tags = jerkgramBuild133FilteredActivityTags(
-                    accountPeerId: accountPeerId,
-                    chatPeerId: peerId,
-                    authorId: authorId,
-                    attributes: attributes,
-                    tags: jerkgramBuild133RawTags
-                )
+                let (tags, globalTags) = tagsForStoreMessage(incoming: storeFlags.contains(.Incoming), attributes: attributes, media: media, textEntities: nil, isPinned: false)
                 
                 storeFlags.insert(.CanBeGroupedIntoFeed)
                 

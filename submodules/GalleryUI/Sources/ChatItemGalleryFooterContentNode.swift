@@ -171,6 +171,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
     private var currentMessageText: NSAttributedString?
     
     private var currentMessage: EngineRawMessage?
+    private var currentMessageCopyProtected = false
     private var currentWebPageAndMedia: (TelegramMediaWebpage, EngineRawMedia)?
     private var mediaSubject: GalleryMediaSubject?
     private let messageContextDisposable = MetaDisposable()
@@ -210,6 +211,9 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
     
     var performAction: ((GalleryControllerInteractionTapAction) -> Void)?
     var openActionOptions: ((GalleryControllerInteractionTapAction, EngineRawMessage) -> Void)?
+    /// The long-pressed caption entity's centre, in window coordinates, set just before `openActionOptions`;
+    /// `GalleryController` takes it (once) to anchor the entity's menu.
+    var pendingActionOptionsLocation: CGPoint?
     
     private var isAd: Bool {
         if self.currentMessage?.adAttribute != nil {
@@ -473,6 +477,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
         }
         self.textNode.longTapAttributeAction = { [weak self] attributes, index in
             if let strongSelf = self, let action = strongSelf.actionForAttributes(attributes, index), let message = strongSelf.currentMessage {
+                strongSelf.pendingActionOptionsLocation = strongSelf.actionOptionsLocation(attributes: attributes, index: index)
                 strongSelf.openActionOptions?(action, message)
             } else {
                 
@@ -517,7 +522,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                 let theme = defaultDarkPresentationTheme
                 let updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>) = (self.context.sharedContext.currentPresentationData.with({ $0 }).withUpdated(theme: theme), self.context.sharedContext.presentationData |> map { $0.withUpdated(theme: theme) })
                 
-                let shareController = self.context.sharedContext.makeShareScreen(context: self.context, params: ShareControllerParams(subject: .text(text.string), externalShare: true, immediateExternalShare: false, updatedPresentationData: updatedPresentationData))
+                let shareController = self.context.sharedContext.makeShareScreen(context: self.context, params: ShareControllerParams(subject: .text(text.string), externalShare: true, updatedPresentationData: updatedPresentationData))
 
                 self.controllerInteraction?.presentController(shareController, nil)
             case .lookup:
@@ -811,6 +816,27 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
         return result
     }
     
+    private func actionOptionsLocation(attributes: [NSAttributedString.Key: Any], index: Int) -> CGPoint {
+        let names = [
+            TelegramTextAttributes.URL,
+            TelegramTextAttributes.PeerMention,
+            TelegramTextAttributes.PeerTextMention,
+            TelegramTextAttributes.BotCommand,
+            TelegramTextAttributes.Hashtag,
+            TelegramTextAttributes.Timecode
+        ]
+        for name in names where attributes[NSAttributedString.Key(rawValue: name)] != nil {
+            if let rects = self.textNode.attributeRects(name: name, at: index), var rect = rects.first {
+                for other in rects.dropFirst() {
+                    rect = rect.union(other)
+                }
+                return self.textNode.view.convert(CGPoint(x: rect.midX, y: rect.midY), to: nil)
+            }
+        }
+        let bounds = self.textNode.bounds
+        return self.textNode.view.convert(CGPoint(x: bounds.midX, y: bounds.midY), to: nil)
+    }
+    
     private func actionForAttributes(_ attributes: [NSAttributedString.Key: Any], _ index: Int) -> GalleryControllerInteractionTapAction? {
         if let url = attributes[NSAttributedString.Key(rawValue: TelegramTextAttributes.URL)] as? String {
             var concealed = true
@@ -875,6 +901,7 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
     
     func setMessage(_ message: EngineRawMessage, mediaSubject: GalleryMediaSubject? = nil, displayInfo: Bool = true, translateToLanguage: String? = nil, peerIsCopyProtected: Bool = false, displayPictureInPictureButton: Bool = false, settingsButtonState: SettingsButtonState? = nil, displayTextRecognitionButton: Bool = false, displayStickersButton: Bool = false, animated: Bool = false) {
         self.currentMessage = message
+        self.currentMessageCopyProtected = message.isCopyProtected() || peerIsCopyProtected
         self.mediaSubject = mediaSubject
         
         var displayInfo = displayInfo
@@ -963,8 +990,9 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
             canEdit = false
         }
         
-        let ghostBaseProtectedEnabled = ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true)
-        let ghostBaseProtectedGalleryShare = ghostBaseProtectedEnabled && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.GalleryShare") as? Bool) ?? true)
+        let ghostBaseProtectedGalleryShare = JerkgramProtectedContentPolicy.allows(.galleryShare, for: message)
+        self.textSelectionNode?.enableCopy = !self.currentMessageCopyProtected || JerkgramProtectedContentPolicy.allows(.galleryCopy, for: message)
+        self.textSelectionNode?.enableShare = !self.currentMessageCopyProtected || ghostBaseProtectedGalleryShare
 
         if message.paidContent != nil {
             canShare = false
@@ -1701,20 +1729,24 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
         }
     }
 
-    private func deleteButtonSourceView() -> UIView? {
+    private func buttonSourceView(id: String) -> UIView? {
         guard let buttonPanelView = self.buttonPanel.view as? GlassControlPanelComponent.View else {
             return nil
         }
-        if let rightItemView = buttonPanelView.rightItemView, let itemView = rightItemView.itemView(id: AnyHashable("delete")) {
-            return itemView
-        } else if let centerItemView = buttonPanelView.centerItemView, let itemView = centerItemView.itemView(id: AnyHashable("delete")) {
-            return itemView
+        for groupView in [buttonPanelView.leftItemView, buttonPanelView.centerItemView, buttonPanelView.rightItemView] {
+            if let groupView, let itemView = groupView.itemView(id: AnyHashable(id)) {
+                return itemView
+            }
         }
         return buttonPanelView
     }
     
     private func presentDeleteContextMenu(items: [ContextMenuItem], presentationData: PresentationData) {
-        guard let controller = self.controllerInteraction?.controller(), let sourceView = self.deleteButtonSourceView() else {
+        self.presentButtonContextMenu(sourceId: "delete", items: items, presentationData: presentationData)
+    }
+    
+    private func presentButtonContextMenu(sourceId: String, items: [ContextMenuItem], presentationData: PresentationData, keepInteracting: (() -> Bool)? = nil) {
+        guard let controller = self.controllerInteraction?.controller(), let sourceView = self.buttonSourceView(id: sourceId) else {
             self.interacting?(false)
             return
         }
@@ -1724,6 +1756,9 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
             items: .single(ContextController.Items(content: .list(items)))
         )
         contextController.dismissed = { [weak self] in
+            if let keepInteracting, keepInteracting() {
+                return
+            }
             self?.interacting?(false)
         }
         controller.presentInGlobalOverlay(contextController)
@@ -1878,7 +1913,9 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             }
                         }
                         
-                        if let m = media {
+                        let forwardProtectedMessage = strongSelf.currentMessageCopyProtected
+                            && JerkgramProtectedContentPolicy.allows(.chatForward, for: currentMessage)
+                        if !forwardProtectedMessage, let m = media {
                             if let image = media as? TelegramMediaImage {
                                 subject = .image(image.representations.map({ ImageRepresentationWithReference(representation: $0, reference: .media(media: .message(message: MessageReference(messages[0]._asMessage()), media: m), resource: $0.resource)) }))
                             } else if let webpage = m as? TelegramMediaWebpage, case let .Loaded(content) = webpage.content {
@@ -1961,7 +1998,11 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             }
                         }
                         
-                        var hasExternalShare = true
+                        if strongSelf.currentMessageCopyProtected && !JerkgramProtectedContentPolicy.allows(.gallerySave, for: currentMessage) {
+                            preferredAction = .default
+                            actionCompletionText = nil
+                        }
+                        var hasExternalShare = !strongSelf.currentMessageCopyProtected || JerkgramProtectedContentPolicy.allows(.galleryShare, for: currentMessage)
                         for media in currentMessage.media {
                             if let _ = media as? TelegramMediaPaidContent {
                                 hasExternalShare = false
@@ -2062,7 +2103,10 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                         
                         let shareAction: ([EngineRawMessage]) -> Void = { messages in
                             if let strongSelf = self {
-                                let shareController = strongSelf.context.sharedContext.makeShareScreen(context: strongSelf.context, params: ShareControllerParams(subject: .messages(messages), preferredAction: preferredAction, forceTheme: forceTheme, actionCompleted: { [weak self] in
+                                let protected = strongSelf.currentMessageCopyProtected || messages.contains(where: { $0.isCopyProtected() })
+                                let canShare = !protected || messages.allSatisfy { JerkgramProtectedContentPolicy.allows(.galleryShare, for: $0) }
+                                let canSave = !protected || messages.allSatisfy { JerkgramProtectedContentPolicy.allows(.gallerySave, for: $0) }
+                                let shareController = strongSelf.context.sharedContext.makeShareScreen(context: strongSelf.context, params: ShareControllerParams(subject: .messages(messages), preferredAction: canSave ? preferredAction : .default, externalShare: canShare, forceTheme: forceTheme, actionCompleted: { [weak self] in
                                     if let strongSelf = self {
                                         let presentationData = strongSelf.context.sharedContext.currentPresentationData.with { $0 }
                                         strongSelf.controllerInteraction?.presentController(UndoOverlayController(presentationData: presentationData, content: .mediaSaved(text: presentationData.strings.Gallery_ImageSaved), elevatedLayout: true, animateInAsReplacement: false, action: { _ in return true }), nil)
@@ -2115,26 +2159,28 @@ final class ChatItemGalleryFooterContentNode: GalleryFooterContentNode, ASScroll
                             }
                         }
                         
-                        let actionSheet = ActionSheetController(presentationData: presentationData)
-                        let items: [ActionSheetItem] = [
-                            ActionSheetButtonItem(title: singleText, color: .accent, action: { [weak actionSheet] in
-                                actionSheet?.dismissAnimated()
-                                shareAction([currentMessage])
-                            }),
-                            ActionSheetButtonItem(title: multipleText, color: .accent, action: { [weak actionSheet] in
-                                actionSheet?.dismissAnimated()
-                                shareAction(messages.map { $0._asMessage() })
-                            })
-                        ]
-                        
-                        actionSheet.setItemGroups([ActionSheetItemGroup(items: items),
-                            ActionSheetItemGroup(items: [
-                                ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                                    actionSheet?.dismissAnimated()
+                        let shareSelected = Atomic<Bool>(value: false)
+                        let items: [ContextMenuItem] = [
+                            .action(ContextMenuActionItem(text: singleText, icon: { theme in
+                                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Forward"), color: theme.contextMenu.primaryColor)
+                            }, action: { c, _ in
+                                let _ = shareSelected.swap(true)
+                                c?.dismiss(completion: {
+                                    shareAction([currentMessage])
                                 })
-                            ])
-                        ])
-                        strongSelf.controllerInteraction?.presentController(actionSheet, nil)
+                            })),
+                            .action(ContextMenuActionItem(text: multipleText, icon: { theme in
+                                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Forward"), color: theme.contextMenu.primaryColor)
+                            }, action: { c, _ in
+                                let _ = shareSelected.swap(true)
+                                c?.dismiss(completion: {
+                                    shareAction(messages.map { $0._asMessage() })
+                                })
+                            }))
+                        ]
+                        strongSelf.presentButtonContextMenu(sourceId: "forward", items: items, presentationData: presentationData.withUpdated(theme: defaultDarkColorPresentationTheme), keepInteracting: {
+                            return shareSelected.with { $0 }
+                        })
                     }
                 }
             })

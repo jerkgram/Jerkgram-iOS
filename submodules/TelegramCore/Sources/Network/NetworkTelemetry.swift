@@ -1709,11 +1709,47 @@ private final class NetworkTelemetryStore {
 
     init?(directory: String) {
         do {
+            #if os(iOS)
+            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true,
+                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            // These replaceable diagnostics should not follow a restored
+            // user archive or signing/container migration. Scope to this
+            // owner; never mark the account root or preferences.
+            try Self.protectDiagnosticPath(directory)
+            for name in ["failures.jsonl", "state.json"] {
+                let path = directory + "/" + name
+                if FileManager.default.fileExists(atPath: path) {
+                    try Self.protectDiagnosticPath(path)
+                }
+            }
+            #else
             try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true, attributes: nil)
+            #endif
         } catch {
+            // Keep already committed diagnostics intact on access failure.
+            // Recorder may operate without on-disk diagnostic state.
             return nil
         }
         self.directory = directory
+    }
+
+    private static func protectDiagnosticPath(_ path: String) throws {
+        #if os(iOS)
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: path)
+        var url = URL(fileURLWithPath: path)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try url.setResourceValues(values)
+        #endif
+    }
+
+    private func writeDiagnostics(_ data: Data, to path: String) throws {
+        #if os(iOS)
+        try data.write(to: URL(fileURLWithPath: path), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try Self.protectDiagnosticPath(path)
+        #else
+        try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        #endif
     }
 
     func load() -> NetworkTelemetryLoadedState {
@@ -1746,6 +1782,12 @@ private final class NetworkTelemetryStore {
             data.append(UInt8(ascii: "\n"))
             let descriptor = open(self.failuresPath, O_WRONLY | O_APPEND | O_CREAT, 0o600)
             if descriptor < 0 {
+                return
+            }
+            do {
+                try Self.protectDiagnosticPath(self.failuresPath)
+            } catch {
+                close(descriptor)
                 return
             }
             let start = lseek(descriptor, 0, SEEK_END)
@@ -1786,7 +1828,7 @@ private final class NetworkTelemetryStore {
             result.append(contentsOf: line)
             result.append(UInt8(ascii: "\n"))
         }
-        if (try? result.write(to: URL(fileURLWithPath: self.failuresPath), options: .atomic)) != nil {
+        if (try? self.writeDiagnostics(result, to: self.failuresPath)) != nil {
             self.lines = lines.count
         }
     }
@@ -1800,7 +1842,7 @@ private final class NetworkTelemetryStore {
                     data.append(UInt8(ascii: "\n"))
                 }
             }
-            if (try? data.write(to: URL(fileURLWithPath: self.failuresPath), options: .atomic)) != nil {
+            if (try? self.writeDiagnostics(data, to: self.failuresPath)) != nil {
                 self.lines = failures.count
             }
         }
@@ -1809,7 +1851,7 @@ private final class NetworkTelemetryStore {
     func save(state: NetworkTelemetryStoredState) {
         self.queue.async {
             if let data = try? self.encoder.encode(state) {
-                try? data.write(to: URL(fileURLWithPath: self.statePath), options: .atomic)
+                try? self.writeDiagnostics(data, to: self.statePath)
             }
         }
     }

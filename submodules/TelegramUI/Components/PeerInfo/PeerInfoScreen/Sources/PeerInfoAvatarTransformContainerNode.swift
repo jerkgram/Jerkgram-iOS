@@ -13,19 +13,11 @@ import AvatarVideoNode
 import SwiftSignalKit
 import TelegramUniversalVideoContent
 import PeerInfoAvatarListNode
+import PeerInfoData
 import TelegramCore
 import EmojiStatusComponent
 import GalleryUI
 import HierarchyTrackingLayer
-
-// Same paired override as chat capture; native protection remains authoritative when off.
-enum JerkgramProfileCapturePolicy {
-    static func isProtected(nativeProtected: Bool) -> Bool {
-        let allowCapture = ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.AllowScreenshots") as? Bool) ?? true)
-            && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.AllowScreenRecording") as? Bool) ?? true)
-        return nativeProtected && !allowCapture
-    }
-}
 
 final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
     weak var performanceProbe: JerkgramProfilePerformanceProbe?
@@ -365,6 +357,7 @@ final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
 
     func update(peer: EnginePeer?, threadId: Int64?, threadInfo: EngineMessageHistoryThread.Info?, item: PeerInfoAvatarListItem?, theme: PresentationTheme, avatarSize: CGFloat, isExpanded: Bool, isSettings: Bool) {
         self.params = Params(peer: peer, threadId: threadId, threadInfo: threadInfo, item: item, theme: theme, avatarSize: avatarSize, isExpanded: isExpanded, isSettings: isSettings)
+        self.isExpanded = isExpanded
 
         if let peer = peer {
             let previousItem = self.item
@@ -611,8 +604,7 @@ final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
                 }
                 videoNode.frame = self.avatarNode.contentNode.bounds
                 
-                if isExpanded == videoNode.canAttachContent {
-                    self.isExpanded = isExpanded
+                if videoNode.canAttachContent != (!isExpanded && self.canAttachVideo) {
                     let update = {
                         videoNode.canAttachContent = !self.isExpanded && self.canAttachVideo
                         if videoNode.canAttachContent {

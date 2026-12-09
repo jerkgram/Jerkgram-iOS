@@ -68,6 +68,7 @@ public class ItemListDisclosureItem: ListViewItem, ItemListItem, ListItemCompone
     public let sectionId: ItemListSectionId
     let style: ItemListStyle
     let disclosureStyle: ItemListDisclosureStyle
+    let inlineDisclosureExpanded: Bool?
     let minimumLabelSpacing: CGFloat?
     let noInsets: Bool
     let action: (() -> Void)?
@@ -101,7 +102,8 @@ public class ItemListDisclosureItem: ListViewItem, ItemListItem, ListItemCompone
         action: (() -> Void)?,
         clearHighlightAutomatically: Bool = true,
         tag: ItemListItemTag? = nil,
-        shimmeringIndex: Int? = nil
+        shimmeringIndex: Int? = nil,
+        inlineDisclosureExpanded: Bool? = nil
     ) {
         self.presentationData = presentationData
         self.systemStyle = systemStyle
@@ -123,6 +125,7 @@ public class ItemListDisclosureItem: ListViewItem, ItemListItem, ListItemCompone
         self.sectionId = sectionId
         self.style = style
         self.disclosureStyle = disclosureStyle
+        self.inlineDisclosureExpanded = inlineDisclosureExpanded
         self.minimumLabelSpacing = minimumLabelSpacing
         self.noInsets = noInsets
         self.action = action
@@ -187,6 +190,9 @@ public class ItemListDisclosureItem: ListViewItem, ItemListItem, ListItemCompone
             return false
         }
         if lhs.title != rhs.title {
+            return false
+        }
+        if lhs.inlineDisclosureExpanded != rhs.inlineDisclosureExpanded {
             return false
         }
         if lhs.label != rhs.label {
@@ -867,6 +873,7 @@ public class ItemListDisclosureItemNode: ListViewItemNode, ItemListItemNode {
                         strongSelf.labelImageNode.image = nil
                     }
                     
+                    strongSelf.arrowNode.transform = CATransform3DIdentity
                     if let arrowImage = strongSelf.arrowNode.image {
                         let arrowRightOffset: CGFloat
                         switch item.disclosureStyle {
@@ -878,6 +885,8 @@ public class ItemListDisclosureItemNode: ListViewItemNode, ItemListItemNode {
                         strongSelf.arrowNode.frame = CGRect(origin: CGPoint(x: params.width - params.rightInset - arrowRightOffset - arrowImage.size.width, y: floorToScreenPixels((height - arrowImage.size.height) / 2.0)), size: arrowImage.size)
                     }
                     
+                    // Reuse the native disclosure arrow and reset its transform for ordinary rows.
+                    strongSelf.arrowNode.transform = CATransform3DMakeRotation(item.inlineDisclosureExpanded.map { $0 ? -CGFloat.pi / 2.0 : CGFloat.pi / 2.0 } ?? 0.0, 0.0, 0.0, 1.0)
                     switch item.disclosureStyle {
                     case .none:
                         strongSelf.arrowNode.isHidden = true

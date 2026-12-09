@@ -39,9 +39,14 @@ public class ItemListSwitchItem: ListViewItem, ItemListItem {
     let updated: (Bool) -> Void
     let activatedWhileDisabled: () -> Void
     let action: (() -> Void)?
+    let inlineDisclosureExpanded: Bool
+    let inlineDisclosureAction: (() -> Void)?
+    let inlineDisclosureAccessibilityLabel: String?
+    let detailTextItem: ItemListTextItem?
     public let tag: ItemListItemTag?
     
-    public init(presentationData: ItemListPresentationData, systemStyle: ItemListSystemStyle = .legacy, icon: UIImage? = nil, title: String, text: String? = nil, textColor: TextColor = .primary, titleBadgeComponent: AnyComponent<Empty>? = nil, value: Bool, type: ItemListSwitchItemNodeType = .regular, enableInteractiveChanges: Bool = true, enabled: Bool = true, displayLocked: Bool = false, disableLeadingInset: Bool = false, maximumNumberOfLines: Int = 1, noCorners: Bool = false, sectionId: ItemListSectionId, style: ItemListStyle, updated: @escaping (Bool) -> Void, activatedWhileDisabled: @escaping () -> Void = {}, action: (() -> Void)? = nil, tag: ItemListItemTag? = nil) {
+    public init(presentationData: ItemListPresentationData, systemStyle: ItemListSystemStyle = .legacy, icon: UIImage? = nil, title: String, text: String? = nil, textColor: TextColor = .primary, titleBadgeComponent: AnyComponent<Empty>? = nil, value: Bool, type: ItemListSwitchItemNodeType = .regular, enableInteractiveChanges: Bool = true, enabled: Bool = true, displayLocked: Bool = false, disableLeadingInset: Bool = false, maximumNumberOfLines: Int = 1, noCorners: Bool = false, sectionId: ItemListSectionId, style: ItemListStyle, updated: @escaping (Bool) -> Void, activatedWhileDisabled: @escaping () -> Void = {}, action: (() -> Void)? = nil, inlineDisclosureExpanded: Bool = false, inlineDisclosureAction: (() -> Void)? = nil, inlineDisclosureAccessibilityLabel: String? = nil, tag: ItemListItemTag? = nil, detailTextItem: ItemListTextItem? = nil) {
+        self.detailTextItem = detailTextItem
         self.presentationData = presentationData
         self.systemStyle = systemStyle
         self.icon = icon
@@ -62,6 +67,9 @@ public class ItemListSwitchItem: ListViewItem, ItemListItem {
         self.updated = updated
         self.activatedWhileDisabled = activatedWhileDisabled
         self.action = action
+        self.inlineDisclosureExpanded = inlineDisclosureExpanded
+        self.inlineDisclosureAction = inlineDisclosureAction
+        self.inlineDisclosureAccessibilityLabel = inlineDisclosureAccessibilityLabel
         self.tag = tag
     }
     
@@ -156,8 +164,11 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
     private let iconNode: ASImageNode
     private let titleNode: TextNode
     private var textNode: TextNode?
+    private var detailTextNode: ItemListTextItemNode?
     private var switchNode: ASDisplayNode & ItemListSwitchNodeImpl
     private let switchGestureNode: ASDisplayNode
+    // Jerkgram native inline disclosure v1 — ItemListSwitchItem
+    private var inlineDisclosureButton: UIButton?
     private var disabledOverlayNode: ASDisplayNode?
     
     private var titleBadgeComponentView: ComponentView<Empty>?
@@ -283,6 +294,8 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
         let makeTextLayout = TextNode.asyncLayout(self.textNode)
         
         let currentItem = self.item
+        let currentDetailTextNode = self.detailTextNode
+        let nativeSwitchSize = self.switchNode.calculateSizeThatFits(.zero)
         var currentDisabledOverlayNode = self.disabledOverlayNode
         
         return { [weak self] item, params, neighbors in
@@ -328,7 +341,7 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
             
             
             var topInset: CGFloat
-            if item.text != nil {
+            if item.text != nil || item.detailTextItem != nil {
                 topInset = 9.0
             } else {
                 topInset = 11.0
@@ -348,7 +361,10 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
                 insets.bottom = 0.0
             }
             
-            let (titleLayout, titleApply) = makeTitleLayout(TextNodeLayoutArguments(attributedString: NSAttributedString(string: item.title, font: titleFont, textColor: item.presentationData.theme.list.itemPrimaryTextColor), backgroundColor: nil, maximumNumberOfLines: item.maximumNumberOfLines, truncationType: .end, constrainedSize: CGSize(width: params.width - leftInset - params.rightInset - 64.0, height: CGFloat.greatestFiniteMagnitude), alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
+            // Reserve the actual native SwitchNode width (different on iOS26),
+            // original trailing margin, and the independent disclosure target.
+            let trailingControlWidth = nativeSwitchSize.width + 15.0 + 8.0 + (item.inlineDisclosureAction == nil ? 0.0 : 44.0)
+            let (titleLayout, titleApply) = makeTitleLayout(TextNodeLayoutArguments(attributedString: NSAttributedString(string: item.title, font: titleFont, textColor: item.presentationData.theme.list.itemPrimaryTextColor), backgroundColor: nil, maximumNumberOfLines: item.maximumNumberOfLines, truncationType: .end, constrainedSize: CGSize(width: params.width - leftInset - params.rightInset - trailingControlWidth, height: CGFloat.greatestFiniteMagnitude), alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
             
             contentSize.height = max(contentSize.height, titleLayout.size.height + topInset * 2.0)
             
@@ -362,11 +378,26 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
                 case .accent:
                     textColor = item.presentationData.theme.list.itemAccentColor
                 }
-                let (textLayout, textApply) = makeTextLayout(TextNodeLayoutArguments(attributedString: NSAttributedString(string: text, font: textFont, textColor: textColor), backgroundColor: nil, maximumNumberOfLines: 0, truncationType: .end, constrainedSize: CGSize(width: params.width - leftInset - params.rightInset - 84.0, height: CGFloat.greatestFiniteMagnitude), alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
+                let (textLayout, textApply) = makeTextLayout(TextNodeLayoutArguments(attributedString: NSAttributedString(string: text, font: textFont, textColor: textColor), backgroundColor: nil, maximumNumberOfLines: 0, truncationType: .end, constrainedSize: CGSize(width: params.width - leftInset - params.rightInset - trailingControlWidth, height: CGFloat.greatestFiniteMagnitude), alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
                 contentSize.height += -1.0 + textLayout.size.height
                 textLayoutAndApply = (textLayout, textApply)
             }
             
+            // A complete original ItemListTextItem node owns the subtitle link:
+            // text, measuring, gestures, highlighting and accessibility. No overlay.
+            var detailTextLayout: (ItemListTextItemNode, ListViewItemNodeLayout, () -> Void)?
+            var detailTextOrigin: CGFloat = 0.0
+            if let detail = item.detailTextItem {
+                let detailNode = currentDetailTextNode ?? ItemListTextItemNode()
+                let detailParams = ListViewItemLayoutParams(width: max(0.0, params.width - trailingControlWidth), leftInset: params.leftInset + (item.icon == nil ? 0.0 : 43.0), rightInset: params.rightInset, availableHeight: params.availableHeight, isStandalone: params.isStandalone)
+                let (detailLayout, detailApply) = detailNode.asyncLayout()(detail, detailParams, ItemListNeighbors(top: .sameSection(alwaysPlain: false), bottom: .sameSection(alwaysPlain: false)))
+                // Replace this switch row's bottom title inset with the complete
+                // original footer's own top/bottom insets and measured text.
+                detailTextOrigin = topInset + 1.0 + titleLayout.size.height
+                contentSize.height = max(contentSize.height, detailTextOrigin + detailLayout.contentSize.height)
+                detailTextLayout = (detailNode, detailLayout, detailApply)
+            }
+
             if !item.enabled {
                 if currentDisabledOverlayNode == nil {
                     currentDisabledOverlayNode = ASDisplayNode()
@@ -391,6 +422,9 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
                     
                     strongSelf.activateArea.frame = CGRect(origin: CGPoint(x: params.leftInset, y: 0.0), size: CGSize(width: params.width - params.leftInset - params.rightInset, height: layout.contentSize.height))
                     
+                    if detailTextLayout != nil {
+                        strongSelf.activateArea.frame.size.height = detailTextOrigin
+                    }
                     if let text = item.text, !text.isEmpty {
                         strongSelf.activateArea.accessibilityLabel = "\(item.title), \(text)"
                     } else {
@@ -521,7 +555,7 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
                     }
                     
                     var titleOriginY = floorToScreenPixels((contentSize.height - titleLayout.size.height) / 2.0) + 1.0
-                    if textLayoutAndApply != nil {
+                    if textLayoutAndApply != nil || detailTextLayout != nil {
                         titleOriginY = topInset + 1.0
                     }
                     let titleFrame = CGRect(origin: CGPoint(x: leftInset, y: titleOriginY), size: titleLayout.size)
@@ -552,13 +586,29 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
                         }
                     }
                     
+                    if let (detailNode, detailLayout, detailApply) = detailTextLayout {
+                        if strongSelf.detailTextNode !== detailNode {
+                            strongSelf.detailTextNode?.removeFromSupernode()
+                            strongSelf.detailTextNode = detailNode
+                            strongSelf.addSubnode(detailNode)
+                        }
+                        detailNode.contentSize = detailLayout.contentSize
+                        detailNode.insets = .zero
+                        detailNode.frame = CGRect(x: 0.0, y: detailTextOrigin, width: detailLayout.contentSize.width, height: detailLayout.contentSize.height)
+                        detailNode.isUserInteractionEnabled = item.enabled && !item.displayLocked
+                        detailApply()
+                    } else if let detailNode = strongSelf.detailTextNode {
+                        detailNode.removeFromSupernode()
+                        strongSelf.detailTextNode = nil
+                    }
+
                     if let switchView = strongSelf.switchNode.view as? UISwitch {
                         if strongSelf.switchNode.bounds.size.width.isZero {
                             switchView.sizeToFit()
                         }
                         let switchSize = switchView.bounds.size
                         
-                        transition.updateFrame(node: strongSelf.switchNode, frame: CGRect(origin: CGPoint(x: params.width - params.rightInset - switchSize.width - 15.0, y: floor((contentSize.height - switchSize.height) / 2.0)), size: switchSize))
+                        transition.updateFrame(node: strongSelf.switchNode, frame: CGRect(origin: CGPoint(x: params.width - params.rightInset - switchSize.width - (15.0 + (item.inlineDisclosureAction == nil ? 0.0 : 44.0)), y: floor((contentSize.height - switchSize.height) / 2.0)), size: switchSize))
                         strongSelf.switchGestureNode.frame = strongSelf.switchNode.frame
                         if switchView.isOn != item.value {
                             switchView.setOn(item.value, animated: animated)
@@ -566,6 +616,35 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
                         switchView.isUserInteractionEnabled = item.enableInteractiveChanges
                     }
                     strongSelf.switchGestureNode.isHidden = item.enableInteractiveChanges && item.enabled
+                    if item.inlineDisclosureAction != nil && strongSelf.inlineDisclosureButton == nil {
+                        let button = UIButton(type: .system)
+                        button.addTarget(strongSelf, action: #selector(ItemListSwitchItemNode.jerkgramInlineDisclosurePressed), for: .touchUpInside)
+                        button.isAccessibilityElement = true
+                        strongSelf.view.addSubview(button)
+                        strongSelf.inlineDisclosureButton = button
+                    }
+                    if let button = strongSelf.inlineDisclosureButton {
+                        button.isHidden = item.inlineDisclosureAction == nil
+                        if item.inlineDisclosureAction != nil {
+                            button.frame = CGRect(
+                                x: params.width - params.rightInset - 44.0,
+                                y: floor((contentSize.height - 44.0) / 2.0),
+                                width: 44.0, height: 44.0
+                            )
+                            button.setImage(PresentationResourcesItemList.disclosureArrowImage(item.presentationData.theme), for: .normal)
+                            button.tintColor = item.presentationData.theme.list.itemSecondaryTextColor
+                            button.accessibilityLabel = item.inlineDisclosureAccessibilityLabel
+                            // Telegram's native right arrow: down when closed, up when open.
+                            let rotation = CGAffineTransform(rotationAngle: item.inlineDisclosureExpanded ? -CGFloat.pi / 2.0 : CGFloat.pi / 2.0)
+                            if animated && currentItem?.inlineDisclosureExpanded != item.inlineDisclosureExpanded {
+                                UIView.animate(withDuration: 0.28, delay: 0.0, options: [.curveEaseInOut]) {
+                                    button.transform = rotation
+                                }
+                            } else {
+                                button.transform = rotation
+                            }
+                        }
+                    }
                     
                     if item.displayLocked {
                         var lockedIconTransition = transition
@@ -668,6 +747,8 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
     }
     
     override public func setHighlighted(_ highlighted: Bool, at point: CGPoint, animated: Bool) {
+        var highlighted = highlighted
+        if let detail = self.detailTextNode, detail.frame.contains(point) { highlighted = false }
         super.setHighlighted(highlighted, at: point, animated: animated)
         
         if highlighted {
@@ -705,6 +786,11 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
         }
     }
     
+    override public func visibleForSelection(at point: CGPoint) -> Bool {
+        if let detail = self.detailTextNode, detail.frame.contains(point) { return false }
+        return super.visibleForSelection(at: point)
+    }
+
     override public func animateInsertion(_ currentTimestamp: Double, duration: Double, options: ListViewItemAnimationOptions) {
         self.layer.allowsGroupOpacity = true
         self.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.4, completion: { [weak self] _ in
@@ -717,6 +803,10 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
         self.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.15, removeOnCompletion: false)
     }
     
+    @objc private func jerkgramInlineDisclosurePressed() {
+        self.item?.inlineDisclosureAction?()
+    }
+
     @objc private func switchValueChanged(_ switchView: UISwitch) {
         if let item = self.item {
             let value = switchView.isOn

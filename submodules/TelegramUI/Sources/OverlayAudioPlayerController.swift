@@ -20,6 +20,12 @@ final class OverlayAudioPlayerControllerImpl: ViewController, OverlayAudioPlayer
     
     private(set) weak var parentNavigationController: NavigationController?
     
+    var presentsProfilePlaylist = false
+
+    override var jerkgramAcceptsSettingsSurface: Bool {
+        return !self.presentsProfilePlaylist
+    }
+
     private var animatedIn = false
     
     private var controllerNode: OverlayAudioPlayerControllerNode {
@@ -71,6 +77,7 @@ final class OverlayAudioPlayerControllerImpl: ViewController, OverlayAudioPlayer
             initialMessageId: self.initialMessageId,
             initialOrder: self.initialOrder,
             playlistLocation: self.playlistLocation,
+            presentsProfilePlaylist: self.presentsProfilePlaylist,
             requestDismiss: { [weak self] in
                 self?.dismiss()
             },

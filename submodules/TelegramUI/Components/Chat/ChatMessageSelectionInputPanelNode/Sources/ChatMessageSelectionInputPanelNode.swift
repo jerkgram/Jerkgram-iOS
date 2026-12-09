@@ -245,7 +245,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
         self.forwardWithoutAuthorButton = GlassButtonView()
         self.forwardWithoutAuthorButton.icon = "Chat/Input/Accessory Panels/MessageSelectionForward"
         self.forwardWithoutAuthorButton.isAccessibilityElement = true
-        self.forwardWithoutAuthorButton.accessibilityLabel = "Переслать без автора"
+        self.forwardWithoutAuthorButton.accessibilityLabel = strings.jerkgram.forwardWithoutAuthor
         
         self.shareButton = GlassButtonView()
         self.shareButton.icon = "Chat/Input/Accessory Panels/MessageSelectionAction"
@@ -308,6 +308,9 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
     }
 
     private func updateActions() {
+        self.actions = nil
+        self.forwardButton.isImplicitlyDisabled = true
+        self.forwardWithoutAuthorButton.isImplicitlyDisabled = true
         self.forwardButton.isEnabled = self.selectedMessages.count != 0
         self.forwardWithoutAuthorButton.isEnabled = self.selectedMessages.count != 0
         
@@ -348,7 +351,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
         if let _ = self.presentationInterfaceState?.renderedPeer?.peer as? TelegramSecretChat {
             return
         }
-        if let actions = self.actions, actions.isCopyProtected {
+        if let actions = self.actions, actions.isCopyProtected && !actions.options.contains(.forward) {
             self.interfaceInteraction?.displayCopyProtectionTip(self.forwardButton, false)
         } else if !self.forwardButton.isImplicitlyDisabled {
             self.interfaceInteraction?.updateForwardOptionsState { _ in
@@ -366,11 +369,8 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
         if let _ = self.presentationInterfaceState?.renderedPeer?.peer as? TelegramSecretChat {
             return
         }
-        if let actions = self.actions, actions.isCopyProtected {
-            self.interfaceInteraction?.displayCopyProtectionTip(
-                self.forwardWithoutAuthorButton,
-                false
-            )
+        if let actions = self.actions, actions.isCopyProtected && !actions.options.contains(.forward) {
+            self.interfaceInteraction?.displayCopyProtectionTip(self.forwardWithoutAuthorButton, false)
         } else if !self.forwardWithoutAuthorButton.isImplicitlyDisabled {
             self.interfaceInteraction?.updateForwardOptionsState { _ in
                 ChatInterfaceForwardOptionsState(
@@ -387,7 +387,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
         if let _ = self.presentationInterfaceState?.renderedPeer?.peer as? TelegramSecretChat {
             return
         }
-        if let actions = self.actions, actions.isCopyProtected {
+        if let actions = self.actions, actions.isCopyProtected && !actions.options.contains(.selectionExternalShare) {
             self.interfaceInteraction?.displayCopyProtectionTip(self.shareButton, true)
         } else if !self.shareButton.isImplicitlyDisabled {
             self.interfaceInteraction?.shareSelectedMessages()
@@ -533,14 +533,19 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
             self.deleteButton.isEnabled = false
             self.reportButton.isEnabled = false
             self.forwardButton.isImplicitlyDisabled = !actions.options.contains(.forward)
-            self.forwardWithoutAuthorButton.isImplicitlyDisabled = !actions.options.contains(.forward)
+            let forwardWithoutAuthorKey = "jerkgram.Messages.ForwardWithoutAuthor"
+            let scopedKey = self.context.map { "jerkgram.account.\($0.account.peerId.toInt64()).setting.\(forwardWithoutAuthorKey)" }
+            let defaults = UserDefaults.standard
+            let anonymousForwardEnabled = scopedKey.flatMap { defaults.object(forKey: $0) as? Bool }
+                ?? (defaults.object(forKey: forwardWithoutAuthorKey) as? Bool) ?? true
+            self.forwardWithoutAuthorButton.isImplicitlyDisabled = !anonymousForwardEnabled || !actions.options.contains(.forwardWithoutAuthor)
             
             if self.peerMedia {
                 self.deleteButton.isEnabled = !actions.options.intersection([.deleteLocally, .deleteGlobally]).isEmpty
             } else {
                 self.deleteButton.isEnabled = !actions.disableDelete
             }
-            self.shareButton.isImplicitlyDisabled = actions.options.intersection(.forward).isEmpty || actions.options.intersection(.externalShare).isEmpty
+            self.shareButton.isImplicitlyDisabled = actions.options.intersection(.selectionExternalShare).isEmpty || actions.options.intersection(.externalShare).isEmpty
             self.reportButton.isEnabled = !actions.options.intersection([.report]).isEmpty
             
             if self.peerMedia {

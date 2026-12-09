@@ -84,6 +84,12 @@ final class AccountStateEventHub {
         return self.joinChatWebViewDecisionsPipe.signal()
     }
 
+    // MARK: Jerkgram PROFILE_OBSERVER_INVALIDATION_PIPE_V1
+    private let jerkgramObserverInvalidatedPeerIdsPipe = ValuePipe<[PeerId]>()
+    var jerkgramProfileObserverInvalidatedPeerIds: Signal<[PeerId], NoError> {
+        return self.jerkgramObserverInvalidatedPeerIdsPipe.signal()
+    }
+
     private let externallyUpdatedPeerIdsPipe = ValuePipe<[PeerId]>()
     var externallyUpdatedPeerIds: Signal<[PeerId], NoError> {
         return self.externallyUpdatedPeerIdsPipe.signal()
@@ -292,6 +298,10 @@ final class AccountStateEventHub {
 
         if !events.joinChatWebViewDecisions.isEmpty {
             self.joinChatWebViewDecisionsPipe.putNext(events.joinChatWebViewDecisions)
+        }
+
+        if !events.jerkgramObserverInvalidatedPeerIds.isEmpty {
+            self.jerkgramObserverInvalidatedPeerIdsPipe.putNext(Array(events.jerkgramObserverInvalidatedPeerIds))
         }
 
         if !events.externallyUpdatedPeerId.isEmpty {

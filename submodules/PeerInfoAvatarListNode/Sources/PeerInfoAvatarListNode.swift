@@ -210,7 +210,20 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
     private let context: AccountContext
     private let peer: EnginePeer
     public let imageNode: TransformImageNode
-    private var videoNode: UniversalVideoNode?
+    private var videoNode: UniversalVideoNode? {
+        didSet {
+            self.jerkgramVideoSource.set(.single(self.videoNode))
+        }
+    }
+    private let jerkgramVideoSource = Promise<UniversalVideoNode?>(nil)
+    public var jerkgramBackdropVideoNode: UniversalVideoNode? { return self.videoNode }
+    public var jerkgramBackdropVideo: Signal<UniversalVideoNode?, NoError> {
+        return self.jerkgramVideoSource.get()
+    }
+    private let jerkgramImageSource = Promise<UIImage?>(nil)
+    public var jerkgramBackdropImage: Signal<UIImage?, NoError> {
+        return self.jerkgramImageSource.get()
+    }
     private var videoContent: NativeVideoContent?
     private var videoStartTimestamp: Double?
     private let playbackStartDisposable = MetaDisposable()
@@ -513,6 +526,19 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
             }
             markup = markupValue
         }
+        let videoPeerReference = videoRepresentations.isEmpty ? nil : PeerReference(self.peer)
+        let usesImageReadiness = videoPeerReference == nil && markup == nil
+        self.imageNode.imageUpdated = { [weak self] image in
+            guard let self else { return }
+            self.jerkgramImageSource.set(.single(image))
+            if usesImageReadiness && !self.didSetReady {
+                self.didSetReady = true
+                // Cached images can arrive inside setSignal while the pager is binding this item.
+                DispatchQueue.main.async { [weak self] in
+                    self?.isReady.set(.single(true))
+                }
+            }
+        }
         self.imageNode.setSignal(chatAvatarGalleryPhoto(account: self.context.account, representations: representations, immediateThumbnailData: immediateThumbnailData, autoFetchFullSize: true, attemptSynchronously: synchronous, skipThumbnail: fullSizeOnly, skipBlurIfLarge: isMain), attemptSynchronously: synchronous, dispatchOnDisplayLink: false)
         
         if let markup {
@@ -541,11 +567,13 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
                 self.didSetReady = true
                 self.isReady.set(.single(true))
             }
-        } else if let video = videoRepresentations.last, let peerReference = PeerReference(self.peer) {
+        } else if let video = videoRepresentations.last, let peerReference = videoPeerReference {
             let videoFileReference = FileMediaReference.avatarList(peer: peerReference, media: TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: 0), partialReference: nil, resource: video.representation.resource, previewRepresentations: representations.map { $0.representation }, videoThumbnails: [], immediateThumbnailData: immediateThumbnailData, mimeType: "video/mp4", size: nil, attributes: [.Animated, .Video(duration: 0, size: video.representation.dimensions, flags: [], preloadSize: nil, coverTime: nil, videoCodec: nil)], alternativeRepresentations: []))
             let videoContent = NativeVideoContent(id: .profileVideo(id, nil), userLocation: .other, fileReference: videoFileReference, streamVideo: isMediaStreamable(resource: video.representation.resource) ? .conservative : .none, loopVideo: true, enableSound: false, fetchAutomatically: true, onlyFullSizeThumbnail: fullSizeOnly, useLargeThumbnail: true, autoFetchFullSizeThumbnail: true, startTimestamp: video.representation.startTimestamp, continuePlayingWithoutSoundOnLostAudioSession: false, placeholderColor: .clear, storeAfterDownload: nil)
             
             if videoContent.id != self.videoContent?.id {
+                self.videoNode?.removeFromSupernode()
+                self.videoNode = nil
                 self.videoContent = videoContent
                 self.videoStartTimestamp = video.representation.startTimestamp
                 self.setupVideoPlayback()
@@ -562,15 +590,6 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
             self.statusPromise.set(.single(nil))
             self.statusDisposable.set(nil)
             
-            self.imageNode.imageUpdated = { [weak self] _ in
-                guard let strongSelf = self else {
-                    return
-                }
-                if !strongSelf.didSetReady {
-                    strongSelf.didSetReady = true
-                    strongSelf.isReady.set(.single(true))
-                }
-            }
         }
     }
     
@@ -895,7 +914,7 @@ public final class PeerInfoAvatarListContainerNode: ASDisplayNode {
     private var loadingStripNode: PeerInfoAvatarListLoadingStripNode
     private let activeStripImage: UIImage
     private var appliedStripNodeCurrentIndex: Int?
-    var currentIndex: Int = 0
+    public internal(set) var currentIndex: Int = 0
     private var transitionFraction: CGFloat = 0.0
     
     private var validLayout: CGSize?

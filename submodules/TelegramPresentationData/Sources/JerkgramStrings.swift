@@ -87,6 +87,14 @@ public enum JerkgramStringKey: String, CaseIterable {
     case hideMyPhone
     case showRamUnderClock
     case hidePhoneHint
+    case localChatFolder
+    case localChatFolderInfo
+    case backdropDiagnostics
+    case startBackdropRecording
+    case stopBackdropRecording
+    case copyBackdropReport
+    case shareBackdropReport
+    case keepCurrentPhoneNumber
     case presenceHistoryEmpty
     case knownUsersNoData
     case recentEvents
@@ -260,6 +268,14 @@ public struct JerkgramStrings {
     public var hideMyPhone: String { self.text(.hideMyPhone) }
     public var showRamUnderClock: String { self.text(.showRamUnderClock) }
     public var hidePhoneHint: String { self.text(.hidePhoneHint) }
+    public var localChatFolder: String { self.text(.localChatFolder) }
+    public var localChatFolderInfo: String { self.text(.localChatFolderInfo) }
+    public var backdropDiagnostics: String { self.text(.backdropDiagnostics) }
+    public var startBackdropRecording: String { self.text(.startBackdropRecording) }
+    public var stopBackdropRecording: String { self.text(.stopBackdropRecording) }
+    public var copyBackdropReport: String { self.text(.copyBackdropReport) }
+    public var shareBackdropReport: String { self.text(.shareBackdropReport) }
+    public var keepCurrentPhoneNumber: String { self.text(.keepCurrentPhoneNumber) }
     public var presenceHistoryEmpty: String { self.text(.presenceHistoryEmpty) }
     public var knownUsersNoData: String { self.text(.knownUsersNoData) }
     public var recentEvents: String { self.text(.recentEvents) }
@@ -422,14 +438,14 @@ public struct JerkgramStrings {
         .currentVisualBalance: "Current visual balance: {balance} ⭐",
 
         .readGhost: "Don't Mark as Read",
-        .typing: "Typing",
-        .recording: "Recording",
-        .uploading: "Uploading",
-        .choosingSticker: "Choosing Sticker",
-        .gameActivity: "Game Activity",
+        .typing: "Hide Typing",
+        .recording: "Hide Voice and Video Recording",
+        .uploading: "Hide Upload Activity",
+        .choosingSticker: "Hide Sticker Activity",
+        .gameActivity: "Hide Game Activity",
         .choosingEmoji: "Choosing Emoji",
         .hideOnline: "Online Status",
-        .scheduledSend: "Scheduled Send",
+        .scheduledSend: "Delay Message Sending",
 
         .deletedMessages: "Deleted Messages",
         .saveDeletedMessages: "Save Deleted",
@@ -437,7 +453,7 @@ public struct JerkgramStrings {
         .editHistory: "Edit History",
         .saveEditHistory: "Save Edit History",
         .showEditHistory: "Show Edit History",
-        .savedDataHint: "Disabling these features does not remove already saved data.",
+        .savedDataHint: "These features keep local copies of eligible received messages, edits and media after the sender changes or deletes them. Turning them off does not erase copies already saved.",
         .textSending: "Text Sending",
         .sendStyle: "Send Style",
         .sendStyleHint: "The style is applied after tapping the send button.",
@@ -463,6 +479,14 @@ public struct JerkgramStrings {
         .storySave: "Save Stories",
         .appearancePlaceholder: "Jerkgram appearance settings will be added here.",
         .profileBackground: "Profile Background",
+        .localChatFolder: "On This Device",
+        .localChatFolderInfo: "This folder is stored on this device. You can transfer it with a Jerkgram backup.",
+        .backdropDiagnostics: "Background Diagnostics",
+        .startBackdropRecording: "Start Recording",
+        .stopBackdropRecording: "Stop Recording",
+        .copyBackdropReport: "Copy Report",
+        .shareBackdropReport: "Share Report",
+        .keepCurrentPhoneNumber: "Keep Current Number",
         .profileBackgroundEffect: "Profile Background Effect",
         .blurProfileAvatar: "Blur Profile Avatar",
         .preferAvatarAsBackground: "Prefer Avatar as Background",
@@ -476,7 +500,7 @@ public struct JerkgramStrings {
         .messageSeconds: "Message Seconds",
         .hideMyPhone: "Hide My Phone Number",
         .showRamUnderClock: "Show RAM Under Clock",
-        .hidePhoneHint: "Your phone number is hidden only locally in Jerkgram. Profile editing and number changing remain available.",
+        .hidePhoneHint: "Hides your number on this device only. This does not change who can see it in Telegram; use Telegram’s Privacy and Security settings for that. Profile editing and number changing remain available.",
         .presenceHistoryEmpty: "Presence history is empty",
         .knownUsersNoData: "Known users: no data",
         .recentEvents: "Recent Events",
@@ -562,22 +586,22 @@ public struct JerkgramStrings {
         .currentVisualBalance: "Текущий визуальный баланс: {balance} ⭐",
 
         .readGhost: "Не отмечать прочитанным",
-        .typing: "Набор текста",
-        .recording: "Запись",
-        .uploading: "Загрузка",
-        .choosingSticker: "Выбор стикера",
-        .gameActivity: "Игровая активность",
+        .typing: "Скрывать набор текста",
+        .recording: "Скрывать запись голоса и видео",
+        .uploading: "Скрывать загрузку медиа и файлов",
+        .choosingSticker: "Скрывать выбор стикеров",
+        .gameActivity: "Скрывать игровую активность",
         .choosingEmoji: "Выбор эмодзи",
         .hideOnline: "Онлайн-статус",
-        .scheduledSend: "Отложенная отправка",
+        .scheduledSend: "Отправлять с задержкой",
 
         .deletedMessages: "Удалённые сообщения",
         .saveDeletedMessages: "Сохранять удалённые",
-        .showDeletedMessages: "Показывать удалённые сообщения",
+        .showDeletedMessages: "Показывать удалённые",
         .editHistory: "История изменений",
         .saveEditHistory: "Сохранять историю изменений",
         .showEditHistory: "Показывать историю изменений",
-        .savedDataHint: "Выключение функций не удаляет уже сохранённые данные.",
+        .savedDataHint: "Функции сохраняют локальные копии допустимых полученных сообщений, правок и медиа после изменения или удаления отправителем. Выключение не удаляет уже сохранённые копии.",
         .textSending: "Отправка текста",
         .sendStyle: "Стиль отправки",
         .sendStyleHint: "Стиль применяется после нажатия кнопки отправки.",
@@ -603,6 +627,14 @@ public struct JerkgramStrings {
         .storySave: "Сохранение историй",
         .appearancePlaceholder: "Настройки оформления Jerkgram будут добавляться в этот раздел.",
         .profileBackground: "Фон профиля",
+        .localChatFolder: "На этом устройстве",
+        .localChatFolderInfo: "Эта папка сохранена на устройстве. Её можно перенести через резервную копию Jerkgram.",
+        .backdropDiagnostics: "Диагностика фона",
+        .startBackdropRecording: "Начать запись",
+        .stopBackdropRecording: "Остановить запись",
+        .copyBackdropReport: "Скопировать отчёт",
+        .shareBackdropReport: "Поделиться отчётом",
+        .keepCurrentPhoneNumber: "Оставить текущий номер",
         .profileBackgroundEffect: "Эффект фона профиля",
         .blurProfileAvatar: "Размывать аватар в профиле",
         .preferAvatarAsBackground: "Предпочитать аватар как фон",
@@ -616,7 +648,7 @@ public struct JerkgramStrings {
         .messageSeconds: "Секунды в сообщениях",
         .hideMyPhone: "Скрывать мой номер",
         .showRamUnderClock: "Показывать RAM под часами",
-        .hidePhoneHint: "Номер скрывается только локально в интерфейсе Jerkgram. Экран изменения профиля и смены номера остаётся доступен.",
+        .hidePhoneHint: "Номер скрывается только на этом устройстве. Это не изменяет его видимость для других пользователей Telegram; она настраивается в разделе «Конфиденциальность». Изменение профиля и номера остаётся доступно.",
         .presenceHistoryEmpty: "История присутствия пока пуста",
         .knownUsersNoData: "Известные пользователи: нет данных",
         .recentEvents: "Последние события",
@@ -707,31 +739,6 @@ public extension JerkgramStrings {
 
 
 public extension JerkgramStrings {
-    var timeMachine: String { self.languageCode == "ru" ? "Машина времени" : "Time Machine" }
-    var timeMachineFilters: String { self.languageCode == "ru" ? "Фильтры" : "Filters" }
-    var timeMachineDeleted: String { self.languageCode == "ru" ? "Удалённые" : "Deleted" }
-    var timeMachineEdited: String { self.languageCode == "ru" ? "Отредактированные" : "Edited" }
-    var timeMachineMedia: String { self.languageCode == "ru" ? "Восстановленные медиа" : "Recovered Media" }
-    var timeMachineAuthor: String { self.languageCode == "ru" ? "Автор" : "Author" }
-    var timeMachineAllAuthors: String { self.languageCode == "ru" ? "Все" : "All" }
-    var timeMachineResults: String { self.languageCode == "ru" ? "Результаты" : "Results" }
-    var timeMachineEmpty: String { self.languageCode == "ru" ? "Локальных изменений не найдено." : "No local changes found." }
-    var timeMachineLoadMore: String { self.languageCode == "ru" ? "Загрузить ещё" : "Load More" }
-}
-
-
-public extension JerkgramStrings {
-    func changesSinceLastOpening(_ deleted: Int, _ edited: Int, _ media: Int) -> String {
-        if self.languageCode == "ru" {
-            return "С прошлого посещения: удалено \(deleted), изменено \(edited), медиа \(media)"
-        } else {
-            return "Since your last visit: \(deleted) deleted, \(edited) edited, \(media) media"
-        }
-    }
-}
-
-
-public extension JerkgramStrings {
     var build119Summary: String {
         self.languageCode == "ru"
             ? "Build 119 · Official Telegram 12.9.2"
@@ -776,15 +783,6 @@ public extension JerkgramStrings {
             return "\(duration) · \(mediaLimit) · ID \(accountPeerId)"
         } else {
             return "\(duration) · \(mediaLimit) · ID \(accountPeerId)"
-        }
-    }
-    func build119TimeMachineSummary(_ loaded: Int, _ activeKinds: Int, _ authorScoped: Bool) -> String {
-        if self.languageCode == "ru" {
-            let author = authorScoped ? "автор выбран" : "все авторы"
-            return "Загружено \(loaded) · фильтров \(activeKinds) · \(author)"
-        } else {
-            let author = authorScoped ? "author selected" : "all authors"
-            return "\(loaded) loaded · \(activeKinds) filters · \(author)"
         }
     }
 }
@@ -868,15 +866,6 @@ public extension JerkgramStrings {
         }
     }
 
-    func build124TimeMachineSummary(_ loaded: Int, _ activeKinds: Int, _ authorScoped: Bool) -> String {
-        if self.languageCode == "ru" {
-            let author = authorScoped ? "автор выбран" : "все авторы"
-            return "Загружено \(loaded) · фильтров \(activeKinds) · \(author)"
-        } else {
-            let author = authorScoped ? "author selected" : "all authors"
-            return "\(loaded) loaded · \(activeKinds) filters · \(author)"
-        }
-    }
 }
 
 // Login controls must follow Telegram's selected interface language before an
@@ -963,12 +952,12 @@ public extension JerkgramStrings {
     var jerkgramVersion: String { self.languageCode == "ru" ? "Версия Jerkgram" : "Jerkgram Version" }
     var build: String { self.languageCode == "ru" ? "Сборка" : "Build" }
     var telegramBase: String { self.languageCode == "ru" ? "База Telegram" : "Telegram Base" }
-    var anonymousAnalytics: String { self.languageCode == "ru" ? "Анонимная аналитика" : "Anonymous Analytics" }
+    var anonymousAnalytics: String { self.languageCode == "ru" ? "Статистика использования" : "Usage Statistics" }
     var anonymousAnalyticsDescription: String {
         if self.languageCode == "ru" {
-            return "Помогайте улучшать Jerkgram, отправляя анонимную статистику использования: версию Jerkgram, версию iOS и регион устройства. Аккаунты Telegram, сообщения, имена пользователей и номера телефонов никогда не собираются."
+            return "Включено по умолчанию. Сервису статистики Jerkgram отправляются события установки, запусков и сессий, время событий и версии Jerkgram (включая номер сборки) и iOS. Псевдонимный ID позволяет связывать события до отключения; сервис получает сетевые метаданные, включая IP-адрес. Данные Telegram-аккаунта, сообщения и контакты не входят в эти события. При отключении прекращаются сбор и новые отправки, отменяются активные запросы и очищается локальная очередь. Уже переданные данные не удаляются этим переключателем."
         } else {
-            return "Help improve Jerkgram by sharing anonymous usage statistics such as Jerkgram version, iOS version and device region. Telegram accounts, messages, usernames and phone numbers are never collected."
+            return "Enabled by default. The Jerkgram usage statistics service receives installation, launch and session events, event times, and Jerkgram (including build) and iOS versions. A pseudonymous ID links events until disabled; the service receives network metadata including the IP address. Telegram account data, messages and contacts are not part of these events. Turning statistics off stops collection and new submissions, cancels active requests and clears the local queue. Data already transmitted is not erased by this switch."
         }
     }
 }
@@ -992,10 +981,10 @@ public extension JerkgramStrings {
 }
 
 public enum JerkgramReleaseIdentity {
-    public static let displayVersion = "1.2.0 Stable"
-    public static let technicalVersion = "1.2.0"
-    public static let build = "183"
-    public static let telegramBase = "13.2"
+    public static let displayVersion = Bundle.main.object(forInfoDictionaryKey: "JerkgramProductDisplayVersion") as? String ?? "1.3.0"
+    public static let technicalVersion = Bundle.main.object(forInfoDictionaryKey: "JerkgramProductTechnicalVersion") as? String ?? "1.3.0"
+    public static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+    public static let telegramBase = "13.5"
 
     public static var aboutText: String {
         return "Jerkgram Version \(displayVersion)\nBuild \(build)\nTelegram Base \(telegramBase)"
@@ -1050,8 +1039,8 @@ public extension JerkgramStrings {
     var translationNeedsWork: String { self.languageCode == "ru" ? "Перевод · Требует доработки" : "Translation · Needs work" }
     var localPremiumScopeHint: String {
         self.languageCode == "ru"
-            ? "Эти локальные возможности не предоставляют Telegram Premium. Иконки действуют на всём устройстве; остальные настройки относятся к текущему аккаунту."
-            : "These local features do not grant Telegram Premium. App Icons apply to this device; the other settings apply to the current account."
+            ? "Эти локальные возможности не предоставляют Telegram Premium. Иконки действуют на всём устройстве; остальные настройки относятся к текущему аккаунту. При облачном переводе текст передаётся Telegram; локальный перевод использует Apple и может потребовать загрузки языковых пакетов. Текст секретных чатов не передаётся сервису облачного перевода."
+            : "These local features do not grant Telegram Premium. App Icons apply to this device; the other settings apply to the current account. Cloud translation sends text to Telegram; on-device translation uses Apple and may require language-pack downloads. Secret chat text is not sent to the cloud translation service."
     }
 }
 

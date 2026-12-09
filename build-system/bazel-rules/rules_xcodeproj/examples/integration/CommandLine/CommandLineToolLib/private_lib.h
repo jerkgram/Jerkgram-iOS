@@ -1,1 +1,0 @@
-char *cc_greeting();

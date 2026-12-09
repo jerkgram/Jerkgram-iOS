@@ -10,10 +10,6 @@ swift_library(
         "-warnings-as-errors",
     ],
     deps = [
-        "//submodules/PresentationDataUtils:PresentationDataUtils",
-        "//submodules/AlertUI:AlertUI",
-        "//submodules/ItemListUI:ItemListUI",
-        "//submodules/JerkgramCore:JerkgramCore",
         "//submodules/AsyncDisplayKit",
         "//submodules/Display",
         "//submodules/TelegramPresentationData",

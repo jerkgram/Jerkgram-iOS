@@ -10,6 +10,8 @@ import SwiftSignalKit
 import TelegramPresentationData
 import PhotoResources
 import PeerInfoAvatarListNode
+import WallpaperBackgroundNode
+import Emoji
 
 
 // Temporary P0 diagnostics: fixed counters, main-thread timings, lifecycle summaries.
@@ -155,7 +157,6 @@ private final class GhostBaseProfileBackgroundCacheEntry: NSObject {
 
 private enum GhostBaseProfileBackgroundSourceKind: Int {
     case personalWallpaper
-    case globalWallpaper
     case premiumProfile
     case avatar
     case placeholder
@@ -170,6 +171,7 @@ private struct GhostBaseProfileBackgroundStateKey: Equatable {
     let animatedIdentity: String?
     let premiumIdentity: String?
     let themeIdentity: ObjectIdentifier
+    var expandedAvatarOwner: ObjectIdentifier? = nil
 }
 
 // Generic animated-media descriptor. Today it is fed by profile video;
@@ -205,7 +207,7 @@ private final class GhostBaseProfileMirrorVideoView: UIView {
 private enum GhostBaseProfileBackgroundSource {
     case wallpaper(TelegramWallpaper, GhostBaseProfileBackgroundSourceKind)
     case premium(UIColor, UIColor, String)
-    case avatar(EnginePeer, TelegramMediaImageRepresentation, String, GhostBaseAnimatedMediaSource?)
+    case avatar(EnginePeer, TelegramMediaImageRepresentation, String, GhostBaseAnimatedMediaSource?, PeerInfoAvatarListItemNode?)
     case placeholder(EnginePeer, UIColor, UIColor, String)
     case telegramTheme
 }
@@ -309,10 +311,51 @@ private final class JerkgramSettingsPlaybackSession {
 }
 // JG174 playback session end
 
+private final class JerkgramChatWallpaperView: UIView {
+    private var node: WallpaperBackgroundNode?
+    private var wallpaper: TelegramWallpaper?
+
+    var rendererReady: Signal<Bool, NoError>? {
+        return self.node?.isReady
+    }
+
+    func update(context: AccountContext, wallpaper: TelegramWallpaper?) {
+        guard self.wallpaper != wallpaper else { return }
+        self.wallpaper = wallpaper
+        self.node?.view.removeFromSuperview()
+        self.node = nil
+        guard let wallpaper else { return }
+        let node = createWallpaperBackgroundNode(context: context, forChatDisplay: false)
+        self.node = node
+        node.view.isUserInteractionEnabled = false
+        self.addSubview(node.view)
+        // The profile's material owns the blur. Keep the wallpaper value
+        // used by chat, and its pattern and intensity, intact.
+        let profileWallpaper: TelegramWallpaper
+        if var settings = wallpaper.settings, settings.blur, !wallpaper.isPattern {
+            settings.blur = false
+            profileWallpaper = wallpaper.withUpdatedSettings(settings)
+        } else {
+            profileWallpaper = wallpaper
+        }
+        node.update(wallpaper: profileWallpaper, animated: false)
+        self.setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let node = self.node, !self.bounds.isEmpty else { return }
+        node.frame = self.bounds
+        node.updateLayout(size: self.bounds.size, displayMode: .aspectFill, transition: .immediate)
+    }
+}
+
 private final class JerkgramSettingsBackdropView: UIView {
     let imageView = UIImageView()
+    let chatWallpaperView = JerkgramChatWallpaperView()
     let mirrorVideoView = GhostBaseProfileMirrorVideoView(frame: .zero)
-    let blurView = UIVisualEffectView(effect: nil)
+    private let blurView = UIVisualEffectView(effect: nil)
+    private var blurEffect: UIBlurEffect?
     let tintView = UIView()
     private var playbackSession: JerkgramSettingsPlaybackSession?
     private var playbackDisposable: Disposable?
@@ -325,6 +368,7 @@ private final class JerkgramSettingsBackdropView: UIView {
         self.imageView.contentMode = .scaleAspectFill
         self.imageView.clipsToBounds = true
         self.addSubview(self.imageView)
+        self.addSubview(self.chatWallpaperView)
         self.addSubview(self.mirrorVideoView)
         self.addSubview(self.blurView)
         self.addSubview(self.tintView)
@@ -333,6 +377,12 @@ private final class JerkgramSettingsBackdropView: UIView {
     required init?(coder: NSCoder) { preconditionFailure("init(coder:) has not been implemented") }
 
     deinit { self.playbackDisposable?.dispose() }
+
+    func setBlurEffect(_ effect: UIBlurEffect?) {
+        guard self.blurEffect !== effect else { return }
+        self.blurEffect = effect
+        self.blurView.effect = effect
+    }
 
     func setPlaybackSession(_ session: JerkgramSettingsPlaybackSession?) {
         guard self.playbackSession !== session else { return }
@@ -369,6 +419,7 @@ private final class JerkgramSettingsBackdropView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         self.imageView.frame = self.bounds
+        self.chatWallpaperView.frame = self.bounds
         self.mirrorVideoView.frame = self.bounds
         self.blurView.frame = self.bounds
         self.tintView.frame = self.bounds
@@ -684,10 +735,10 @@ final class GhostBaseProfileBackgroundView: UIView {
     }
 
     private func updateSettingsBackdrop(_ backdrop: JerkgramSettingsBackdropView) {
+        backdrop.setBlurEffect(self.materialEffect)
         backdrop.backgroundColor = self.backgroundColor
         backdrop.imageView.image = self.imageView.image
-        backdrop.blurView.effect = self.blurView.effect
-        backdrop.blurView.alpha = self.blurView.alpha
+        backdrop.chatWallpaperView.update(context: self.context, wallpaper: self.renderedChatWallpaper)
         backdrop.tintView.backgroundColor = self.tintView.backgroundColor
         backdrop.tintView.alpha = self.tintView.alpha
         let session: JerkgramSettingsPlaybackSession?
@@ -706,24 +757,88 @@ final class GhostBaseProfileBackgroundView: UIView {
     }
 
     private let imageView: UIImageView
+    private let chatWallpaperView = JerkgramChatWallpaperView()
+    private var renderedChatWallpaper: TelegramWallpaper?
+    private var pendingWallpaperSurfaceDiagnostic: String?
+    private var wallpaperReadyDiagnosticDisposable: Disposable?
+
+    private func setChatWallpaper(_ wallpaper: TelegramWallpaper?) {
+        let previousWallpaper = self.renderedChatWallpaper
+        self.renderedChatWallpaper = wallpaper
+        self.chatWallpaperView.update(context: self.context, wallpaper: wallpaper)
+        guard previousWallpaper != wallpaper else { return }
+        self.wallpaperReadyDiagnosticDisposable?.dispose()
+        self.wallpaperReadyDiagnosticDisposable = nil
+        self.pendingWallpaperSurfaceDiagnostic = nil
+        guard let wallpaper, JerkgramPerformanceDiagnostics.shared.isRecording else { return }
+        self.pendingWallpaperSurfaceDiagnostic = "mounted"
+        self.setNeedsLayout()
+        guard let ready = self.chatWallpaperView.rendererReady else { return }
+        self.wallpaperReadyDiagnosticDisposable = (ready |> filter { $0 } |> take(1) |> deliverOnMainQueue).start(next: { [weak self] _ in
+            guard let self, self.renderedChatWallpaper == wallpaper, JerkgramPerformanceDiagnostics.shared.isRecording else { return }
+            self.pendingWallpaperSurfaceDiagnostic = "ready"
+            self.setNeedsLayout()
+        })
+    }
+
+    private func recordWallpaperSurfaces() {
+        guard let phase = self.pendingWallpaperSurfaceDiagnostic, !self.bounds.isEmpty else { return }
+        self.pendingWallpaperSurfaceDiagnostic = nil
+        let diagnostics = JerkgramPerformanceDiagnostics.shared
+        guard diagnostics.isRecording, let wallpaper = self.renderedChatWallpaper else { return }
+
+        let source: String
+        switch wallpaper {
+        case .image: source = "image"
+        case .file: source = wallpaper.isPattern ? "pattern" : "file"
+        case .color: source = "color"
+        case .gradient: source = "gradient"
+        case .builtin: source = "builtin"
+        case .emoticon: source = "emoticon"
+        }
+
+        func layerDescription(_ layer: CALayer) -> String {
+            return "\(type(of: layer)) alpha=\(layer.opacity)/\(layer.presentation()?.opacity ?? layer.opacity) fill=\(layer.backgroundColor?.alpha ?? 0) opaque=\(layer.isOpaque) hidden=\(layer.isHidden) size=\(layer.bounds.size)"
+        }
+
+        let rendererLayer = self.chatWallpaperView.subviews.first?.layer
+        let renderLayers = (rendererLayer?.sublayers ?? []).prefix(8).map { layerDescription($0) }.joined(separator: " / ")
+        let parent = self.superview.map { layerDescription($0.layer) } ?? "none"
+        diagnostics.record("wallpaperSurface phase=\(phase) source=\(source) scene=\(layerDescription(self.layer)) renderer=\(rendererLayer.map(layerDescription) ?? "none") tint=\(layerDescription(self.tintView.layer)) materialActive=\(self.blurView.effect != nil) parent=\(parent) layers=\(renderLayers)")
+    }
+
     private let blurView: UIVisualEffectView
-    private var lastMaterialStyle: UIBlurEffect.Style?
-    private var preferredMaterialStyle: UIBlurEffect.Style?
-    private func reconcileMaterial() {
-        let admittedStyle = GhostBaseGlassStyle.allowsMaterial && !self.settings.reducedBlur ? self.preferredMaterialStyle : nil
-        guard self.lastMaterialStyle != admittedStyle else { return }
-        self.lastMaterialStyle = admittedStyle
-        self.blurView.effect = admittedStyle.map { UIBlurEffect(style: $0) }
-        if admittedStyle != nil { JerkgramWave1Instrumentation.add("materialEffectCreations") }
+    private var materialStyle: UIBlurEffect.Style?
+    private var materialEffect: UIBlurEffect?
+
+    private func setMaterialStyle(_ style: UIBlurEffect.Style?) {
+        guard self.materialStyle != style else { return }
+        self.materialStyle = style
+        self.materialEffect = style.map { UIBlurEffect(style: $0) }
+        self.blurView.effect = self.materialEffect
+        if style != nil { JerkgramWave1Instrumentation.add("materialEffectCreations") }
+        self.recordMaterialState("effectChanged")
+    }
+
+    private func recordMaterialState(_ phase: String) {
+        let diagnostics = JerkgramPerformanceDiagnostics.shared
+        guard diagnostics.isRecording else { return }
+        let fadedView = sequence(first: self.blurView as UIView, next: { $0.superview }).first {
+            ($0.layer.presentation()?.opacity ?? $0.layer.opacity) < 1.0
+        }
+        let fadedViewType = fadedView.map { String(describing: type(of: $0)) } ?? "none"
+        diagnostics.record("profileBackdropMaterial phase=\(phase) screen=\(self.performanceProbe.context) effect=\(self.materialStyle?.rawValue ?? -1) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled) reduceTransparency=\(UIAccessibility.isReduceTransparencyEnabled) fadedView=\(fadedViewType)")
     }
     private let tintView: UIView
 
     // One native Telegram decoder/timeline owns playback.
     // The fullscreen backdrop is a secondary render output.
-    private let mirrorVideoView: GhostBaseProfileMirrorVideoView
+    private var mirrorVideoView: GhostBaseProfileMirrorVideoView?
     private var desiredVideoIdentity: String?
     private var secondaryVideoDisposable: Disposable?
     private weak var lastAvatarVideoNode: UniversalVideoNode?
+    private weak var attachedAvatarVideoNode: UniversalVideoNode?
+    private var videoOutputUpdatePending = false
 
 
     private let sourceDisposable = MetaDisposable()
@@ -736,6 +851,7 @@ final class GhostBaseProfileBackgroundView: UIView {
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var replayVisibleSettingsSource: (() -> Void)?
     private var currentStateKey: GhostBaseProfileBackgroundStateKey?
+    private var expandedAvatarGeneration: UInt64 = 0
     private var currentLoadKey: String?
 
     private(set) var usesCustomBackground = false
@@ -749,8 +865,6 @@ final class GhostBaseProfileBackgroundView: UIView {
         self.imageView.contentMode = .scaleAspectFill
         self.imageView.clipsToBounds = true
 
-        self.mirrorVideoView = GhostBaseProfileMirrorVideoView(frame: .zero)
-
         self.blurView = UIVisualEffectView(effect: nil)
         self.blurView.isUserInteractionEnabled = false
 
@@ -759,13 +873,13 @@ final class GhostBaseProfileBackgroundView: UIView {
 
         super.init(frame: .zero)
 
+        self.isHidden = true
         self.clipsToBounds = true
         self.isUserInteractionEnabled = false
         self.addSubview(self.imageView)
-        self.addSubview(self.mirrorVideoView)
+        self.addSubview(self.chatWallpaperView)
         self.addSubview(self.blurView)
         self.addSubview(self.tintView)
-        self.performanceProbe.outputIdentity = String(describing: ObjectIdentifier(self.mirrorVideoView.videoLayer))
 
         self.visualSettingsObserver =
             NotificationCenter.default.addObserver(
@@ -789,6 +903,9 @@ final class GhostBaseProfileBackgroundView: UIView {
                     self.isApplicationActive = name == UIApplication.didBecomeActiveNotification
                     GhostBaseGlassStyle.invalidateVisualEnvironment()
                     self.setSceneActive(self.isControllerVisible)
+                    if self.isApplicationActive, self.window != nil {
+                        self.recordMaterialState("foreground")
+                    }
                 }
             ))
         }
@@ -814,6 +931,7 @@ final class GhostBaseProfileBackgroundView: UIView {
         self.secondaryVideoDisposable = nil
         self.setSourceSubscription(nil)
         self.sourceDisposable.dispose()
+        self.wallpaperReadyDiagnosticDisposable?.dispose()
         self.performanceProbe.summary("deinit", sourceRetained: self.sourceSubscriptionRetained, outputRetained: self.secondaryVideoDisposable != nil)
     }
 
@@ -856,8 +974,8 @@ final class GhostBaseProfileBackgroundView: UIView {
         self.clearAnimatedMedia()
 
         self.imageView.image = nil
-        self.blurView.effect = nil
-        self.lastMaterialStyle = nil
+        self.setChatWallpaper(nil)
+        self.setMaterialStyle(nil)
 
         self.tintView.backgroundColor =
             .clear
@@ -886,10 +1004,7 @@ final class GhostBaseProfileBackgroundView: UIView {
         } else {
             let detach = self.beginPerformanceSpan(.detach)
             self.setSourceSubscription(nil)
-            self.secondaryVideoDisposable?.dispose()
-            self.secondaryVideoDisposable = nil
-            self.mirrorVideoView.isHidden = true
-            self.mirrorVideoView.videoLayer.flushAndRemoveImage()
+            self.detachAnimatedVideoOutput()
             self.endPerformanceSpan(.detach, detach)
             self.performanceProbe.summary("inactive", sourceRetained: self.sourceSubscriptionRetained, outputRetained: self.secondaryVideoDisposable != nil)
         }
@@ -909,8 +1024,6 @@ final class GhostBaseProfileBackgroundView: UIView {
             self.tearDownForDisabledSettings()
             return
         }
-        self.isHidden = false
-
         if !settings
             .animatedBackgroundEnabled {
 
@@ -918,8 +1031,6 @@ final class GhostBaseProfileBackgroundView: UIView {
         }
 
         self.currentStateKey = nil
-        // Admission can change while the root is hidden under a Settings child.
-        self.reconcileMaterial()
         self.updateSettingsBackdrops()
         guard self.isSceneActive else {
             // A visible descendant can refresh its source without laying out the
@@ -938,20 +1049,25 @@ final class GhostBaseProfileBackgroundView: UIView {
         // UserDefaults access, source selection or signal creation occurs here.
         let bounds = self.bounds
         self.imageView.frame = bounds
-        self.mirrorVideoView.frame = bounds
+        self.chatWallpaperView.frame = bounds
+        self.mirrorVideoView?.frame = bounds
         self.blurView.frame = bounds
         self.tintView.frame = bounds
+        if self.pendingWallpaperSurfaceDiagnostic != nil {
+            // Measure actual sizes and colors after the native wallpaper layout.
+            self.chatWallpaperView.layoutIfNeeded()
+            self.recordWallpaperSurfaces()
+        }
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
 
         if self.window == nil {
-            self.secondaryVideoDisposable?.dispose()
-            self.secondaryVideoDisposable = nil
-            self.mirrorVideoView.isHidden = true
+            self.detachAnimatedVideoOutput()
         } else {
             self.refreshAnimatedVideoOwner(self.lastAvatarVideoNode)
+            self.recordMaterialState("attached")
         }
     }
 
@@ -961,6 +1077,7 @@ final class GhostBaseProfileBackgroundView: UIView {
         presentationData: PresentationData,
         isSettings: Bool,
         avatarItem: PeerInfoAvatarListItem?,
+        expandedAvatarNode: PeerInfoAvatarListItemNode? = nil,
         allowInactiveSettingsExport: Bool = false
     ) {
         self.performanceProbe.context = isSettings ? "settings" : "peer"
@@ -985,15 +1102,14 @@ final class GhostBaseProfileBackgroundView: UIView {
             self.tearDownForDisabledSettings()
             return
         }
-        self.isHidden = false
-
         let resolveTiming = self.beginPerformanceSpan(.bgResolve)
         let source = self.resolveSource(
             peer: peer,
             cachedData: cachedData,
             presentationData: presentationData,
             isSettings: isSettings,
-            avatarItem: avatarItem
+            avatarItem: avatarItem,
+            expandedAvatarNode: isSettings ? nil : expandedAvatarNode
         )
         let stateKey = self.stateKey(
             source: source,
@@ -1003,6 +1119,10 @@ final class GhostBaseProfileBackgroundView: UIView {
         self.endPerformanceSpan(.bgResolve, resolveTiming)
         guard self.currentStateKey != stateKey else {
             return
+        }
+        if let previous = self.currentStateKey, previous.peerId != stateKey.peerId {
+            self.imageView.image = nil
+            self.clearAnimatedMedia()
         }
         self.currentStateKey = stateKey
         let applyTiming = self.beginPerformanceSpan(.bgApply)
@@ -1087,7 +1207,8 @@ final class GhostBaseProfileBackgroundView: UIView {
         cachedData: EngineCachedPeerData?,
         presentationData: PresentationData,
         isSettings: Bool,
-        avatarItem: PeerInfoAvatarListItem?
+        avatarItem: PeerInfoAvatarListItem?,
+        expandedAvatarNode: PeerInfoAvatarListItemNode?
     ) -> GhostBaseProfileBackgroundSource {
         if !isSettings {
             if let cachedData = cachedData as? CachedUserData,
@@ -1120,25 +1241,8 @@ final class GhostBaseProfileBackgroundView: UIView {
             // Premium -> avatar fallback
 
             if self.settings.avatarBlurInProfile,
-               let representation =
-                    peer.profileImageRepresentations.last {
-
-                let resourceId =
-                    String(
-                        describing:
-                            representation.resource.id
-                    )
-
-                return .avatar(
-                    peer,
-                    representation,
-                    resourceId,
-                    self.animatedAvatarSource(
-                        peer: peer,
-                        item: avatarItem,
-                        isSettings: isSettings
-                    )
-                )
+               let avatar = self.avatarSource(peer: peer, compactItem: avatarItem, expandedNode: expandedAvatarNode) {
+                return avatar
             }
 
             if let status = peer.emojiStatus,
@@ -1201,25 +1305,8 @@ final class GhostBaseProfileBackgroundView: UIView {
                 )
             }
 
-            if let representation =
-                peer.profileImageRepresentations.last {
-
-                let resourceId =
-                    String(
-                        describing:
-                            representation.resource.id
-                    )
-
-                return .avatar(
-                    peer,
-                    representation,
-                    resourceId,
-                    self.animatedAvatarSource(
-                        peer: peer,
-                        item: avatarItem,
-                        isSettings: isSettings
-                    )
-                )
+            if let avatar = self.avatarSource(peer: peer, compactItem: avatarItem, expandedNode: expandedAvatarNode) {
+                return avatar
             }
 
             // No photo at all: never reuse an old image buffer and never wait
@@ -1243,11 +1330,26 @@ final class GhostBaseProfileBackgroundView: UIView {
         return .telegramTheme
     }
 
-    private func animatedAvatarSource(
-        peer: EnginePeer,
-        item: PeerInfoAvatarListItem?,
-        isSettings _: Bool
-    ) -> GhostBaseAnimatedMediaSource? {
+    private func avatarSource(peer: EnginePeer, compactItem: PeerInfoAvatarListItem?, expandedNode: PeerInfoAvatarListItemNode?) -> GhostBaseProfileBackgroundSource? {
+        if let expandedNode, let item = expandedNode.item {
+            let representations: [ImageRepresentationWithReference]
+            switch item {
+            case .custom:
+                representations = []
+            case let .topImage(images, _, _), let .image(_, images, _, _, _, _):
+                representations = images
+            }
+            if let representation = representations.last?.representation {
+                return .avatar(peer, representation, String(describing: representation.resource.id),
+                    self.animatedAvatarSource(peer: peer, item: item), expandedNode)
+            }
+        }
+        guard let representation = peer.profileImageRepresentations.last else { return nil }
+        return .avatar(peer, representation, String(describing: representation.resource.id),
+            self.animatedAvatarSource(peer: peer, item: compactItem), nil)
+    }
+
+    private func animatedAvatarSource(peer: EnginePeer, item: PeerInfoAvatarListItem?) -> GhostBaseAnimatedMediaSource? {
         guard
             self.settings.animatedBackgroundEnabled,
             !self.settings.reducedBlur,
@@ -1310,7 +1412,8 @@ final class GhostBaseProfileBackgroundView: UIView {
             _,
             _,
             resourceId,
-            animatedSource
+            animatedSource,
+            expandedAvatarNode
         ):
             return GhostBaseProfileBackgroundStateKey(
                 peerId: peerId,
@@ -1320,7 +1423,8 @@ final class GhostBaseProfileBackgroundView: UIView {
                 animatedIdentity:
                     animatedSource?.identity,
                 premiumIdentity: nil,
-                themeIdentity: themeIdentity
+                themeIdentity: themeIdentity,
+                expandedAvatarOwner: expandedAvatarNode.map { ObjectIdentifier($0) }
             )
         case let .placeholder(
             _,
@@ -1352,60 +1456,80 @@ final class GhostBaseProfileBackgroundView: UIView {
     }
 
     private func clearAnimatedMedia() {
-        self.settingsPlaybackSession?.invalidate()
-        self.settingsPlaybackSession = nil
-        for backdrop in self.settingsBackdrops.allObjects { backdrop.setPlaybackSession(nil) }
-        self.secondaryVideoDisposable?.dispose()
-        self.secondaryVideoDisposable = nil
-        self.lastAvatarVideoNode = nil
-        self.desiredVideoIdentity = nil
-        self.mirrorVideoView.isHidden = true
-        self.mirrorVideoView.videoLayer.flushAndRemoveImage()
+        self.applyAnimatedMedia(nil)
     }
 
     private func applyAnimatedMedia(_ source: GhostBaseAnimatedMediaSource?) {
-        let updatedIdentity = source?.identity
+        let identity = source?.identity
+        guard self.desiredVideoIdentity != identity else { return }
 
-        if self.desiredVideoIdentity != updatedIdentity {
-            self.settingsPlaybackSession?.invalidate()
-            self.settingsPlaybackSession = nil
-            for backdrop in self.settingsBackdrops.allObjects { backdrop.setPlaybackSession(nil) }
-            self.secondaryVideoDisposable?.dispose()
-            self.secondaryVideoDisposable = nil
-            self.lastAvatarVideoNode = nil
-            self.mirrorVideoView.videoLayer.flushAndRemoveImage()
-            self.desiredVideoIdentity = updatedIdentity
-        }
-
-        if updatedIdentity == nil {
-            self.mirrorVideoView.isHidden = true
+        self.desiredVideoIdentity = identity
+        self.lastAvatarVideoNode = nil
+        self.settingsPlaybackSession?.invalidate()
+        self.settingsPlaybackSession = nil
+        for backdrop in self.settingsBackdrops.allObjects { backdrop.setPlaybackSession(nil) }
+        if let mirrorVideoView = self.mirrorVideoView {
+            mirrorVideoView.isHidden = true
+            self.scheduleAnimatedVideoOutputUpdate()
         }
     }
 
     func refreshAnimatedVideoOwner(_ videoNode: UniversalVideoNode?) {
+        guard self.desiredVideoIdentity != nil else { return }
         self.lastAvatarVideoNode = videoNode
-        self.settingsPlaybackSession?.updateSource(videoNode)
+        if self.attachedAvatarVideoNode !== videoNode {
+            self.mirrorVideoView?.isHidden = true
+        }
+        if let videoNode, self.attachedAvatarVideoNode === videoNode, self.mirrorVideoView?.isHidden == false {
+            return
+        }
+        if videoNode != nil || self.mirrorVideoView != nil {
+            self.scheduleAnimatedVideoOutputUpdate()
+        }
+    }
 
-        guard
-            self.isSceneActive,
-            self.window != nil,
-            self.desiredVideoIdentity != nil,
-            let videoNode
-        else {
+    private func scheduleAnimatedVideoOutputUpdate() {
+        guard !self.videoOutputUpdatePending else { return }
+        self.videoOutputUpdatePending = true
+        // Source and layout callbacks can arrive before the native avatar pager finishes binding.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.videoOutputUpdatePending = false
+            self.updateAnimatedVideoOutput()
+        }
+    }
+
+    private func updateAnimatedVideoOutput() {
+        self.settingsPlaybackSession?.updateSource(self.lastAvatarVideoNode)
+        guard self.isSceneActive, self.window != nil, self.desiredVideoIdentity != nil, let videoNode = self.lastAvatarVideoNode else {
+            self.detachAnimatedVideoOutput()
+            return
+        }
+        if self.attachedAvatarVideoNode === videoNode, let mirrorVideoView = self.mirrorVideoView {
+            mirrorVideoView.isHidden = false
             return
         }
 
-        if self.secondaryVideoDisposable == nil {
-            let timing = self.beginPerformanceSpan(.attach)
-            defer { self.endPerformanceSpan(.attach, timing) }
-            self.secondaryVideoDisposable =
-                videoNode.registerSecondaryVideoLayer(
-                    self.mirrorVideoView.videoLayer
-                )
-        }
+        self.detachAnimatedVideoOutput()
+        // A removed layer may still be associated with the previous synchronizer.
+        let mirrorVideoView = GhostBaseProfileMirrorVideoView(frame: self.bounds)
+        self.insertSubview(mirrorVideoView, belowSubview: self.blurView)
+        self.mirrorVideoView = mirrorVideoView
+        self.attachedAvatarVideoNode = videoNode
+        self.performanceProbe.outputIdentity = String(describing: ObjectIdentifier(mirrorVideoView.videoLayer))
+        let timing = self.beginPerformanceSpan(.attach)
+        self.secondaryVideoDisposable = videoNode.registerSecondaryVideoLayer(mirrorVideoView.videoLayer)
+        self.endPerformanceSpan(.attach, timing)
+        mirrorVideoView.isHidden = self.secondaryVideoDisposable == nil
+    }
 
-        self.mirrorVideoView.isHidden =
-            self.secondaryVideoDisposable == nil
+    private func detachAnimatedVideoOutput() {
+        self.mirrorVideoView?.removeFromSuperview()
+        self.mirrorVideoView = nil
+        self.attachedAvatarVideoNode = nil
+        let disposable = self.secondaryVideoDisposable
+        self.secondaryVideoDisposable = nil
+        disposable?.dispose()
     }
 
     private func apply(
@@ -1413,7 +1537,10 @@ final class GhostBaseProfileBackgroundView: UIView {
         stateKey: GhostBaseProfileBackgroundStateKey,
         presentationData: PresentationData
     ) {
-        defer { self.updateSettingsBackdrops() }
+        defer {
+            self.isHidden = false
+            self.updateSettingsBackdrops()
+        }
         self.setSourceSubscription(nil)
         self.currentLoadKey = nil
 
@@ -1426,48 +1553,38 @@ final class GhostBaseProfileBackgroundView: UIView {
         let effectStyle: UIBlurEffect.Style = isDark
             ? .systemUltraThinMaterialDark
             : .systemUltraThinMaterialLight
-        self.preferredMaterialStyle = effectStyle
-        self.reconcileMaterial()
-        // Reset for every source; only static avatars lower intensity.
-        self.blurView.alpha = 1.0
+        // Build 183 applied this material to the decoded wallpaper in the
+        // profile, independently of the wallpaper's settings in the chat.
+        self.setMaterialStyle(effectStyle)
+        if case .wallpaper = source {
+        } else {
+            self.setChatWallpaper(nil)
+        }
 
         switch source {
-        case let .wallpaper(wallpaper, kind):
+        case let .wallpaper(wallpaper, _):
             self.clearAnimatedMedia()
             self.usesCustomBackground = true
+            self.imageView.image = nil
             let fallback = presentationData.theme.list.itemBlocksBackgroundColor
             let metadataTint = Self.wallpaperTint(wallpaper, fallback: fallback)
-            self.applyTint(metadataTint, fallback: fallback, isDark: isDark, reduced: reduced)
             self.backgroundColor = metadataTint
-
-            let cacheKey = "wallpaper:\(kind.rawValue):\(String(reflecting: wallpaper))" as NSString
-            if let cached = Self.imageCache.object(forKey: cacheKey) {
-                self.imageView.image = cached.image
-                self.applyTint(cached.tint, fallback: metadataTint, isDark: isDark, reduced: reduced)
-                return
+            self.applyTint(metadataTint, fallback: fallback, isDark: isDark, reduced: reduced)
+            if case let .emoticon(emoticon) = wallpaper {
+                self.setChatWallpaper(nil)
+                let baseTheme = presentationData.theme.referenceTheme.baseTheme
+                self.setSourceSubscription((self.context.engine.themes.getChatThemes(accountManager: self.context.sharedContext.accountManager, onlyCached: true)
+                |> deliverOnMainQueue).start(next: { [weak self] themes in
+                    guard let self, self.currentStateKey == stateKey,
+                          let theme = themes.first(where: { $0.emoticon?.strippedEmoji == emoticon.strippedEmoji }),
+                          let resolved = (theme.settings?.first(where: { $0.baseTheme == baseTheme }) ?? theme.settings?.first)?.wallpaper else { return }
+                    if case .emoticon = resolved { return }
+                    self.setChatWallpaper(resolved)
+                    self.updateSettingsBackdrops()
+                }))
+            } else {
+                self.setChatWallpaper(wallpaper)
             }
-
-            // Never generate wallpaper pixels from PeerInfoScreenNode layout.
-            // A metadata color is enough for the immediate fallback; any image
-            // decode or generated gradient runs on the concurrent image path.
-            self.imageView.image = nil
-            let loadKey = cacheKey as String
-            self.currentLoadKey = loadKey
-            self.setSourceSubscription((self.wallpaperEntrySignal(
-                wallpaper: wallpaper,
-                fallback: metadataTint,
-                identity: loadKey
-            )
-            |> deliverOnMainQueue).start(next: { [weak self] entry in
-                guard let self, self.currentLoadKey == loadKey, let entry else {
-                    return
-                }
-                self.recordSourceReady()
-                Self.imageCache.setObject(entry, forKey: cacheKey)
-                self.imageView.image = entry.image
-                self.applyTint(entry.tint, fallback: metadataTint, isDark: isDark, reduced: reduced)
-                self.requestSceneUpdate()
-            }))
 
         case let .premium(main, secondary, identity):
             self.clearAnimatedMedia()
@@ -1514,22 +1631,27 @@ final class GhostBaseProfileBackgroundView: UIView {
             peer,
             representation,
             resourceId,
-            animatedSource
+            animatedSource,
+            expandedAvatarNode
         ):
             self.usesCustomBackground = true
-
-            // does not lower blur intensity: it exposes the sharp stretched
-            // image beneath it. Keep the persistent blur owner fully opaque.
-            //
-            // Reduced mode still affects the existing tint/cost policy; it
-            // must not turn the scene back into an almost-unblurred avatar.
-            self.blurView.alpha = 1.0
 
             let fallback =
                 presentationData
                     .theme
                     .list
                     .itemBlocksBackgroundColor
+
+            if let expandedAvatarNode {
+                self.applyAnimatedMedia(animatedSource)
+                if expandedAvatarNode.imageNode.image == nil || self.imageView.image == nil {
+                    self.updateExpandedAvatarImage(nil, reduced: reduced)
+                    self.backgroundColor = fallback
+                    self.applyTint(fallback, fallback: fallback, isDark: isDark, reduced: reduced)
+                }
+                self.bindExpandedAvatar(expandedAvatarNode, stateKey: stateKey, fallback: fallback, isDark: isDark, reduced: reduced)
+                return
+            }
 
             let cacheKey =
                 "avatar:\(peer.id.toInt64()):\(resourceId)"
@@ -1799,74 +1921,39 @@ final class GhostBaseProfileBackgroundView: UIView {
         }
     }
 
-    private func wallpaperEntrySignal(
-        wallpaper: TelegramWallpaper,
-        fallback: UIColor,
-        identity: String
-    ) -> Signal<GhostBaseProfileBackgroundCacheEntry?, NoError> {
-        switch wallpaper {
-        case let .image(representations, _):
-            guard let representation =
-                largestImageRepresentation(
-                    representations
-                ) else {
-                return .single(nil)
-            }
+    private func bindExpandedAvatar(_ node: PeerInfoAvatarListItemNode, stateKey: GhostBaseProfileBackgroundStateKey, fallback: UIColor, isDark: Bool, reduced: Bool) {
+        self.expandedAvatarGeneration &+= 1
+        let generation = self.expandedAvatarGeneration
+        let subscriptions = DisposableSet()
+        subscriptions.add((node.jerkgramBackdropVideo |> deliverOnMainQueue).start(next: { [weak self] video in
+            guard let self, self.currentStateKey == stateKey, self.expandedAvatarGeneration == generation else { return }
+            self.refreshAnimatedVideoOwner(video)
+        }))
+        subscriptions.add((node.jerkgramBackdropImage
+        |> distinctUntilChanged(isEqual: { $0 === $1 })
+        |> deliverOn(Queue.concurrentDefaultQueue())
+        |> map { image -> GhostBaseProfileBackgroundCacheEntry? in
+            guard let image else { return nil }
+            return GhostBaseProfileBackgroundCacheEntry(image: image, tint: Self.sampledTint(from: image, fallback: fallback))
+        }
+        |> deliverOnMainQueue).start(next: { [weak self] entry in
+            guard let self, self.currentStateKey == stateKey, self.expandedAvatarGeneration == generation, let entry else { return }
+            self.recordSourceReady()
+            self.updateExpandedAvatarImage(entry.image, reduced: reduced)
+            self.backgroundColor = fallback
+            self.applyTint(entry.tint, fallback: fallback, isDark: isDark, reduced: reduced)
+        }))
+        self.setSourceSubscription(subscriptions)
+    }
 
-            return self.resourceEntrySignal(
-                resource:
-                    representation.resource,
-                identity:
-                    identity,
-                fallback:
-                    fallback
-            )
-
-        case let .file(file):
-            if wallpaper.isPattern {
-                return .single(nil)
-            }
-
-            return self.resourceEntrySignal(
-                resource:
-                    file.file.resource,
-                identity:
-                    identity,
-                fallback:
-                    fallback
-            )
-
-        default:
-            let colors =
-                Self.wallpaperColors(
-                    wallpaper
-                )
-
-            let tint =
-                Self.wallpaperTint(
-                    wallpaper,
-                    fallback: fallback
-                )
-
-            return deferred {
-                guard let image =
-                    Self.generatedWallpaperImage(
-                        colors: colors,
-                        fallback: tint
-                    ) else {
-                    return .single(nil)
-                }
-
-                return .single(
-                    GhostBaseProfileBackgroundCacheEntry(
-                        image: image,
-                        tint: tint
-                    )
-                )
-            }
-            |> runOn(
-                Queue.concurrentDefaultQueue()
-            )
+    private func updateExpandedAvatarImage(_ image: UIImage?, reduced: Bool) {
+        guard self.imageView.image !== image else { return }
+        if !reduced, !UIAccessibility.isReduceMotionEnabled, self.imageView.window != nil {
+            UIView.transition(with: self.imageView, duration: 0.2, options: [.transitionCrossDissolve, .beginFromCurrentState, .allowUserInteraction], animations: {
+                self.imageView.image = image
+            })
+        } else {
+            self.imageView.image = image
         }
     }
 
@@ -1930,111 +2017,6 @@ final class GhostBaseProfileBackgroundView: UIView {
         |> runOn(Queue.concurrentDefaultQueue())
     }
 
-    private func resourceEntrySignal(
-        resource: MediaResource,
-        identity: String,
-        fallback: UIColor,
-        alwaysSampleTint: Bool = false
-    ) -> Signal<GhostBaseProfileBackgroundCacheEntry?, NoError> {
-        let mediaBox =
-            self.context.account.postbox.mediaBox
-
-        return Signal {
-            subscriber in
-
-            let fetchDisposable =
-                mediaBox
-                    .fetchedResource(
-                        resource,
-                        parameters: nil
-                    )
-                    .start()
-
-            let dataDisposable =
-                (
-                    mediaBox
-                        .resourceData(
-                            resource
-                        )
-                    |> filter {
-                        $0.complete
-                    }
-                    |> take(1)
-                    |> mapToSignal {
-                        data
-                        -> Signal<GhostBaseProfileBackgroundCacheEntry?, NoError>
-                        in
-
-                        return deferred {
-                            guard let image =
-                                UIImage(
-                                    contentsOfFile:
-                                        data.path
-                                ) else {
-                                return .single(nil)
-                            }
-
-                            let tint: UIColor
-
-                            if alwaysSampleTint {
-                                // A decoded static avatar is authoritative.
-                                // Never let an old persisted tone turn reopen
-                                // into a grey/flat plate.
-                                tint = Self.sampledTint(
-                                    from: image,
-                                    fallback: fallback
-                                )
-                                Self.storePersistentTint(
-                                    tint,
-                                    identity: identity
-                                )
-                            } else if let persisted = Self.persistentTint(
-                                identity: identity
-                            ) {
-                                tint = persisted
-                            } else {
-                                tint = Self.sampledTint(
-                                    from: image,
-                                    fallback: fallback
-                                )
-                                Self.storePersistentTint(
-                                    tint,
-                                    identity: identity
-                                )
-                            }
-
-                            return .single(
-                                GhostBaseProfileBackgroundCacheEntry(
-                                    image: image,
-                                    tint: tint
-                                )
-                            )
-                        }
-                        |> runOn(
-                            Queue.concurrentDefaultQueue()
-                        )
-                    }
-                )
-                .start(
-                    next: {
-                        entry in
-
-                        subscriber.putNext(
-                            entry
-                        )
-                    },
-                    completed: {
-                        subscriber.putCompletion()
-                    }
-                )
-
-            return ActionDisposable {
-                fetchDisposable.dispose()
-                dataDisposable.dispose()
-            }
-        }
-    }
-
     private static func wallpaperColors(_ wallpaper: TelegramWallpaper) -> [UInt32] {
         switch wallpaper {
         case let .color(value):
@@ -2064,50 +2046,6 @@ final class GhostBaseProfileBackgroundView: UIView {
             }
         }
         return result
-    }
-
-    private static func generatedWallpaperImage(colors: [UInt32], fallback: UIColor) -> UIImage? {
-        let perfStart = JerkgramPerformanceDiagnostics.shared.isRecording ? ProcessInfo.processInfo.systemUptime : nil
-        defer { if let perfStart { JerkgramPerformanceDiagnostics.shared.measure((Thread.isMainThread ? "main." : "worker.") + "wallpaperImage", milliseconds: (ProcessInfo.processInfo.systemUptime - perfStart) * 1000.0) } }
-        let resolvedColors: [UIColor]
-        if colors.isEmpty {
-            resolvedColors = [fallback, fallback]
-        } else if colors.count == 1 {
-            let color = UIColor(argb: colors[0])
-            resolvedColors = [color, color]
-        } else {
-            resolvedColors = colors.map { UIColor(argb: $0) }
-        }
-
-        return generateImage(
-            CGSize(width: 48.0, height: 48.0),
-            contextGenerator: { size, context in
-                let colorSpace = CGColorSpaceCreateDeviceRGB()
-                var locations: [CGFloat] = resolvedColors.indices.map { index in
-                    if resolvedColors.count <= 1 {
-                        return 0.0
-                    }
-                    return CGFloat(index) / CGFloat(resolvedColors.count - 1)
-                }
-                guard let gradient = CGGradient(
-                    colorsSpace: colorSpace,
-                    colors: resolvedColors.map { $0.cgColor } as CFArray,
-                    locations: &locations
-                ) else {
-                    context.setFillColor(fallback.cgColor)
-                    context.fill(CGRect(origin: .zero, size: size))
-                    return
-                }
-                context.drawLinearGradient(
-                    gradient,
-                    start: CGPoint(x: 0.0, y: 0.0),
-                    end: CGPoint(x: size.width, y: size.height),
-                    options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-                )
-            },
-            opaque: true,
-            scale: 1.0
-        )
     }
 
     private static func generatedGradientImage(colors: [UIColor]) -> UIImage? {
@@ -2178,5 +2116,52 @@ final class GhostBaseProfileBackgroundView: UIView {
             blue: CGFloat(pixel[2]) / 255.0,
             alpha: 1.0
         )
+    }
+}
+
+
+public func jerkgramProfileCardTint(isDark: Bool, darkBackgroundAlpha: CGFloat? = nil) -> UIColor {
+    return UIColor(white: isDark ? 0.0 : 1.0, alpha: isDark ? (darkBackgroundAlpha ?? 0.26) : 0.18)
+}
+
+public final class JerkgramProfileBackdrop {
+    private let background: GhostBaseProfileBackgroundView
+    private weak var avatarNode: PeerInfoAvatarListItemNode?
+    private let avatarVideoDisposable = MetaDisposable()
+
+    deinit { self.avatarVideoDisposable.dispose() }
+
+    public var view: UIView { self.background }
+    public var usesCustomBackground: Bool { self.background.usesCustomBackground }
+
+    public init(context: AccountContext, settings: GhostBaseProfileBlurSettings, requestUpdate: @escaping () -> Void) {
+        self.background = GhostBaseProfileBackgroundView(context: context, settings: settings)
+        self.background.requestUpdate = requestUpdate
+    }
+
+    public func setVisible(_ visible: Bool) {
+        self.background.setSceneActive(visible)
+    }
+
+    public func update(peer: EnginePeer?, cachedData: EngineCachedPeerData?, presentationData: PresentationData, isSettings: Bool, avatarNode: PeerInfoAvatarListItemNode?, isAvatarExpanded: Bool = false) {
+        let compactNode = isAvatarExpanded ? nil : avatarNode
+        self.background.update(peer: peer, cachedData: cachedData, presentationData: presentationData, isSettings: isSettings,
+            avatarItem: compactNode?.item, expandedAvatarNode: isAvatarExpanded ? avatarNode : nil)
+        if self.avatarNode !== compactNode {
+            self.avatarNode = compactNode
+            self.avatarVideoDisposable.set(compactNode.map { itemNode in
+                return (itemNode.jerkgramBackdropVideo |> deliverOnMainQueue).start(next: { [weak self, weak itemNode] videoNode in
+                    guard let self, let itemNode, self.avatarNode === itemNode else { return }
+                    self.background.refreshAnimatedVideoOwner(videoNode)
+                })
+            })
+        }
+        if !isAvatarExpanded {
+            self.background.refreshAnimatedVideoOwner(compactNode?.jerkgramBackdropVideoNode)
+        }
+    }
+
+    public func makeSettingsBackdropView(existing: UIView?) -> UIView? {
+        return self.background.makeSettingsBackdropView(existing: existing)
     }
 }

@@ -126,4 +126,8 @@ public enum JerkgramCoreError: Error, Equatable {
     case incompleteRead(expected: Int, actual: Int)
     case invalidIndexRange
     case indexNotReady(Int64)
+    case archiveOwnerUnavailable
+    case retentionPolicyChanged
+    case legacyArchiveKeyUnavailable
+    case invalidArchiveStorageFormat
 }

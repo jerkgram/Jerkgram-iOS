@@ -33,6 +33,16 @@ extension ChatControllerImpl {
                         case .info:
                             self.openPeer(peer: peer, navigation: .chat(textInputState: nil, subject: nil, peekData: nil), fromMessage: nil)
                         case .commit:
+                            let message = self.chatDisplayNode.historyNode.messageGroupInCurrentHistoryView(id)?.first(where: { $0.id == id })
+                            let state = self.presentationInterfaceState
+                            if state.copyProtectionEnabled || state.myCopyProtectionEnabled || message?.isCopyProtected() == true {
+                                if let message, JerkgramProtectedContentPolicy.allows(.chatForward, for: message) {
+                                    let _ = enqueueMessages(account: self.context.account, peerId: peer.id, messages: [
+                                        .forward(source: id, threadId: nil, grouping: .auto, attributes: [], correlationId: nil)
+                                    ]).startStandalone()
+                                }
+                                return
+                            }
                             let enqueueMessage = StandaloneSendEnqueueMessage(
                                 content: .forward(forward: StandaloneSendEnqueueMessage.Forward(
                                     sourceId: id,

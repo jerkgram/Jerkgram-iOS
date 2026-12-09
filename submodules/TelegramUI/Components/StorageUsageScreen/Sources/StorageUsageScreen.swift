@@ -28,6 +28,7 @@ import BottomButtonPanelComponent
 import GlassBackgroundComponent
 import EdgeEffect
 import MessageWidgetStorage
+import ChatMediaSend
 
 #if DEBUG
 import os.signpost
@@ -2123,18 +2124,9 @@ final class StorageUsageScreenComponent: Component {
                                         guard let self, let component = self.component, let controller = self.controller?() else {
                                             return
                                         }
-                                        let peerInfoController = component.context.sharedContext.makePeerInfoController(
-                                            context: component.context,
-                                            updatedPresentationData: nil,
-                                            peer: peer,
-                                            mode: .generic,
-                                            avatarInitiallyExpanded: false,
-                                            fromChat: false,
-                                            requestsContext: nil
-                                        )
-                                        if let peerInfoController {
-                                            controller.push(peerInfoController)
-                                        }
+                                        component.context.sharedContext.pushPeerInfoController(context: component.context, peer: peer, source: controller, push: { [weak controller] peerInfoController in
+                                            controller?.push(peerInfoController)
+                                        })
                                     })
                                 })
                             ))
@@ -3076,6 +3068,16 @@ final class StorageUsageScreenComponent: Component {
                         }
                     }
                     
+                    if mappedCategories.contains(.misc) {
+                        // The misc clear empties the media box's caches; GIFs and Live Photo videos converted for sending
+                        // are kept outside it, in the legacy documents folder that all accounts share.
+                        let _ = (component.context.sharedContext.activeAccountContexts
+                        |> take(1)
+                        |> mapToSignal { _, accountContexts, _ -> Signal<Int64, NoError> in
+                            return chatMediaSendRemoveStaleConvertedMedia(engines: accountContexts.map { $0.1.engine })
+                        }).startStandalone()
+                    }
+                    
                     let _ = (component.context.engine.resources.clearStorage(peerId: component.peer?.id, categories: mappedCategories, includeMessages: [], excludeMessages: [])
                     |> deliverOnMainQueue).start(next: { [weak self] progress in
                         guard let self else {
@@ -3620,6 +3622,12 @@ private class StorageUsageClearProgressOverlayNode: ASDisplayNode {
     private let progressDisposable = MetaDisposable()
     
     private var validLayout: (CGSize, CGFloat)?
+    private var animationEnabled = true
+
+    func setAnimationVisible(_ visible: Bool) {
+        self.animationEnabled = visible
+        self.animationNode.visibility = visible && self.animationNode.alpha > 0.0
+    }
     
     init(presentationData: PresentationData) {
         self.presentationData = presentationData
@@ -3715,6 +3723,7 @@ private class StorageUsageClearProgressOverlayNode: ASDisplayNode {
         self.animationNode.frame = animationFrame
         self.animationNode.updateLayout(size: imageSize)
         self.animationNode.alpha = displayAnimation ? 1.0 : 0.0
+        self.animationNode.visibility = self.animationEnabled && displayAnimation
 
         let progressTextFrame = CGRect(origin: CGPoint(x: floorToScreenPixels((size.width - progressTextSize.width) / 2.0), y: contentOriginY + (displayAnimation ? imageSize.height + spacing : 0.0)), size: progressTextSize)
         if let progressTextView = self.progressText.view {
@@ -3795,5 +3804,54 @@ private final class StorageUsageListContextExtractedContentSource: ContextExtrac
     
     func putBack() -> ContextControllerPutBackViewInfo? {
         return ContextControllerPutBackViewInfo(contentAreaInScreenSpace: mainWindowScreenBounds)
+    }
+}
+
+
+/// UIKit bridge hosting Telegram's original ClearCache overlay and layout.
+public final class JerkgramStorageClearProgressView: UIView {
+    private let overlay: StorageUsageClearProgressOverlayNode
+    private var bottomInset: CGFloat = 0.0
+
+    public init(presentationData: PresentationData) {
+        self.overlay = StorageUsageClearProgressOverlayNode(presentationData: presentationData)
+        super.init(frame: .zero)
+        self.overlay.setAnimationVisible(false)
+        self.addSubview(self.overlay.view)
+    }
+
+    public required init?(coder: NSCoder) {
+        preconditionFailure()
+    }
+
+    public override var isHidden: Bool {
+        didSet { self.updateAnimationVisibility() }
+    }
+
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        self.updateAnimationVisibility()
+    }
+
+    private func updateAnimationVisibility() {
+        self.overlay.setAnimationVisible(self.window != nil && !self.isHidden)
+    }
+
+    public func setProgress(_ progress: Float) {
+        self.overlay.setProgress(progress.isFinite ? max(0.0, min(1.0, progress)) : 0.0)
+    }
+
+    public func updateLayout(size: CGSize, bottomInset: CGFloat = 0.0) {
+        self.bottomInset = bottomInset
+        self.overlay.frame = CGRect(origin: .zero, size: size)
+        self.overlay.updateLayout(size: size, bottomInset: bottomInset, transition: .immediate)
+        self.updateAnimationVisibility()
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        self.overlay.frame = self.bounds
+        self.overlay.updateLayout(size: self.bounds.size, bottomInset: self.bottomInset, transition: .immediate)
+        self.updateAnimationVisibility()
     }
 }

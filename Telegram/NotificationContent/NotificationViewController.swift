@@ -175,7 +175,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     detail: "selected app-group identifier"
 )
             
-            try! PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))
+            let passcodeConfigured = (try? PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))) != nil
             let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
 BuildConfig.jerkgramRecordExtensionDiagnostic(
     process: "notificationContent",
@@ -185,13 +185,15 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     detail: "containerURL resolved"
 )
             
-            guard let appGroupUrl = maybeAppGroupUrl else {
+            guard let appGroupUrl = maybeAppGroupUrl, passcodeConfigured else {
                 return
             }
             
             let rootPath = appGroupUrl.path + "/telegram-data"
             
-            let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
+            guard let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId) else {
+                return
+            }
 BuildConfig.jerkgramRecordExtensionDiagnostic(
     process: "notificationContent",
     stage: "root",

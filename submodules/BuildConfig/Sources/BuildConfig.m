@@ -1,4 +1,5 @@
 #import <BuildConfig/BuildConfig.h>
+#import "JerkgramNativeKeyFile.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -365,98 +366,28 @@ API_AVAILABLE(ios(10))
     return result;
 }
 
-+ (DeviceSpecificEncryptionParameters * _Nonnull)deviceSpecificEncryptionParameters:(NSString * _Nonnull)rootPath baseAppBundleId:(NSString * _Nonnull)baseAppBundleId {
-    CFAbsoluteTime startTime = CFAbsoluteTimeGetCurrent();
-    
-    NSString *filePath = [rootPath stringByAppendingPathComponent:@".tempkey"];
-    //NSString *encryptedPath = [rootPath stringByAppendingPathComponent:@".tempkeyEncrypted"];
-    
-    // The app and its extensions (notification service, widget, intents) derive the key
-    // independently. Two processes that both find no key (or both find a 32-byte key that
-    // still needs a salt) would each generate different random material and the last
-    // writer would win, leaving the other's freshly keyed database unreadable. Serialize
-    // the read-generate-write sequence with an advisory lock held across the whole step.
-    NSString *lockPath = [rootPath stringByAppendingPathComponent:@".tempkey.lock"];
-    // Bounded: the holder may be suspended by iOS between taking and releasing the lock,
-    // and a blocked waiter would stall the app's launch or burn an extension's budget. After
-    // ~2 s proceed unlocked, which is what this code always did before the lock existed.
-    int lockFd = open([lockPath fileSystemRepresentation], O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR);
-    BOOL locked = NO;
-    if (lockFd >= 0) {
-        for (int attempt = 0; attempt < 100; attempt++) {
-            if (flock(lockFd, LOCK_EX | LOCK_NB) == 0) {
-                locked = YES;
-                break;
-            }
-            if (errno != EWOULDBLOCK) {
-                break;
-            }
-            usleep(20 * 1000);
-        }
-        if (!locked) {
-            NSLog(@"deviceSpecificEncryptionParameters: proceeding without the key lock");
-        }
+static bool fillNativeKeyRandom(uint8_t *bytes, size_t count) {
+    // Preserve the pre-existing native random generation fallback.
+    if (SecRandomCopyBytes(kSecRandomDefault, count, bytes) != errSecSuccess) {
+        arc4random_buf(bytes, count);
     }
-    
-    NSData *currentData = [NSData dataWithContentsOfFile:filePath];
-    NSData *resultData = nil;
-    if (currentData != nil && currentData.length == 32 + 16) {
-        resultData = currentData;
+    return true;
+}
+
++ (DeviceSpecificEncryptionParameters * _Nullable)deviceSpecificEncryptionParameters:(NSString * _Nonnull)rootPath baseAppBundleId:(NSString * _Nonnull)baseAppBundleId {
+    (void)baseAppBundleId;
+    NSError *error = nil;
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:rootPath withIntermediateDirectories:YES attributes:nil error:&error]) {
+        return nil;
     }
-    if (resultData == nil) {
-        NSMutableData *randomData = [[NSMutableData alloc] initWithLength:32 + 16];
-        if (SecRandomCopyBytes(kSecRandomDefault, randomData.length, randomData.mutableBytes) != errSecSuccess) {
-            // This buffer becomes the database key and is persisted; it must never
-            // be left at the all-zero contents initWithLength: gave it. arc4random_buf
-            // cannot fail.
-            arc4random_buf(randomData.mutableBytes, randomData.length);
-        }
-        if (currentData != nil && currentData.length == 32) { // upgrade key with salt
-            [currentData getBytes:randomData.mutableBytes length:32];
-        }
-        resultData = randomData;
-        // Atomic: a reader that does not take the lock (older builds) must never see a
-        // torn write, which is indistinguishable from "no key yet".
-        [resultData writeToFile:filePath atomically:true];
+    uint8_t bytes[48];
+    if (!JerkgramLoadNativeKeyFile(rootPath.fileSystemRepresentation, bytes, fillNativeKeyRandom)) {
+        // Never rotate or overwrite an inaccessible native owner.
+        NSLog(@"Native database key unavailable; existing storage preserved");
+        return nil;
     }
-    
-    if (lockFd >= 0) {
-        if (locked) {
-            flock(lockFd, LOCK_UN);
-        }
-        close(lockFd);
-    }
-    
-    /*if (@available(iOS 11, *)) {
-        NSData *currentEncryptedData = [NSData dataWithContentsOfFile:encryptedPath];
-        
-        LocalPrivateKey *localPrivateKey = [self getLocalPrivateKey:baseAppBundleId];
-        
-        if (localPrivateKey == nil) {
-            localPrivateKey = [self addLocalPrivateKey:baseAppBundleId];
-        }
-    
-        if (localPrivateKey != nil) {
-            if (currentEncryptedData != nil) {
-                NSData *decryptedData = [localPrivateKey decrypt:currentEncryptedData];
-                
-                if (![resultData isEqualToData:decryptedData]) {
-                    NSData *encryptedData = [localPrivateKey encrypt:resultData];
-                    [encryptedData writeToFile:encryptedPath atomically:false];
-                    //assert(false);
-                }
-            } else {
-                NSData *encryptedData = [localPrivateKey encrypt:resultData];
-                [encryptedData writeToFile:encryptedPath atomically:false];
-            }
-        }
-    }*/
-    
-    CFAbsoluteTime endTime = CFAbsoluteTimeGetCurrent();
-    NSLog(@"deviceSpecificEncryptionParameters took %f ms", (endTime - startTime) * 1000.0);
-    
-    NSData *key = [resultData subdataWithRange:NSMakeRange(0, 32)];
-    NSData *salt = [resultData subdataWithRange:NSMakeRange(32, 16)];
+    NSData *key = [NSData dataWithBytes:bytes length:32];
+    NSData *salt = [NSData dataWithBytes:bytes + 32 length:16];
     return [[DeviceSpecificEncryptionParameters alloc] initWithKey:key salt:salt];
 }
 
@@ -567,13 +498,19 @@ static NSString *JerkgramResolvedDiagnosticsGroup(void) {
         NSString *text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
         NSRange start = [text rangeOfString:@"<plist"];
         NSRange end = [text rangeOfString:@"</plist>" options:NSBackwardsSearch];
-        if (start.location == NSNotFound || end.location == NSNotFound) {
+        if (start.location == NSNotFound || end.location == NSNotFound || start.location >= end.location) {
             continue;
         }
         NSRange range = NSMakeRange(start.location, NSMaxRange(end) - start.location);
         NSData *plistData = [[text substringWithRange:range] dataUsingEncoding:NSUTF8StringEncoding];
-        NSDictionary *root = [NSPropertyListSerialization propertyListWithData:plistData options:0 format:nil error:nil];
-        NSArray<NSString *> *groups = root[@"Entitlements"][@"com.apple.security.application-groups"];
+        id root = [NSPropertyListSerialization propertyListWithData:plistData options:0 format:nil error:nil];
+        id entitlements = [root isKindOfClass:NSDictionary.class] ? root[@"Entitlements"] : nil;
+        id rawGroups = [entitlements isKindOfClass:NSDictionary.class] ? entitlements[@"com.apple.security.application-groups"] : nil;
+        if (![rawGroups isKindOfClass:NSArray.class]) continue;
+        NSMutableArray<NSString *> *groups = [[NSMutableArray alloc] init];
+        for (id value in rawGroups) {
+            if ([value isKindOfClass:NSString.class] && [value length] > 0) [groups addObject:value];
+        }
         NSString *fallback = [@"group." stringByAppendingString:NSBundle.mainBundle.bundleIdentifier ?: @""];
         if ([groups containsObject:fallback]) {
             return fallback;
@@ -591,6 +528,25 @@ static NSString *JerkgramResolvedDiagnosticsGroup(void) {
     return [@"group." stringByAppendingString:NSBundle.mainBundle.bundleIdentifier ?: @""];
 }
 
+static NSString *JerkgramKnownDiagnosticString(id value, NSArray<NSString *> *allowed) {
+    return [value isKindOfClass:NSString.class] && [allowed containsObject:value] ? value : @"unknown";
+}
+
+static NSDictionary *JerkgramCategoricalExtensionRecord(NSDictionary *record) {
+    NSString *process = JerkgramKnownDiagnosticString(record[@"process"], @[@"app", @"broadcast", @"notificationContent", @"notificationService", @"share", @"widget", @"siri"]);
+    NSString *stage = JerkgramKnownDiagnosticString(record[@"stage"], @[@"account", @"broadcastCoordination", @"container", @"encryption", @"profile", @"root"]);
+    NSString *detail = JerkgramKnownDiagnosticString(record[@"detail"], @[@"account metadata owner initialized", @"account-backed implementation initialization", @"containerURL resolved", @"coordination selector ready", @"encryption parameters ready", @"selected app-group identifier", @"telegram-data root ready"]);
+    NSString *classification = JerkgramKnownDiagnosticString(record[@"containerClass"], @[@"missing", @"shared", @"processLocal", @"other"]);
+    if ([classification isEqualToString:@"unknown"] && [record[@"sharedContainerPath"] isKindOfClass:NSString.class]) {
+        classification = [BuildConfig jerkgramExtensionContainerClassificationForPath:record[@"sharedContainerPath"]];
+    }
+    id group = record[@"groupPresent"];
+    BOOL groupPresent = [group isKindOfClass:NSNumber.class] ? [group boolValue] :
+        ([record[@"appGroupIdentifier"] isKindOfClass:NSString.class] && [record[@"appGroupIdentifier"] length] != 0);
+    return @{@"schemaVersion": @2, @"process": process, @"stage": stage, @"groupPresent": @(groupPresent),
+        @"containerClass": classification, @"detail": detail};
+}
+
 @implementation BuildConfig (JerkgramExtensionDiagnostics)
 
 + (void)jerkgramRecordExtensionDiagnosticWithProcess:(NSString *)process
@@ -598,48 +554,47 @@ static NSString *JerkgramResolvedDiagnosticsGroup(void) {
     appGroupIdentifier:(NSString *)appGroupIdentifier
     sharedContainerPath:(NSString *)sharedContainerPath
     detail:(NSString *)detail {
-    NSString *boundedDetail = detail ?: @"";
-    if (boundedDetail.length > 240) {
-        boundedDetail = [boundedDetail substringToIndex:240];
-    }
-    NSLog(@"[JerkgramExtension] %@ %@ group=%@ path=%@ %@", process, stage, appGroupIdentifier, sharedContainerPath, boundedDetail);
-    if (sharedContainerPath.length == 0) {
-        return;
-    }
+    NSDictionary *record = JerkgramCategoricalExtensionRecord(@{
+        @"process": process ?: @"unknown", @"stage": stage ?: @"unknown",
+        @"groupPresent": @(appGroupIdentifier.length != 0),
+        @"containerClass": [self jerkgramExtensionContainerClassificationForPath:sharedContainerPath],
+        @"detail": detail ?: @"unknown"
+    });
+    NSLog(@"[JerkgramExtension] %@ %@ container=%@", record[@"process"], record[@"stage"], record[@"containerClass"]);
+    if (sharedContainerPath.length == 0) return;
+    // Owned bounded diagnostics only. The group/path is required to locate
+    // the local owner, never copied to a diagnostic value or external report.
     NSString *directory = JerkgramDiagnosticsDirectory(sharedContainerPath);
-    [NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
-    NSDictionary *record = @{
-        @"schemaVersion": @1,
-        @"process": process ?: @"unknown",
-        @"stage": stage ?: @"unknown",
-        @"appGroupIdentifier": appGroupIdentifier ?: @"",
-        @"sharedContainerPath": sharedContainerPath ?: @"",
-        @"detail": boundedDetail,
-        @"timestampMs": @((long long)(NSDate.date.timeIntervalSince1970 * 1000.0))
-    };
+    NSFileManager *manager = NSFileManager.defaultManager;
+    [manager createDirectoryAtPath:directory withIntermediateDirectories:YES
+        attributes:@{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication} error:nil];
+    NSURL *directoryURL = [NSURL fileURLWithPath:directory isDirectory:YES];
+    [directoryURL setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
     NSData *json = [NSJSONSerialization dataWithJSONObject:record options:NSJSONWritingSortedKeys error:nil];
-    NSString *safeProcess = [[process ?: @"unknown" componentsSeparatedByCharactersInSet:NSCharacterSet.alphanumericCharacterSet.invertedSet] componentsJoinedByString:@"_"];
-    NSURL *fileURL = [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:[safeProcess stringByAppendingPathExtension:@"json"]]];
-    [json writeToURL:fileURL options:NSDataWritingAtomic error:nil];
+    NSString *name = [record[@"process"] stringByAppendingPathExtension:@"json"];
+    NSURL *fileURL = [directoryURL URLByAppendingPathComponent:name];
+    [json writeToURL:fileURL options:(NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication) error:nil];
+    [fileURL setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
 }
 
 + (NSString *)jerkgramExtensionDiagnosticsReport {
     NSString *group = JerkgramResolvedDiagnosticsGroup();
     NSURL *container = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:group];
-    if (container == nil) {
-        return @"{\"schemaVersion\":1,\"error\":\"shared-container-unavailable\"}";
-    }
-    NSString *directory = JerkgramDiagnosticsDirectory(container.path);
-    NSArray<NSString *> *names = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:directory error:nil] sortedArrayUsingSelector:@selector(compare:)];
+    if (container == nil) return @"{\"schemaVersion\":2,\"error\":\"shared-container-unavailable\"}";
+    NSURL *directory = [NSURL fileURLWithPath:JerkgramDiagnosticsDirectory(container.path) isDirectory:YES];
     NSMutableArray *records = [[NSMutableArray alloc] init];
-    for (NSString *name in [names subarrayWithRange:NSMakeRange(0, MIN(names.count, 16))]) {
-        NSData *data = [NSData dataWithContentsOfFile:[directory stringByAppendingPathComponent:name]];
-        id record = data == nil ? nil : [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if (record != nil) {
-            [records addObject:record];
-        }
+    // Read only the known finite per-role files. Sanitize older schema-1
+    // records rather than exposing historic group/path/detail values.
+    for (NSString *role in @[@"app", @"broadcast", @"notificationContent", @"notificationService", @"share", @"widget", @"siri"]) {
+        NSURL *url = [directory URLByAppendingPathComponent:[role stringByAppendingPathExtension:@"json"]];
+        NSDictionary *values = [url resourceValuesForKeys:@[NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey, NSURLFileSizeKey] error:nil];
+        if (![values[NSURLIsRegularFileKey] boolValue] || [values[NSURLIsSymbolicLinkKey] boolValue] || [values[NSURLFileSizeKey] unsignedLongLongValue] > 8192) continue;
+        NSData *data = [NSData dataWithContentsOfURL:url];
+        if (data.length == 0 || data.length > 8192) continue;
+        id raw = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([raw isKindOfClass:NSDictionary.class]) [records addObject:JerkgramCategoricalExtensionRecord(raw)];
     }
-    NSDictionary *report = @{@"schemaVersion": @1, @"appGroupIdentifier": group, @"records": records};
+    NSDictionary *report = @{@"schemaVersion": @2, @"containerClass": [self jerkgramExtensionContainerClassificationForPath:container.path], @"records": records};
     NSData *json = [NSJSONSerialization dataWithJSONObject:report options:(NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys) error:nil];
     return [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] ?: @"{}";
 }

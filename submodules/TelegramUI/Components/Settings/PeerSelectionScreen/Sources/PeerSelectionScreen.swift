@@ -248,8 +248,10 @@ final class PeerSelectionScreenComponent: Component {
             )
         }
         
-        func setEntries(entries: [ContentEntry], animated: Bool) {
-            let (deleteIndices, indicesAndItems, updateIndices) = mergeListsStableWithUpdates(leftList: self.currentEntries, rightList: entries)
+        func setEntries(entries: [ContentEntry], presentationData: PresentationData, animated: Bool) {
+            let themeChanged = self.presentationData.theme !== presentationData.theme || self.presentationData.strings !== presentationData.strings
+            self.presentationData = presentationData
+            let (deleteIndices, indicesAndItems, updateIndices) = mergeListsStableWithUpdates(leftList: self.currentEntries, rightList: entries, allUpdated: themeChanged)
             self.currentEntries = entries
             
             let deletions = deleteIndices.map { ListViewDeleteItem(index: $0, directionHint: nil) }
@@ -780,7 +782,8 @@ final class PeerSelectionScreenComponent: Component {
                     entries.append(.item(peer: channel.peer, subscriberCount: channel.subscriberCount, sortIndex: entries.count))
                 }
             }
-            contentListNode.setEntries(entries: entries, animated: !transition.animation.isImmediate)
+            let listPresentation = component.context.sharedContext.currentPresentationData.with { $0 }.withUpdated(theme: environment.theme)
+            contentListNode.setEntries(entries: entries, presentationData: listPresentation, animated: !transition.animation.isImmediate)
             
             if !self.searchQuery.isEmpty && entries.isEmpty {
                 var emptySearchStateTransition = transition

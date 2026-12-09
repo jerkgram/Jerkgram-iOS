@@ -35,6 +35,7 @@ private final class StarsTransactionSheetContent: CombinedComponent {
     
     let context: AccountContext
     let subject: StarsTransactionScreen.Subject
+    let usesTranslucentSettingsMaterial: Bool
     let cancel: (Bool) -> Void
     let openPeer: (EnginePeer, Bool) -> Void
     let openMessage: (EngineMessage.Id) -> Void
@@ -48,6 +49,7 @@ private final class StarsTransactionSheetContent: CombinedComponent {
     init(
         context: AccountContext,
         subject: StarsTransactionScreen.Subject,
+        usesTranslucentSettingsMaterial: Bool,
         cancel: @escaping  (Bool) -> Void,
         openPeer: @escaping (EnginePeer, Bool) -> Void,
         openMessage: @escaping (EngineMessage.Id) -> Void,
@@ -60,6 +62,7 @@ private final class StarsTransactionSheetContent: CombinedComponent {
     ) {
         self.context = context
         self.subject = subject
+        self.usesTranslucentSettingsMaterial = usesTranslucentSettingsMaterial
         self.cancel = cancel
         self.openPeer = openPeer
         self.openMessage = openMessage
@@ -75,7 +78,7 @@ private final class StarsTransactionSheetContent: CombinedComponent {
         if lhs.context !== rhs.context {
             return false
         }
-        if lhs.subject != rhs.subject {
+        if lhs.subject != rhs.subject || lhs.usesTranslucentSettingsMaterial != rhs.usesTranslucentSettingsMaterial {
             return false
         }
         return true
@@ -1391,7 +1394,8 @@ private final class StarsTransactionSheetContent: CombinedComponent {
             let table = table.update(
                 component: TableComponent(
                     theme: environment.theme,
-                    items: tableItems
+                    items: tableItems,
+                    semiTransparent: context.component.usesTranslucentSettingsMaterial
                 ),
                 availableSize: CGSize(width: context.availableSize.width - sideInset * 2.0, height: .greatestFiniteMagnitude),
                 transition: .immediate
@@ -1714,6 +1718,11 @@ private final class StarsTransactionSheetContent: CombinedComponent {
             )
             
             let effectiveBottomInset: CGFloat = environment.metrics.isTablet ? 0.0 : environment.safeInsets.bottom
+            if buttonText != nil {
+                // Below the bottom button: the concentric inset (30pt on phones without a bottom safe area).
+                let buttonBottomInset: CGFloat = environment.metrics.isTablet ? 12.0 : ContainerViewLayout.concentricInsets(bottomInset: environment.safeInsets.bottom, innerDiameter: 52.0, sideInset: 30.0).bottom
+                return CGSize(width: context.availableSize.width, height: originY - 7.0 + buttonBottomInset)
+            }
             return CGSize(width: context.availableSize.width, height: originY + 5.0 + effectiveBottomInset)
         }
     }
@@ -1776,12 +1785,14 @@ private final class StarsTransactionSheetComponent: CombinedComponent {
         return { context in
             let environment = context.environment[EnvironmentType.self]
             let controller = environment.controller
+            let usesTranslucentSettingsMaterial = controller()?.jerkgramSettingsSurfaceActive == true && GhostBaseGlassStyle.allowsMaterial
             
             let sheet = sheet.update(
                 component: SheetComponent<EnvironmentType>(
                     content: AnyComponent<EnvironmentType>(StarsTransactionSheetContent(
                         context: context.component.context,
                         subject: context.component.subject,
+                        usesTranslucentSettingsMaterial: usesTranslucentSettingsMaterial,
                         cancel: { animate in
                             if animate {
                                 if let controller = controller() as? StarsTransactionScreen {
@@ -1804,7 +1815,9 @@ private final class StarsTransactionSheetComponent: CombinedComponent {
                         sendGift: context.component.sendGift
                     )),
                     style: .glass,
-                    backgroundColor: .color(environment.theme.actionSheet.opaqueItemBackgroundColor),
+                    backgroundColor: usesTranslucentSettingsMaterial
+                        ? .blur(environment.theme.overallDarkAppearance ? .thinDark : .thinLight)
+                        : .color(environment.theme.actionSheet.opaqueItemBackgroundColor),
                     followContentSizeChanges: true,
                     clipsContent: true,
                     externalState: sheetExternalState,
@@ -1946,6 +1959,9 @@ public class StarsTransactionScreen: ViewControllerComponentContainer {
         )
         
         self.navigationPresentation = .flatModal
+        // The navigation underlay is the backdrop for this sheet. Keep the inherited
+        // Settings material policy without inserting a full-screen Settings wallpaper.
+        self.jerkgramSettingsHasOwnBackdrop = true
         self.automaticallyControlPresentationContextLayout = false
         
         openPeerImpl = { [weak self] peer, isProfile in
@@ -1957,14 +1973,14 @@ public class StarsTransactionScreen: ViewControllerComponentContainer {
             let _ = (context.engine.data.get(
                 TelegramEngine.EngineData.Item.Peer.Peer(id: peer.id)
             )
-            |> deliverOnMainQueue).start(next: { peer in
+            |> deliverOnMainQueue).start(next: { [weak self] peer in
                 guard let peer else {
                     return
                 }
                 if isProfile {
-                    if let controller = context.sharedContext.makePeerInfoController(context: context, updatedPresentationData: nil, peer: peer, mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) {
+                    context.sharedContext.pushPeerInfoController(context: context, peer: peer, source: self, push: { controller in
                         navigationController.pushViewController(controller)
-                    }
+                    })
                 } else {
                     context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: navigationController, chatController: nil, context: context, chatLocation: .peer(peer), subject: nil, botStart: nil, updateTextInputState: nil, keepStack: .always, useExisting: true, purposefulAction: nil, scrollToEndIfExists: false, activateMessageSearch: nil, animated: true))
                 }

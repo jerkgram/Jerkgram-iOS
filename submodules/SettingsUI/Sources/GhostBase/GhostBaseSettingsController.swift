@@ -11,7 +11,9 @@ import TelegramPresentationData
 import ItemListUI
 import AccountContext
 import ItemListPeerItem
+import ChatListFilterSettingsHeaderItem
 import BuildConfig
+import PremiumUI
 
 // Opt-in refresh callback owner. The existing capture owns the session lifetime.
 private final class JerkgramDiagnosticSettingsController: ItemListController {
@@ -73,6 +75,7 @@ private enum GhostBaseKey {
     static let showDCs = "jerkgram.Profile.ShowDCs"
     static let showRegistration = "jerkgram.Profile.ShowRegistration"
 
+    static let ghostEnabled = "jerkgram.GhostMode.Enabled"
     static let readMessages = "jerkgram.GhostMode.ReadMessages"
     static let typingActions = "jerkgram.GhostMode.TypingActions"
     static let recordingActions = "jerkgram.GhostMode.HideRecording"
@@ -223,16 +226,6 @@ private func ghostBaseSendStyleAttributedText(
     color: UIColor,
     size: CGFloat
 ) -> NSAttributedString {
-    var visibleText = text
-
-    if style == "spoiler" {
-        visibleText = text.unicodeScalars.map { scalar in
-            CharacterSet.alphanumerics.contains(scalar)
-                ? "#"
-                : String(scalar)
-        }.joined()
-    }
-
     var attributes: [NSAttributedString.Key: Any] = [
         .font: UIFont.systemFont(ofSize: size),
         .foregroundColor: color
@@ -259,7 +252,7 @@ private func ghostBaseSendStyleAttributedText(
     }
 
     return NSAttributedString(
-        string: visibleText,
+        string: text,
         attributes: attributes
     )
 }
@@ -404,10 +397,11 @@ private func ghostBaseSendStyleMenuItems(
                 MessageTextEntity(range: titleRange, type: .Underline)
             )
         case "spoiler":
-            displayText += "  пример"
+            let example = strings.languageCode.hasPrefix("ru") ? "пример" : "example"
+            displayText += "  " + example
 
             let range = (displayText as NSString).range(
-                of: "пример",
+                of: example,
                 options: .backwards
             )
 
@@ -439,6 +433,11 @@ private func ghostBaseSendStyleMenuItems(
 
 private func jerkgramScopedSettingsKey(accountPeerId: Int64, key: String) -> String {
     return "jerkgram.account.\(accountPeerId).setting.\(key)"
+}
+
+public func jerkgramOwnPhoneHidden(accountPeerId: Int64) -> Bool {
+    let allowLegacyFallback = UserDefaults.standard.object(forKey: "jerkgram.Settings.ActiveProjectionAccount.V176") == nil
+    return jerkgramScopedBool(accountPeerId: accountPeerId, key: GhostBaseKey.hideOwnPhone, defaultValue: false, allowLegacyFallback: allowLegacyFallback)
 }
 
 private func jerkgramScopedBool(
@@ -527,6 +526,7 @@ private func jerkgramStateValues(_ state: GhostBaseSettingsState) -> [String: Je
         GhostBaseKey.profileAnimatedBackground: .bool(state.profileAnimatedBackground),
         GhostBaseKey.profileBlurTint: .bool(state.profileBlurTint),
         GhostBaseKey.profileBlurReduced: .bool(state.profileBlurReduced),
+        GhostBaseKey.ghostEnabled: .bool(state.ghostEnabled),
         GhostBaseKey.readMessages: .bool(state.readMessages),
         GhostBaseKey.typingActions: .bool(state.typingActions),
         GhostBaseKey.recordingActions: .bool(state.recordingActions),
@@ -569,6 +569,27 @@ private func jerkgramStateValues(_ state: GhostBaseSettingsState) -> [String: Je
     ]
 }
 
+// Foundation-only Ghost compatibility projection; scoped children stay raw.
+private enum JerkgramGhostCompatibilityProjection {
+    static func values(masterEnabled: Bool, configured: [String: Bool]) -> [String: Bool] {
+        return configured.mapValues { masterEnabled && $0 }
+    }
+}
+
+private func jerkgramGhostConfiguredFlags(_ state: GhostBaseSettingsState) -> [String: Bool] {
+    return [
+        GhostBaseKey.readMessages: state.readMessages,
+        GhostBaseKey.typingActions: state.typingActions,
+        GhostBaseKey.recordingActions: state.recordingActions,
+        GhostBaseKey.uploadingActions: state.uploadingActions,
+        GhostBaseKey.stickerActivity: state.stickerActivity,
+        GhostBaseKey.gameActivity: state.gameActivity,
+        GhostBaseKey.emojiActivity: state.emojiActivity,
+        GhostBaseKey.presence: state.presence,
+        GhostBaseKey.scheduledSend: state.scheduledSend
+    ]
+}
+
 private func jerkgramPersistChangedSettings(
     accountPeerId: Int64,
     previous: GhostBaseSettingsState?,
@@ -576,7 +597,15 @@ private func jerkgramPersistChangedSettings(
 ) {
     let oldValues = previous.map(jerkgramStateValues) ?? [:]
     let newValues = jerkgramStateValues(current)
-    let changes = newValues.filter { oldValues[$0.key] != $0.value }
+    var changes = newValues.filter { oldValues[$0.key] != $0.value }
+    let ghostRuntimeValues = JerkgramGhostCompatibilityProjection.values(
+        masterEnabled: current.ghostEnabled,
+        configured: jerkgramGhostConfiguredFlags(current)
+    )
+    if previous == nil || previous?.ghostEnabled != current.ghostEnabled {
+        // A master change reprojects every child without changing scoped choices.
+        for key in ghostRuntimeValues.keys { changes[key] = newValues[key] }
+    }
     guard !changes.isEmpty else { return }
     let defaults = UserDefaults.standard
     var runtimeChangedKeys = Set<String>()
@@ -584,15 +613,16 @@ private func jerkgramPersistChangedSettings(
         // Compare each domain before its setter: migration can need only the
         // scoped value, while an account switch can need only the runtime value.
         value.write(to: defaults, key: jerkgramScopedSettingsKey(accountPeerId: accountPeerId, key: key))
-        if !JerkgramSettingsProjection.equal(defaults.object(forKey: key), value.object) {
+        let runtimeValue = ghostRuntimeValues[key].map(JerkgramSettingValue.bool) ?? value
+        if !JerkgramSettingsProjection.equal(defaults.object(forKey: key), runtimeValue.object) {
             runtimeChangedKeys.insert(key)
-            value.write(to: defaults, key: key)
+            runtimeValue.write(to: defaults, key: key)
         }
         if key == GhostBaseKey.scheduledSend {
-            value.write(to: UserDefaults(suiteName: "group.com.jerkgram.ios") ?? defaults, key: key)
+            runtimeValue.write(to: UserDefaults(suiteName: "group.com.jerkgram.ios") ?? defaults, key: key)
         }
     }
-    // A committed snapshot is immediately ready for the next page. All 49
+    // A committed snapshot is immediately ready for the next page. All
     // compatibility values are committed before publication/account handoff;
     // no queued write can later overwrite the next account's projection.
     if changes[JerkgramSponsoredContentPolicy.preferenceKey] != nil {
@@ -641,7 +671,9 @@ private func jerkgramPersistChangedSettings(
     if runtimeChangedKeys.contains(GhostBaseKey.showRamUnderClock) {
         NotificationCenter.default.post(name: Notification.Name("GhostBaseRamOverlayPreferenceChanged"), object: nil)
     }
+    JerkgramGhostModePolicy.shared.reload(accountPeerId: accountPeerId)
 }
+
 
 // Called by the existing account activation lifecycle, and after a committed
 // import. Initial migration preserves scoped > legacy > default precedence.
@@ -657,6 +689,17 @@ public func jerkgramActivateAccountSettings(accountPeerId: Int64) {
         JerkgramWave1Instrumentation.add("projectionWrites")
     }
     jerkgramPersistChangedSettings(accountPeerId: accountPeerId, previous: nil, current: state)
+    JerkgramGhostModePolicy.shared.reload(accountPeerId: accountPeerId)
+}
+
+// Import may finish after an account switch. Refresh scoped cache regardless,
+// but never replace another active account's compatibility projection.
+func jerkgramRefreshEffectiveSettingsAfterImport(accountPeerId: Int64) {
+    JerkgramGhostModePolicy.shared.reload(accountPeerId: accountPeerId)
+    let active = UserDefaults.standard.object(forKey: "jerkgram.Settings.ActiveProjectionAccount.V176") as? NSNumber
+    if active?.int64Value == accountPeerId {
+        jerkgramActivateAccountSettings(accountPeerId: accountPeerId)
+    }
 }
 
 // Regression sentinel: bulk defaults enumeration must never return here.
@@ -674,6 +717,7 @@ struct GhostBaseSettingsState: Equatable {
     var profileBlurTint: Bool
     var profileBlurReduced: Bool
 
+    var ghostEnabled: Bool = true
     var readMessages: Bool
     var typingActions: Bool
     var recordingActions: Bool
@@ -738,6 +782,7 @@ struct GhostBaseSettingsState: Equatable {
             profileAnimatedBackground: jerkgramScopedBool(accountPeerId: accountPeerId, key: GhostBaseKey.profileAnimatedBackground, defaultValue: true, allowLegacyFallback: allowLegacyFallback),
             profileBlurTint: jerkgramScopedBool(accountPeerId: accountPeerId, key: GhostBaseKey.profileBlurTint, defaultValue: true, allowLegacyFallback: allowLegacyFallback),
             profileBlurReduced: jerkgramScopedBool(accountPeerId: accountPeerId, key: GhostBaseKey.profileBlurReduced, defaultValue: false, allowLegacyFallback: allowLegacyFallback),
+            ghostEnabled: jerkgramScopedBool(accountPeerId: accountPeerId, key: GhostBaseKey.ghostEnabled, defaultValue: true, allowLegacyFallback: allowLegacyFallback),
             readMessages: jerkgramScopedBool(accountPeerId: accountPeerId, key: GhostBaseKey.readMessages, defaultValue: false, allowLegacyFallback: allowLegacyFallback),
             typingActions: jerkgramScopedBool(accountPeerId: accountPeerId, key: GhostBaseKey.typingActions, defaultValue: false, allowLegacyFallback: allowLegacyFallback),
             recordingActions: jerkgramScopedBool(accountPeerId: accountPeerId, key: GhostBaseKey.recordingActions, defaultValue: false, allowLegacyFallback: allowLegacyFallback),
@@ -826,6 +871,8 @@ private func jerkgramSettingsMenuIcon(
     let background: UInt32
 
     switch name {
+    case "Jerkgram/NativePremium":
+        return PresentationResourcesSettings.premium
     case "Item List/Icons/Gram":
         return PresentationResourcesSettings.ton
     case "Item List/Icons/Brush":
@@ -932,7 +979,7 @@ private enum GhostBaseSettingsPage: Equatable {
         case .mediaStories:
             return strings.mediaAndStories
         case .appearance:
-            return strings.appearance
+            return strings.interface
         case .debugResearch:
             return strings.debugResearch
         case .about:
@@ -949,6 +996,9 @@ private final class GhostBaseSettingsArguments {
     let openPage: (GhostBaseSettingsPage) -> Void
     let openDownloadBoost: () -> Void
     let openSendTextStyle: () -> Void
+    // Jerkgram native inline disclosure v1 — SettingsUI
+    let toggleInlineDisclosure: (String) -> Void
+    let presentPreviewController: (ViewController) -> Void
 
     init(
         context: AccountContext,
@@ -957,7 +1007,9 @@ private final class GhostBaseSettingsArguments {
         updateBool: @escaping (String, Bool) -> Void,
         openPage: @escaping (GhostBaseSettingsPage) -> Void,
         openDownloadBoost: @escaping () -> Void,
-        openSendTextStyle: @escaping () -> Void
+        openSendTextStyle: @escaping () -> Void,
+        toggleInlineDisclosure: @escaping (String) -> Void,
+        presentPreviewController: @escaping (ViewController) -> Void
     ) {
         self.context = context
         self.openAboutChannel = openAboutChannel
@@ -966,6 +1018,8 @@ private final class GhostBaseSettingsArguments {
         self.openPage = openPage
         self.openDownloadBoost = openDownloadBoost
         self.openSendTextStyle = openSendTextStyle
+        self.toggleInlineDisclosure = toggleInlineDisclosure
+        self.presentPreviewController = presentPreviewController
     }
 }
 
@@ -1011,15 +1065,25 @@ private func jerkgramTelemetryEnabled() -> Bool {
     return defaults.object(forKey: jerkgramTelemetryEnabledKey) == nil ? true : defaults.bool(forKey: jerkgramTelemetryEnabledKey)
 }
 private func jerkgramSetTelemetryEnabled(_ enabled: Bool) {
+    // Close the app transport gate synchronously before making OFF visible.
+    // The subsequent notification owns asynchronous local queue cleanup.
+    if !enabled {
+        NotificationCenter.default.post(name: Notification.Name("JerkgramTelemetryPreferenceWillDisable"), object: nil)
+    }
     UserDefaults.standard.set(enabled, forKey: jerkgramTelemetryEnabledKey)
     NotificationCenter.default.post(name: Notification.Name("JerkgramTelemetryPreferenceChanged"), object: nil)
 }
 
 private enum GhostBaseSettingsEntry: ItemListNodeEntry {
+    case messagesPreview(Int32, Bool, Bool, Bool, Bool)
+    case mediaAnimation(Int32)
+    case aboutIdentity(Int32)
     case aboutValue(Int32, Int32, String, String)
     case telemetryToggle(Int32, Int32, String, Bool)
     case header(Int32, String)
     case toggle(Int32, Int32, String, String, Bool, enabled: Bool = true)
+    case inlineToggle(Int32, Int32, String, String, Bool, Bool)
+    case ghostDisclosure(Int32, Int32, String, Bool?, Bool)
     case input(Int32, Int32, String, String, String)
     case disclosure(Int32, Int32, String, String, GhostBaseSettingsPage)
     case valueDisclosure(Int32, Int32, String, String, String?, GhostBaseSettingsPage)
@@ -1033,6 +1097,9 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
 
     var section: ItemListSectionId {
         switch self {
+        case let .messagesPreview(section, _, _, _, _): return section
+        case let .mediaAnimation(section): return section
+        case let .aboutIdentity(section): return section
         case let .header(section, _):
             return section
         case let .aboutValue(section, _, _, _):
@@ -1040,6 +1107,10 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
         case let .telemetryToggle(section, _, _, _):
             return section
         case let .toggle(section, _, _, _, _, _):
+            return section
+        case let .ghostDisclosure(section, _, _, _, _):
+            return section
+        case let .inlineToggle(section, _, _, _, _, _):
             return section
         case let .input(section, _, _, _, _):
             return section
@@ -1066,6 +1137,9 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
 
     var stableId: Int32 {
         switch self {
+        case let .messagesPreview(section, _, _, _, showingHistory): return section * 1000 + (showingHistory ? 3 : 1)
+        case let .mediaAnimation(section): return section * 1000 - 1
+        case let .aboutIdentity(section): return section * 1000 - 1
         case let .header(section, _):
             return section * 1000
         case let .aboutValue(section, index, _, _):
@@ -1073,6 +1147,10 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
         case let .telemetryToggle(section, index, _, _):
             return section * 1000 + index
         case let .toggle(section, index, _, _, _, _):
+            return section * 1000 + index
+        case let .ghostDisclosure(section, index, _, _, _):
+            return section * 1000 + index
+        case let .inlineToggle(section, index, _, _, _, _):
             return section * 1000 + index
         case let .input(section, index, _, _, _):
             return section * 1000 + index
@@ -1099,6 +1177,17 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
 
     static func ==(lhs: GhostBaseSettingsEntry, rhs: GhostBaseSettingsEntry) -> Bool {
         switch lhs {
+        case let .messagesPreview(section, deleted, edited, portable, showingHistory):
+            if case let .messagesPreview(otherSection, otherDeleted, otherEdited, otherPortable, otherHistory) = rhs {
+                return section == otherSection && deleted == otherDeleted && edited == otherEdited && portable == otherPortable && showingHistory == otherHistory
+            }
+            return false
+        case let .mediaAnimation(section):
+            if case let .mediaAnimation(otherSection) = rhs { return section == otherSection }
+            return false
+        case let .aboutIdentity(section):
+            if case let .aboutIdentity(otherSection) = rhs { return section == otherSection }
+            return false
         case let .header(ls, lt):
             if case let .header(rs, rt) = rhs {
                 return ls == rs && lt == rt
@@ -1112,6 +1201,16 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
         case let .telemetryToggle(ls, li, lt, lv):
             if case let .telemetryToggle(rs, ri, rt, rv) = rhs {
                 return ls == rs && li == ri && lt == rt && lv == rv
+            }
+            return false
+        case let .ghostDisclosure(ls, li, lt, lx, le):
+            if case let .ghostDisclosure(rs, ri, rt, rx, re) = rhs {
+                return ls == rs && li == ri && lt == rt && lx == rx && le == re
+            }
+            return false
+        case let .inlineToggle(ls, li, lk, lt, lv, lx):
+            if case let .inlineToggle(rs, ri, rk, rt, rv, rx) = rhs {
+                return ls == rs && li == ri && lk == rk && lt == rt && lv == rv && lx == rx
             }
             return false
         case let .toggle(ls, li, lk, lt, lv, le):
@@ -1186,6 +1285,12 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
         let arguments = arguments as! GhostBaseSettingsArguments
 
         switch self {
+        case let .messagesPreview(_, deleted, edited, portable, showingHistory):
+            return JerkgramMessagesPreviewItem(context: arguments.context, presentationData: arguments.context.sharedContext.currentPresentationData.with { $0 }.withUpdated(theme: presentationData.theme), showDeleted: deleted, showEditHistory: edited, portableReply: portable, sectionId: self.section, presentController: arguments.presentPreviewController, showingHistory: showingHistory, openHistory: { arguments.toggleInlineDisclosure("messages.history") })
+        case .aboutIdentity:
+            return JerkgramAboutSettingsHeaderItem(theme: presentationData.theme, strings: presentationData.strings, sectionId: self.section)
+        case .mediaAnimation:
+            return ChatListFilterSettingsHeaderItem(context: arguments.context, theme: presentationData.theme, text: "", animation: .autoRemove, sectionId: self.section)
         case let .header(_, text):
             return JerkgramSettingsSectionHeaderItem(presentationData: presentationData, text: text, sectionId: self.section)
 
@@ -1216,8 +1321,9 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
                 presentationData: presentationData,
                 systemStyle: .glass,
                 title: title,
+                attributedTitle: NSAttributedString(string: title, font: Font.regular(presentationData.fontSize.itemListBaseFontSize), textColor: presentationData.theme.list.itemPrimaryTextColor),
                 label: value,
-                labelStyle: .text,
+                labelStyle: .multilineDetailText,
                 sectionId: self.section,
                 style: .blocks,
                 disclosureStyle: .none,
@@ -1230,13 +1336,53 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
                 systemStyle: .glass,
                 title: title,
                 value: value,
+                maximumNumberOfLines: 0,
                 sectionId: self.section,
                 style: .blocks,
                 updated: { enabled in
                     jerkgramSetTelemetryEnabled(enabled)
-                }
+                },
+                action: { jerkgramSetTelemetryEnabled(!value) }
             )
 
+        case let .ghostDisclosure(_, _, title, expanded, enabled):
+            return ItemListDisclosureItem(
+                presentationData: presentationData,
+                systemStyle: .glass,
+                title: title,
+                attributedTitle: NSAttributedString(string: title, font: Font.regular(presentationData.fontSize.itemListBaseFontSize), textColor: enabled ? presentationData.theme.list.itemPrimaryTextColor : presentationData.theme.list.itemDisabledTextColor),
+                enabled: enabled,
+                label: "",
+                sectionId: self.section,
+                style: .blocks,
+                action: {
+                    guard enabled else { return }
+                    if expanded != nil {
+                        arguments.toggleInlineDisclosure("settings2.ghostOtherActions")
+                    } else {
+                        arguments.runResearchAction("settings2GhostExceptions")
+                    }
+                },
+                inlineDisclosureExpanded: expanded
+            )
+        case let .inlineToggle(_, _, key, title, value, expanded):
+            let isRussian = presentationData.strings.jerkgram.languageCode.hasPrefix("ru")
+            return ItemListSwitchItem(
+                presentationData: presentationData,
+                systemStyle: .glass,
+                title: title,
+                value: value,
+                maximumNumberOfLines: 0,
+                sectionId: self.section,
+                style: .blocks,
+                updated: { newValue in arguments.updateBool(key, newValue) },
+                action: { arguments.updateBool(key, !value) },
+                inlineDisclosureExpanded: expanded,
+                inlineDisclosureAction: { arguments.toggleInlineDisclosure(key) },
+                inlineDisclosureAccessibilityLabel: expanded
+                    ? (isRussian ? "Свернуть параметры" : "Collapse options")
+                    : (isRussian ? "Раскрыть параметры" : "Expand options")
+            )
         case let .toggle(_, _, key, title, value, enabled):
             return ItemListSwitchItem(
                 presentationData: presentationData,
@@ -1244,12 +1390,14 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
                 title: title,
                 value: value,
                 enabled: enabled,
+                maximumNumberOfLines: 0,
                 sectionId: self.section,
                 style: .blocks,
                 updated: { updatedValue in
                     guard enabled else { return }
                     arguments.updateBool(key, updatedValue)
-                }
+                },
+                action: { guard enabled else { return }; arguments.updateBool(key, !value) }
             )
 
         case let .disclosure(_, _, title, iconName, page):
@@ -1258,6 +1406,7 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
                 systemStyle: .glass,
                 icon: jerkgramSettingsMenuIcon(iconName),
                 title: title,
+                attributedTitle: NSAttributedString(string: title, font: Font.regular(presentationData.fontSize.itemListBaseFontSize), textColor: presentationData.theme.list.itemPrimaryTextColor),
                 label: "",
                 labelStyle: .text,
                 sectionId: self.section,
@@ -1271,16 +1420,17 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
         case let .downloadBoost(_, _, value, enabled):
             let strings = presentationData.strings.jerkgram
             let label = value == "maximum" ? strings.downloadBoostMaximum : (value == "medium" ? strings.downloadBoostMedium : strings.downloadBoostOff)
-            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: strings.downloadBoost, enabled: enabled, label: label, labelStyle: .text, sectionId: self.section, style: .blocks, disclosureStyle: .arrow, action: { arguments.openDownloadBoost() })
+            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: strings.downloadBoost, attributedTitle: NSAttributedString(string: strings.downloadBoost, font: Font.regular(presentationData.fontSize.itemListBaseFontSize), textColor: enabled ? presentationData.theme.list.itemPrimaryTextColor : presentationData.theme.list.itemDisabledTextColor), enabled: enabled, label: label, labelStyle: .multilineDetailText, sectionId: self.section, style: .blocks, disclosureStyle: .arrow, action: { arguments.openDownloadBoost() })
 
         case let .selector(_, _, title, value):
             return ItemListDisclosureItem(
                 presentationData: presentationData,
                 systemStyle: .glass,
                 title: title,
+                attributedTitle: NSAttributedString(string: title, font: Font.regular(presentationData.fontSize.itemListBaseFontSize), textColor: presentationData.theme.list.itemPrimaryTextColor),
                 label: "",
                 attributedLabel: ghostBaseSendStyleAttributedText(
-                    style: value,
+                    style: value == "spoiler" ? "normal" : value,
                     text: ghostBaseSendTextStyleTitle(
                     value,
                     strings: presentationData.strings.jerkgram
@@ -1379,6 +1529,7 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
                 presentationData: presentationData,
                 systemStyle: .glass,
                 title: title,
+                attributedTitle: NSAttributedString(string: title, font: Font.regular(presentationData.fontSize.itemListBaseFontSize), textColor: presentationData.theme.list.itemPrimaryTextColor),
                 label: "",
                 labelStyle: .text,
                 sectionId: self.section,
@@ -1396,10 +1547,18 @@ private enum GhostBaseSettingsEntry: ItemListNodeEntry {
             return ItemListDisclosureItem(
                 presentationData: presentationData,
                 systemStyle: .glass,
-                icon: iconName.flatMap { UIImage(bundleImageName: $0) },
+                icon: iconName.flatMap { name in
+                    switch name {
+                    case "Jerkgram/NativeStars": return PresentationResourcesSettings.stars
+                    case "Jerkgram/NativeGram": return PresentationResourcesSettings.ton
+                    case "Jerkgram/NativePremium": return PresentationResourcesSettings.premium
+                    default: return UIImage(bundleImageName: name)
+                    }
+                },
                 title: title,
+                attributedTitle: NSAttributedString(string: title, font: Font.regular(presentationData.fontSize.itemListBaseFontSize), textColor: presentationData.theme.list.itemPrimaryTextColor),
                 label: value,
-                labelStyle: .text,
+                labelStyle: .multilineDetailText,
                 sectionId: self.section,
                 style: .blocks,
                 disclosureStyle: .arrow,
@@ -1754,10 +1913,13 @@ private func ghostBaseBotDifferenceReport() -> String {
 }
 
 
-private let ghostBaseProfileIntelPrefix =
-    "jerkgram.Research.ProfileIntel1."
+private func ghostBaseProfileIntel1ScopedPrefix(token: JerkgramLegacyProfileHistoryToken) -> String {
+    return token.defaultsPrefix + "Research.ProfileIntel1.\(token.accountPeerId)."
+}
 
-private func ghostBaseProfileIntelReport() -> String {
+private func ghostBaseProfileIntelReport(token: JerkgramLegacyProfileHistoryToken) -> String {
+    guard JerkgramLegacyProfileHistoryLifecycle.shared.isCurrent(token) else { return "" }
+    let ghostBaseProfileIntelPrefix = ghostBaseProfileIntel1ScopedPrefix(token: token)
     let defaults = UserDefaults.standard
 
     let target = defaults.string(
@@ -1799,10 +1961,13 @@ private func ghostBaseProfileIntelReport() -> String {
 }
 
 
-private let ghostBaseProfileIntel2Prefix =
-    "jerkgram.Research.ProfileIntel2."
+private func ghostBaseProfileIntel2ScopedPrefix(token: JerkgramLegacyProfileHistoryToken) -> String {
+    return token.defaultsPrefix + "Research.ProfileIntel2.\(token.accountPeerId)."
+}
 
-private func ghostBaseProfileIntel2Report() -> String {
+private func ghostBaseProfileIntel2Report(token: JerkgramLegacyProfileHistoryToken) -> String {
+    guard JerkgramLegacyProfileHistoryLifecycle.shared.isCurrent(token) else { return "" }
+    let ghostBaseProfileIntel2Prefix = ghostBaseProfileIntel2ScopedPrefix(token: token)
     let defaults = UserDefaults.standard
     let target = defaults.string(
         forKey: ghostBaseProfileIntel2Prefix + "Target"
@@ -1942,7 +2107,9 @@ private func ghostBaseSettingsEntries(
     isBotAccount: Bool,
     strings: JerkgramStrings,
     aboutChannelState: JerkgramAboutChannelState,
-    aboutCommunityState: JerkgramAboutChannelState
+    aboutCommunityState: JerkgramAboutChannelState,
+    inlineExpanded: Set<String>,
+    dateTimeFormat: PresentationDateTimeFormat
 ) -> [GhostBaseSettingsEntry] {
     // A direct route must honor the same capability as the root destination.
     if isBotAccount && page == .ghostMode { return [] }
@@ -2143,13 +2310,15 @@ private func ghostBaseSettingsEntries(
             .disclosure(0, 3, strings.messages, "Chat/Context Menu/MessageBubble", .messages),
             .disclosure(0, 4, strings.protectedContent, "Premium/CopyProtection/NoForward", .protectedContent),
             .disclosure(0, 5, strings.mediaAndStories, "Item List/Icons/Stories", .mediaStories),
-            .disclosure(0, 6, strings.appearance, "Chat/Context Menu/ApplyTheme", .appearance),
-            .disclosure(0, 7, strings.debugResearch, "Chat/Context Menu/FormatCode", .debugResearch),
-            .disclosure(0, 8, strings.dataAndBackup, "Item List/Icons/Stories", .dataAndBackup),
+            .disclosure(0, 6, strings.interface, "Chat/Context Menu/ApplyTheme", .appearance),
+            .disclosure(0, 8, strings.dataAndBackup, "Item List/Icons/Data", .dataAndBackup),
             .disclosure(0, 9, strings.about, "Chat/Context Menu/Info", .about)
         ]
         if !isBotAccount {
             rootEntries.insert(.disclosure(0, 2, strings.ghostMode, "Chat/Context Menu/Eye", .ghostMode), at: 2)
+        }
+        if jerkgramResearchSettingsVisible {
+            rootEntries.append(.disclosure(0, 7, strings.debugResearch, "Chat/Context Menu/FormatCode", .debugResearch))
         }
         return rootEntries
     }
@@ -2159,19 +2328,26 @@ private func ghostBaseSettingsEntries(
             ? "0"
             : state.localStarsAmount
 
-        return [
+        var entries: [GhostBaseSettingsEntry] = [
             .header(0, strings.profileInformation),
-            .toggle(0, 1, GhostBaseKey.profileEnabled, strings.showProfileInformation, state.profileEnabled),
-            .toggle(0, 2, GhostBaseKey.showIds, strings.telegramId, state.showIds),
-            .toggle(0, 3, GhostBaseKey.showDCs, "DC", state.showDCs),
-            .toggle(0, 4, GhostBaseKey.showRegistration, strings.registrationDate, state.showRegistration),
-            .header(1, strings.basicFunctions),
-            .valueDisclosure(1, 50, strings.starsBalance, strings.starsOverrideSummary(state.localStarsEnabled, balance), nil, .stars),
-            .valueDisclosure(1, 51, strings.gramBalance, strings.gramOverrideSummary(state.localGramEnabled, state.localGramAmount), "Item List/Icons/Gram", .gram),
-            .header(2, strings.backup),
-            .disclosure(2, 1, strings.dataAndBackup, "Item List/Icons/Stories", .dataAndBackup),
-            .disclosure(2, 2, strings.localPremium, "Item List/Icons/Gram", .localPremium)
+            .inlineToggle(0, 1, GhostBaseKey.profileEnabled, strings.showProfileInformation, state.profileEnabled, inlineExpanded.contains(GhostBaseKey.profileEnabled))
         ]
+        if inlineExpanded.contains(GhostBaseKey.profileEnabled) {
+            entries.append(contentsOf: [
+                .toggle(0, 2, GhostBaseKey.showIds, strings.telegramId, state.showIds, enabled: state.profileEnabled),
+                .toggle(0, 3, GhostBaseKey.showDCs, strings.languageCode.hasPrefix("ru") ? "Дата-центр" : "Data Center", state.showDCs, enabled: state.profileEnabled),
+                .toggle(0, 4, GhostBaseKey.showRegistration, strings.registrationDate, state.showRegistration, enabled: state.profileEnabled)
+            ])
+        }
+        entries.append(contentsOf: [
+            .header(1, strings.languageCode.hasPrefix("ru") ? "Локальные возможности" : "Local Features"),
+            .valueDisclosure(1, 50, strings.starsBalance, JerkgramLocalBalancePresentation.summary(enabled: state.localStarsEnabled, raw: balance, dateTimeFormat: dateTimeFormat, languageCode: strings.languageCode), "Jerkgram/NativeStars", .stars),
+            .valueDisclosure(1, 51, strings.gramBalance, JerkgramLocalBalancePresentation.summary(enabled: state.localGramEnabled, raw: state.localGramAmount, dateTimeFormat: dateTimeFormat, languageCode: strings.languageCode), "Jerkgram/NativeGram", .gram),
+            .disclosure(1, 52, strings.localPremium, "Jerkgram/NativePremium", .localPremium),
+            .header(2, strings.languageCode.hasPrefix("ru") ? "Данные" : "Data"),
+            .disclosure(2, 1, strings.languageCode.hasPrefix("ru") ? "Хранение и перенос данных" : "Storage and Data Transfer", "Item List/Icons/Data", .dataAndBackup)
+        ])
+        return entries
     }
 
     if page == .localPremium {
@@ -2180,10 +2356,10 @@ private func ghostBaseSettingsEntries(
         let appearance = context.jerkgramLocalAppearance.snapshot
         var result: [GhostBaseSettingsEntry] = [
             .header(0, strings.localPremium),
-            .toggle(0, 1, JerkgramLocalPremiumPolicy.preferenceKey, ru ? "Разблокировать локальный Premium" : "Unlock Local Premium", JerkgramLocalPremiumPolicy.enabled),
+            .toggle(0, 1, JerkgramLocalPremiumPolicy.preferenceKey, ru ? "Включить локальный Premium" : "Enable Local Premium", JerkgramLocalPremiumPolicy.enabled),
             .header(1, strings.appearance),
             .toggle(1, 1, JerkgramAppIconAccess.preferenceKey, JerkgramAppIconAccess.title(languageCode: strings.languageCode), JerkgramAppIconAccess.storedUnlockEnabled, enabled: masterEnabled),
-            .header(2, strings.localPremiumMedia),
+            .header(2, ru ? "Загрузки" : "Downloads"),
             .downloadBoost(2, 1, state.downloadBoost, enabled: masterEnabled),
             .info(2, strings.downloadBoostHint),
             .header(3, strings.messages),
@@ -2193,7 +2369,7 @@ private func ghostBaseSettingsEntries(
             .info(3, strings.localPremiumScopeHint)
         ]
         if !isBotAccount {
-            result.insert(.toggle(1, 2, "jerkgram.LocalPremium.EmojiStatus", ru ? "Emoji Status" : "Emoji Status", appearance.settings.emojiEnabled, enabled: masterEnabled), at: 5)
+            result.insert(.toggle(1, 2, "jerkgram.LocalPremium.EmojiStatus", ru ? "Эмодзи-статусы" : "Emoji Statuses", appearance.settings.emojiEnabled, enabled: masterEnabled), at: 5)
             result.insert(.toggle(1, 3, "jerkgram.LocalPremium.ProfileColors", ru ? "Цвета профиля, имени и фоновые эмодзи" : "Profile and name colors, background emoji", appearance.settings.colorsEnabled, enabled: masterEnabled), at: 6)
         }
         return result
@@ -2222,96 +2398,100 @@ private func ghostBaseSettingsEntries(
     }
 
     if page == .ghostMode {
-        return [
+        let ru = strings.languageCode.hasPrefix("ru")
+        let expanded = inlineExpanded.contains("settings2.ghostOtherActions")
+        var result: [GhostBaseSettingsEntry] = [
             .header(0, strings.ghostMode),
-            .toggle(0, 1, GhostBaseKey.readMessages, strings.readGhost, state.readMessages),
-            .toggle(0, 2, GhostBaseKey.typingActions, strings.typing, state.typingActions),
-            .toggle(0, 3, GhostBaseKey.recordingActions, strings.recording, state.recordingActions),
-            .toggle(0, 4, GhostBaseKey.uploadingActions, strings.uploading, state.uploadingActions),
-            .toggle(0, 5, GhostBaseKey.stickerActivity, strings.choosingSticker, state.stickerActivity),
-            .toggle(0, 6, GhostBaseKey.gameActivity, strings.gameActivity, state.gameActivity),
-            .toggle(0, 7, GhostBaseKey.emojiActivity, strings.choosingEmoji, state.emojiActivity),
-            .toggle(0, 8, GhostBaseKey.presence, strings.hideOnline, state.presence),
-            .toggle(0, 9, GhostBaseKey.scheduledSend, strings.scheduledSend, state.scheduledSend)
+            .toggle(0, 1, GhostBaseKey.ghostEnabled, ru ? "Включить режим призрака" : "Enable Ghost Mode", state.ghostEnabled),
+            .header(1, ru ? "Действия" : "Actions"),
+            .toggle(1, 1, GhostBaseKey.readMessages, (ru ? "Скрывать прочтение сообщений" : "Hide read receipts"), state.readMessages, enabled: state.ghostEnabled),
+            .toggle(1, 2, GhostBaseKey.typingActions, (ru ? "Скрывать набор текста" : "Hide typing"), state.typingActions, enabled: state.ghostEnabled),
+            .toggle(1, 3, GhostBaseKey.recordingActions, (ru ? "Скрывать запись голоса и видео" : "Hide voice and video recording"), state.recordingActions, enabled: state.ghostEnabled),
+            .toggle(1, 4, GhostBaseKey.uploadingActions, (ru ? "Скрывать загрузку медиа и файлов" : "Hide media and file uploads"), state.uploadingActions, enabled: state.ghostEnabled),
+            .ghostDisclosure(1, 5, ru ? "Другие действия" : "Other Actions", expanded, state.ghostEnabled)
         ]
+        if expanded {
+            result.append(.toggle(1, 6, GhostBaseKey.stickerActivity, (ru ? "Скрывать выбор стикеров" : "Hide sticker activity"), state.stickerActivity, enabled: state.ghostEnabled))
+            result.append(.toggle(1, 7, GhostBaseKey.gameActivity, (ru ? "Скрывать игровую активность" : "Hide game activity"), state.gameActivity, enabled: state.ghostEnabled))
+            result.append(.toggle(1, 8, GhostBaseKey.emojiActivity, (ru ? "Скрывать действия с эмодзи" : "Hide emoji interactions"), state.emojiActivity, enabled: state.ghostEnabled))
+        }
+        result.append(contentsOf: [
+            .header(2, ru ? "Присутствие" : "Presence"),
+            .toggle(2, 1, GhostBaseKey.presence, strings.hideOnline, state.presence, enabled: state.ghostEnabled),
+            .header(3, ru ? "Отправка" : "Sending"),
+            .toggle(3, 1, GhostBaseKey.scheduledSend, strings.scheduledSend, state.scheduledSend, enabled: state.ghostEnabled),
+            .info(3, ru ? "Текст отправляется через 13 секунд, а медиа — с небольшой задержкой в зависимости от загрузки. Так отправка меньше раскрывает ваше присутствие." : "Text is sent after 13 seconds; media has a short delay that depends on its upload. This helps keep your presence private while sending."),
+            .header(4, ru ? "Исключения" : "Exceptions"),
+            .ghostDisclosure(4, 1, ru ? "Исключения" : "Exceptions", nil, state.ghostEnabled)
+        ])
+        if !JerkgramGhostModePolicy.shared.isReady(accountPeerId: context.account.peerId.toInt64()) {
+            result.insert(.info(0, ru ? "Настройки режима призрака не готовы или повреждены. Действия могут отправляться как обычно в Telegram; проверьте настройки." : "Ghost Mode settings are unavailable or invalid. Actions may be sent as in Telegram; check your settings."), at: 2)
+        }
+        return result
     }
 
     if page == .messages {
-        return [
-            .header(0, strings.deletedMessages),
-            .toggle(0, 1, GhostBaseKey.saveDeleted, strings.saveDeletedMessages, state.saveDeleted),
-            .toggle(0, 2, GhostBaseKey.showDeleted, strings.deletedMessages, state.showDeleted),
-
-            .header(1, strings.editHistory),
-            .toggle(1, 3, GhostBaseKey.saveEditHistory, strings.saveEditHistory, state.saveEditHistory),
-            .toggle(1, 4, GhostBaseKey.showEditHistory, strings.editHistory, state.showEditHistory),
-
+        let ru = strings.languageCode.hasPrefix("ru")
+        let retainExcluded = JerkgramRetentionRuntime.configuration(accountPeerId: context.account.peerId.toInt64()).accountPolicy.retainExcludedChats
+        let showingHistory = state.showEditHistory && inlineExpanded.contains("messages.history")
+        var preview: [GhostBaseSettingsEntry] = [
+            .header(0, showingHistory ? strings.messageHistory : (ru ? "Пример сообщений" : "Message Preview"))
+        ]
+        preview.append(.messagesPreview(0, state.showDeleted, state.showEditHistory, state.deletedPortableReplies, showingHistory))
+        if !showingHistory {
+            preview.append(.info(0, ru ? "Удерживайте изменённое сообщение, чтобы открыть историю изменений." : "Touch and hold the edited message to open its edit history."))
+        }
+        return preview + [
+            .header(1, strings.deletedMessages),
+            .toggle(1, 1, GhostBaseKey.saveDeleted, strings.saveDeletedMessages, state.saveDeleted),
+            .toggle(1, 2, GhostBaseKey.showDeleted, ru ? strings.showDeletedMessages : strings.deletedMessages, state.showDeleted),
+            .toggle(1, 3, GhostBaseKey.preserveDeletedMedia, strings.saveDeletedMedia, state.preserveDeletedMedia),
             .info(1, strings.savedDataHint),
-
-            .header(2, strings.textSending),
-            .selector(
-                2,
-                5,
-                strings.sendStyle,
-                state.sendTextStyle
-            ),
-            .stylePreview(
-                2,
-                6,
-                state.sendTextStyle
-            ),
-            .info(
-                2,
-                strings.sendStyleHint
-            ),
+            .header(2, strings.editHistory),
+            .toggle(2, 1, GhostBaseKey.saveEditHistory, strings.saveEditHistory, state.saveEditHistory),
+            .toggle(2, 2, GhostBaseKey.showEditHistory, strings.editHistory, state.showEditHistory),
+            .header(3, strings.textSending),
+            .selector(3, 1, strings.sendStyle, state.sendTextStyle),
+            .info(3, strings.sendStyleHint),
             .header(4, strings.deletedReplies),
-            .toggle(
-                4,
-                90,
-                GhostBaseKey.deletedPortableReplies,
-                strings.portableReply,
-                state.deletedPortableReplies
-            ),
-            .toggle(
-                4,
-                91,
-                GhostBaseKey.preserveDeletedMedia,
-                strings.saveDeletedMedia,
-                state.preserveDeletedMedia
-            ),
-            .info(
-                4,
-                strings.portableReplyHint
-            ),
-        
-            .header(5, strings.blockedUsers),
-            .toggle(5, 1, GhostBaseKey.hideBlockedMessages, strings.hideBlockedMessages, state.hideBlockedMessages),
-            .toggle(5, 2, GhostBaseKey.hideBlockedReactions, strings.hideBlockedReactions, state.hideBlockedReactions),
+            .toggle(4, 1, GhostBaseKey.deletedPortableReplies, strings.portableReply, state.deletedPortableReplies),
+            .info(4, strings.portableReplyHint),
+            .header(5, ru ? "Чаты" : "Chats"),
+            .toggle(5, 1, "settings2.retainedChats", ru ? "Оставлять чаты после исключения" : "Keep Chats After Removal", retainExcluded),
+            .header(6, strings.blockedUsers),
+            .toggle(6, 1, GhostBaseKey.hideBlockedMessages, strings.hideBlockedMessages, state.hideBlockedMessages),
+            .toggle(6, 2, GhostBaseKey.hideBlockedReactions, strings.hideBlockedReactions, state.hideBlockedReactions),
         ]
     }
 
     if page == .protectedContent {
+        let ru = strings.languageCode.hasPrefix("ru")
         return [
             .header(0, strings.protectedContent),
             .toggle(0, 1, GhostBaseKey.protectedEnabled, strings.protectionEnabled, state.protectedEnabled),
-            .toggle(0, 2, GhostBaseKey.protectedGalleryShare, strings.shareFromGallery, state.protectedGalleryShare),
-            .toggle(0, 3, GhostBaseKey.protectedGallerySave, strings.saveFromGallery, state.protectedGallerySave),
-            .toggle(0, 4, GhostBaseKey.protectedGalleryCopy, strings.copyFromGallery, state.protectedGalleryCopy),
-            .toggle(0, 5, GhostBaseKey.chatSave, strings.saveFromChat, state.chatSave),
-            .toggle(0, 6, GhostBaseKey.chatCopy, strings.copyFromChat, state.chatCopy),
-            .toggle(0, 7, GhostBaseKey.chatForward, strings.forwardFromChat, state.chatForward),
-            .toggle(0, 8, GhostBaseKey.allowScreenshots, strings.allowScreenshots, state.allowScreenshots),
-            .toggle(0, 9, GhostBaseKey.allowScreenRecording, strings.allowScreenRecording, state.allowScreenRecording)
+            .header(1, ru ? "В галерее" : "Gallery"),
+            .toggle(1, 1, GhostBaseKey.protectedGalleryShare, strings.shareFromGallery, state.protectedGalleryShare, enabled: state.protectedEnabled),
+            .toggle(1, 2, GhostBaseKey.protectedGallerySave, strings.saveFromGallery, state.protectedGallerySave, enabled: state.protectedEnabled),
+            .toggle(1, 3, GhostBaseKey.protectedGalleryCopy, strings.copyFromGallery, state.protectedGalleryCopy, enabled: state.protectedEnabled),
+            .header(2, ru ? "В чате" : "Chat"),
+            .toggle(2, 1, GhostBaseKey.chatSave, strings.saveFromChat, state.chatSave, enabled: state.protectedEnabled),
+            .toggle(2, 2, GhostBaseKey.chatCopy, strings.copyFromChat, state.chatCopy, enabled: state.protectedEnabled),
+            .toggle(2, 3, GhostBaseKey.chatForward, strings.forwardFromChat, state.chatForward, enabled: state.protectedEnabled),
+            .header(3, ru ? "Снимки и запись экрана" : "Screenshots and Recording"),
+            .toggle(3, 1, GhostBaseKey.allowScreenshots, strings.allowScreenshots, state.allowScreenshots, enabled: state.protectedEnabled),
+            .toggle(3, 2, GhostBaseKey.allowScreenRecording, strings.allowScreenRecording, state.allowScreenRecording, enabled: state.protectedEnabled)
         ]
     }
 
     if page == .mediaStories {
         return [
-            .header(0, strings.mediaAndStories),
-            .toggle(0, 1, GhostBaseKey.oneTimeScreenshots, strings.oneTimeScreenshots, state.oneTimeScreenshots),
-            .toggle(0, 2, GhostBaseKey.oneTimeScreenRecording, strings.oneTimeScreenRecording, state.oneTimeScreenRecording),
-            .toggle(0, 3, GhostBaseKey.oneTimeSave, strings.oneTimeMedia, state.oneTimeSave),
-            .toggle(0, 4, GhostBaseKey.storySave, strings.storySave, state.storySave),
+            .mediaAnimation(0),
+            .header(0, strings.languageCode.hasPrefix("ru") ? "Одноразовые медиа" : "View-Once Media"),
+            .toggle(0, 2, GhostBaseKey.oneTimeScreenshots, strings.oneTimeScreenshots, state.oneTimeScreenshots),
+            .toggle(0, 3, GhostBaseKey.oneTimeScreenRecording, strings.oneTimeScreenRecording, state.oneTimeScreenRecording),
+            .toggle(0, 4, GhostBaseKey.oneTimeSave, strings.oneTimeSave, state.oneTimeSave),
+            .header(2, strings.languageCode.hasPrefix("ru") ? "Истории" : "Stories"),
+            .toggle(2, 1, GhostBaseKey.storySave, strings.storySave, state.storySave),
         ]
     }
 
@@ -2334,30 +2514,24 @@ private func ghostBaseSettingsEntries(
                 strings.showRamUnderClock,
                 state.showRamUnderClock
             ),
-            .info(1, strings.hidePhoneHint)
+            .info(1, strings.hidePhoneHint),
+            .header(2, strings.backdropDiagnostics),
+            .researchAction(2, 1, strings.startBackdropRecording, "performanceStart"),
+            .researchAction(2, 2, strings.stopBackdropRecording, "performanceStop"),
+            .researchAction(2, 3, strings.copyBackdropReport, "performanceCopy"),
+            .researchAction(2, 4, strings.shareBackdropReport, "performanceShare"),
         ]
     }
 
     if page == .about {
-        func channelEntry(index: Int32, username: String, state: JerkgramAboutChannelState) -> GhostBaseSettingsEntry {
-            switch state {
-            case .loading:
-                return .aboutChannel(0, index, username, nil, strings.communityLoading, true)
-            case let .available(peer, preview):
-                let visiblePreview = preview.isEmpty ? strings.communityNoPosts : "@\(username) · \(preview)"
-                return .aboutChannel(0, index, username, peer, visiblePreview, false)
-            case .unavailable:
-                return .aboutChannel(0, index, username, nil, strings.communityUnavailable, false)
-            }
-        }
+        // Settings 2.0: navigation is independent of optional channel history.
+        // Telegram's native URL resolver owns progress, peer fetching and errors.
         return [
-            .header(0, strings.about),
-            channelEntry(index: 1, username: "JerkgramApp", state: aboutChannelState),
-            channelEntry(index: 2, username: "JerkgramCommunity", state: aboutCommunityState),
-            .header(1, strings.version),
-            .aboutValue(1, 1, strings.jerkgramVersion, JerkgramReleaseIdentity.displayVersion),
-            .aboutValue(1, 2, strings.build, JerkgramReleaseIdentity.build),
-            .aboutValue(1, 3, strings.telegramBase, JerkgramReleaseIdentity.telegramBase),
+            .aboutIdentity(0),
+            .researchAction(0, 1, strings.languageCode.hasPrefix("ru") ? "Канал Jerkgram" : "Jerkgram Channel", "https://t.me/JerkgramApp"),
+            .researchAction(0, 2, strings.languageCode.hasPrefix("ru") ? "Сообщество" : "Community", "https://t.me/JerkgramCommunity"),
+            .researchAction(0, 3, "GitHub", "https://github.com/jerkgram/Jerkgram-iOS"),
+            .researchAction(0, 4, strings.languageCode.hasPrefix("ru") ? "Поддержать проект" : "Support the Project", "settings2Support"),
             .header(2, strings.privacy),
             .telemetryToggle(2, 1, strings.anonymousAnalytics, jerkgramTelemetryEnabled()),
             .info(2, strings.anonymousAnalyticsDescription),
@@ -2407,12 +2581,12 @@ private func ghostBaseSettingsEntries(
 
     entries.append(.header(debug, "Debug"))
     let ghostBasePushPrefix = "jerkgram.V10E.Push."
-    let ghostBasePushDefaults = UserDefaults.standard
+    let ghostBasePushDefaults = JerkgramPushProbe.snapshot()
 
     entries.append(.info(debug, """
-Main Push Registration Probe:
+Main Push Registration Probe (current process only):
 Total: \(ghostBasePushDefaults.integer(forKey: ghostBasePushPrefix + "Total"))
-Last: \(ghostBasePushDefaults.string(forKey: ghostBasePushPrefix + "Last") ?? "none") x\(ghostBasePushDefaults.integer(forKey: ghostBasePushPrefix + "LastAmount")) @ \(ghostBasePushDefaults.integer(forKey: ghostBasePushPrefix + "LastTime"))
+Last: \(ghostBasePushDefaults.string(forKey: ghostBasePushPrefix + "Last") ?? "none") x\(ghostBasePushDefaults.integer(forKey: ghostBasePushPrefix + "LastAmount")) @ \(ghostBasePushDefaults.integer(forKey: ghostBasePushPrefix + "LastTime"))s uptime
 settingsRead: \(ghostBasePushDefaults.integer(forKey: ghostBasePushPrefix + "notificationSettingsRead.Count"))
 authTrue: \(ghostBasePushDefaults.integer(forKey: ghostBasePushPrefix + "requestAuthorizationTrue.Count"))
 authFalse: \(ghostBasePushDefaults.integer(forKey: ghostBasePushPrefix + "requestAuthorizationFalse.Count"))
@@ -2800,9 +2974,13 @@ public func ghostBaseSettingsController(
         forKey: "jerkgram.Settings.InitialPage"
     )
 
+    return ghostBaseSettingsController(context: context, initialPage: rawPage)
+}
+
+public func ghostBaseSettingsController(context: AccountContext, initialPage: String) -> ViewController {
     let page: GhostBaseSettingsPage
 
-    switch rawPage {
+    switch initialPage {
     case "ghostMode":
         page = .ghostMode
     case "messages":
@@ -2814,7 +2992,7 @@ public func ghostBaseSettingsController(
     case "appearance":
         page = .appearance
     case "debugResearch":
-        page = .debugResearch
+        page = jerkgramResearchSettingsVisible ? .debugResearch : .home
     case "about":
         page = .about
     default:
@@ -2828,22 +3006,26 @@ public func ghostBaseSettingsController(
 }
 
 private final class GhostBaseSendStylePageArguments {
+    let context: AccountContext
     let select: (String) -> Void
 
-    init(select: @escaping (String) -> Void) {
+    init(context: AccountContext, select: @escaping (String) -> Void) {
+        self.context = context
         self.select = select
     }
 }
 
 private enum GhostBaseSendStylePageEntry: ItemListNodeEntry {
+    case preview(String)
     case option(Int32, String, String, Bool)
 
     var section: ItemListSectionId {
-        return 0
+        switch self { case .preview: return 0; case .option: return 1 }
     }
 
     var stableId: Int32 {
         switch self {
+        case .preview: return -1
         case let .option(index, _, _, _):
             return index
         }
@@ -2854,6 +3036,7 @@ private enum GhostBaseSendStylePageEntry: ItemListNodeEntry {
         rhs: GhostBaseSendStylePageEntry
     ) -> Bool {
         switch (lhs, rhs) {
+        case let (.preview(lhs), .preview(rhs)): return lhs == rhs
         case let (
             .option(li, lv, lt, ls),
             .option(ri, rv, rt, rs)
@@ -2862,6 +3045,7 @@ private enum GhostBaseSendStylePageEntry: ItemListNodeEntry {
                 && lv == rv
                 && lt == rt
                 && ls == rs
+        default: return false
         }
     }
 
@@ -2880,26 +3064,16 @@ private enum GhostBaseSendStylePageEntry: ItemListNodeEntry {
             arguments as! GhostBaseSendStylePageArguments
 
         switch self {
+        case let .preview(style):
+            return JerkgramSendStylePreviewItem(context: arguments.context,
+                presentationData: arguments.context.sharedContext.currentPresentationData.with { $0 }.withUpdated(theme: presentationData.theme), style: style, sectionId: self.section)
         case let .option(_, value, title, selected):
-            return ItemListDisclosureItem(
-                presentationData: presentationData,
-                systemStyle: .glass,
-                title: "",
-                attributedTitle: ghostBaseSendStyleAttributedText(
-                    style: value,
-                    text: title,
-                    color:
-                        presentationData.theme.list.itemPrimaryTextColor,
-                    size: 17.0
-                ),
-                label: selected ? "✓" : "",
-                labelStyle: .text,
-                sectionId: self.section,
-                style: .blocks,
-                disclosureStyle: .none,
-                action: {
-                    arguments.select(value)
-                }
+            return ItemListCheckboxItem(
+                presentationData: presentationData, systemStyle: .glass,
+                title: title, style: .right, checked: selected,
+                zeroSeparatorInsets: false, sectionId: self.section,
+                action: { arguments.select(value) },
+                attributedTitle: ghostBaseSendStyleAttributedText(style: value, text: title, color: presentationData.theme.list.itemPrimaryTextColor, size: presentationData.fontSize.itemListBaseFontSize)
             )
         }
     }
@@ -2919,7 +3093,7 @@ private func ghostBaseSendStylePageEntries(
         ("spoiler", strings.sendStyleSpoiler)
     ]
 
-    return styles.enumerated().map { index, item in
+    return [.preview(selected)] + styles.enumerated().map { index, item in
         return .option(
             Int32(index),
             item.0,
@@ -2941,6 +3115,7 @@ private func ghostBaseSendStylePageController(
     )
 
     let arguments = GhostBaseSendStylePageArguments(
+        context: context,
         select: { value in
             let updated = selectedValue.modify { _ in value }
             selectedPromise.set(updated)
@@ -2988,15 +3163,14 @@ private func ghostBaseSendStylePageController(
         )
     }
 
-    return ItemListController(
-        context: context,
-        state: signal
-    )
+    let controller = ItemListController(context: context, state: signal)
+    controller.alwaysSynchronous = true
+    return controller
 }
 
 private func jerkgramDownloadBoostController(context: AccountContext, selected: String, select: @escaping (String) -> Void) -> ViewController {
     let selectedPromise = ValuePromise(selected, ignoreRepeated: true)
-    let arguments = GhostBaseSendStylePageArguments(select: { value in
+    let arguments = GhostBaseSendStylePageArguments(context: context, select: { value in
         selectedPromise.set(value)
         select(value)
     })
@@ -3019,9 +3193,15 @@ private func ghostBaseSettingsPageController(
     context: AccountContext,
     page: GhostBaseSettingsPage
 ) -> ViewController {
+    JerkgramGhostModePolicy.shared.reload(accountPeerId: context.account.peerId.toInt64())
     let initialState = GhostBaseSettingsState.load(accountPeerId: context.account.peerId.toInt64())
 
     let statePromise = ValuePromise(initialState, ignoreRepeated: false)
+    // Transient per-screen UI state: no account storage or runtime policy changes.
+    // Default expanded: preserve all original visible Telegram settings rows.
+    let initialInlineExpanded: Set<String> = [GhostBaseKey.profileEnabled]
+    let inlineExpandedValue = Atomic(value: initialInlineExpanded)
+    let inlineExpandedPromise = ValuePromise(initialInlineExpanded, ignoreRepeated: true)
     let stateValue = Atomic(value: initialState)
     let accountPeerId = context.account.peerId.toInt64()
     // Each pushed page owns a snapshot. Refresh it on appearance so retained
@@ -3456,14 +3636,15 @@ private func ghostBaseSettingsPageController(
 
     let aboutVisibility = ValuePromise(false, ignoreRepeated: true)
     func aboutFeed(_ username: String) -> Signal<JerkgramAboutChannelState, NoError> {
-        guard page == .about else { return .single(.unavailable) }
-        return jerkgramVisibleFeed(visible: aboutVisibility.get(), initial: .loading, source: {
-            jerkgramAboutChannelState(context: context, enabled: true, username: username)
-        })
+        // Project links do not subscribe to history views or channel polling.
+        return .single(.unavailable)
     }
     let aboutChannelSignal = aboutFeed("JerkgramApp")
     let aboutCommunitySignal = aboutFeed("JerkgramCommunity")
     var openAboutChannelImpl: ((EnginePeer) -> Void)?
+    var openProjectLinkImpl: ((String) -> Void)?
+    var openSupportImpl: (() -> Void)?
+    var presentPreviewImpl: ((ViewController) -> Void)?
     var sharePerformanceImpl: (() -> Void)?
 
     let arguments = GhostBaseSettingsArguments(
@@ -3472,6 +3653,12 @@ private func ghostBaseSettingsPageController(
             openAboutChannelImpl?(peer)
         },
         runResearchAction: { action in
+            if action == "settings2Support" { openSupportImpl?(); return }
+            if action == "settings2GhostExceptions" { pushController?(jerkgramGhostExceptionsController(context: context)); return }
+            if action == "https://t.me/JerkgramApp" || action == "https://t.me/JerkgramCommunity" || action == "https://github.com/jerkgram/Jerkgram-iOS" {
+                openProjectLinkImpl?(action)
+                return
+            }
             switch action {
             case "performanceStart":
                 JerkgramPerformanceDiagnostics.shared.start()
@@ -3717,125 +3904,46 @@ private func ghostBaseSettingsPageController(
                     refreshResearchPage()
                 }))
 
-            case "profileIntel1Probe":
-                let defaults = UserDefaults.standard
-                let rawTarget = UIPasteboard.general.string ?? ""
-                let target = rawTarget.trimmingCharacters(
-                    in: .whitespacesAndNewlines
-                )
-
-                guard !target.isEmpty else {
-                    defaults.set(
-                        "failed: clipboard empty",
-                        forKey: ghostBaseProfileIntelPrefix + "Status"
-                    )
-                    refreshResearchPage()
-                    break
+            case "profileIntel1Probe", "profileIntel2Snapshot":
+                // Research reports contain profile history too. They share the
+                // exact account and deletion generation; old unbound research
+                // keys are preserved but never assigned to an arbitrary account.
+                guard let historyToken = jerkgramLegacyProfileHistoryToken(account: context.account) else { break }
+                let isSnapshot = action == "profileIntel2Snapshot"
+                let prefix = isSnapshot ? ghostBaseProfileIntel2ScopedPrefix(token: historyToken) : ghostBaseProfileIntel1ScopedPrefix(token: historyToken)
+                let target = (UIPasteboard.general.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                JerkgramLegacyProfileHistoryLifecycle.shared.enqueue(historyToken) { token in
+                    guard let token else { return }
+                    let defaults = UserDefaults.standard
+                    if target.isEmpty {
+                        defaults.set("failed: clipboard empty", forKey: prefix + "Status")
+                    } else {
+                        if !isSnapshot, let current = defaults.string(forKey: prefix + "Report"), !current.isEmpty {
+                            defaults.set(current, forKey: prefix + "PreviousReport")
+                            defaults.set(defaults.string(forKey: prefix + "Updated") ?? "none", forKey: prefix + "PreviousUpdated")
+                        }
+                        defaults.set(target, forKey: prefix + "Target")
+                        defaults.set("running", forKey: prefix + "Status")
+                        if !isSnapshot { defaults.set("", forKey: prefix + "Report") }
+                    }
+                    DispatchQueue.main.async {
+                        if JerkgramLegacyProfileHistoryLifecycle.shared.isCurrent(token) { refreshResearchPage() }
+                    }
                 }
-
-                if let current = defaults.string(
-                    forKey: ghostBaseProfileIntelPrefix + "Report"
-                ), !current.isEmpty {
-                    defaults.set(
-                        current,
-                        forKey:
-                            ghostBaseProfileIntelPrefix
-                            + "PreviousReport"
-                    )
-                    defaults.set(
-                        defaults.string(
-                            forKey:
-                                ghostBaseProfileIntelPrefix + "Updated"
-                        ) ?? "none",
-                        forKey:
-                            ghostBaseProfileIntelPrefix
-                            + "PreviousUpdated"
-                    )
-                }
-
-                defaults.set(
-                    target,
-                    forKey: ghostBaseProfileIntelPrefix + "Target"
-                )
-                defaults.set(
-                    "running",
-                    forKey: ghostBaseProfileIntelPrefix + "Status"
-                )
-                defaults.set(
-                    "",
-                    forKey: ghostBaseProfileIntelPrefix + "Report"
-                )
-                refreshResearchPage()
-
-                ghostBaseProfileIntelDisposable.set((
-                    context.engine.peers
-                    .ghostBaseProfileIntelProbe(username: target)
-                    |> take(1)
-                    |> deliverOnMainQueue
-                ).start(next: { report in
-                    defaults.set(
-                        "completed",
-                        forKey:
-                            ghostBaseProfileIntelPrefix + "Status"
-                    )
-                    defaults.set(
-                        report,
-                        forKey:
-                            ghostBaseProfileIntelPrefix + "Report"
-                    )
-                    defaults.set(
-                        ISO8601DateFormatter().string(from: Date()),
-                        forKey:
-                            ghostBaseProfileIntelPrefix + "Updated"
-                    )
-                    refreshResearchPage()
-                }))
-
-            case "profileIntel2Snapshot":
-                let defaults = UserDefaults.standard
-                let rawTarget = UIPasteboard.general.string ?? ""
-                let target = rawTarget.trimmingCharacters(
-                    in: .whitespacesAndNewlines
-                )
-
-                guard !target.isEmpty else {
-                    defaults.set(
-                        "failed: clipboard empty",
-                        forKey: ghostBaseProfileIntel2Prefix + "Status"
-                    )
-                    refreshResearchPage()
-                    break
-                }
-
-                defaults.set(
-                    target,
-                    forKey: ghostBaseProfileIntel2Prefix + "Target"
-                )
-                defaults.set(
-                    "running",
-                    forKey: ghostBaseProfileIntel2Prefix + "Status"
-                )
-                refreshResearchPage()
-
-                ghostBaseProfileIntel2Disposable.set((
-                    context.engine.peers
-                    .ghostBaseProfileIntel2Snapshot(username: target)
-                    |> take(1)
-                    |> deliverOnMainQueue
-                ).start(next: { report in
-                    defaults.set(
-                        "completed",
-                        forKey: ghostBaseProfileIntel2Prefix + "Status"
-                    )
-                    defaults.set(
-                        report,
-                        forKey: ghostBaseProfileIntel2Prefix + "Report"
-                    )
-                    defaults.set(
-                        ISO8601DateFormatter().string(from: Date()),
-                        forKey: ghostBaseProfileIntel2Prefix + "Updated"
-                    )
-                    refreshResearchPage()
+                guard !target.isEmpty else { break }
+                let signal = isSnapshot ? context.engine.peers.ghostBaseProfileIntel2Snapshot(username: target) : context.engine.peers.ghostBaseProfileIntelProbe(username: target)
+                let disposable = isSnapshot ? ghostBaseProfileIntel2Disposable : ghostBaseProfileIntelDisposable
+                disposable.set((signal |> take(1)).start(next: { report in
+                    JerkgramLegacyProfileHistoryLifecycle.shared.enqueue(historyToken) { token in
+                        guard let token else { return }
+                        let defaults = UserDefaults.standard
+                        defaults.set("completed", forKey: prefix + "Status")
+                        defaults.set(report, forKey: prefix + "Report")
+                        defaults.set(ISO8601DateFormatter().string(from: Date()), forKey: prefix + "Updated")
+                        DispatchQueue.main.async {
+                            if JerkgramLegacyProfileHistoryLifecycle.shared.isCurrent(token) { refreshResearchPage() }
+                        }
+                    }
                 }))
 
             default:
@@ -3843,12 +3951,27 @@ private func ghostBaseSettingsPageController(
             }
         },
         updateBool: { key, value in
+        if key == "settings2.retainedChats" {
+            var configuration = JerkgramRetentionRuntime.configuration(accountPeerId: context.account.peerId.toInt64())
+            configuration.accountPolicy.retainExcludedChats = value
+            do {
+                try JerkgramRetentionRuntime.save(configuration)
+                statePromise.set(stateValue.with { $0 })
+            } catch {
+                // Keep the last persisted setting visible when a write fails.
+                reloadSettings()
+            }
+            return
+        }
         let premiumKeys: Set<String> = [JerkgramAppIconAccess.preferenceKey, JerkgramSponsoredContentPolicy.preferenceKey, JerkgramTranslationSettings.preferenceKey, JerkgramLocalPremiumPolicy.savedTagsKey, "jerkgram.LocalPremium.EmojiStatus", "jerkgram.LocalPremium.ProfileColors"]
         guard !premiumKeys.contains(key) || JerkgramLocalPremiumPolicy.enabled else { return }
         updateState { state in
             var updated = state
+            guard state.ghostEnabled || !jerkgramGhostConfiguredFlags(state).keys.contains(key) else { return updated }
 
             switch key {
+            case GhostBaseKey.ghostEnabled:
+                updated.ghostEnabled = value
             case JerkgramLocalPremiumPolicy.preferenceKey:
                 UserDefaults.standard.set(value, forKey: JerkgramLocalPremiumPolicy.preferenceKey)
                 JerkgramLocalPremiumPolicy.update(masterEnabled: value)
@@ -3970,12 +4093,7 @@ private func ghostBaseSettingsPageController(
 
             case GhostBaseKey.presence:
                 updated.presence = value
-                if value {
-                    context.account.shouldKeepOnlinePresence.set(.single(false))
-                } else {
-                    context.account.shouldKeepOnlinePresence.set(.single(false))
-                    context.account.shouldKeepOnlinePresence.set(.single(true))
-                }
+
 
             case GhostBaseKey.scheduledSend:
                 updated.scheduledSend = value
@@ -4016,6 +4134,12 @@ private func ghostBaseSettingsPageController(
                 updated.protectedEnabled = true
             }
 
+            if updated.ghostEnabled != state.ghostEnabled || updated.presence != state.presence {
+                context.account.shouldKeepOnlinePresence.set(.single(false))
+                if !(updated.ghostEnabled && updated.presence) {
+                    context.account.shouldKeepOnlinePresence.set(.single(true))
+                }
+            }
             return updated
         }
     }, openPage: { selectedPage in
@@ -4038,6 +4162,16 @@ private func ghostBaseSettingsPageController(
         openDownloadBoostImpl?()
     }, openSendTextStyle: {
         openSendTextStyleImpl?()
+    }, toggleInlineDisclosure: { key in
+        let next = inlineExpandedValue.modify { current -> Set<String> in
+            var updated = current
+            if updated.contains(key) { updated.remove(key) }
+            else { updated.insert(key) }
+            return updated
+        }
+        inlineExpandedPromise.set(next)
+    }, presentPreviewController: { previewController in
+        presentPreviewImpl?(previewController)
     })
 
     let performanceChanges: Signal<Int, NoError> = page == .about ? Signal { subscriber in
@@ -4046,17 +4180,51 @@ private func ghostBaseSettingsPageController(
         return ActionDisposable { NotificationCenter.default.removeObserver(observer) }
     } : .single(0)
 
+    if page == .localPremium {
+        let presentation = context.sharedContext.currentPresentationData.with { $0 }
+        let botPreference = UserDefaults.standard.bool(forKey: "jerkgram.BotAccount.\(accountPeerId)")
+        let initial = jerkgramLocalPremiumSections(context: context, state: stateValue.with { $0 }, strings: presentation.strings.jerkgram, isBotAccount: botPreference)
+        let updates = combineLatest(context.sharedContext.presentationData, jerkgramImportRefreshStateSignal,
+            context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)))
+        |> map { presentation, state, peer -> [JerkgramLocalPremiumSection] in
+            let persistentBot = UserDefaults.standard.bool(forKey: "jerkgram.BotAccount.\(accountPeerId)")
+            let isBot: Bool
+            if case let .user(user)? = peer { isBot = persistentBot || user.botInfo != nil }
+            else { isBot = persistentBot }
+            return jerkgramLocalPremiumSections(context: context, state: state, strings: presentation.strings.jerkgram, isBotAccount: isBot)
+        }
+        weak var screen: ViewController?
+        let premium = jerkgramLocalPremiumSettingsController(context: context,
+            title: presentation.strings.jerkgram.localPremium, initial: initial, updates: updates,
+            onWillAppear: reloadSettings, action: { key, value in
+                if let value {
+                    arguments.updateBool(key, value)
+                } else if key == "downloadBoost", JerkgramLocalPremiumPolicy.enabled {
+                    let picker = jerkgramDownloadBoostController(context: context, selected: stateValue.with { $0.downloadBoost }, select: { mode in
+                        guard JerkgramLocalPremiumPolicy.enabled else { return }
+                        updateState { current in var updated = current; updated.downloadBoost = mode; return updated }
+                    })
+                    screen?.push(picker)
+                }
+            })
+        screen = premium
+        return premium
+    }
+
+    let stateAndDisclosure = combineLatest(jerkgramImportRefreshStateSignal, inlineExpandedPromise.get(), aboutVisibility.get())
     let signal = combineLatest(
         context.sharedContext.presentationData,
-        jerkgramImportRefreshStateSignal,
+        stateAndDisclosure,
         aboutChannelSignal,
         aboutCommunitySignal,
         performanceChanges,
         context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
     )
     |> deliverOnMainQueue
-    |> map { presentationData, state, aboutChannelState, aboutCommunityState, _, ownPeer
+    |> map { presentationData, stateAndInline, aboutChannelState, aboutCommunityState, _, ownPeer
         -> (ItemListControllerState, (ItemListNodeState, Any)) in
+        let state = stateAndInline.0
+        let inlineExpanded = stateAndInline.1
         let persistentBotAccount = UserDefaults.standard.bool(forKey: "jerkgram.BotAccount.\(context.account.peerId.toInt64())")
         let isBotAccount: Bool
         if case let .user(user)? = ownPeer {
@@ -4081,10 +4249,13 @@ private func ghostBaseSettingsPageController(
                 isBotAccount: isBotAccount,
                 strings: presentationData.strings.jerkgram,
                 aboutChannelState: aboutChannelState,
-                aboutCommunityState: aboutCommunityState
+                aboutCommunityState: aboutCommunityState,
+                inlineExpanded: inlineExpanded,
+                dateTimeFormat: presentationData.dateTimeFormat
             ),
             style: .blocks,
-            animateChanges: false
+            headerItem: nil,
+            animateChanges: page == .home || page == .ghostMode
         )
 
         return (controllerState, (listState, arguments))
@@ -4094,10 +4265,9 @@ private func ghostBaseSettingsPageController(
         context: context,
         state: signal
     )
+    if page == .messages { controller.alwaysSynchronous = true }
     controller.refreshSettingsOnAppearance = reloadSettings
-    if page == .about {
-        controller.aboutVisibilityChanged = { visible in aboutVisibility.set(visible) }
-    }
+    controller.aboutVisibilityChanged = { visible in aboutVisibility.set(visible) }
     controller.diagnosticRoute = page == .about ? "about" : "settingsSubpage"
     sharePerformanceImpl = { [weak controller] in
         guard let root = controller?.view.window?.rootViewController else { return }
@@ -4110,6 +4280,27 @@ private func ghostBaseSettingsPageController(
             popover.permittedArrowDirections = []
         }
         presenter.present(activity, animated: true)
+    }
+
+    presentPreviewImpl = { [weak controller] previewController in
+        controller?.present(previewController, in: .window(.root))
+    }
+
+    openSupportImpl = { [weak controller] in
+        controller?.present(jerkgramDonationController(context: context), in: .window(.root))
+    }
+
+    openProjectLinkImpl = { [weak controller] url in
+        guard let controller, let navigationController = controller.navigationController as? NavigationController else { return }
+        context.sharedContext.openExternalUrl(
+            context: context,
+            urlContext: .generic,
+            url: url,
+            forceExternal: false,
+            presentationData: context.sharedContext.currentPresentationData.with { $0 },
+            navigationController: navigationController,
+            dismissInput: { [weak controller] in controller?.view.endEditing(true) }
+        )
     }
 
     openAboutChannelImpl = { [weak controller] peer in

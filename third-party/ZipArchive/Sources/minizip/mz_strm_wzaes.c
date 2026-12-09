@@ -87,9 +87,9 @@ int32_t mz_stream_wzaes_open(void *stream, const char *path, int32_t mode)
         password = wzaes->password;
     if (password == NULL)
         return MZ_PARAM_ERROR;
-    password_length = (uint16_t)strlen(password);
-    if (password_length > MZ_AES_PW_LENGTH_MAX)
+    if (strlen(password) > MZ_AES_PW_LENGTH_MAX)
         return MZ_PARAM_ERROR;
+    password_length = (uint16_t)strlen(password);
 
     if (wzaes->encryption_mode < 1 || wzaes->encryption_mode > 3)
         return MZ_PARAM_ERROR;
@@ -101,7 +101,8 @@ int32_t mz_stream_wzaes_open(void *stream, const char *path, int32_t mode)
 #ifdef MZ_ZIP_NO_COMPRESSION
         return MZ_SUPPORT_ERROR;
 #else
-        mz_crypt_rand(salt_value, salt_length);
+        if (mz_crypt_rand(salt_value, salt_length) != salt_length)
+            return MZ_CRYPT_ERROR;
 #endif
     }
     else if (mode & MZ_OPEN_MODE_READ)
@@ -117,8 +118,9 @@ int32_t mz_stream_wzaes_open(void *stream, const char *path, int32_t mode)
     key_length = MZ_AES_KEY_LENGTH(wzaes->encryption_mode);
 
     /* Derive the encryption and authentication keys and the password verifier */
-    mz_crypt_pbkdf2((uint8_t *)password, password_length, salt_value, salt_length,
-        MZ_AES_KEYING_ITERATIONS, kbuf, 2 * key_length + MZ_AES_PW_VERIFY_SIZE);
+    if (!wzaes->aes || !wzaes->hmac || mz_crypt_pbkdf2((uint8_t *)password, password_length, salt_value, salt_length,
+        MZ_AES_KEYING_ITERATIONS, kbuf, 2 * key_length + MZ_AES_PW_VERIFY_SIZE) != MZ_OK)
+        return MZ_CRYPT_ERROR;
 
     /* Initialize the encryption nonce and buffer pos */
     wzaes->crypt_pos = MZ_AES_BLOCK_SIZE;
@@ -127,12 +129,14 @@ int32_t mz_stream_wzaes_open(void *stream, const char *path, int32_t mode)
     /* Initialize for encryption using key 1 */
     mz_crypt_aes_reset(wzaes->aes);
     mz_crypt_aes_set_mode(wzaes->aes, wzaes->encryption_mode);
-    mz_crypt_aes_set_encrypt_key(wzaes->aes, kbuf, key_length);
+    if (mz_crypt_aes_set_encrypt_key(wzaes->aes, kbuf, key_length) != MZ_OK)
+        return MZ_CRYPT_ERROR;
 
     /* Initialize for authentication using key 2 */
     mz_crypt_hmac_reset(wzaes->hmac);
     mz_crypt_hmac_set_algorithm(wzaes->hmac, MZ_HASH_SHA1);
-    mz_crypt_hmac_init(wzaes->hmac, kbuf + key_length, key_length);
+    if (mz_crypt_hmac_init(wzaes->hmac, kbuf + key_length, key_length) != MZ_OK)
+        return MZ_CRYPT_ERROR;
 
     memcpy(verify, kbuf + (2 * key_length), MZ_AES_PW_VERIFY_SIZE);
 
@@ -194,7 +198,8 @@ static int32_t mz_stream_wzaes_ctr_encrypt(void *stream, uint8_t *buf, int32_t s
 
             /* Encrypt the nonce to form next xor buffer */
             memcpy(wzaes->crypt_block, wzaes->nonce, MZ_AES_BLOCK_SIZE);
-            mz_crypt_aes_encrypt(wzaes->aes, wzaes->crypt_block, sizeof(wzaes->crypt_block));
+            if (mz_crypt_aes_encrypt(wzaes->aes, wzaes->crypt_block, sizeof(wzaes->crypt_block)) != MZ_AES_BLOCK_SIZE)
+                return MZ_CRYPT_ERROR;
             pos = 0;
         }
 
@@ -213,6 +218,8 @@ int32_t mz_stream_wzaes_read(void *stream, void *buf, int32_t size)
     int32_t read = 0;
 
     max_total_in = wzaes->max_total_in - MZ_AES_FOOTER_SIZE;
+    if (bytes_to_read < 0 || max_total_in < wzaes->total_in)
+        return MZ_READ_ERROR;
     if ((int64_t)bytes_to_read > (max_total_in - wzaes->total_in))
         bytes_to_read = (int32_t)(max_total_in - wzaes->total_in);
 
@@ -220,8 +227,9 @@ int32_t mz_stream_wzaes_read(void *stream, void *buf, int32_t size)
 
     if (read > 0)
     {
-        mz_crypt_hmac_update(wzaes->hmac, (uint8_t *)buf, read);
-        mz_stream_wzaes_ctr_encrypt(stream, (uint8_t *)buf, read);
+        if (mz_crypt_hmac_update(wzaes->hmac, (uint8_t *)buf, read) != MZ_OK ||
+            mz_stream_wzaes_ctr_encrypt(stream, (uint8_t *)buf, read) != MZ_OK)
+            return MZ_CRYPT_ERROR;
 
         wzaes->total_in += read;
     }
@@ -248,12 +256,13 @@ int32_t mz_stream_wzaes_write(void *stream, const void *buf, int32_t size)
         memcpy(wzaes->buffer, buf_ptr, bytes_to_write);
         buf_ptr += bytes_to_write;
 
-        mz_stream_wzaes_ctr_encrypt(stream, (uint8_t *)wzaes->buffer, bytes_to_write);
-        mz_crypt_hmac_update(wzaes->hmac, wzaes->buffer, bytes_to_write);
+        if (mz_stream_wzaes_ctr_encrypt(stream, (uint8_t *)wzaes->buffer, bytes_to_write) != MZ_OK ||
+            mz_crypt_hmac_update(wzaes->hmac, wzaes->buffer, bytes_to_write) != MZ_OK)
+            return MZ_CRYPT_ERROR;
 
         written = mz_stream_write(wzaes->stream.base, wzaes->buffer, bytes_to_write);
-        if (written < 0)
-            return written;
+        if (written != bytes_to_write)
+            return written < 0 ? written : MZ_WRITE_ERROR;
 
         total_written += written;
     }
@@ -281,7 +290,8 @@ int32_t mz_stream_wzaes_close(void *stream)
     uint8_t expected_hash[MZ_AES_AUTHCODE_SIZE];
     uint8_t computed_hash[MZ_HASH_SHA1_SIZE];
 
-    mz_crypt_hmac_end(wzaes->hmac, computed_hash, sizeof(computed_hash));
+    if (mz_crypt_hmac_end(wzaes->hmac, computed_hash, sizeof(computed_hash)) != MZ_OK)
+        return MZ_CRYPT_ERROR;
 
     if (wzaes->mode & MZ_OPEN_MODE_WRITE)
     {
@@ -377,6 +387,12 @@ void *mz_stream_wzaes_create(void **stream)
 
         mz_crypt_hmac_create(&wzaes->hmac);
         mz_crypt_aes_create(&wzaes->aes);
+        if (!wzaes->hmac || !wzaes->aes) {
+            mz_crypt_aes_delete(&wzaes->aes);
+            mz_crypt_hmac_delete(&wzaes->hmac);
+            MZ_FREE(wzaes);
+            wzaes = NULL;
+        }
     }
     if (stream != NULL)
         *stream = wzaes;

@@ -1,6 +1,0 @@
-framework module ExampleFramework {
-  umbrella header "ExampleFramework.h"
-
-  export *
-  module * { export * }
-}

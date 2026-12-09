@@ -14,6 +14,8 @@ swift_library(
         "//submodules/TelegramUI/Components/AnimationCache",
         "//submodules/AsyncDisplayKit",
         "//submodules/ComponentFlow",
+        "//submodules/Components/BundleIconComponent",
+        "//submodules/TelegramUI/Components/GlassBarButtonComponent",
         "//submodules/Display",
         "//submodules/TelegramUI/Components/EmojiStatusComponent",
         "//submodules/TelegramUI/Components/EmojiStatusSelectionComponent",

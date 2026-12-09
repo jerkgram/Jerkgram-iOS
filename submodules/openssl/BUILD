@@ -165,7 +165,7 @@ genrule(
 cc_library(
     name = "openssl_lib",
     srcs = [":" + x for x in openssl_libs],
-    copts = [
+    cxxopts = [
         "-std=c++17",
     ],
 )

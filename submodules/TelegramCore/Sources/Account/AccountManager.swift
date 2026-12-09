@@ -1,4 +1,5 @@
 import Foundation
+import JerkgramCore
 import Postbox
 import SwiftSignalKit
 internal import TelegramApi
@@ -172,6 +173,7 @@ private var declaredEncodables: Void = {
     declareEncodable(SynchronizeRecentlyUsedMediaOperation.self, f: { SynchronizeRecentlyUsedMediaOperation(decoder: $0) })
     declareEncodable(SynchronizeLocalizationUpdatesOperation.self, f: { SynchronizeLocalizationUpdatesOperation(decoder: $0) })
     declareEncodable(ChannelMessageStateVersionAttribute.self, f: { ChannelMessageStateVersionAttribute(decoder: $0) })
+    declareEncodable(DeferredCloudIdMessageAttribute.self, f: { DeferredCloudIdMessageAttribute(decoder: $0) })
     declareEncodable(PeerGroupMessageStateVersionAttribute.self, f: { PeerGroupMessageStateVersionAttribute(decoder: $0) })
     declareEncodable(CachedSecretChatData.self, f: { CachedSecretChatData(decoder: $0) })
     declareEncodable(AuthorSignatureMessageAttribute.self, f: { AuthorSignatureMessageAttribute(decoder: $0) })
@@ -264,35 +266,22 @@ public func rootPathForBasePath(_ appGroupPath: String) -> String {
 }
 
 public func performAppGroupUpgrades(appGroupPath: String, rootPath: String) {
-    DispatchQueue.global(qos: .default).async {
-        let _ = try? FileManager.default.createDirectory(at: URL(fileURLWithPath: rootPath), withIntermediateDirectories: true, attributes: nil)
-
-        if let items = FileManager.default.enumerator(at: URL(fileURLWithPath: appGroupPath), includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants], errorHandler: nil) {
-            let allowedDirectories: [String] = [
-                "telegram-data",
-                "Library"
-            ]
-
-            for url in items {
-                guard let url = url as? URL else {
-                    continue
-                }
-                if let isDirectory = try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDirectory {
-                    if !allowedDirectories.contains(url.lastPathComponent) {
-                        let _ = try? FileManager.default.removeItem(at: url)
-                    }
-                }
-            }
-        }
-    }
-    
+    // The app group may have been repackaged or restored by a signing tool.
+    // Unknown directories have no proven owner; do not delete them at launch
+    // (this function also runs from extensions).
     do {
+        let root = URL(fileURLWithPath: rootPath, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: nil)
+        // Preserve Telegram's existing native database/cache backup boundary.
+        // Jerkgram's portable archives are the supported independent transfer,
+        // and its app-sandbox durable owners have their own backup policy.
         var resourceValues = URLResourceValues()
         resourceValues.isExcludedFromBackup = true
-        var mutableUrl = URL(fileURLWithPath: rootPath)
+        var mutableUrl = root
         try mutableUrl.setResourceValues(resourceValues)
-    } catch let e {
-        print("\(e)")
+    } catch {
+        // No paths or signing/container identifiers in diagnostics.
+        postboxLog("Shared data storage initialization deferred")
     }
 }
 
@@ -370,6 +359,7 @@ public func currentAccount(allocateIfNotExists: Bool, networkArguments: NetworkI
 public func logoutFromAccount(id: AccountRecordId, accountManager: AccountManager<TelegramAccountManagerTypes>, alreadyLoggedOutRemotely: Bool) -> Signal<Void, NoError> {
     Logger.shared.log("AccountManager", "logoutFromAccount \(id)")
     return Signal { subscriber in
+        JerkgramCaptureRecorder.retireAccount(namespace: accountManager, recordId: id.int64)
         BotBridgeDiagnosticRegistry.shared.notify(namespace: accountManager, record: id.int64, kind: alreadyLoggedOutRemotely ? .remoteLogout : .localLogout)
         return (accountManager.transaction { transaction -> Void in
         transaction.updateRecord(id, { current in
@@ -458,31 +448,52 @@ public func managedCleanupAccounts(networkArguments: NetworkInitializationArgume
                 }))
             }
             
-            var validPaths = Set<String>()
-            for record in view.records {
-                if let temporarySessionId = record.temporarySessionId, temporarySessionId != currentTemporarySessionId {
-                    continue
-                }
-                validPaths.insert("\(accountRecordIdPathName(record.id))")
-            }
-            if let record = view.currentAuthAccount {
-                validPaths.insert("\(accountRecordIdPathName(record.id))")
-            }
-            
-            let deletionTargets = BotBridgeDiagnosticRegistry.shared.targets(namespace: accountManager)
-            DispatchQueue.global(qos: .utility).async {
-                if let files = try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: rootPath), includingPropertiesForKeys: [], options: []) {
-                    for url in files {
-                        if botBridgeScheduleAccountDirectoryDeletion(directoryName: url.lastPathComponent, validPaths: validPaths, targets: deletionTargets) {
-                            try? FileManager.default.removeItem(at: url)
-                        }
-                    }
-                }
-            }
+            let _ = removeUnusedAccountDirectories(accountManager: accountManager, rootPath: rootPath, currentTemporarySessionId: currentTemporarySessionId).start()
         })
         
         return ActionDisposable {
             disposable.dispose()
+        }
+    }
+}
+
+// Removes the account directories under rootPath that no record and no current auth use. Which ones are unused is read
+// in the same transaction that lists them, not taken from the records view that triggered the cleanup: on a fresh
+// install that view predates the auth record, whose postbox directory can exist by the time a deferred deletion runs.
+// Deleting it under the open login postbox makes the account reopen empty right after sign-in, which sends the app back
+// to the welcome screen: a race that can produce #176 (found by reading the code; the report's log was not analysed).
+// Record ids are never reused, so a directory found unused stays unused until it is removed.
+func removeUnusedAccountDirectories(accountManager: AccountManager<TelegramAccountManagerTypes>, rootPath: String, currentTemporarySessionId: Int64) -> Signal<Never, NoError> {
+    return accountManager.transaction { transaction -> [URL] in
+        var validPaths = Set<String>()
+        for record in transaction.getRecords() {
+            if let temporarySessionId = record.temporarySessionId, temporarySessionId != currentTemporarySessionId {
+                continue
+            }
+            validPaths.insert(accountRecordIdPathName(record.id))
+        }
+        if let record = transaction.getCurrentAuth() {
+            validPaths.insert(accountRecordIdPathName(record.id))
+        }
+        
+        guard let files = try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: rootPath), includingPropertiesForKeys: [], options: []) else {
+            return []
+        }
+        let deletionTargets = BotBridgeDiagnosticRegistry.shared.targets(namespace: accountManager)
+        return files.filter { url in
+            return botBridgeScheduleAccountDirectoryDeletion(directoryName: url.lastPathComponent, validPaths: validPaths, targets: deletionTargets)
+        }
+    }
+    |> mapToSignal { unusedPaths -> Signal<Never, NoError> in
+        return Signal { subscriber in
+            Queue.concurrentBackgroundQueue().async {
+                for url in unusedPaths {
+                    Logger.shared.log("managedCleanupAccounts", "removing unused \(url.lastPathComponent)")
+                    try? FileManager.default.removeItem(at: url)
+                }
+                subscriber.putCompletion()
+            }
+            return EmptyDisposable
         }
     }
 }

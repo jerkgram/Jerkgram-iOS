@@ -43,6 +43,7 @@ class ContactMultiselectionControllerImpl: ViewController, ContactMultiselection
     }
     
     var dismissed: (() -> Void)?
+    var didDisappear: (() -> Void)?
 
     private var _ready = Promise<Bool>()
     private var _limitsReady = Promise<Bool>()
@@ -75,6 +76,9 @@ class ContactMultiselectionControllerImpl: ViewController, ContactMultiselection
     private var didPlayPresentationAnimation = false
     
     private var presentationData: PresentationData
+    // Retain the unprojected owner feed so OFF restores the exact original theme.
+    private var jerkgramBasePresentationData: PresentationData
+    private let jerkgramSurfacePresentationData = Promise<PresentationData>()
     private var presentationDataDisposable: Disposable?
     
     private var limitsConfiguration: LimitsConfiguration?
@@ -104,7 +108,9 @@ class ContactMultiselectionControllerImpl: ViewController, ContactMultiselection
         self.onlyWriteable = params.onlyWriteable
         self.isGroupInvitation = params.isGroupInvitation
         self.limit = params.limit
-        self.presentationData = params.updatedPresentationData?.initial ?? params.context.sharedContext.currentPresentationData.with { $0 }
+        let initialPresentationData = params.updatedPresentationData?.initial ?? params.context.sharedContext.currentPresentationData.with { $0 }
+        self.jerkgramBasePresentationData = initialPresentationData
+        self.presentationData = initialPresentationData
         
         self.titleView = CounterControllerTitleView(theme: self.presentationData.theme)
         
@@ -125,6 +131,8 @@ class ContactMultiselectionControllerImpl: ViewController, ContactMultiselection
         self.presentationDataDisposable = ((params.updatedPresentationData?.signal ?? params.context.sharedContext.presentationData)
         |> deliverOnMainQueue).startStrict(next: { [weak self] presentationData in
             if let strongSelf = self {
+                strongSelf.jerkgramBasePresentationData = presentationData
+                let presentationData = presentationData.withUpdated(theme: presentationData.theme.jerkgramSettingsSurfaceTheme(enabled: strongSelf.jerkgramSettingsSurfaceActive))
                 let previousTheme = strongSelf.presentationData.theme
                 let previousStrings = strongSelf.presentationData.strings
                 
@@ -225,7 +233,18 @@ class ContactMultiselectionControllerImpl: ViewController, ContactMultiselection
         self.initialPeersDisposable?.dispose()
     }
     
+    // Reuse Display.ViewController's existing scoped revision/visibility reconciliation.
+    // No picker observer, backdrop renderer or process-wide theme override is added.
+    override public func jerkgramSettingsVisualStateUpdated() {
+        super.jerkgramSettingsVisualStateUpdated()
+        let base = self.jerkgramBasePresentationData
+        self.presentationData = base.withUpdated(theme: base.theme.jerkgramSettingsSurfaceTheme(enabled: self.jerkgramSettingsSurfaceActive))
+        self.jerkgramSurfacePresentationData.set(.single(self.presentationData))
+        if self.isNodeLoaded { self.updateThemeAndStrings() }
+    }
+
     private func updateThemeAndStrings() {
+        self.jerkgramSurfacePresentationData.set(.single(self.presentationData))
         self.statusBar.statusBarStyle = self.presentationData.theme.rootController.statusBarStyle.style
         self.navigationBar?.updatePresentationData(NavigationBarPresentationData(presentationData: self.presentationData), transition: .immediate)
         self.navigationItem.backBarButtonItem = UIBarButtonItem(title: self.presentationData.strings.Common_Back, style: .plain, target: nil, action: nil)
@@ -327,7 +346,7 @@ class ContactMultiselectionControllerImpl: ViewController, ContactMultiselection
     }
     
     override func loadDisplayNode() {
-        self.displayNode = ContactMultiselectionControllerNode(navigationBar: self.navigationBar, context: self.context, presentationData: self.presentationData, updatedPresentationData: self.params.updatedPresentationData, mode: self.mode, isPeerEnabled: self.isPeerEnabled, attemptDisabledItemSelection: self.attemptDisabledItemSelection, options: self.options, filters: self.filters, onlyWriteable: self.onlyWriteable, isGroupInvitation: self.isGroupInvitation, limit: self.limit, reachedSelectionLimit: self.params.reachedLimit, present: { [weak self] c, a in
+        self.displayNode = ContactMultiselectionControllerNode(navigationBar: self.navigationBar, context: self.context, presentationData: self.presentationData, updatedPresentationData: (initial: self.presentationData, signal: self.jerkgramSurfacePresentationData.get()), mode: self.mode, isPeerEnabled: self.isPeerEnabled, attemptDisabledItemSelection: self.attemptDisabledItemSelection, options: self.options, filters: self.filters, onlyWriteable: self.onlyWriteable, isGroupInvitation: self.isGroupInvitation, limit: self.limit, reachedSelectionLimit: self.params.reachedLimit, present: { [weak self] c, a in
             self?.present(c, in: .window(.root), with: a)
         })
         switch self.contactsNode.contentNode {
@@ -797,6 +816,8 @@ class ContactMultiselectionControllerImpl: ViewController, ContactMultiselection
     
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        
+        self.didDisappear?()
         
         switch self.contactsNode.contentNode {
         case let .contacts(contactsNode):

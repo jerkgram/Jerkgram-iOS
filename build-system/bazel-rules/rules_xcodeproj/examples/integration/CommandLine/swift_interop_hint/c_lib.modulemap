@@ -1,3 +1,0 @@
-module SwiftCModule {
-    header "c_lib.h"
-}

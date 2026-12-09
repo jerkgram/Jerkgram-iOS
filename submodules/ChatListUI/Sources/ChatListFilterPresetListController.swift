@@ -251,7 +251,7 @@ private func filtersWithAppliedOrder(filters: [(ChatListFilter, Int)], order: [I
     return sortedFilters
 }
 
-private func chatListFilterPresetListControllerEntries(presentationData: PresentationData, state: ChatListFilterPresetListControllerState, filters: [(ChatListFilter, Int)], updatedFilterOrder: [Int32]?, suggestedFilters: [ChatListFeaturedFilter], displayTags: Bool, isPremium: Bool, limits: EngineConfiguration.UserLimits, premiumLimits: EngineConfiguration.UserLimits) -> [ChatListFilterPresetListEntry] {
+private func chatListFilterPresetListControllerEntries(presentationData: PresentationData, state: ChatListFilterPresetListControllerState, filters: [(ChatListFilter, Int)], updatedFilterOrder: [Int32]?, suggestedFilters: [ChatListFeaturedFilter], displayTags: Bool, isPremium: Bool, limits: EngineConfiguration.UserLimits) -> [ChatListFilterPresetListEntry] {
     var entries: [ChatListFilterPresetListEntry] = []
 
     entries.append(.screenHeader(presentationData.strings.ChatListFolderSettings_Info))
@@ -266,14 +266,6 @@ private func chatListFilterPresetListControllerEntries(presentationData: Present
         }
         return true
     }
-    
-    let actualFilters = filters.filter { filter in
-        if case .allChats = filter.0 {
-            return false
-        }
-        return true
-    }
-    
     
     entries.append(.listHeader(presentationData.strings.ChatListFolderSettings_FoldersSection))
     
@@ -291,15 +283,19 @@ private func chatListFilterPresetListControllerEntries(presentationData: Present
                 entries.append(.preset(index: PresetIndex(value: entries.count), title: ChatFolderTitle(text: "", entities: [], enableAnimations: true), label: "", preset: filter, canBeReordered: filters.count > 1, canBeDeleted: false, isEditing: state.isEditing, isAllChats: true, isDisabled: false, displayTags: effectiveDisplayTags == true))
             }
             if case let .filter(_, title, _, _) = filter {
-                folderCount += 1
-                entries.append(.preset(index: PresetIndex(value: entries.count), title: title, label: chatCount == 0 ? "" : "\(chatCount)", preset: filter, canBeReordered: filters.count > 1, canBeDeleted: true, isEditing: state.isEditing, isAllChats: false, isDisabled: !isPremium && folderCount > limits.maxFoldersCount, displayTags: effectiveDisplayTags == true))
+                if !filter.isJerkgramLocal { folderCount += 1 }
+                let countLabel = chatCount == 0 ? "" : "\(chatCount)"
+                let label = filter.isJerkgramLocal
+                    ? [presentationData.strings.jerkgram.localChatFolder, countLabel].filter { !$0.isEmpty }.joined(separator: " · ")
+                    : countLabel
+                entries.append(.preset(index: PresetIndex(value: entries.count), title: title, label: label, preset: filter, canBeReordered: filters.count > 1, canBeDeleted: true, isEditing: state.isEditing, isAllChats: false, isDisabled: !filter.isJerkgramLocal && !isPremium && folderCount > limits.maxFoldersCount, displayTags: effectiveDisplayTags == true))
             }
         }
         
         entries.append(.listFooter(presentationData.strings.ChatListFolderSettings_EditFoldersInfo))
     }
     
-    if !filteredSuggestedFilters.isEmpty && actualFilters.count < limits.maxFoldersCount {
+    if !filteredSuggestedFilters.isEmpty {
         entries.append(.suggestedListHeader(presentationData.strings.ChatListFolderSettings_RecommendedFoldersSection))
         for filter in filteredSuggestedFilters {
             entries.append(.suggestedPreset(index: PresetIndex(value: entries.count), title: filter.title, label: filter.description, preset: filter.data))
@@ -361,100 +357,11 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
     
     let arguments = ChatListFilterPresetListControllerArguments(context: context,
     addSuggestedPressed: { title, data in
-        let _ = combineLatest(
-            queue: Queue.mainQueue(),
-            context.engine.data.get(
-                TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId),
-                TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false),
-                TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: true)
-            ),
-            filtersWithCounts.get() |> take(1)
-        ).start(next: { result, filters in
-            let (accountPeer, limits, premiumLimits) = result
-            let isPremium = accountPeer?.isPremium ?? false
-            
-            let filters = filters.filter { filter in
-                if case .allChats = filter.0 {
-                    return false
-                }
-                return true
-            }
-            
-            let limit = limits.maxFoldersCount
-            let premiumLimit = premiumLimits.maxFoldersCount
-            if filters.count >= premiumLimit {
-                let controller = PremiumLimitScreen(context: context, subject: .folders, count: Int32(filters.count), action: {
-                    return true
-                })
-                pushControllerImpl?(controller)
-                return
-            } else if filters.count >= limit && !isPremium {
-                var replaceImpl: ((ViewController) -> Void)?
-                let controller = PremiumLimitScreen(context: context, subject: .folders, count: Int32(filters.count), action: {
-                    let controller = PremiumIntroScreen(context: context, source: .folders)
-                    replaceImpl?(controller)
-                    return true
-                })
-                replaceImpl = { [weak controller] c in
-                    controller?.replace(with: c)
-                }
-                pushControllerImpl?(controller)
-                return
-            }
-            let _ = (context.engine.peers.updateChatListFiltersInteractively { filters in
-                var filters = filters
-                let id = context.engine.peers.generateNewChatListFilterId(filters: filters)
-                filters.append(.filter(id: id, title: title, emoticon: nil, data: data))
-                return filters
-            }
-            |> deliverOnMainQueue).start(next: { _ in
-            })
-        })
+        let _ = context.engine.peers.createJerkgramChatFolder(title: title, emoticon: nil, data: data).start()
     }, openPreset: { preset in
         pushControllerImpl?(chatListFilterPresetController(context: context, currentPreset: preset, updated: { _ in }))
     }, addNew: {
-        let _ = combineLatest(
-            queue: Queue.mainQueue(),
-            context.engine.data.get(
-                TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId),
-                TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false),
-                TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: true)
-            ),
-            filtersWithCounts.get() |> take(1)
-        ).start(next: { result, filters in
-            let (accountPeer, limits, premiumLimits) = result
-            let isPremium = accountPeer?.isPremium ?? false
-            
-            let filters = filters.filter { filter in
-                if case .allChats = filter.0 {
-                    return false
-                }
-                return true
-            }
-            
-            let limit = limits.maxFoldersCount
-            let premiumLimit = premiumLimits.maxFoldersCount
-            if filters.count >= premiumLimit {
-                let controller = PremiumLimitScreen(context: context, subject: .folders, count: Int32(filters.count), action: {
-                    return true
-                })
-                pushControllerImpl?(controller)
-                return
-            } else if filters.count >= limit && !isPremium {
-                var replaceImpl: ((ViewController) -> Void)?
-                let controller = PremiumLimitScreen(context: context, subject: .folders, count: Int32(filters.count), action: {
-                    let controller = PremiumIntroScreen(context: context, source: .folders)
-                    replaceImpl?(controller)
-                    return true
-                })
-                replaceImpl = { [weak controller] c in
-                    controller?.replace(with: c)
-                }
-                pushControllerImpl?(controller)
-                return
-            }
-            pushControllerImpl?(chatListFilterPresetController(context: context, currentPreset: nil, updated: { _ in }))
-        })
+        pushControllerImpl?(chatListFilterPresetController(context: context, currentPreset: nil, updated: { _ in }))
     }, setItemWithRevealedOptions: { preset, fromPreset in
         updateState { state in
             var state = state
@@ -591,10 +498,6 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
     
     let previousDisplayTags = Atomic<Bool?>(value: nil)
     
-    let limits = context.engine.data.get(
-        TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false),
-        TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: true)
-    )
     let signal = combineLatest(queue: .mainQueue(),
         context.sharedContext.presentationData,
         statePromise.get(),
@@ -602,13 +505,11 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
         preferences,
         updatedFilterOrder.get(),
         featuredFilters,
-        context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)),
-        limits,
         context.engine.data.subscribe(
             TelegramEngine.EngineData.Item.ChatList.FiltersDisplayTags()
         )
     )
-    |> map { presentationData, state, snapshot, preferences, updatedFilterOrderValue, suggestedFilters, peer, allLimits, displayTags -> (ItemListControllerState, (ItemListNodeState, Any)) in
+    |> map { presentationData, state, snapshot, preferences, updatedFilterOrderValue, suggestedFilters, displayTags -> (ItemListControllerState, (ItemListNodeState, Any)) in
         var presentationData = presentationData
 
         let updatedTheme = presentationData.theme.withModalBlocksBackground()
@@ -618,7 +519,6 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
         let filtersWithCountsValue = snapshot.filters.map { ($0, 0) }
         let isPremium = snapshot.isPremium ?? false
         let limits = snapshot.limits
-        let premiumLimits = allLimits.1
         
         let leftNavigationButton: ItemListNavigationButton?
         switch mode {
@@ -710,7 +610,7 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
         let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(presentationData.strings.ChatListFolderSettings_Title), leftNavigationButton: leftNavigationButton, rightNavigationButton: rightNavigationButton, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back), animateChanges: false)
         // Revalidate tentative state on policy/hidden/count changes before native ordinal gates see it.
         let effectiveUpdatedOrder = reorderProposal != nil ? updatedFilterOrderValue.map(snapshot.normalizedOrder) : updatedFilterOrderValue
-        let entries = chatListFilterPresetListControllerEntries(presentationData: presentationData, state: state, filters: filtersWithCountsValue, updatedFilterOrder: effectiveUpdatedOrder, suggestedFilters: suggestedFilters, displayTags: displayTags, isPremium: isPremium, limits: limits, premiumLimits: premiumLimits)
+        let entries = chatListFilterPresetListControllerEntries(presentationData: presentationData, state: state, filters: filtersWithCountsValue, updatedFilterOrder: effectiveUpdatedOrder, suggestedFilters: suggestedFilters, displayTags: displayTags, isPremium: isPremium, limits: limits)
         let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: entries, style: .blocks, ensureVisibleItemTag: focusOnItemTag, initialScrollToItem: scrollToTags ? ListViewScrollToItem(index: entries.count - 1, position: .center(.bottom), animated: true, curve: .Spring(duration: 0.4), directionHint: .Down) : nil, animateChanges: true)
         
         return (controllerState, (listState, arguments))

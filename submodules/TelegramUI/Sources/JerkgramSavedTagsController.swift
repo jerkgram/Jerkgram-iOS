@@ -10,6 +10,7 @@ import AccountContext
 import ChatPresentationInterfaceState
 import ItemListUI
 import PresentationDataUtils
+import AlertComponent
 import SavedTagNameAlertController
 
 // Local catalogue and assignment sheet. Filtered results stay in native chat bubbles.
@@ -81,7 +82,7 @@ private final class JerkgramSavedTagsSession {
     let selectedIds: [MessageId]
     weak var controller: ViewController?
     private weak var nativeSheet: ActionSheetController?
-    private weak var nativeNamePrompt: AlertController?
+    private weak var nativeNamePrompt: AlertScreen?
     private let nativeRenderer = MetaDisposable()
     private let nativePrompt = MetaDisposable()
     var presentation: PresentationData
@@ -137,7 +138,7 @@ private final class JerkgramSavedTagsSession {
         }))
     }
     func stop() {
-        self.nativeNamePrompt?.dismissAnimated(); self.nativeNamePrompt = nil
+        self.nativeNamePrompt?.dismiss(); self.nativeNamePrompt = nil
         self.nativeSheet?.dismissAnimated(); self.nativeSheet = nil
         self.nativeRenderer.set(nil); self.nativePrompt.set(nil)
         self.visible = false

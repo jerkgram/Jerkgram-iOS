@@ -6,7 +6,6 @@ public final class EngineChatList: Equatable {
         case archive
     }
 
-    public typealias MessageTagSummaryInfo = ChatListMessageTagSummaryInfo
     public typealias StoryStats = PeerStoryStats
 
     public enum PinnedItem {
@@ -166,6 +165,8 @@ public final class EngineChatList: Equatable {
         public let displayAsTopicList: Bool
         public let isPremiumRequiredToMessage: Bool
         public let mediaDraftContentType: EngineChatList.MediaDraftContentType?
+        /// The server marked the chat as spam: the row shows the SPAM badge.
+        public let isSpam: Bool
 
         public init(
             id: Id,
@@ -189,6 +190,7 @@ public final class EngineChatList: Equatable {
             displayAsTopicList: Bool,
             isPremiumRequiredToMessage: Bool,
             mediaDraftContentType: EngineChatList.MediaDraftContentType?,
+            isSpam: Bool = false,
             jerkgramPresentationIndex: Index? = nil
         ) {
             self.id = id
@@ -213,6 +215,7 @@ public final class EngineChatList: Equatable {
             self.displayAsTopicList = displayAsTopicList
             self.isPremiumRequiredToMessage = isPremiumRequiredToMessage
             self.mediaDraftContentType = mediaDraftContentType
+            self.isSpam = isSpam
         }
         
         public static func ==(lhs: Item, rhs: Item) -> Bool {
@@ -277,6 +280,9 @@ public final class EngineChatList: Equatable {
                 return false
             }
             if lhs.isPremiumRequiredToMessage != rhs.isPremiumRequiredToMessage {
+                return false
+            }
+            if lhs.isSpam != rhs.isSpam {
                 return false
             }
             if lhs.mediaDraftContentType != rhs.mediaDraftContentType {
@@ -461,6 +467,7 @@ public extension EngineChatList.Item {
             displayAsTopicList: self.displayAsTopicList,
             isPremiumRequiredToMessage: self.isPremiumRequiredToMessage,
             mediaDraftContentType: self.mediaDraftContentType,
+            isSpam: self.isSpam,
             jerkgramPresentationIndex: jerkgramPresentationIndex
         )
     }
@@ -528,6 +535,10 @@ private func calculateIsPremiumRequiredToMessage(accountPeerId: PeerId?, isPremi
     }
     return cachedIsPremiumRequired
 }
+
+/// What the chat list's rows carry for their badges: the chat's counter keys (`EngineChatList.Item.hasUnseenMentions`,
+/// `hasUnseenReactions`, `hasUnseenPollVotes`).
+let chatListMessageCounterSummaryComponents = ChatListEntrySummaryComponents(counterKinds: [.mention, .reaction, .pollVote])
 
 
 private func jerkgramBuild133ActivityVisible(
@@ -605,13 +616,14 @@ extension EngineChatList.Item {
                 visibleMessages = messages
             }
             let presence = entryData.presence
-            let tagSummaryInfo = entryData.summaryInfo
+            let messageCounters = entryData.messageCounters
             let forumTopicData = entryData.forumTopicData
             let topForumTopics = entryData.topForumTopics
             let hasFailed = entryData.hasFailed
             let isContact = entryData.isContact
             let autoremoveTimeout = entryData.autoremoveTimeout
             
+            let isSpam = (entryData.extractedCachedData?.base as? ExtractedChatListItemCachedData)?.isSpam ?? false
             var isPremiumRequiredToMessage = false
             if let targetPeer = renderedPeer.chatMainPeer, let extractedData = entryData.extractedCachedData?.base as? ExtractedChatListItemCachedData {
                 isPremiumRequiredToMessage = calculateIsPremiumRequiredToMessage(accountPeerId: accountPeerId, isPremium: isPremium, targetPeer: targetPeer, cachedIsPremiumRequired: extractedData.isPremiumRequiredToMessage)
@@ -628,54 +640,11 @@ extension EngineChatList.Item {
                 }
             }
             
-            var hasUnseenMentions = false
-            if let info = tagSummaryInfo[ChatListEntryMessageTagSummaryKey(
-                tag: .unseenPersonalMessage,
-                actionType: PendingMessageActionType.consumeUnseenPersonalMessage
-            )] {
-                let tagCount = Int(info.tagSummaryCount ?? 0)
-                let actionCount = Int(info.actionsSummaryCount ?? 0)
-                let outstandingCount = max(0, tagCount - actionCount)
-                let stockHasUnseenMentions = outstandingCount > 0
-                hasUnseenMentions = jerkgramBuild133ActivityVisible(
-                    stock: stockHasUnseenMentions,
-                    expectedCount: outstandingCount,
-                    accountPeerId: accountPeerId,
-                    messages: messages,
-                    tag: .unseenPersonalMessage,
-                    hidden: { accountPeerId, message in
-                        JerkgramBlockedReactionPolicy.isMessageHidden(
-                            accountPeerId: accountPeerId,
-                            message: message
-                        )
-                    }
-                )
-            }
-            
-            var hasUnseenReactions = false
-            if let info = tagSummaryInfo[ChatListEntryMessageTagSummaryKey(
-                tag: .unseenReaction,
-                actionType: PendingMessageActionType.readReactionOrPollVote
-            )] {
-                let outstandingCount = Int(info.tagSummaryCount ?? 0)
-                let stockHasUnseenReactions = outstandingCount != 0
-                hasUnseenReactions = jerkgramBuild133ActivityVisible(
-                    stock: stockHasUnseenReactions,
-                    expectedCount: outstandingCount,
-                    accountPeerId: accountPeerId,
-                    messages: messages,
-                    tag: .unseenReaction,
-                    hidden: jerkgramBuild133ReactionActivityHidden
-                )
-            }
-            
-            var hasUnseenPollVotes = false
-            if let info = tagSummaryInfo[ChatListEntryMessageTagSummaryKey(
-                tag: .unseenPollVote,
-                actionType: PendingMessageActionType.readReactionOrPollVote
-            )] {
-                hasUnseenPollVotes = (info.tagSummaryCount ?? 0) != 0
-            }
+            // The counter index's keys: a local read has already taken its message out, so nothing pending is
+            // subtracted.
+            let hasUnseenMentions = (messageCounters[.mention]?.count ?? 0) > 0
+            let hasUnseenReactions = (messageCounters[.reaction]?.count ?? 0) > 0
+            let hasUnseenPollVotes = (messageCounters[.pollVote]?.count ?? 0) > 0
             
             var forumTopicDataValue: EngineChatList.ForumTopicData?
             if let forumTopicData {
@@ -724,7 +693,8 @@ extension EngineChatList.Item {
                 storyStats: entryData.storyStats,
                 displayAsTopicList: displayAsTopicList,
                 isPremiumRequiredToMessage: isPremiumRequiredToMessage,
-                mediaDraftContentType: mediaDraftContentType
+                mediaDraftContentType: mediaDraftContentType,
+                isSpam: isSpam
             )
         case .HoleEntry:
             return nil
@@ -786,15 +756,39 @@ public extension EngineChatList {
         let isPremium = view.accountPeer?.isPremium ?? false
 
         var items: [EngineChatList.Item] = []
-        loop: for entry in view.entries {
-            switch entry {
-            case .MessageEntry:
-                if let item = EngineChatList.Item(entry, accountPeerId: accountPeerId, isPremium: isPremium, displayAsTopicList: entry.index.messageIndex.id.peerId == accountPeerId ? displaySavedMessagesAsTopicList : false) {
-                    items.append(item)
+        if view.laterIndex == nil {
+            // A window at the top of the list (the owner, 2026-11-10: "show the chats above"). Its chats above its
+            // highest hole are the list's top, known without a gap: they show, and the window is loading only when it
+            // has none (a hole at the very top: a fresh store, the archive after a reset). A top page shorter than the
+            // screen's window (a first launch's 46 chats for `limit: 50`) puts the hole below it inside the window,
+            // which showed nothing until the next page filled it. Postbox samples a top window down to its first hole,
+            // so its entries are that hole and the chats above it.
+            var aboveHighestHole: [EngineChatList.Item] = []
+            var hasHole = false
+            loop: for entry in view.entries.reversed() {
+                switch entry {
+                case .MessageEntry:
+                    if let item = EngineChatList.Item(entry, accountPeerId: accountPeerId, isPremium: isPremium, displayAsTopicList: entry.index.messageIndex.id.peerId == accountPeerId ? displaySavedMessagesAsTopicList : false) {
+                        aboveHighestHole.append(item)
+                    }
+                case .HoleEntry:
+                    hasHole = true
+                    break loop
                 }
-            case .HoleEntry:
-                isLoading = true
-                break loop
+            }
+            items = aboveHighestHole.reversed()
+            isLoading = hasHole && items.isEmpty
+        } else {
+            loop: for entry in view.entries {
+                switch entry {
+                case .MessageEntry:
+                    if let item = EngineChatList.Item(entry, accountPeerId: accountPeerId, isPremium: isPremium, displayAsTopicList: entry.index.messageIndex.id.peerId == accountPeerId ? displaySavedMessagesAsTopicList : false) {
+                        items.append(item)
+                    }
+                case .HoleEntry:
+                    isLoading = true
+                    break loop
+                }
             }
         }
 

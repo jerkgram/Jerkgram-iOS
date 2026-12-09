@@ -157,8 +157,8 @@ private enum ThemePickerControllerEntry: ItemListNodeEntry {
         switch self {
             case let .themesHeader(_, text):
                 return ItemListSectionHeaderItem(presentationData: presentationData, text: text, sectionId: self.section)
-            case let .themes(theme, strings, themes, currentTheme, nightMode, animatedEmojiStickers, themeSpecificAccentColors, themeSpecificChatWallpapers):
-                return ThemeGridThemeItem(context: arguments.context, theme: theme, strings: strings, sectionId: self.section, themes: themes, animatedEmojiStickers: animatedEmojiStickers, themeSpecificAccentColors: themeSpecificAccentColors, themeSpecificChatWallpapers: themeSpecificChatWallpapers, nightMode: nightMode, currentTheme: currentTheme, updatedTheme: { theme in
+            case let .themes(_, strings, themes, currentTheme, nightMode, animatedEmojiStickers, themeSpecificAccentColors, themeSpecificChatWallpapers):
+                return ThemeGridThemeItem(context: arguments.context, theme: presentationData.theme, strings: strings, sectionId: self.section, themes: themes, animatedEmojiStickers: animatedEmojiStickers, themeSpecificAccentColors: themeSpecificAccentColors, themeSpecificChatWallpapers: themeSpecificChatWallpapers, nightMode: nightMode, currentTheme: currentTheme, updatedTheme: { theme in
                 arguments.previewTheme(theme, nightMode, true, themeSpecificAccentColors)
             }, contextAction: { theme, node, gesture in
                 arguments.themeContextAction(false, theme, node, gesture)
@@ -166,9 +166,9 @@ private enum ThemePickerControllerEntry: ItemListNodeEntry {
             case let .customHeader(_, text):
                 return ItemListSectionHeaderItem(presentationData: presentationData, text: text, sectionId: self.section)
             case let .chatPreview(theme, wallpaper, fontSize, chatBubbleCorners, strings, dateTimeFormat, nameDisplayOrder, items):
-                return ThemeSettingsChatPreviewItem(context: arguments.context, systemStyle: .glass, theme: theme, componentTheme: theme, strings: strings, sectionId: self.section, fontSize: fontSize, chatBubbleCorners: chatBubbleCorners, wallpaper: wallpaper, dateTimeFormat: dateTimeFormat, nameDisplayOrder: nameDisplayOrder, messageItems: items)
-            case let .theme(theme, strings, themes, allThemes, currentTheme, themeSpecificAccentColors, themeSpecificChatWallpapers, _, themePreferredBaseTheme):
-                return ThemeSettingsThemeItem(context: arguments.context, theme: theme, strings: strings, sectionId: self.section, themes: themes, allThemes: allThemes, displayUnsupported: true, themeSpecificAccentColors: themeSpecificAccentColors, themeSpecificChatWallpapers: themeSpecificChatWallpapers, themePreferredBaseTheme: themePreferredBaseTheme, currentTheme: currentTheme, updatedTheme: { theme in
+                return ThemeSettingsChatPreviewItem(context: arguments.context, systemStyle: .glass, theme: presentationData.theme, componentTheme: theme, strings: strings, sectionId: self.section, fontSize: fontSize, chatBubbleCorners: chatBubbleCorners, wallpaper: wallpaper, dateTimeFormat: dateTimeFormat, nameDisplayOrder: nameDisplayOrder, messageItems: items)
+            case let .theme(_, strings, themes, allThemes, currentTheme, themeSpecificAccentColors, themeSpecificChatWallpapers, _, themePreferredBaseTheme):
+                return ThemeSettingsThemeItem(context: arguments.context, theme: presentationData.theme, strings: strings, sectionId: self.section, themes: themes, allThemes: allThemes, displayUnsupported: true, themeSpecificAccentColors: themeSpecificAccentColors, themeSpecificChatWallpapers: themeSpecificChatWallpapers, themePreferredBaseTheme: themePreferredBaseTheme, currentTheme: currentTheme, updatedTheme: { theme in
                     if case let .cloud(theme) = theme, theme.theme.file == nil && theme.theme.settings == nil {
                         if theme.theme.isCreator {
                             arguments.editTheme(theme)
@@ -180,7 +180,7 @@ private enum ThemePickerControllerEntry: ItemListNodeEntry {
                     arguments.themeContextAction(theme.index == currentTheme.index, theme, node, gesture)
                 }, tag: ThemeSettingsEntryTag.theme)
 
-            case let .accentColor(theme, generalThemeReference, currentTheme, themes, color):
+            case let .accentColor(_, generalThemeReference, currentTheme, themes, color):
                 var colorItems: [ThemeSettingsAccentColor] = []
             
                 for theme in themes {
@@ -255,7 +255,7 @@ private enum ThemePickerControllerEntry: ItemListNodeEntry {
                     baseTheme = nil
                 }
             
-                return ThemeSettingsAccentColorItem(theme: theme, strings: presentationData.strings, sectionId: self.section, generalThemeReference: generalThemeReference, themeReference: currentTheme, colors: colorItems, currentColor: currentColor, updated: { color in
+                return ThemeSettingsAccentColorItem(theme: presentationData.theme, strings: presentationData.strings, sectionId: self.section, generalThemeReference: generalThemeReference, themeReference: currentTheme, colors: colorItems, currentColor: currentColor, updated: { color in
                     if let color = color {
                         switch color {
                             case let .accentColor(color):
@@ -632,10 +632,7 @@ public func themePickerController(context: AccountContext, focusOnItemTag: Theme
                 if !theme.theme.isDefault {
                     items.append(.action(ContextMenuActionItem(text: presentationData.strings.Appearance_RemoveTheme, textColor: .destructive, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Delete"), color: theme.contextMenu.destructiveColor) }, action: { c, f in
                         c?.dismiss(completion: {
-                            let actionSheet = ActionSheetController(presentationData: presentationData)
-                            var items: [ActionSheetItem] = []
-                            items.append(ActionSheetButtonItem(title: presentationData.strings.Appearance_RemoveThemeConfirmation, color: .destructive, action: { [weak actionSheet] in
-                                actionSheet?.dismissAnimated()
+                            presentControllerImpl?(themeRemoveConfirmationController(context: context, presentationData: presentationData, action: {
                                 let _ = (cloudThemes.get()
                                 |> take(1)
                                 |> deliverOnMainQueue).start(next: { themes in
@@ -667,13 +664,7 @@ public func themePickerController(context: AccountContext, focusOnItemTag: Theme
                                     
                                     let _ = deleteThemeInteractively(account: context.account, accountManager: context.sharedContext.accountManager, theme: theme.theme).start()
                                 })
-                            }))
-                            actionSheet.setItemGroups([ActionSheetItemGroup(items: items), ActionSheetItemGroup(items: [
-                                ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                                    actionSheet?.dismissAnimated()
-                                })
-                            ])])
-                            presentControllerImpl?(actionSheet, nil)
+                            }), nil)
                         })
                     })))
                 }
@@ -884,10 +875,7 @@ public func themePickerController(context: AccountContext, focusOnItemTag: Theme
                     if cloudThemeExists && !cloudTheme.theme.isDefault {
                         items.append(.action(ContextMenuActionItem(text: presentationData.strings.Appearance_RemoveTheme, textColor: .destructive, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Delete"), color: theme.contextMenu.destructiveColor) }, action: { c, f in
                             c?.dismiss(completion: {
-                                let actionSheet = ActionSheetController(presentationData: presentationData)
-                                var items: [ActionSheetItem] = []
-                                items.append(ActionSheetButtonItem(title: presentationData.strings.Appearance_RemoveThemeConfirmation, color: .destructive, action: { [weak actionSheet] in
-                                    actionSheet?.dismissAnimated()
+                                presentControllerImpl?(themeRemoveConfirmationController(context: context, presentationData: presentationData, action: {
                                     let _ = (cloudThemes.get()
                                     |> take(1)
                                     |> deliverOnMainQueue).start(next: { themes in
@@ -923,13 +911,7 @@ public func themePickerController(context: AccountContext, focusOnItemTag: Theme
                                         
                                         let _ = deleteThemeInteractively(account: context.account, accountManager: context.sharedContext.accountManager, theme: cloudTheme.theme).start()
                                     })
-                                }))
-                                actionSheet.setItemGroups([ActionSheetItemGroup(items: items), ActionSheetItemGroup(items: [
-                                    ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                                        actionSheet?.dismissAnimated()
-                                    })
-                                ])])
-                                presentControllerImpl?(actionSheet, nil)
+                                }), nil)
                             })
                         })))
                     }

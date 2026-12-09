@@ -6,6 +6,7 @@ import SwiftSignalKit
 import TelegramCore
 import AsyncDisplayKit
 import UndoUI
+import ContextUI
 import TranslateUI
 import TextProcessingScreen
 import Pasteboard
@@ -20,6 +21,22 @@ extension PeerInfoScreenNode {
         }
         let context = self.context
         switch subject {
+        case let .copyJerkgramMetric(text, gesture):
+            guard let source = sourceNode as? ContextExtractedContentContainingNode else {
+                gesture?.cancel()
+                return
+            }
+            let presentationData = context.sharedContext.currentPresentationData.with { $0 }
+            let items: [ContextMenuItem] = [.action(ContextMenuActionItem(text: presentationData.strings.Conversation_ContextMenuCopy, icon: { theme in
+                generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Copy"), color: theme.contextMenu.primaryColor)
+            }, action: { [weak controller] menu, _ in
+                menu?.dismiss {
+                    UIPasteboard.general.string = text
+                    controller?.present(UndoOverlayController(presentationData: presentationData, content: .copy(text: presentationData.strings.Conversation_TextCopied), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), in: .current)
+                }
+            }))]
+            let menu = makeContextController(presentationData: presentationData, source: .extracted(PeerInfoContextExtractedContentSource(sourceNode: source)), items: .single(ContextController.Items(content: .list(items))), gesture: gesture)
+            controller.present(menu, in: .window(.root))
         case let .copyValue(text):
             let presentationData = context.sharedContext.currentPresentationData.with { $0 }
                 let actions: [ContextMenuAction] = [ContextMenuAction(content: .text(title: presentationData.strings.Conversation_ContextMenuCopy, accessibilityLabel: presentationData.strings.Conversation_ContextMenuCopy), action: { [weak self] in

@@ -11,6 +11,7 @@ import AccountContext
 import TelegramCore
 import MultilineTextComponent
 import EmojiStatusComponent
+import AnimatedTextComponent
 
 private func processChartData(data: PieChartComponent.ChartData) -> PieChartComponent.ChartData {
     var data = data
@@ -217,9 +218,10 @@ final class PieChartComponent: Component {
             var particle: String?
             var title: String
             var mergeable: Bool
+            var decimalSeparator: String
             var mergeFactor: CGFloat
             
-            init(id: AnyHashable, displayValue: Double, displaySize: Int64, value: Double, color: UIColor, particle: String?, title: String, mergeable: Bool, mergeFactor: CGFloat) {
+            init(id: AnyHashable, displayValue: Double, displaySize: Int64, value: Double, color: UIColor, particle: String?, title: String, mergeable: Bool, mergeFactor: CGFloat, decimalSeparator: String = ".") {
                 self.id = id
                 self.displayValue = displayValue
                 self.displaySize = displaySize
@@ -229,6 +231,7 @@ final class PieChartComponent: Component {
                 self.title = title
                 self.mergeable = mergeable
                 self.mergeFactor = mergeFactor
+                self.decimalSeparator = decimalSeparator
             }
         }
         
@@ -497,6 +500,7 @@ final class PieChartComponent: Component {
                 self.updateLabel(
                     index: i,
                     displayValue: item.displayValue,
+                    decimalSeparator: item.decimalSeparator,
                     mergeFactor: item.mergeFactor,
                     innerAngle: self.sections[i].innerAngle,
                     outerAngle: self.sections[i].outerAngle,
@@ -510,6 +514,7 @@ final class PieChartComponent: Component {
         private mutating func updateLabel(
             index: Int,
             displayValue: Double,
+            decimalSeparator: String,
             mergeFactor: CGFloat,
             innerAngle: Range<CGFloat>,
             outerAngle: Range<CGFloat>,
@@ -531,7 +536,7 @@ final class PieChartComponent: Component {
                 fractionString = "\(fractionValue)%"
             }
             
-            let labelString = NSAttributedString(string: fractionString, font: chartLabelFont, textColor: .white)
+            let labelString = NSAttributedString(string: fractionString.replacingOccurrences(of: ".", with: decimalSeparator), font: chartLabelFont, textColor: .white)
             let labelBounds = labelString.boundingRect(with: CGSize(width: 100.0, height: 100.0), options: [.usesLineFragmentOrigin], context: nil)
             let labelSize = CGSize(width: ceil(labelBounds.width), height: ceil(labelBounds.height))
             guard let labelImage = generateImage(labelSize, rotatedContext: { size, context in
@@ -1041,6 +1046,7 @@ final class PieChartComponent: Component {
         private var animator: DisplayLinkAnimator?
         
         private var displayLink: SharedDisplayLinkDriver.Link?
+        private var animationVisible = true
         
         private var sectionLayers: [AnyHashable: SectionLayer] = [:]
         private let particleSet: ParticleSet
@@ -1054,9 +1060,29 @@ final class PieChartComponent: Component {
             self.backgroundColor = nil
             self.isOpaque = false
             
-            self.displayLink = SharedDisplayLinkDriver.shared.add(framesPerSecond: .max, { [weak self] delta in
-                self?.update(deltaTime: CGFloat(delta))
-            })
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            self.updateDisplayLink()
+        }
+
+        func setAnimationVisible(_ visible: Bool) {
+            self.animationVisible = visible
+            self.updateDisplayLink()
+        }
+
+        private func updateDisplayLink() {
+            if self.window != nil && self.animationVisible {
+                if self.displayLink == nil {
+                    self.displayLink = SharedDisplayLinkDriver.shared.add(framesPerSecond: .max, { [weak self] delta in
+                        self?.update(deltaTime: CGFloat(delta))
+                    })
+                }
+            } else {
+                self.displayLink?.invalidate()
+                self.displayLink = nil
+            }
         }
         
         required init?(coder: NSCoder) {
@@ -1065,6 +1091,7 @@ final class PieChartComponent: Component {
         
         deinit {
             self.animator?.invalidate()
+            self.displayLink?.invalidate()
         }
         
         func sectionKey(at point: CGPoint) -> AnyHashable? {
@@ -1261,6 +1288,8 @@ final class PieChartComponent: Component {
         private let dataView: ChartDataView
         private var tooltip: (key: AnyHashable, value: ComponentView<Empty>)?
         
+        func setAnimationVisible(_ visible: Bool) { self.dataView.setAnimationVisible(visible) }
+
         var selectedKey: AnyHashable?
         
         private var component: PieChartComponent?
@@ -1350,9 +1379,9 @@ final class PieChartComponent: Component {
                     transition: tooltipTransition,
                     component: AnyComponent(ChartSelectionTooltip(
                         theme: component.theme,
-                        fractionText: fractionString,
+                        fractionText: fractionString.replacingOccurrences(of: ".", with: item.decimalSeparator),
                         title: item.title,
-                        sizeText: dataSizeString(Int(item.displaySize), formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: "."))
+                        sizeText: dataSizeString(Int(item.displaySize), formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: item.decimalSeparator))
                     )),
                     environment: {},
                     containerSize: availableSize
@@ -1395,5 +1424,185 @@ final class PieChartComponent: Component {
     
     func update(view: View, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
         return view.update(component: self, availableSize: availableSize, state: state, environment: environment, transition: transition)
+    }
+}
+
+/// Account-local storage categories rendered by Telegram's original chart.
+public struct JerkgramStorageChartCategory {
+    public let id: String
+    public let title: String
+    public let bytes: Int64
+    public let color: UIColor
+
+    public init(id: String, title: String, bytes: Int64, color: UIColor) {
+        self.id = id
+        self.title = title
+        self.bytes = bytes
+        self.color = color
+    }
+}
+
+/// The storage screen's chart, animated center total, native selectable category legend
+/// and action block. Selection uses StorageCategoriesComponent; explicit local deletion never
+/// calls Telegram's clearStorage cache API.
+private final class JerkgramStorageOverviewComponent: Component {
+    typealias EnvironmentType = Empty
+    let theme: PresentationTheme
+    let strings: PresentationStrings
+    let categories: [JerkgramStorageChartCategory]
+    let safeInsets: UIEdgeInsets
+    let decimalSeparator: String
+    let isCleaning: Bool
+    let cleanup: (Set<String>) -> Void
+
+    init(theme: PresentationTheme, strings: PresentationStrings, categories: [JerkgramStorageChartCategory], safeInsets: UIEdgeInsets, decimalSeparator: String, isCleaning: Bool, cleanup: @escaping (Set<String>) -> Void) {
+        self.theme = theme
+        self.strings = strings
+        self.categories = categories
+        self.safeInsets = safeInsets
+        self.decimalSeparator = decimalSeparator
+        self.isCleaning = isCleaning
+        self.cleanup = cleanup
+    }
+
+    static func == (lhs: JerkgramStorageOverviewComponent, rhs: JerkgramStorageOverviewComponent) -> Bool {
+        return lhs.theme === rhs.theme && lhs.strings === rhs.strings && lhs.safeInsets == rhs.safeInsets && lhs.decimalSeparator == rhs.decimalSeparator && lhs.isCleaning == rhs.isCleaning && lhs.categories.count == rhs.categories.count && zip(lhs.categories, rhs.categories).allSatisfy { a, b in
+            a.id == b.id && a.title == b.title && a.bytes == b.bytes && a.color == b.color
+        }
+    }
+
+    final class View: UIView {
+        private let chart = ComponentView<Empty>()
+        private let total = ComponentView<Empty>()
+        private let title = ComponentView<Empty>()
+        private let explanation = ComponentView<Empty>()
+        private let categories = ComponentView<Empty>()
+        private var chartAnimationVisible = false
+        private var selectedCategories: Set<StorageUsageScreenComponent.Category> = [.avatars, .photos, .files]
+
+        func setChartAnimationVisible(_ visible: Bool) {
+            self.chartAnimationVisible = visible
+            (self.chart.view as? PieChartComponent.View)?.setAnimationVisible(visible)
+        }
+
+        func update(component: JerkgramStorageOverviewComponent, availableSize: CGSize, state: EmptyComponentState, transition: ComponentTransition) -> CGSize {
+            let ru = component.strings.baseLanguageCode.lowercased().hasPrefix("ru")
+            // Keys identify display categories only, never Telegram cache kinds.
+            func key(_ id: String) -> StorageUsageScreenComponent.Category {
+                switch id {
+                case "media": return .photos
+                case "messages": return .files
+                case "profiles": return .avatars
+                default: return .misc
+                }
+            }
+            let nonempty = component.categories.filter { $0.bytes > 0 }.sorted { $0.bytes > $1.bytes }
+            let displayBytes = nonempty.filter { self.selectedCategories.contains(key($0.id)) }.reduce(Int64(0)) { $0 + $1.bytes }
+            let decimalSeparator = component.decimalSeparator
+            let listCategories = nonempty.map { category -> StorageCategoriesComponent.CategoryData in
+                let fraction = self.selectedCategories.contains(key(category.id)) && displayBytes > 0 ? Double(category.bytes) / Double(displayBytes) : 0.0
+                return .init(key: key(category.id), color: category.color, title: category.title, size: category.bytes, sizeFraction: fraction, isSelected: self.selectedCategories.contains(key(category.id)), subcategories: [])
+            }
+            let chartItems = listCategories.map { category -> PieChartComponent.ChartData.Item in
+                return PieChartComponent.ChartData.Item(id: category.key, displayValue: category.sizeFraction, displaySize: category.size, value: category.sizeFraction, color: category.color, particle: category.key.particle, title: category.title, mergeable: false, mergeFactor: 1.0, decimalSeparator: decimalSeparator)
+            }
+            let sideInset = 16.0 + component.safeInsets.left
+            let rightSideInset = 16.0 + component.safeInsets.right
+            let bandWidth = max(0.0, availableSize.width - component.safeInsets.left - component.safeInsets.right)
+            let centerX = component.safeInsets.left + bandWidth * 0.5
+            var y: CGFloat = 19.0
+            self.chart.parentState = state
+            let chartSize = self.chart.update(transition: transition, component: AnyComponent(PieChartComponent(theme: component.theme, strings: component.strings, emptyColor: component.theme.list.itemSecondaryTextColor, chartData: .init(items: chartItems))), environment: {}, containerSize: CGSize(width: bandWidth, height: 200.0))
+            (self.chart.view as? PieChartComponent.View)?.setAnimationVisible(self.chartAnimationVisible)
+            let chartFrame = CGRect(origin: CGPoint(x: component.safeInsets.left, y: y), size: chartSize)
+            if let view = self.chart.view {
+                if view.superview == nil { self.addSubview(view) }
+                transition.setFrame(view: view, frame: chartFrame)
+            }
+            // Same AnimatedTextComponent and size/typeface as StorageUsageScreen.
+            let sizeText = dataSizeString(displayBytes, forceDecimal: true, formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: decimalSeparator))
+            var items: [AnimatedTextComponent.Item] = []
+            var remaining = sizeText
+            if let range = remaining.range(of: decimalSeparator) {
+                items.append(.init(id: "n-full", content: .text(String(remaining[..<range.lowerBound]))))
+                items.append(.init(id: "dot", content: .text(decimalSeparator)))
+                remaining = String(remaining[range.upperBound...])
+            }
+            if let index = remaining.firstIndex(of: " ") {
+                items.append(.init(id: "n-fract", content: .text(String(remaining[..<index]))))
+                remaining = String(remaining[index...])
+            }
+            if !remaining.isEmpty { items.append(.init(id: "rest", isUnbreakable: true, content: .text(remaining))) }
+            let totalSize = self.total.update(transition: transition, component: AnyComponent(AnimatedTextComponent(font: Font.with(size: 20.0, design: .round, weight: .bold), color: component.theme.list.itemPrimaryTextColor, items: items)), environment: {}, containerSize: CGSize(width: 100.0, height: 100.0))
+            if let view = self.total.view {
+                if view.superview == nil { self.addSubview(view) }
+                // Original empty chart uses a 92 pt center, populated chart 200.
+                let chartHeight: CGFloat = nonempty.isEmpty ? 92.0 : chartSize.height
+                transition.setFrame(view: view, frame: CGRect(origin: CGPoint(x: centerX - totalSize.width * 0.5, y: chartFrame.minY + (chartHeight - totalSize.height) * 0.5), size: totalSize))
+                view.isUserInteractionEnabled = false
+                view.isAccessibilityElement = true
+                view.accessibilityLabel = ru ? "Локальные данные Jerkgram" : "Jerkgram Local Data"
+                view.accessibilityValue = sizeText
+            }
+            y += (nonempty.isEmpty ? 100.0 : chartSize.height) + 23.0
+            let titleSize = self.title.update(transition: transition, component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: ru ? "Локальные данные Jerkgram" : "Jerkgram Local Data", font: Font.semibold(20.0), textColor: component.theme.list.itemPrimaryTextColor)), horizontalAlignment: .center, maximumNumberOfLines: 0)), environment: {}, containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 1000.0))
+            if let view = self.title.view {
+                if view.superview == nil { self.addSubview(view) }
+                view.accessibilityTraits = .header
+                transition.setFrame(view: view, frame: CGRect(origin: CGPoint(x: centerX - titleSize.width * 0.5, y: y), size: titleSize))
+            }
+            y += titleSize.height + 24.0
+            self.categories.parentState = state
+            let categoriesSize = self.categories.update(transition: transition, component: AnyComponent(StorageCategoriesComponent(theme: component.theme, strings: component.strings, categories: listCategories.filter { $0.key != .misc }, isOtherExpanded: false, displayAction: true, toggleCategorySelection: { [weak self, weak state] category in
+                guard let self, !component.isCleaning,
+                      let id = nonempty.first(where: { key($0.id) == category })?.id, id != "other" else { return }
+                if self.selectedCategories.contains(category) { self.selectedCategories.remove(category) } else { self.selectedCategories.insert(category) }
+                state?.updated(transition: ComponentTransition(animation: .curve(duration: 0.3, curve: .spring)))
+            }, toggleOtherExpanded: {}, isReadOnly: false, decimalSeparator: decimalSeparator, actionTitle: component.isCleaning ? (ru ? "Очистка…" : "Cleaning…") : (ru ? "Удалить выбранное" : "Delete Selected"), actionEnabled: !component.isCleaning && displayBytes > 0, clearAction: { [weak self] in
+                guard let self, !component.isCleaning, displayBytes > 0 else { return }
+                component.cleanup(Set(component.categories.filter { self.selectedCategories.contains(key($0.id)) }.map { $0.id }))
+            })), environment: {}, containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0))
+            if let view = self.categories.view {
+                if view.superview == nil { self.addSubview(view) }
+                transition.setFrame(view: view, frame: CGRect(origin: CGPoint(x: sideInset, y: y), size: categoriesSize))
+            }
+            y += categoriesSize.height + 8.0
+            let explanationText = ru ? "Выберите категории для безвозвратного удаления. Остальные данные и правила автоматической очистки сохранятся. Другие данные включают настройки и служебные индексы и не удаляются этой кнопкой." : "Select categories to permanently delete. Other data and automatic retention rules stay unchanged. Other Data includes settings and service indexes and is not deleted by this button."
+            let explanationSize = self.explanation.update(transition: transition, component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: explanationText, font: Font.regular(13.0), textColor: component.theme.list.freeTextColor)), maximumNumberOfLines: 0)), environment: {}, containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset - 30.0, height: 10000.0))
+            if let view = self.explanation.view {
+                if view.superview == nil { self.addSubview(view) }
+                transition.setFrame(view: view, frame: CGRect(origin: CGPoint(x: sideInset + 15.0, y: y), size: explanationSize))
+            }
+            return CGSize(width: availableSize.width, height: y + explanationSize.height + 24.0)
+        }
+    }
+    func makeView() -> View { return View(frame: .zero) }
+    func update(view: View, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
+        return view.update(component: self, availableSize: availableSize, state: state, transition: transition)
+    }
+}
+
+/// Hosted inside a native ListViewItem; ItemList owns navigation insets,
+/// scrolling and policy rows, so no nested scroll view fights gesture handling.
+public final class JerkgramStorageOverviewView: UIView {
+    private let overview = ComponentView<Empty>()
+    private var animationVisible = false
+    public override init(frame: CGRect) { super.init(frame: frame) }
+    public required init?(coder: NSCoder) { preconditionFailure() }
+
+    public func setChartAnimationVisible(_ visible: Bool) {
+        self.animationVisible = visible
+        (self.overview.view as? JerkgramStorageOverviewComponent.View)?.setChartAnimationVisible(visible)
+    }
+
+    @discardableResult
+    public func update(theme: PresentationTheme, strings: PresentationStrings, categories: [JerkgramStorageChartCategory], width: CGFloat, safeInsets: UIEdgeInsets, isCleaning: Bool, decimalSeparator: String? = nil, cleanup: @escaping (Set<String>) -> Void) -> CGSize {
+        let size = self.overview.update(transition: .immediate, component: AnyComponent(JerkgramStorageOverviewComponent(theme: theme, strings: strings, categories: categories, safeInsets: safeInsets, decimalSeparator: decimalSeparator ?? Locale(identifier: strings.baseLanguageCode).decimalSeparator ?? ".", isCleaning: isCleaning, cleanup: cleanup)), environment: {}, containerSize: CGSize(width: width, height: 10000.0))
+        self.setChartAnimationVisible(self.animationVisible)
+        if let view = self.overview.view {
+            if view.superview == nil { self.addSubview(view) }
+            view.frame = CGRect(origin: .zero, size: size)
+        }
+        return size
     }
 }

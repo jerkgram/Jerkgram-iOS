@@ -3,7 +3,7 @@ import Postbox
 internal import TelegramApi
 import SwiftSignalKit
 
-func _internal_markMessageContentAsConsumedInteractively(postbox: Postbox, messageId: MessageId) -> Signal<Void, NoError> {
+func _internal_markMessageContentAsConsumedInteractively(accountPeerId: PeerId, postbox: Postbox, messageId: MessageId) -> Signal<Void, NoError> {
     return postbox.transaction { transaction -> Void in
         if let message = transaction.getMessage(messageId), message.flags.contains(.Incoming) {
             var updateMessage = false
@@ -38,7 +38,7 @@ func _internal_markMessageContentAsConsumedInteractively(postbox: Postbox, messa
                                 }
                             }
                         } else {
-                            let ghostBaseReadGhostExtras = (UserDefaults.standard.object(forKey: "jerkgram.GhostMode.ReadMessages") as? Bool) ?? false
+                            let ghostBaseReadGhostExtras = JerkgramGhostModePolicy.shared.shouldSuppress(accountPeerId: accountPeerId.toInt64(), peerId: message.id.peerId.toInt64(), flag: .readMessages)
                             let ghostBaseShouldSuppressConsumedSync = ghostBaseReadGhostExtras && message.id.peerId.namespace != Namespaces.Peer.SecretChat
                             if !ghostBaseShouldSuppressConsumedSync {
                                 addSynchronizeConsumeMessageContentsOperation(transaction: transaction, messageIds: [message.id])
@@ -55,10 +55,7 @@ func _internal_markMessageContentAsConsumedInteractively(postbox: Postbox, messa
             for i in 0 ..< updatedAttributes.count {
                 if let attribute = updatedAttributes[i] as? AutoremoveTimeoutMessageAttribute {
                     if attribute.countdownBeginTime == nil || attribute.countdownBeginTime == 0 {
-                        var timeout = attribute.timeout
-                        if let duration = message.secretMediaDuration {
-                            timeout = max(timeout, Int32(duration))
-                        }
+                        let timeout = mediaTimerTimeoutOnOpening(timeout: attribute.timeout, mediaDuration: message.secretMediaDuration)
                         updatedAttributes[i] = AutoremoveTimeoutMessageAttribute(timeout: timeout, countdownBeginTime: timestamp)
                         updateMessage = true
                         
@@ -86,10 +83,7 @@ func _internal_markMessageContentAsConsumedInteractively(postbox: Postbox, messa
                     }
                 } else if let attribute = updatedAttributes[i] as? AutoclearTimeoutMessageAttribute {
                     if attribute.countdownBeginTime == nil || attribute.countdownBeginTime == 0 {
-                        var timeout = attribute.timeout
-                        if let duration = message.secretMediaDuration, timeout != viewOnceTimeout {
-                            timeout = max(timeout, Int32(duration))
-                        }
+                        let timeout = mediaTimerTimeoutOnOpening(timeout: attribute.timeout, mediaDuration: message.secretMediaDuration)
                         updatedAttributes[i] = AutoclearTimeoutMessageAttribute(timeout: timeout, countdownBeginTime: timestamp)
                         updateMessage = true
                         
@@ -133,7 +127,7 @@ func _internal_markMessageContentAsConsumedInteractively(postbox: Postbox, messa
 
 func _internal_markReactionsOrPollVotesAsSeenInteractively(postbox: Postbox, messageId: MessageId) -> Signal<Void, NoError> {
     return postbox.transaction { transaction -> Void in
-        if let message = transaction.getMessage(messageId), (message.tags.contains(.unseenReaction) || message.tags.contains(.unseenPollVote)) {
+        if let message = transaction.getMessage(messageId), message.attributes.contains(where: { ($0 as? ReactionsMessageAttribute)?.hasUnseen == true }) || message.media.contains(where: { ($0 as? TelegramMediaPoll)?.results.hasUnseenVotes == true }) {
             var updateMessage = false
             var updatedAttributes = message.attributes
             var updatedMedia = message.media
@@ -167,9 +161,7 @@ func _internal_markReactionsOrPollVotesAsSeenInteractively(postbox: Postbox, mes
                     if let forwardInfo = currentMessage.forwardInfo {
                         storeForwardInfo = StoreMessageForwardInfo(authorId: forwardInfo.author?.id, sourceId: forwardInfo.source?.id, sourceMessageId: forwardInfo.sourceMessageId, date: forwardInfo.date, authorSignature: forwardInfo.authorSignature, psaType: forwardInfo.psaType, flags: forwardInfo.flags)
                     }
-                    var tags = currentMessage.tags
-                    tags.remove(.unseenReaction)
-                    tags.remove(.unseenPollVote)
+                    let tags = currentMessage.tags
                     return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: updatedAttributes, media: updatedMedia))
                 })
             }
@@ -177,12 +169,15 @@ func _internal_markReactionsOrPollVotesAsSeenInteractively(postbox: Postbox, mes
     }
 }
 
+/// The server's read of a message's contents. A cloud read clears its unseen reactions and votes too (the owner); a
+/// secret chat's read only consumes.
 func markMessageContentAsConsumedRemotely(transaction: Transaction, messageId: MessageId, consumeDate: Int32?) {
     if let message = transaction.getMessage(messageId) {
+        let clearsReactionsAndVotes = messageId.peerId.namespace != Namespaces.Peer.SecretChat
         var updateMessage = false
         var updatedAttributes = message.attributes
         var updatedMedia = message.media
-        var updatedTags = message.tags
+        let updatedTags = message.tags
         
         for i in 0 ..< updatedAttributes.count {
             if let attribute = updatedAttributes[i] as? ConsumableContentMessageAttribute {
@@ -195,8 +190,18 @@ func markMessageContentAsConsumedRemotely(transaction: Transaction, messageId: M
                     transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: messageId, action: nil)
                 }
                 updatedAttributes[i] = ConsumablePersonalMentionMessageAttribute(consumed: true, pending: false)
-                updatedTags.remove(.unseenPersonalMessage)
                 updateMessage = true
+            } else if clearsReactionsAndVotes, let attribute = updatedAttributes[i] as? ReactionsMessageAttribute, attribute.hasUnseen {
+                updatedAttributes[i] = attribute.withAllSeen()
+                updateMessage = true
+            }
+        }
+        if clearsReactionsAndVotes {
+            for i in 0 ..< updatedMedia.count {
+                if let poll = updatedMedia[i] as? TelegramMediaPoll, poll.results.hasUnseenVotes == true {
+                    updatedMedia[i] = poll.withoutUnreadResults()
+                    updateMessage = true
+                }
             }
         }
         

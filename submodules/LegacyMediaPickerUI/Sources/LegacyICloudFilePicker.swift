@@ -151,11 +151,28 @@ public enum LegacyICloudFilePickerMode {
     }
 }
 
-public func legacyICloudFilePicker(theme: PresentationTheme, mode: LegacyICloudFilePickerMode = .default, hasMultiselection: Bool = false, url: URL? = nil, documentTypes: [String] = ["public.item"], forceDarkTheme: Bool = false, dismissed: @escaping () -> Void = {}, completion: @escaping ([URL]) -> Void) -> ViewController {
+public func legacyICloudFilePicker(theme: PresentationTheme, mode: LegacyICloudFilePickerMode = .default, hasMultiselection: Bool = false, url: URL? = nil, documentTypes: [String] = ["public.item"], forceDarkTheme: Bool = false, completionAfterDismissal: Bool = false, dismissed: @escaping () -> Void = {}, completion: @escaping ([URL]) -> Void) -> ViewController {
     var dismissImpl: (() -> Void)?
-    let legacyController = LegacyICloudFileController(presentation: .modal(animateIn: true), theme: theme, completion: { urls in
-        dismissImpl?()
+    // Opt-in consumers that present a confirmation must wait for the native
+    // wrapper and UIKit document picker to finish dismissing. Existing callers
+    // keep their original callback timing by default.
+    var pendingURLs: [URL]?
+    var dismissalStarted = false
+    var dismissalFinished = false
+    var resultDelivered = false
+    let deliverResult: () -> Void = {
+        guard dismissalFinished, !resultDelivered, let urls = pendingURLs else { return }
+        resultDelivered = true
         completion(urls)
+    }
+    let legacyController = LegacyICloudFileController(presentation: .modal(animateIn: true), theme: theme, completion: { urls in
+        if completionAfterDismissal {
+            pendingURLs = urls
+            dismissImpl?()
+        } else {
+            dismissImpl?()
+            completion(urls)
+        }
     })
     legacyController.statusBar.statusBarStyle = .Black
     
@@ -173,6 +190,8 @@ public func legacyICloudFilePicker(theme: PresentationTheme, mode: LegacyICloudF
     controller.forceDarkTheme = forceDarkTheme || theme.overallDarkAppearance
     controller.didDisappear = { [weak legacyController] in
         legacyController?.pickerDidDisappear()
+        // Original DocumentPickerPresentation permits the real pick delegate
+        // after disappearance. Do not invent a cancelled result here.
         dismissImpl?()
     }
     controller.delegate = legacyController
@@ -192,11 +211,46 @@ public func legacyICloudFilePicker(theme: PresentationTheme, mode: LegacyICloudF
         }
     }
     
-    dismissImpl = { [weak legacyController] in
-        if let legacyController = legacyController {
-            legacyController.dismiss()
+    dismissImpl = { [weak legacyController, weak controller] in
+        if completionAfterDismissal {
+            // didDisappear and the delegate can both request dismissal. Keep
+            // one animation and deliver selected/cancelled URLs exactly once.
+            guard !dismissalStarted else {
+                deliverResult()
+                return
+            }
+            dismissalStarted = true
+            let finished: () -> Void = {
+                dismissalFinished = true
+                dismissed()
+                deliverResult()
+            }
+            let dismissWrapper: () -> Void = { [weak legacyController] in
+                if let legacyController {
+                    legacyController.dismiss(completion: finished)
+                } else {
+                    finished()
+                }
+            }
+            // The Files controller is presented by UIKit above the native
+            // Telegram wrapper. Both layers must finish, in that order.
+            if let controller, controller.presentingViewController != nil {
+                if controller.isBeingDismissed, let transition = controller.transitionCoordinator {
+                    transition.animate(alongsideTransition: nil, completion: { _ in
+                        dismissWrapper()
+                    })
+                } else {
+                    controller.dismiss(animated: true, completion: dismissWrapper)
+                }
+            } else {
+                dismissWrapper()
+            }
+        } else {
+            if let legacyController = legacyController {
+                legacyController.dismiss()
+            }
+            dismissed()
         }
-        dismissed()
     }
     legacyController.bindHost(DocumentPickerHostViewController())
     return legacyController

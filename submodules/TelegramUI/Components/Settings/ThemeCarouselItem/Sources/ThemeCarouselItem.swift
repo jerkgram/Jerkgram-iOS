@@ -853,9 +853,12 @@ public class ThemeCarouselThemeItemNode: ListViewItemNode, ItemListItemNode {
                     if params.isStandalone {
                         strongSelf.topStripeNode.isHidden = true
                         strongSelf.bottomStripeNode.isHidden = true
+                        strongSelf.maskNode.image = nil
                         strongSelf.maskNode.isHidden = true
                         strongSelf.backgroundNode.isHidden = true
                     } else {
+                        strongSelf.maskNode.isHidden = false
+                        strongSelf.backgroundNode.isHidden = false
                         let hasCorners = itemListHasRoundedBlockLayout(params)
                         var hasTopCorners = false
                         var hasBottomCorners = false
@@ -882,7 +885,7 @@ public class ThemeCarouselThemeItemNode: ListViewItemNode, ItemListItemNode {
                         
                         strongSelf.bottomStripeNode.isHidden = true
                         
-                        strongSelf.maskNode.image = hasCorners ? PresentationResourcesItemList.cornersImage(item.theme, top: hasTopCorners, bottom: hasBottomCorners) : nil
+                        strongSelf.maskNode.image = hasCorners ? PresentationResourcesItemList.cornersImage(item.theme, top: hasTopCorners, bottom: hasBottomCorners, glass: item.theme.list.blocksBackgroundColor.cgColor.alpha == 0.0) : nil
                         
                         strongSelf.topStripeNode.frame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: layoutSize.width, height: separatorHeight))
                         strongSelf.bottomStripeNode.frame = CGRect(origin: CGPoint(x: bottomStripeInset, y: contentSize.height + bottomStripeOffset), size: CGSize(width: layoutSize.width - bottomStripeInset, height: separatorHeight))
@@ -892,6 +895,7 @@ public class ThemeCarouselThemeItemNode: ListViewItemNode, ItemListItemNode {
 
                     strongSelf.backgroundNode.frame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: params.width, height: contentSize.height + min(insets.top, separatorHeight) + min(insets.bottom, separatorHeight)))
                     strongSelf.maskNode.frame = strongSelf.backgroundNode.frame.inset(by: UIEdgeInsets(top: 0.0, left: params.leftInset, bottom: 0.0, right: params.rightInset))
+                    PresentationResourcesItemList.updateTranslucentRowCorners(strongSelf.containerNode)
 
                     var listInsets = UIEdgeInsets()
                     listInsets.top += params.leftInset + 12.0

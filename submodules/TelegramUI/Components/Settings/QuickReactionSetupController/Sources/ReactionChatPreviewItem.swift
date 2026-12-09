@@ -12,8 +12,16 @@ import AccountContext
 import WallpaperBackgroundNode
 import ReactionSelectionNode
 import AnimationCache
+import ComponentFlow
+import BundleIconComponent
+import GlassBarButtonComponent
 
 class ReactionChatPreviewItem: ListViewItem, ItemListItem {
+    var previewMessages: [EngineMessage]?
+    var previewContextMenuMessageId: EngineMessage.Id?
+    var previewContextMenu: ((EngineMessage, Bool, ASDisplayNode, CGRect, UIGestureRecognizer?, CGPoint?) -> Void)?
+    var previewAllowsMessageInteraction = false
+    var closeHistory: (() -> Void)?
     let context: AccountContext
     let theme: PresentationTheme
     let strings: PresentationStrings
@@ -49,26 +57,22 @@ class ReactionChatPreviewItem: ListViewItem, ItemListItem {
     func nodeConfiguredForParams(async: @escaping (@escaping () -> Void) -> Void, params: ListViewItemLayoutParams, synchronousLoads: Bool, neighbors: ListViewItemNeighbors, completion: @escaping (ListViewItemNode, @escaping () -> (Signal<Void, NoError>?, (ListViewItemApply) -> Void)) -> Void) {
         Queue.mainQueue().async {
             let node = ReactionChatPreviewItemNode()
-            let (layout, apply) = node.asyncLayout()(self, params, itemListNeighbors(item: self, topFacet: neighbors.previous?.base(ItemListNeighborFacet.self), bottomFacet: neighbors.next?.base(ItemListNeighborFacet.self)))
-            
-            node.contentSize = layout.contentSize
-            node.insets = layout.insets
-            
-            completion(node, {
-                return (nil, { _ in apply(.None) })
-            })
+            node.preparePreview(item: self, params: params) { prepared in
+                let (layout, apply) = node.asyncLayout(preparedPreviewNodes: prepared)(self, params, itemListNeighbors(item: self, topFacet: neighbors.previous?.base(ItemListNeighborFacet.self), bottomFacet: neighbors.next?.base(ItemListNeighborFacet.self)))
+                node.contentSize = layout.contentSize
+                node.insets = layout.insets
+                completion(node, { (nil, { _ in apply(.None) }) })
+            }
         }
     }
     
     func updateNode(async: @escaping (@escaping () -> Void) -> Void, node: @escaping () -> ListViewItemNode, params: ListViewItemLayoutParams, neighbors: ListViewItemNeighbors, animation: ListViewItemUpdateAnimation, completion: @escaping (ListViewItemNodeLayout, @escaping (ListViewItemApply) -> Void) -> Void) {
         Queue.mainQueue().async {
             if let nodeValue = node() as? ReactionChatPreviewItemNode {
-                let makeLayout = nodeValue.asyncLayout()
-                
-                let (layout, apply) = makeLayout(self, params, itemListNeighbors(item: self, topFacet: neighbors.previous?.base(ItemListNeighborFacet.self), bottomFacet: neighbors.next?.base(ItemListNeighborFacet.self)))
-                completion(layout, { _ in
-                    apply(animation)
-                })
+                nodeValue.preparePreview(item: self, params: params) { prepared in
+                    let (layout, apply) = nodeValue.asyncLayout(preparedPreviewNodes: prepared)(self, params, itemListNeighbors(item: self, topFacet: neighbors.previous?.base(ItemListNeighborFacet.self), bottomFacet: neighbors.next?.base(ItemListNeighborFacet.self)))
+                    completion(layout, { _ in apply(animation) })
+                }
             }
         }
     }
@@ -82,8 +86,12 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
     
     private let clippingNode: ASDisplayNode
     private let containerNode: ASDisplayNode
+    private var historyBackButton: ComponentView<Empty>?
     
     private var messageNode: ListViewItemNode?
+    private var previewNodes: [ListViewItemNode] = []
+    private var previewMessageIds: [EngineMessage.Id] = []
+    private var previewRecognizer: TapLongTapOrDoubleTapGestureRecognizer?
     
     private var item: ReactionChatPreviewItem?
     private(set) weak var standaloneReactionAnimation: StandaloneReactionAnimation?
@@ -101,6 +109,7 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
         self.bottomStripeNode.isLayerBacked = true
         
         self.maskNode = ASImageNode()
+        self.maskNode.isUserInteractionEnabled = false
         
         self.clippingNode = ASDisplayNode()
         self.clippingNode.clipsToBounds = true
@@ -123,12 +132,69 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
         super.didLoad()
         
         let recognizer = TapLongTapOrDoubleTapGestureRecognizer(target: self, action: #selector(self.tapLongTapOrDoubleTapGesture(_:)))
-        recognizer.tapActionAtPoint = { _ in
-            return .waitForDoubleTap
+        recognizer.tapActionAtPoint = { [weak self] point in
+            guard let self else { return .fail }
+            return self.item?.previewAllowsMessageInteraction == true ? .fail : .waitForDoubleTap
         }
+        self.previewRecognizer = recognizer
         self.view.addGestureRecognizer(recognizer)
+        self.updatePreviewGesture()
     }
     
+    private func updatePreviewGesture() {
+        self.previewRecognizer?.isEnabled = self.item?.previewMessages == nil
+    }
+
+    /// Complete every native child through its configuration/update callback
+    /// before measuring the enclosing original Quick Reaction container.
+    /// Keep collection correct whether the callback runs inline or is deferred.
+    func preparePreview(item: ReactionChatPreviewItem, params: ListViewItemLayoutParams, completion: @escaping ([ListViewItemNode]) -> Void) {
+        guard let messages = item.previewMessages, !messages.isEmpty else { completion([]); return }
+        if self.backgroundNode == nil {
+            self.backgroundNode = createWallpaperBackgroundNode(context: item.context, forChatDisplay: false)
+        }
+        self.backgroundNode?.update(wallpaper: item.wallpaper, animated: false)
+        self.backgroundNode?.updateBubbleTheme(bubbleTheme: item.theme, bubbleCorners: item.chatBubbleCorners)
+        var currentNodes = Dictionary(zip(self.previewMessageIds, self.previewNodes), uniquingKeysWith: { first, _ in first })
+        let orderedMessages = Array(messages.reversed())
+        var prepared = Array<ListViewItemNode?>(repeating: nil, count: messages.count)
+        var remainingCount = messages.count
+        func collect(_ node: ListViewItemNode, at index: Int) {
+            let acceptsMenu = item.previewContextMenu != nil && (item.previewContextMenuMessageId == nil || item.previewContextMenuMessageId == orderedMessages[index].id)
+            node.isUserInteractionEnabled = item.previewAllowsMessageInteraction || acceptsMenu
+            prepared[index] = node
+            remainingCount -= 1
+            if remainingCount == 0 {
+                completion(prepared.compactMap { $0 })
+            }
+        }
+        let previews = orderedMessages.map { message in
+            let acceptsMenu = item.previewContextMenuMessageId == nil || item.previewContextMenuMessageId == message.id
+            return item.context.sharedContext.jerkgramMakeSettingsPreviewItem(context: item.context, messages: [message], theme: item.theme, strings: item.strings, wallpaper: item.wallpaper, fontSize: item.fontSize, chatBubbleCorners: item.chatBubbleCorners, dateTimeFormat: item.dateTimeFormat, nameOrder: item.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: self.backgroundNode, availableReactions: nil, accountPeer: nil, isCentered: false, isPreview: false, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false, activateGiftMessageInput: nil, openMessageContextMenu: acceptsMenu ? item.previewContextMenu : nil)
+        }
+        for (index, preview) in previews.enumerated() {
+            let neighbors = ListViewItemNeighbors(
+                previous: index == 0 ? nil : previews[index - 1].neighborDescriptor,
+                next: index == previews.count - 1 ? nil : previews[index + 1].neighborDescriptor
+            )
+            if let current = currentNodes.removeValue(forKey: orderedMessages[index].id) {
+                preview.updateNode(async: { $0() }, node: { current }, params: params, neighbors: neighbors, animation: .None, completion: { layout, apply in
+                    current.contentSize = layout.contentSize
+                    current.insets = layout.insets
+                    current.frame = CGRect(origin: .zero, size: layout.size)
+                    apply(ListViewItemApply())
+                    collect(current, at: index)
+                })
+            } else {
+                preview.nodeConfiguredForParams(async: { $0() }, params: params, synchronousLoads: false, neighbors: neighbors, completion: { created, apply in
+                    apply().1(ListViewItemApply())
+                    created.frame = CGRect(origin: .zero, size: CGSize(width: created.contentSize.width, height: created.contentSize.height + created.insets.top + created.insets.bottom))
+                    collect(created, at: index)
+                })
+            }
+        }
+    }
+
     @objc private func tapLongTapOrDoubleTapGesture(_ recognizer: TapLongTapOrDoubleTapGestureRecognizer) {
         switch recognizer.state {
         case .ended:
@@ -146,6 +212,13 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
     }
     
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if let backView = self.historyBackButton?.view, !backView.isHidden,
+           let hit = backView.hitTest(backView.convert(point, from: self.view), with: event) {
+            return hit
+        }
+        if self.item?.previewAllowsMessageInteraction == true || self.item?.previewContextMenu != nil {
+            return super.hitTest(point, with: event)
+        }
         if self.bounds.contains(point) {
             return self.view
         } else {
@@ -277,7 +350,7 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
         }
     }
     
-    func asyncLayout() -> (_ item: ReactionChatPreviewItem, _ params: ListViewItemLayoutParams, _ neighbors: ItemListNeighbors) -> (ListViewItemNodeLayout, (ListViewItemUpdateAnimation) -> Void) {
+    func asyncLayout(preparedPreviewNodes: [ListViewItemNode] = []) -> (_ item: ReactionChatPreviewItem, _ params: ListViewItemLayoutParams, _ neighbors: ItemListNeighbors) -> (ListViewItemNodeLayout, (ListViewItemUpdateAnimation) -> Void) {
         let currentNode = self.messageNode
 
         let previousItem = self.item
@@ -317,6 +390,7 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
             let messageItem = item.context.sharedContext.makeChatMessagePreviewItem(context: item.context, messages: [EngineMessage(EngineRawMessage(stableId: 1, stableVersion: 0, id: EngineMessage.Id(peerId: chatPeerId, namespace: 0, id: 1), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 66000, flags: [.Incoming], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: peers[userPeerId], text: messageText, attributes: attributes, media: [], peers: peers, associatedMessages: messages, associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:]))], theme: item.theme, strings: item.strings, wallpaper: item.wallpaper, fontSize: item.fontSize, chatBubbleCorners: item.chatBubbleCorners, dateTimeFormat: item.dateTimeFormat, nameOrder: item.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: currentBackgroundNode, availableReactions: item.availableReactions, accountPeer: item.accountPeer.flatMap(EnginePeer.init), isCentered: true, isPreview: item.reaction == nil, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false, activateGiftMessageInput: nil)
             
             var node: ListViewItemNode?
+            if item.previewMessages == nil {
             if let current = currentNode {
                 node = current
                 messageItem.updateNode(async: { $0() }, node: { return current }, params: params, neighbors: .none, animation: .System(duration: 0.4, transition: ControlledTransition(duration: 0.4, curve: .spring, interactive: false)), completion: { (layout, apply) in
@@ -337,13 +411,17 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
                 node?.isUserInteractionEnabled = false
             }
             
-            var contentSize = CGSize(width: params.width, height: 16.0 + 16.0)
+            }
+            let previewNodes = item.previewMessages == nil ? [] : preparedPreviewNodes
+            let historyBackSize: CGFloat = item.closeHistory == nil ? 0.0 : 44.0
+            var contentSize = CGSize(width: params.width, height: 16.0 + 16.0 + historyBackSize)
             if let node = node {
                 contentSize.height += node.frame.size.height
             }
             if item.reaction == nil {
                 //contentSize.height += 34.0
             }
+            for previewNode in previewNodes { contentSize.height += previewNode.frame.height }
             insets = itemListNeighborsGroupedInsets(neighbors, params)
             
             let layout = ListViewItemNodeLayout(contentSize: contentSize, insets: insets)
@@ -361,13 +439,14 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
                     }
                        
                     strongSelf.item = item
+                    strongSelf.updatePreviewGesture()
                     
                     if let currentBackgroundNode {
                         currentBackgroundNode.update(wallpaper: item.wallpaper, animated: false)
                         currentBackgroundNode.updateBubbleTheme(bubbleTheme: item.theme, bubbleCorners: item.chatBubbleCorners)
                     }
                     
-                    if strongSelf.genericReactionEffectDisposable == nil {
+                    if item.previewMessages == nil && strongSelf.genericReactionEffectDisposable == nil {
                         strongSelf.loadNextGenericReactionEffect(context: item.context)
                     }
                     
@@ -375,7 +454,26 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
                     
                     animation.animator.updateFrame(layer: strongSelf.clippingNode.layer, frame: CGRect(origin: CGPoint(), size: contentSize), completion: nil)
                     
-                    var topOffset: CGFloat = 16.0
+                    if let closeHistory = item.closeHistory {
+                        let button = strongSelf.historyBackButton ?? ComponentView<Empty>()
+                        strongSelf.historyBackButton = button
+                        let size = CGSize(width: historyBackSize, height: historyBackSize)
+                        let _ = button.update(transition: .immediate, component: AnyComponent(GlassBarButtonComponent(
+                            size: size, backgroundColor: nil, isDark: true, state: .glass,
+                            component: AnyComponentWithIdentity(id: "historyBack", component: AnyComponent(BundleIconComponent(name: "Navigation/Back", tintColor: .white))), action: { _ in closeHistory() }
+                        )), environment: {}, containerSize: size)
+                        if let view = button.view {
+                            strongSelf.clippingNode.view.addSubview(view)
+                            view.frame = CGRect(x: params.leftInset + 24.0, y: 8.0, width: size.width, height: size.height)
+                            view.accessibilityLabel = item.strings.Common_Back
+                        }
+                    } else if let button = strongSelf.historyBackButton {
+                        button.view?.removeFromSuperview()
+                        strongSelf.historyBackButton = nil
+                    }
+                    // The chat container rotates its children. The final inset in
+                    // chat coordinates is the top clearance in screen coordinates.
+                    var topOffset = 16.0
                     if let node = node {
                         strongSelf.messageNode = node
                         if node.supernode == nil {
@@ -386,12 +484,24 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
                         topOffset += node.frame.size.height
                     }
 
+                    for previous in strongSelf.previewNodes where !previewNodes.contains(where: { $0 === previous }) { previous.removeFromSupernode() }
+                    if item.previewMessages != nil { strongSelf.messageNode?.removeFromSupernode(); strongSelf.messageNode = nil }
+                    strongSelf.previewNodes = previewNodes
+                    strongSelf.previewMessageIds = item.previewMessages.map { $0.reversed().map(\.id) } ?? []
+                    for previewNode in previewNodes {
+                        if previewNode.supernode == nil { strongSelf.containerNode.addSubnode(previewNode) }
+                        previewNode.updateFrame(CGRect(origin: CGPoint(x: 0.0, y: topOffset), size: previewNode.frame.size), within: contentSize)
+                        topOffset += previewNode.frame.height
+                    }
+
                     strongSelf.topStripeNode.backgroundColor = item.theme.list.itemBlocksSeparatorColor
                     strongSelf.bottomStripeNode.backgroundColor = item.theme.list.itemBlocksSeparatorColor
 
-                    if let currentBackgroundNode = currentBackgroundNode, strongSelf.backgroundNode !== currentBackgroundNode {
+                    if let currentBackgroundNode = currentBackgroundNode {
                         strongSelf.backgroundNode = currentBackgroundNode
-                        strongSelf.clippingNode.insertSubnode(currentBackgroundNode, at: 0)
+                        if currentBackgroundNode.supernode == nil {
+                            strongSelf.clippingNode.insertSubnode(currentBackgroundNode, at: 0)
+                        }
                     }
 
                     if strongSelf.topStripeNode.supernode == nil {
@@ -458,6 +568,10 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
                     strongSelf.topStripeNode.frame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: layoutSize.width, height: separatorHeight))
                     strongSelf.bottomStripeNode.frame = CGRect(origin: CGPoint(x: bottomStripeInset, y: contentSize.height + bottomStripeOffset), size: CGSize(width: layoutSize.width - bottomStripeInset - params.rightInset - separatorRightInset, height: separatorHeight))
                     
+                    if let backView = strongSelf.historyBackButton?.view {
+                        strongSelf.clippingNode.view.bringSubviewToFront(backView)
+                    }
+
                     if let previousItem = previousItem, previousItem.reaction != item.reaction {
                         strongSelf.beginReactionAnimation()
                     }
@@ -473,4 +587,15 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
     override func animateRemoved(_ currentTimestamp: Double, duration: Double) {
         self.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.15, removeOnCompletion: false)
     }
+}
+
+// Reuses the actual Quick Reaction item and its node/layout/gesture pipeline.
+public func jerkgramQuickReactionPreviewItem(context: AccountContext, presentationData: PresentationData, sectionId: ItemListSectionId, messages: [EngineMessage], allowsMessageInteraction: Bool = false, closeHistory: (() -> Void)? = nil, contextMenuMessageId: EngineMessage.Id? = nil, contextMenu: ((EngineMessage, Bool, ASDisplayNode, CGRect, UIGestureRecognizer?, CGPoint?) -> Void)? = nil) -> ListViewItem {
+    let item = ReactionChatPreviewItem(context: context, theme: presentationData.theme, strings: presentationData.strings, systemStyle: .glass, sectionId: sectionId, fontSize: presentationData.chatFontSize, chatBubbleCorners: presentationData.chatBubbleCorners, wallpaper: presentationData.chatWallpaper, dateTimeFormat: presentationData.dateTimeFormat, nameDisplayOrder: presentationData.nameDisplayOrder, availableReactions: nil, reaction: nil, accountPeer: nil, toggleReaction: {})
+    item.previewMessages = messages
+    item.previewAllowsMessageInteraction = allowsMessageInteraction
+    item.closeHistory = closeHistory
+    item.previewContextMenuMessageId = contextMenuMessageId
+    item.previewContextMenu = contextMenu
+    return item
 }

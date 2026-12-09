@@ -40,8 +40,12 @@ final class StorageCategoriesComponent: Component {
     let categories: [CategoryData]
     let isOtherExpanded: Bool
     let displayAction: Bool
+    let isReadOnly: Bool
+    let decimalSeparator: String
     let toggleCategorySelection: (StorageUsageScreenComponent.Category) -> Void
     let toggleOtherExpanded: () -> Void
+    let actionTitle: String?
+    let actionEnabled: Bool
     let clearAction: () -> Void
     
     init(
@@ -52,6 +56,10 @@ final class StorageCategoriesComponent: Component {
         displayAction: Bool,
         toggleCategorySelection: @escaping (StorageUsageScreenComponent.Category) -> Void,
         toggleOtherExpanded: @escaping () -> Void,
+        isReadOnly: Bool = false,
+        decimalSeparator: String = ".",
+        actionTitle: String? = nil,
+        actionEnabled: Bool = true,
         clearAction: @escaping () -> Void
     ) {
         self.theme = theme
@@ -59,12 +67,17 @@ final class StorageCategoriesComponent: Component {
         self.categories = categories
         self.isOtherExpanded = isOtherExpanded
         self.displayAction = displayAction
+        self.isReadOnly = isReadOnly
+        self.decimalSeparator = decimalSeparator
         self.toggleCategorySelection = toggleCategorySelection
         self.toggleOtherExpanded = toggleOtherExpanded
+        self.actionTitle = actionTitle
+        self.actionEnabled = actionEnabled
         self.clearAction = clearAction
     }
     
     static func ==(lhs: StorageCategoriesComponent, rhs: StorageCategoriesComponent) -> Bool {
+        if lhs.isReadOnly != rhs.isReadOnly || lhs.decimalSeparator != rhs.decimalSeparator { return false }
         if lhs.theme !== rhs.theme {
             return false
         }
@@ -77,6 +90,7 @@ final class StorageCategoriesComponent: Component {
         if lhs.isOtherExpanded != rhs.isOtherExpanded {
             return false
         }
+        if lhs.actionTitle != rhs.actionTitle || lhs.actionEnabled != rhs.actionEnabled { return false }
         if lhs.displayAction != rhs.displayAction {
             return false
         }
@@ -154,6 +168,8 @@ final class StorageCategoriesComponent: Component {
                         isExpandedLevel: false,
                         isExpanded: expandedCategory == category.key,
                         hasNext: i != component.categories.count - 1,
+                        isReadOnly: component.isReadOnly,
+                        decimalSeparator: component.decimalSeparator,
                         action: { [weak self] key, actionType in
                             guard let self, let component = self.component else {
                                 return
@@ -203,7 +219,10 @@ final class StorageCategoriesComponent: Component {
             if component.displayAction {
                 let clearTitle: String
                 let label: String?
-                if totalSelectedSize == 0 {
+                if let actionTitle = component.actionTitle {
+                    clearTitle = actionTitle
+                    label = nil
+                } else if totalSelectedSize == 0 {
                     clearTitle = component.strings.StorageManagement_ClearSelected
                     label = nil
                 } else if hasDeselected {
@@ -244,7 +263,7 @@ final class StorageCategoriesComponent: Component {
                                     HStack(buttonContents, spacing: 4.0)
                                 )
                             ),
-                            isEnabled: totalSelectedSize != 0,
+                            isEnabled: component.actionEnabled && (component.actionTitle != nil || totalSelectedSize != 0),
                             displaysProgress: false,
                             action: { [weak self] in
                                 guard let self, let component = self.component else {

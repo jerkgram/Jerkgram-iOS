@@ -11,6 +11,7 @@ import MultilineTextWithEntitiesComponent
 import TextFormat
 import TelegramStringFormatting
 import Markdown
+import GiftViewScreen
 
 final class BalanceComponent: Component {
     private let context: AccountContext
@@ -75,16 +76,16 @@ final class BalanceComponent: Component {
             self.componentState = state
             
             if self.balanceDisposable == nil {
-                if let starsContext = component.context.starsContext, let tonContext = component.context.tonContext {
+                if let starsContext = component.context.starsContext {
                     self.balanceDisposable = combineLatest(queue: Queue.mainQueue(),
                         starsContext.state,
-                        JerkgramLocalGramBalance.displayedBalance(accountPeerId: component.context.account.peerId.toInt64(), native: tonContext.state |> map { $0?.balance.value ?? 0 })
-                    ).start(next: { [weak self] starsState, tonState in
+                        JerkgramLocalGramBalance.displayedBalance(accountPeerId: component.context.account.peerId.toInt64(), native: giftGramsBalance(context: component.context))
+                    ).start(next: { [weak self] starsState, gramsBalance in
                         guard let self else {
                             return
                         }
                         self.starsBalance = starsState?.balance.value ?? 0
-                        self.tonBalance = tonState
+                        self.tonBalance = gramsBalance
                         if !self.isUpdating {
                             self.componentState?.updated()
                         }

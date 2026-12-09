@@ -15,6 +15,8 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
     private let context: AccountContext
     
     private var presentationData: PresentationData
+    // Retain the unprojected owner feed so OFF restores the exact original theme.
+    private var jerkgramBasePresentationData: PresentationData
     private var presentationDataDisposable: Disposable?
     
     private var customTitle: String?
@@ -24,7 +26,7 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
     private let filter: ChatListNodePeersFilter
     private let forumPeerId: (id: EnginePeer.Id, isMonoforum: Bool)?
     private let selectForumThreads: Bool
-    private let suggestedPeers: [EnginePeer]
+    private let topPeers: [ChatListNodeTopPeer]
     private let excludedPeerIds: Set<EnginePeer.Id>
     
     private let attemptSelection: ((EnginePeer, Int64?, ChatListDisabledPeerReason) -> Void)?
@@ -47,6 +49,7 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
     }
     
     public var customDismiss: (() -> Void)?
+    public var didDisappear: (() -> Void)?
     
     private var peerSelectionNode: PeerSelectionControllerNode {
         return super.displayNode as! PeerSelectionControllerNode
@@ -96,6 +99,10 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
     
     private var validLayout: ContainerViewLayout?
     
+    /// `PeerSelectionControllerNode.pinnedHeaderDisplayFractionUpdated`'s last value, and the bar's colour made of it.
+    private var pinnedHeaderDisplayFraction: CGFloat = 0.0
+    private var navigationBarEdgeEffectColor: UIColor?
+    
     public init(_ params: PeerSelectionControllerParams) {
         self.context = params.context
         self.filter = params.filter
@@ -104,7 +111,9 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         self.hasChatListSelector = params.hasChatListSelector
         self.hasContactSelector = params.hasContactSelector
         self.hasGlobalSearch = params.hasGlobalSearch
-        self.presentationData = params.updatedPresentationData?.initial ?? params.context.sharedContext.currentPresentationData.with { $0 }
+        let initialPresentationData = params.updatedPresentationData?.initial ?? params.context.sharedContext.currentPresentationData.with { $0 }
+        self.jerkgramBasePresentationData = initialPresentationData
+        self.presentationData = initialPresentationData
         self.attemptSelection = params.attemptSelection
         self.createNewGroup = params.createNewGroup
         self.pretendPresentedInModal = params.pretendPresentedInModal
@@ -117,7 +126,12 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         self.immediatelySwitchToContacts = params.immediatelySwitchToContacts
         self.immediatelyActivateMultipleSelection = params.immediatelyActivateMultipleSelection
         self.multipleSelectionLimit = params.multipleSelectionLimit
-        self.suggestedPeers = params.suggestedPeers
+        var topPeers: [ChatListNodeTopPeer] = []
+        if let (channel, monoforum) = params.channelDirectMessages {
+            topPeers.append(.channelDirectMessages(channel: channel, monoforum: monoforum))
+        }
+        topPeers.append(contentsOf: params.suggestedPeers.map(ChatListNodeTopPeer.peer))
+        self.topPeers = topPeers
         self.excludedPeerIds = params.excludedPeerIds
         
         super.init(navigationBarPresentationData: NavigationBarPresentationData(presentationData: self.presentationData))
@@ -174,6 +188,8 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         self.presentationDataDisposable = ((params.updatedPresentationData?.signal ?? self.context.sharedContext.presentationData)
         |> deliverOnMainQueue).start(next: { [weak self] presentationData in
             if let strongSelf = self {
+                strongSelf.jerkgramBasePresentationData = presentationData
+                let presentationData = presentationData.withUpdated(theme: presentationData.theme.jerkgramSettingsSurfaceTheme(enabled: strongSelf.jerkgramSettingsSurfaceActive))
                 let previousTheme = strongSelf.presentationData.theme
                 let previousStrings = strongSelf.presentationData.strings
                 
@@ -256,13 +272,34 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         self.filterDisposable.dispose()
     }
     
+    // Reuse Display.ViewController's existing scoped revision/visibility reconciliation.
+    // No picker observer, backdrop renderer or process-wide theme override is added.
+    override public func jerkgramSettingsVisualStateUpdated() {
+        super.jerkgramSettingsVisualStateUpdated()
+        let base = self.jerkgramBasePresentationData
+        self.presentationData = base.withUpdated(theme: base.theme.jerkgramSettingsSurfaceTheme(enabled: self.jerkgramSettingsSurfaceActive))
+        if self.isNodeLoaded { self.updateThemeAndStrings() }
+    }
+
     private func updateThemeAndStrings() {
         self.statusBar.statusBarStyle = self.presentationData.theme.rootController.statusBarStyle.style
-        self.navigationBar?.updatePresentationData(NavigationBarPresentationData(presentationData: self.presentationData), transition: .immediate)
+        self.updateNavigationBarPresentationData(force: true, transition: .immediate)
         self.searchContentNode?.updateThemeAndPlaceholder(theme: self.presentationData.theme, placeholder: self.presentationData.strings.Common_Search)
         self.title = self.customTitle ?? self.presentationData.strings.Conversation_ForwardTitle
         self.navigationItem.backBarButtonItem = UIBarButtonItem(title: self.presentationData.strings.Common_Back, style: .plain, target: nil, action: nil)
         self.peerSelectionNode.updatePresentationData(self.presentationData)
+    }
+
+    /// The bar takes the pinned chats' colour while they are under it, as the chat list's header does
+    /// (`ChatListNavigationBar`): a forward picker lists chats as the chat list's rows, pinned ones on their own background.
+    private func updateNavigationBarPresentationData(force: Bool, transition: ContainedViewLayoutTransition) {
+        let theme = self.presentationData.theme
+        let edgeEffectColor = theme.list.plainBackgroundColor.mixedWith(theme.chatList.pinnedItemBackgroundColor, alpha: self.pinnedHeaderDisplayFraction)
+        if !force, let navigationBarEdgeEffectColor = self.navigationBarEdgeEffectColor, navigationBarEdgeEffectColor.isEqual(edgeEffectColor) {
+            return
+        }
+        self.navigationBarEdgeEffectColor = edgeEffectColor
+        self.navigationBar?.updatePresentationData(NavigationBarPresentationData(presentationData: self.presentationData, hideBackground: false, hideBadge: false, edgeEffectColor: edgeEffectColor), transition: transition)
     }
 
     private func openPeerForSelection(_ peer: EnginePeer, threadId: Int64?) {
@@ -310,7 +347,9 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
                     return
                 }
 
-                if !mainChannel.isMonoForum || mainChannel.hasPermission(.manageDirect) {
+                // A forum lists its topics; a channel's direct messages list their threads only for the channel's
+                // admins (`mainChannel` is then the channel), anyone else writes to the chat itself.
+                if !peer.isMonoForum || mainChannel.hasPermission(.manageDirect) {
                     let displayPeer = EnginePeer(mainChannel)
 
                     let controller = PeerSelectionControllerImpl(
@@ -369,7 +408,7 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
             showPeerTypeRequirements: self.showPeerTypeRequirements,
             hasCreation: self.hasCreation,
             createNewGroup: self.createNewGroup,
-            suggestedPeers: self.suggestedPeers,
+            topPeers: self.topPeers,
             excludedPeerIds: self.excludedPeerIds,
             present: { [weak self] c, a in
                 self?.present(c, in: .window(.root), with: a)
@@ -383,6 +422,14 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         )
         
         self.peerSelectionNode.navigationBar = self.navigationBar
+        
+        self.peerSelectionNode.pinnedHeaderDisplayFractionUpdated = { [weak self] fraction, transition in
+            guard let self else {
+                return
+            }
+            self.pinnedHeaderDisplayFraction = fraction
+            self.updateNavigationBarPresentationData(force: false, transition: transition)
+        }
         
         self.peerSelectionNode.requestSend = { [weak self] peers, peerMap, text, mode, forwardOptionsState, messageEffect in
             self?.multiplePeersSelected?(peers, peerMap, text, mode, forwardOptionsState, messageEffect)
@@ -445,6 +492,12 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         if !self.hasFilters {
             self._ready.set(self.peerSelectionNode.ready)
         }
+    }
+    
+    public override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        
+        self.didDisappear?()
     }
     
     public override func viewDidAppear(_ animated: Bool) {
@@ -519,7 +572,7 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
             
             let isPremium = peerView.peers[peerView.peerId]?.isPremium
             
-            let (_, items) = countAndFilterItems
+            let (items, filtersLimit) = jerkgramChatFolderTabs(countAndFilterItems.1, cloudLimit: isPremium == false ? limits.maxFoldersCount : nil)
             var filterItems: [ChatListFilterTabEntry] = []
             
             for (filter, unreadCount, hasUnmutedUnread) in items {
@@ -566,7 +619,6 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
                     selectedEntryId = .all
                 }
             }
-            let filtersLimit = isPremium == false ? limits.maxFoldersCount : nil
             strongSelf.tabContainerData = (resolvedItems, false, filtersLimit)
             var availableFilters: [ChatListContainerNodeFilter] = []
             var hasAllChats = false

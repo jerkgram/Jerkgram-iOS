@@ -130,6 +130,12 @@ int32_t  mz_crypt_pbkdf2(uint8_t *password, int32_t password_length, uint8_t *sa
     mz_crypt_hmac_create(&hmac1);
     mz_crypt_hmac_create(&hmac2);
     mz_crypt_hmac_create(&hmac3);
+    if (!hmac1 || !hmac2 || !hmac3) {
+        mz_crypt_hmac_delete(&hmac1);
+        mz_crypt_hmac_delete(&hmac2);
+        mz_crypt_hmac_delete(&hmac3);
+        return MZ_MEM_ERROR;
+    }
 
     mz_crypt_hmac_set_algorithm(hmac1, MZ_HASH_SHA1);
     mz_crypt_hmac_set_algorithm(hmac2, MZ_HASH_SHA1);

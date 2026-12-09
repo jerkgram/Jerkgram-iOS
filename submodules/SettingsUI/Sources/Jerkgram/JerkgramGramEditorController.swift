@@ -15,11 +15,13 @@ private struct JerkgramGramDraftState: Equatable {
 }
 
 private final class JerkgramGramEditorArguments {
+    let context: AccountContext
     let setEnabled: (Bool) -> Void
     let setAmount: (String) -> Void
     let applyPreset: (Int64) -> Void
 
-    init(setEnabled: @escaping (Bool) -> Void, setAmount: @escaping (String) -> Void, applyPreset: @escaping (Int64) -> Void) {
+    init(context: AccountContext, setEnabled: @escaping (Bool) -> Void, setAmount: @escaping (String) -> Void, applyPreset: @escaping (Int64) -> Void) {
+        self.context = context
         self.setEnabled = setEnabled
         self.setAmount = setAmount
         self.applyPreset = applyPreset
@@ -27,7 +29,7 @@ private final class JerkgramGramEditorArguments {
 }
 
 private enum JerkgramGramEditorEntry: ItemListNodeEntry {
-    case preview(Int32, String, String)
+    case balance(String, String)
     case toggle(Int32, String, Bool)
     case input(Int32, String, String)
     case preset(Int32, String, Int64)
@@ -35,7 +37,7 @@ private enum JerkgramGramEditorEntry: ItemListNodeEntry {
 
     var section: ItemListSectionId {
         switch self {
-        case .preview: return 0
+        case .balance: return 0
         case .toggle, .input: return 1
         case .preset: return 2
         case .info: return 3
@@ -44,7 +46,8 @@ private enum JerkgramGramEditorEntry: ItemListNodeEntry {
 
     var stableId: Int32 {
         switch self {
-        case let .preview(id, _, _), let .toggle(id, _, _), let .input(id, _, _), let .preset(id, _, _), let .info(id, _): return id
+        case .balance: return -1
+        case let .toggle(id, _, _), let .input(id, _, _), let .preset(id, _, _), let .info(id, _): return id
         }
     }
 
@@ -56,23 +59,17 @@ private enum JerkgramGramEditorEntry: ItemListNodeEntry {
     func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
         let arguments = arguments as! JerkgramGramEditorArguments
         switch self {
-        case let .preview(_, amount, status):
-            return ItemListDisclosureItem(
-                presentationData: presentationData, systemStyle: .glass,
-                icon: UIImage(bundleImageName: "Wallet/TopGram"),
-                title: amount, label: status, labelStyle: .text,
-                sectionId: self.section, style: .blocks,
-                disclosureStyle: .none, action: nil
-            )
+        case let .balance(amount, status):
+            return JerkgramLocalBalanceHeaderItem(presentationData: arguments.context.sharedContext.currentPresentationData.with { $0 }, currency: .gram, amount: amount, status: status)
         case let .toggle(_, title, value):
             return ItemListSwitchItem(
                 presentationData: presentationData, systemStyle: .glass, title: title, value: value,
-                sectionId: self.section, style: .blocks,
-                updated: { arguments.setEnabled($0) }
+                maximumNumberOfLines: 0, sectionId: self.section, style: .blocks,
+                updated: { arguments.setEnabled($0) }, action: { arguments.setEnabled(!value) }
             )
         case let .input(_, title, value):
             return ItemListSingleLineInputItem(
-                presentationData: presentationData,
+                presentationData: presentationData, systemStyle: .glass,
                 title: NSAttributedString(string: title, textColor: presentationData.theme.list.itemPrimaryTextColor),
                 text: value, placeholder: "0", type: .regular(capitalization: false, autocorrection: false),
                 returnKeyType: .done, alignment: .right, spacing: 16.0,
@@ -83,7 +80,7 @@ private enum JerkgramGramEditorEntry: ItemListNodeEntry {
             )
         case let .preset(_, title, value):
             return ItemListActionItem(
-                presentationData: presentationData, title: title, kind: .generic,
+                presentationData: presentationData, systemStyle: .glass, title: title, kind: .generic,
                 alignment: .center, sectionId: self.section, style: .blocks,
                 action: { arguments.applyPreset(value) }
             )
@@ -189,6 +186,7 @@ public func jerkgramGramEditorController(context: AccountContext) -> ViewControl
     }
 
     let arguments = JerkgramGramEditorArguments(
+        context: context,
         setEnabled: { value in
             update { $0.enabled = value }
             autosave.flush() // Toggle affects already-open balance surfaces immediately.
@@ -209,15 +207,15 @@ public func jerkgramGramEditorController(context: AccountContext) -> ViewControl
         let strings = presentationData.strings.jerkgram
         let amount: String
         if state.enabled {
-            amount = jerkgramSanitizeGramDraft(state.amount)
+            amount = JerkgramLocalBalancePresentation.formattedAmount(raw: state.amount, dateTimeFormat: presentationData.dateTimeFormat)
         } else if let nativeBalance {
             amount = formatTonAmountText(nativeBalance, dateTimeFormat: presentationData.dateTimeFormat)
         } else {
             amount = "…" // Native balance not available yet; never substitute the saved zero.
         }
-        let status = strings.gramOverrideSummary(state.enabled, amount)
+        let status = JerkgramLocalBalancePresentation.status(enabled: state.enabled, languageCode: strings.languageCode)
         let entries: [JerkgramGramEditorEntry] = [
-            .preview(1, amount, status),
+            .balance(amount, status),
             .toggle(2, strings.localGramBalance, state.enabled),
             .input(3, strings.gramBalance, state.amount),
             .preset(4, "+ 100 GRAM", 100),
@@ -233,11 +231,13 @@ public func jerkgramGramEditorController(context: AccountContext) -> ViewControl
             ),
             (ItemListNodeState(
                 presentationData: ItemListPresentationData(presentationData), entries: entries,
-                style: .blocks, animateChanges: false
+                style: .blocks,
+                animateChanges: false
             ), arguments as Any)
         )
     }
     controller = ItemListController(context: context, state: signal)
+    controller?.jerkgramPreparesInheritedSettingsSurface = true
     controller?.willDisappear = { _ in autosave.flush() }
     return controller!
 }

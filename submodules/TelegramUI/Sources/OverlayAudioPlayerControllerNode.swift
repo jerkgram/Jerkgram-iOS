@@ -19,6 +19,51 @@ import GlassControls
 import PhotoResources
 import InstantPageUI
 
+// The list uses its own PresentationData stream, independent of the player's
+// chrome. In particular, ListMessageFileItemNode draws a modal block fill for
+// reorderable rows even when displayBackground is false. Give only this list a
+// clear row palette; the one shared material behind it remains the surface owner.
+private final class ProfilePlaylistPresentation {
+    private let enabled: ValuePromise<Bool>
+    private let lock = NSLock()
+    private weak var baseTheme: PresentationTheme?
+    private var projectedTheme: PresentationTheme?
+
+    init(enabled: Bool) {
+        self.enabled = ValuePromise(enabled, ignoreRepeated: true)
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        self.enabled.set(enabled)
+    }
+
+    private func project(_ data: PresentationData, enabled: Bool) -> PresentationData {
+        guard enabled else { return data }
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        let theme = data.theme
+        if self.baseTheme === theme, let projectedTheme = self.projectedTheme {
+            return data.withUpdated(theme: projectedTheme)
+        }
+        let list = theme.list.withUpdated(itemBlocksBackgroundColor: .clear, itemModalBlocksBackgroundColor: .clear)
+        let projected = PresentationTheme(name: theme.name, index: theme.index, referenceTheme: theme.referenceTheme, overallDarkAppearance: theme.overallDarkAppearance, intro: theme.intro, passcode: theme.passcode, rootController: theme.rootController, list: list, chatList: theme.chatList, chat: theme.chat, actionSheet: theme.actionSheet, contextMenu: theme.contextMenu, inAppNotification: theme.inAppNotification, chart: theme.chart, preview: theme.preview)
+        projected.forceSync = theme.forceSync
+        projected.starGift = theme.starGift
+        self.baseTheme = theme
+        self.projectedTheme = projected
+        return data.withUpdated(theme: projected)
+    }
+
+    func data(context: AccountContext, enabled: Bool) -> (initial: PresentationData, signal: Signal<PresentationData, NoError>) {
+        let initial = self.project(context.sharedContext.currentPresentationData.with { $0 }, enabled: enabled)
+        let signal = combineLatest(context.sharedContext.presentationData, self.enabled.get())
+        |> map { [self] data, enabled in
+            return self.project(data, enabled: enabled)
+        }
+        return (initial, signal)
+    }
+}
+
 final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestureRecognizerDelegate {
     let ready = Promise<Bool>()
     
@@ -34,6 +79,9 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
     private let requestAdd: () -> Void
     private let playlistLocation: SharedMediaPlaylistLocation?
     private let isGlobalSearch: Bool
+    private let presentsProfilePlaylist: Bool
+    private let profilePlaylistPresentation: ProfilePlaylistPresentation
+    private var playlistStyleObserver: NSObjectProtocol?
     
     private let controllerInteraction: ChatControllerInteraction
     
@@ -52,6 +100,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
     private let historyFrameTopOverlayNode: ASDisplayNode
     private let historyFrameTopMaskNode: ASImageNode
     private let collapseNode: HighlightableButtonNode
+    private let collapseAccessibilityNode: AccessibilityAreaNode
     private let headerButtons = ComponentView<Empty>()
     private let title = ComponentView<Empty>()
     
@@ -90,6 +139,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         initialMessageId: EngineMessage.Id,
         initialOrder: MusicPlaybackSettingsOrder,
         playlistLocation: SharedMediaPlaylistLocation?,
+        presentsProfilePlaylist: Bool,
         requestDismiss: @escaping () -> Void,
         requestShare: @escaping (ShareControllerSubject) -> Void,
         requestSearchByArtist: @escaping (String) -> Void,
@@ -105,6 +155,10 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         self.requestSearchByArtist = requestSearchByArtist
         self.requestAdd = requestAdd
         self.playlistLocation = playlistLocation
+        self.presentsProfilePlaylist = presentsProfilePlaylist
+        let profileGlass = presentsProfilePlaylist && GhostBaseGlassStyle.isEnabled && GhostBaseGlassStyle.allowsTransparentSurfaces
+        let playlistPresentation = ProfilePlaylistPresentation(enabled: profileGlass)
+        self.profilePlaylistPresentation = playlistPresentation
         self.getParentController = getParentController
         
         if let playlistLocation = playlistLocation as? PeerMessagesPlaylistLocation, case let .custom(messages, canReorder, at, loadMore, _) = playlistLocation.effectiveLocation(context: context) {
@@ -348,7 +402,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         let chatLocationContextHolder = Atomic<ChatLocationContextHolder?>(value: nil)
         self.historyNode = ChatHistoryListNodeImpl(
             context: context,
-            updatedPresentationData: (context.sharedContext.currentPresentationData.with({ $0 }), context.sharedContext.presentationData),
+            updatedPresentationData: playlistPresentation.data(context: context, enabled: profileGlass),
             systemStyle: .glass,
             chatLocation: chatLocation,
             chatLocationContextHolder: chatLocationContextHolder,
@@ -364,10 +418,19 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
             }
         )
         self.historyNode.clipsToBounds = true
+        if presentsProfilePlaylist {
+            self.historyNode.backgroundColor = .clear
+            self.historyNode.isOpaque = false
+        }
         
         self.collapseNode = HighlightableButtonNode()
         self.collapseNode.displaysAsynchronously = false
         self.collapseNode.setImage(generateCollapseIcon(theme: self.presentationData.theme), for: [])
+        
+        // The handle has no tap of its own (the sheet is dragged down); VoiceOver gets it as a button that closes the player.
+        self.collapseAccessibilityNode = AccessibilityAreaNode()
+        self.collapseAccessibilityNode.accessibilityLabel = self.presentationData.strings.VoiceOver_Common_Collapse
+        self.collapseAccessibilityNode.accessibilityTraits = [.button]
         
         self.albumArtBackground = UIVisualEffectView()
         self.albumArtBackground.contentView.addSubview(self.albumArtNode.view)
@@ -494,6 +557,14 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         self.historyFrameTopOverlayClipNode.addSubnode(self.historyFrameTopOverlayNode)
         self.historyFrameNode.addSubnode(self.historyFrameTopMaskNode)
         self.historyFrameNode.addSubnode(self.collapseNode)
+        self.historyFrameNode.addSubnode(self.collapseAccessibilityNode)
+        self.collapseAccessibilityNode.activate = { [weak self] in
+            guard let self else {
+                return false
+            }
+            self.requestDismiss()
+            return true
+        }
         
         self.historyNode.beganInteractiveDragging = { [weak self] _ in
             self?.controlsNode.collapse()
@@ -606,6 +677,9 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
     }
     
     deinit {
+        if let playlistStyleObserver = self.playlistStyleObserver {
+            NotificationCenter.default.removeObserver(playlistStyleObserver)
+        }
         self.presentationDataDisposable?.dispose()
         self.replacementHistoryNodeReadyDisposable.dispose()
         self.dataDisposable?.dispose()
@@ -614,6 +688,18 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
     
     override func didLoad() {
         super.didLoad()
+
+        if self.presentsProfilePlaylist {
+            self.controlsNode.installGlassMaterial(in: self.contentNode.view)
+            self.playlistStyleObserver = NotificationCenter.default.addObserver(forName: GhostBaseGlassStyle.settingsStyleDidChange, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.updatePlaylistSurfaces()
+                if let layout = self.validLayout {
+                    self.containerLayoutUpdated(layout, transition: .immediate)
+                }
+            }
+            self.updatePlaylistSurfaces()
+        }
         
         self.dimNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.dimTapGesture(_:))))
         
@@ -730,17 +816,33 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
     func updatePresentationData(_ presentationData: PresentationData) {
         self.presentationData = presentationData
         
-        self.historyBackgroundContentNode.backgroundColor = self.hasAnyHistoryMessages == true ? self.presentationData.theme.list.itemModalBlocksBackgroundColor.withAlphaComponent(0.94) : self.presentationData.theme.list.modalPlainBackgroundColor.withAlphaComponent(0.94)
-        self.historyFrameLeftOverlayNode.backgroundColor = self.hasAnyHistoryMessages == true ? self.presentationData.theme.list.modalBlocksBackgroundColor.withAlphaComponent(0.94) : self.presentationData.theme.list.modalPlainBackgroundColor.withAlphaComponent(0.94)
-        self.historyFrameRightOverlayNode.backgroundColor = self.hasAnyHistoryMessages == true ? self.presentationData.theme.list.modalBlocksBackgroundColor.withAlphaComponent(0.94) : self.presentationData.theme.list.modalPlainBackgroundColor.withAlphaComponent(0.94)
-        self.historyFrameTopOverlayNode.backgroundColor = self.hasAnyHistoryMessages == true ? self.presentationData.theme.list.modalBlocksBackgroundColor.withAlphaComponent(0.94) : self.presentationData.theme.list.modalPlainBackgroundColor.withAlphaComponent(0.94)
+        self.updatePlaylistSurfaces()
         self.historyFrameTopMaskNode.image = generateCornersImage(theme: self.presentationData.theme)
         
         self.collapseNode.setImage(generateCollapseIcon(theme: self.presentationData.theme), for: [])
+        self.collapseAccessibilityNode.accessibilityLabel = self.presentationData.strings.VoiceOver_Common_Collapse
         
         self.controlsNode.updatePresentationData(self.presentationData)
     }
     
+    private var usesProfilePlaylistGlass: Bool {
+        return self.presentsProfilePlaylist && GhostBaseGlassStyle.isEnabled && GhostBaseGlassStyle.allowsTransparentSurfaces
+    }
+
+    private func updatePlaylistSurfaces() {
+        let glass = self.usesProfilePlaylistGlass
+        self.profilePlaylistPresentation.setEnabled(glass)
+        self.controlsNode.ghostBaseGlassBackgroundEnabled = glass
+        self.dimNode.backgroundColor = glass ? .clear : UIColor(white: 0.0, alpha: 0.18)
+        let list = self.presentationData.theme.list
+        let hasMessages = self.hasAnyHistoryMessages == true
+        self.historyBackgroundContentNode.backgroundColor = glass ? .clear : (hasMessages ? list.itemModalBlocksBackgroundColor : list.modalPlainBackgroundColor).withAlphaComponent(0.94)
+        let frameColor: UIColor = glass ? .clear : (hasMessages ? list.modalBlocksBackgroundColor : list.modalPlainBackgroundColor).withAlphaComponent(0.94)
+        self.historyFrameLeftOverlayNode.backgroundColor = frameColor
+        self.historyFrameRightOverlayNode.backgroundColor = frameColor
+        self.historyFrameTopOverlayNode.backgroundColor = frameColor
+    }
+
     private func dismissAllTooltips() {
         guard let controller = self.getParentController() else {
             return
@@ -814,19 +916,15 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
                         guard let self, let peer else {
                             return
                         }
-                        if let controller = self.context.sharedContext.makePeerInfoController(
-                            context: self.context,
-                            updatedPresentationData: nil,
-                            peer: peer,
-                            mode: .myProfile,
-                            avatarInitiallyExpanded: false,
-                            fromChat: false,
-                            requestsContext: nil
-                        ) {
-                            if let navigationController = (self.getParentController() as? OverlayAudioPlayerControllerImpl)?.parentNavigationController {
+                        let context = self.context
+                        Task { @MainActor [weak self] in
+                            context.sharedContext.pushPeerInfoController(context: context, peer: peer, mode: .myProfile, source: self?.getParentController(), push: { [weak self] controller in
+                                guard let self, let navigationController = (self.getParentController() as? OverlayAudioPlayerControllerImpl)?.parentNavigationController else {
+                                    return
+                                }
                                 self.requestDismiss()
                                 navigationController.pushViewController(controller)
-                            }
+                            })
                         }
                     })
                 }
@@ -1021,7 +1119,8 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
                                 return
                             }
                             self.requestAdd()
-                        }
+                        },
+                        accessibilityLabel: self.presentationData.strings.VoiceOver_Common_Add
                     )
                 )
             }
@@ -1085,6 +1184,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         }
         
         transition.updateFrame(node: self.collapseNode, frame: CGRect(origin: CGPoint(x: 0.0, y: -7.0), size: CGSize(width: layout.size.width, height: 30.0)))
+        transition.updateFrame(node: self.collapseAccessibilityNode, frame: CGRect(origin: CGPoint(x: 0.0, y: -7.0), size: CGSize(width: layout.size.width, height: 30.0)))
         
         self.updateHistoryContentOffset(self.historyNode.visibleContentOffset(), transition: transition)
         
@@ -1282,7 +1382,16 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         if let image = self.historyFrameTopMaskNode.image {
             self.historyFrameTopMaskNode.frame = CGRect(origin: CGPoint(x: listSideMargins.left, y: topOverlayFrame.maxY - 1.0), size: CGSize(width: layout.size.width - listSideMargins.left - listSideMargins.right, height: image.size.height))
         }
-        self.historyFrameTopMaskNode.isHidden = self.controlsNode.hasPlainBackground
+        if self.controlsNode.ghostBaseGlassBackgroundEnabled != self.usesProfilePlaylistGlass {
+            self.updatePlaylistSurfaces()
+        }
+        let profileGlass = self.controlsNode.ghostBaseGlassBackgroundEnabled
+        self.historyFrameTopMaskNode.isHidden = profileGlass || self.controlsNode.hasPlainBackground
+        if profileGlass {
+            let frame = CGRect(x: 0.0, y: backgroundOffset, width: layout.size.width,
+                               height: max(0.0, layout.size.height - backgroundOffset))
+            self.controlsNode.updateGlassMaterialFrame(frame, cornerRadius: 38.0, transition: transition)
+        }
         
         let previousBackgroundFrame = self.historyBackgroundNode.frame
         if !backgroundFrame.equalTo(previousBackgroundFrame) {
@@ -1313,7 +1422,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         let chatLocationContextHolder = Atomic<ChatLocationContextHolder?>(value: nil)
         let historyNode = ChatHistoryListNodeImpl(
             context: self.context,
-            updatedPresentationData: (self.context.sharedContext.currentPresentationData.with({ $0 }), self.context.sharedContext.presentationData),
+            updatedPresentationData: self.profilePlaylistPresentation.data(context: self.context, enabled: self.usesProfilePlaylistGlass),
             systemStyle: .glass,
             chatLocation: self.chatLocation,
             chatLocationContextHolder: chatLocationContextHolder,
@@ -1329,6 +1438,10 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
             }
         )
         historyNode.clipsToBounds = true
+        if self.presentsProfilePlaylist {
+            historyNode.backgroundColor = .clear
+            historyNode.isOpaque = false
+        }
         historyNode.preloadPages = true
         historyNode.stackFromBottom = true
         historyNode.areContentAnimationsEnabled = true

@@ -164,13 +164,14 @@ extension UpdateInterpreter {
             lastName: updateUserNameData.lastName
         )
         //TODO add contact checking for apply first and last name
+        // MARK: Jerkgram PROFILE_OBSERVER_ATOMIC_PUBLIC_NAME_V1
         updatedState.updatePeer(PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(userId)), { peer in
             if let user = peer as? TelegramUser {
                 return user.withUpdatedUsernames(usernames.map { TelegramPeerUsername(apiUsername: $0) })
             } else {
                 return peer
             }
-        })
+        }, jerkgramObserverPublicName: JerkgramProfileObserverPublicName(firstName: updateUserNameData.firstName, lastName: updateUserNameData.lastName))
     }
     
     mutating func applyUserPhone(_ updateUserPhoneData: Api.Update.Cons_updateUserPhone) {

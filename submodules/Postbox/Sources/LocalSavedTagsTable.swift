@@ -278,6 +278,135 @@ final class LocalSavedTagsTable: Table {
             return try C.tagId(k.subdata(in: 5..<21))
         }
     }
+    func portableSnapshot(selfPeerId: PeerId, testing: Bool) throws -> LocalSavedTagsPortableSnapshot {
+        let m = try metadata(selfPeerId)
+        let tags = try definitions()
+        // No owner metadata plus any existing known table row is ambiguous.
+        if read(Data([0])) == nil && (1...7).contains(where: { !rows(prefix: Data([UInt8($0)]), limit: 1).isEmpty }) {
+            throw LocalSavedTagsError.corruptStore
+        }
+        guard Int(m.edges) <= LocalSavedTagsPortableSnapshot.maximumMemberships,
+              tags.reduce(0, { $0 + Int($1.count) }) == Int(m.edges) else { throw LocalSavedTagsError.batchLimit }
+        let byId = Dictionary(uniqueKeysWithValues: tags.map { ($0.id, $0) })
+        var edges: [LocalSavedTagsPortableSnapshot.Membership] = []
+        for tag in tags {
+            let prefix = key(try reversePrefix(tag.id))
+            let uuid = try C.uuid(tag.id)
+            let start = edges.count
+            try stream(start: prefix, end: prefix.successor) { k, d in
+                let item = try C.message(d, owner: selfPeerId)
+                guard item.1 == 1, k == (try self.reverseKey(tag.id, item.0)),
+                      let stored = try self.message(item.0.id.id, owner: selfPeerId),
+                      stored.0 == item.0, self.read(self.primaryPrefix(item.0.id.id) + uuid) == Data([1]),
+                      (try self.checkedRelations(stored.0, count: stored.1, tags: byId)).contains(tag.id),
+                      edges.count < LocalSavedTagsPortableSnapshot.maximumMemberships else { throw LocalSavedTagsError.corruptStore }
+                edges.append(.init(tagId: tag.id, messageId: item.0.id.id, timestamp: item.0.timestamp, threadId: item.0.threadId))
+            }
+            guard edges.count - start == Int(tag.count) else { throw LocalSavedTagsError.corruptStore }
+        }
+        let result = LocalSavedTagsPortableSnapshot(peer: selfPeerId.toInt64(), testing: testing,
+            tags: tags.map { .init(id: $0.id, name: $0.name) }, memberships: edges)
+        try result.validate(peer: selfPeerId.toInt64(), testing: testing)
+        return result
+    }
+
+    /// Additive native metadata import. Plan every definition/relation and
+    /// capacity check before the first mutation (Postbox has no rollback on throw).
+    /// Fresh edges require an actual local Saved Message; unavailable references
+    /// remain in the immutable source for retry. Never create Telegram messages.
+    func importPortable(selfPeerId: PeerId, testing: Bool, snapshot: LocalSavedTagsPortableSnapshot,
+                        stillAuthorized: () -> Bool, resolve: (Int32) -> LocalSavedTagMessage?) throws -> LocalSavedTagsPortableImportResult {
+        try snapshot.validate(peer: selfPeerId.toInt64(), testing: testing)
+        var m = try mutationMetadata(selfPeerId)
+        let definitions = try self.definitions()
+        if read(Data([0])) == nil && (1...7).contains(where: { !rows(prefix: Data([UInt8($0)]), limit: 1).isEmpty }) {
+            throw LocalSavedTagsError.corruptStore
+        }
+        guard definitions.reduce(0, { $0 + Int($1.count) }) == Int(m.edges),
+              Set(definitions.map { $0.name }).count == definitions.count else { throw LocalSavedTagsError.corruptStore }
+        let original = Dictionary(uniqueKeysWithValues: definitions.map { ($0.id, $0) })
+        var tags = original
+        let byName = Dictionary(uniqueKeysWithValues: definitions.map { ($0.name, $0.id) })
+        var target: [String: String] = [:], usedTargets = Set<String>()
+        var created = 0, namesPreserved = 0
+        for source in snapshot.tags {
+            let id: String
+            if let same = original[source.id] {
+                id = same.id
+                if same.name != source.name { namesPreserved += 1 }
+            } else if let sameName = byName[source.name] {
+                id = sameName
+            } else {
+                guard tags.count < 256 else { throw LocalSavedTagsError.tagLimit }
+                guard (m.nextOrder < Int32.max),
+                      m.nextOrder > (definitions.map { $0.order }.max() ?? -1) else { throw LocalSavedTagsError.corruptStore }
+                id = source.id
+                tags[id] = LocalSavedTag(id: id, name: source.name, order: m.nextOrder, count: 0)
+                m.nextOrder += 1
+                created += 1
+            }
+            // Two distinct source definitions must not silently collapse into
+            // a single destination tag after a rename/UUID-name collision.
+            guard usedTargets.insert(id).inserted else { throw LocalSavedTagsError.duplicateName }
+            target[source.id] = id
+        }
+        var byMessage: [Int32: [String]] = [:]
+        for edge in snapshot.memberships {
+            guard let id = target[edge.tagId] else { throw LocalSavedTagsError.invalidTag }
+            byMessage[edge.messageId, default: []].append(id)
+        }
+        var changes: [(LocalSavedTagMessage, Int32, [(Data, Data)])] = []
+        var added = 0, existing = 0, deferred = 0
+        for messageId in byMessage.keys.sorted() {
+            let wanted = byMessage[messageId] ?? []
+            let stored = try message(messageId, owner: selfPeerId)
+            let assigned: Set<String>
+            if let stored {
+                assigned = Set(try checkedRelations(stored.0, count: stored.1, tags: original))
+            } else {
+                guard try relationTags(messageId).isEmpty else { throw LocalSavedTagsError.corruptStore }
+                assigned = []
+            }
+            let new = wanted.filter { !assigned.contains($0) }
+            existing += wanted.count - new.count
+            guard !new.isEmpty else { continue }
+            guard let actual = resolve(messageId) else { deferred += new.count; continue }
+            try validate(actual.id, owner: selfPeerId)
+            guard actual.id.id == messageId, assigned.count + new.count <= 16 else { throw LocalSavedTagsError.messageTagLimit }
+            let value = stored?.0 ?? actual
+            var keys: [(Data, Data)] = []
+            for id in new {
+                guard let tag = tags[id] else { throw LocalSavedTagsError.corruptStore }
+                let primary = self.primaryPrefix(messageId) + (try C.uuid(id))
+                let reverse = try reverseKey(id, value)
+                guard read(primary) == nil, read(reverse) == nil else { throw LocalSavedTagsError.corruptStore }
+                keys.append((primary, reverse))
+                tags[id] = LocalSavedTag(id: id, name: tag.name, order: tag.order, count: tag.count + 1)
+            }
+            added += new.count
+            guard Int(m.edges) + added <= 100000 else { throw LocalSavedTagsError.membershipLimit }
+            changes.append((value, Int32(assigned.count + new.count), keys))
+        }
+        // Prepare every throwing key operation before changing any rows.
+        let definitionWrites = try tags.compactMap { id, value -> (Data, Data)? in
+            guard original[id] != value else { return nil }
+            return (try definitionKey(id), C.definition(value))
+        }
+        guard stillAuthorized() else { throw LocalSavedTagsError.unavailable }
+        if !definitionWrites.isEmpty || !changes.isEmpty {
+            for (key, value) in definitionWrites { write(key, value) }
+            for (message, count, relations) in changes {
+                for (primary, reverse) in relations {
+                    write(primary, Data([1])); write(reverse, C.message(message, count: 1))
+                }
+                writeMessage(message, count: count)
+            }
+            m.edges += Int32(added)
+            finish(selfPeerId, &m)
+        }
+        return LocalSavedTagsPortableImportResult(createdTags: created, addedMemberships: added,
+            existingMemberships: existing, deferredMemberships: deferred, preservedDestinationNames: namesPreserved, revision: m.revision)
+    }
     func revision(selfPeerId: PeerId) throws -> Int64 { try metadata(selfPeerId).revision }
     func catalogue(selfPeerId: PeerId) throws -> LocalSavedTagsCatalogue {
         let m = try metadata(selfPeerId)

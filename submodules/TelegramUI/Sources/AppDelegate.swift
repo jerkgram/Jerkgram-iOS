@@ -15,6 +15,7 @@ import BuildConfig
 import BuildConfigExtra
 import DeviceCheck
 import AccountContext
+import ChatInputDictation
 import OverlayStatusController
 import UndoUI
 import LegacyUI
@@ -30,6 +31,7 @@ import AccountUtils
 import CoreSpotlight
 import TelegramAudio
 import DebugSettingsUI
+import MessageWidget
 import CrashReporting
 import BackgroundTasks
 import UIKitRuntimeUtils
@@ -54,6 +56,8 @@ import WalletSendScreen
 import PasscodeCore
 import LiquidGlassShapes
 import MTProtoRustEngine
+import ChatControllerInteraction
+import ChatMediaSend
 
 #if DEBUG
 import AlertComponent
@@ -313,18 +317,6 @@ private func legacyDocumentsPath() -> String {
     return NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true)[0] + "/legacy"
 }
 
-protocol SupportedStartCallIntent {
-    @available(iOS 10.0, *)
-    var contacts: [INPerson]? { get }
-}
-
-extension INStartCallIntent: SupportedStartCallIntent {}
-
-protocol SupportedStartVideoCallIntent {
-    @available(iOS 10.0, *)
-    var contacts: [INPerson]? { get }
-}
-
 private enum QueuedWakeup: Int32 {
     case call
     case backgroundLocation
@@ -506,144 +498,6 @@ private enum JerkGramLegacyDefaultsMigration {
 
 
 
-private extension Notification.Name {
-    static let jerkgramTelemetryPreferenceChanged = Notification.Name("JerkgramTelemetryPreferenceChanged")
-}
-private enum JerkgramTelemetryPreferences {
-    static let enabledKey = "jerkgram.telemetry.anonymous.enabled"
-    static var isEnabled: Bool {
-        get { let d = UserDefaults.standard; return d.object(forKey: enabledKey) == nil ? true : d.bool(forKey: enabledKey) }
-        set { UserDefaults.standard.set(newValue, forKey: enabledKey) }
-    }
-}
-private final class JerkgramTelemetry {
-    static let shared = JerkgramTelemetry()
-    private let queue = DispatchQueue(label: "org.jerkgram.telemetry", qos: .utility)
-    private var activeTask: URLSessionDataTask?
-    private var observer: NSObjectProtocol?
-    private let endpoint = URL(string: "https://jerkgram-telemetry.cronusk1809.workers.dev/v1/activity")!
-    private let secretKey = "jerkgram.telemetry.secret.v1"
-    private let firstDateKey = "jerkgram.telemetry.firstDate.v1"
-    private let receiptKey = "jerkgram.telemetry.installReceipt.v1"
-    private let installReportedKey = "jerkgram.telemetry.installReported.v1"
-    private let lastSuccessKey = "jerkgram.telemetry.lastSuccess.v1"
-    private let minimumInterval: TimeInterval = 4 * 60 * 60
-    private let lastAttemptAtKey = "jerkgram.telemetry.lastAttempt.v2"
-    private let analyticsDayKey = "jerkgram.telemetry.opens.day"
-    private let openCountTodayKey = "jerkgram.telemetry.opens.count"
-    private let maximumOpenCount = 100000
-    private var hasSeenActive = false
-    private var enteredBackground = false
-    private init() {
-        observer = NotificationCenter.default.addObserver(forName: .jerkgramTelemetryPreferenceChanged, object: nil, queue: nil) { [weak self] _ in
-            guard let self else { return }; self.queue.async { if !JerkgramTelemetryPreferences.isEnabled { self.activeTask?.cancel(); self.activeTask = nil } }
-        }
-    }
-    func applicationDidBecomeActive() {
-        let shouldCountOpen = !self.hasSeenActive || self.enteredBackground
-        self.hasSeenActive = true
-        self.enteredBackground = false
-        guard JerkgramTelemetryPreferences.isEnabled else { return }
-        guard shouldCountOpen else { return }
-        queue.async { [weak self] in
-            guard let self else { return }
-            guard JerkgramTelemetryPreferences.isEnabled else { return }
-            self.recordOpen()
-            self.submitIfNeeded()
-        }
-    }
-    func applicationDidEnterBackground() {
-        self.enteredBackground = true
-    }
-    private func analyticsDayString(_ date: Date) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "Europe/Moscow") ?? TimeZone(secondsFromGMT: 3 * 60 * 60)!
-        let components = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(
-            format: "%04d-%02d-%02d",
-            components.year ?? 0,
-            components.month ?? 0,
-            components.day ?? 0
-        )
-    }
-
-    private func recordOpen() {
-        let defaults = UserDefaults.standard
-        let analyticsDay = self.analyticsDayString(Date())
-        let previousDay = defaults.string(forKey: self.analyticsDayKey)
-        let previousCount = previousDay == analyticsDay ? defaults.integer(forKey: self.openCountTodayKey) : 0
-        defaults.set(analyticsDay, forKey: self.analyticsDayKey)
-        defaults.set(min(self.maximumOpenCount, max(0, previousCount) + 1), forKey: self.openCountTodayKey)
-    }
-
-    private func submitIfNeeded() {
-        guard JerkgramTelemetryPreferences.isEnabled else { return }
-        let defaults = UserDefaults.standard; let now = Date()
-        if let last = defaults.object(forKey: lastAttemptAtKey) as? Date, now.timeIntervalSince(last) < minimumInterval { return }
-        guard activeTask == nil else { return }
-        let secret = localSecret(defaults: defaults)
-        let analyticsDay=analyticsDayString(now)
-        let analyticsDayId=hmac(secret,"jerkgram-msk-day-v1:"+analyticsDay)
-        let openCountToday=max(1,defaults.integer(forKey:openCountTodayKey))
-        let firstDate: Date
-        if let stored = defaults.object(forKey: firstDateKey) as? Date { firstDate = stored } else { firstDate = now; defaults.set(now, forKey: firstDateKey) }
-        var c = Calendar(identifier: .iso8601); c.timeZone = TimeZone(secondsFromGMT: 0)!
-        let year=c.component(.year,from:now), month=c.component(.month,from:now), day=c.component(.day,from:now)
-        let weekYear=c.component(.yearForWeekOfYear,from:now), week=c.component(.weekOfYear,from:now)
-        let dayId=hmac(secret,String(format:"%04d-%02d-%02d",year,month,day))
-        let weekId=hmac(secret,String(format:"%04d-W%02d",weekYear,week))
-        let monthId=hmac(secret,String(format:"%04d-%02d",year,month))
-        let receipt: String
-        if let existing=defaults.string(forKey:receiptKey){receipt=existing}else{receipt=randomBytes(16).map{String(format:"%02x",$0)}.joined();defaults.set(receipt,forKey:receiptKey)}
-        let version=JerkgramReleaseIdentity.technicalVersion
-        let build=JerkgramReleaseIdentity.build
-        let os=UIDevice.current.systemVersion; let major=Int(os.split(separator:".").first ?? "0") ?? 0
-        let region=Locale.current.regionCode ?? "ZZ"
-        let age=max(0,c.dateComponents([.day],from:c.startOfDay(for:firstDate),to:c.startOfDay(for:now)).day ?? 0)
-        let model=hardwareModel()
-        var payload:[String:Any]=["schema":1,"appVersion":version,"build":build,"iosVersion":os,"iosMajor":major,"deviceRegion":region,"deviceModel":model,"installAgeDays":age,"dayId":dayId,"weekId":weekId,"monthId":monthId,"event":"app_active","ts":Int(now.timeIntervalSince1970),"analyticsDay":analyticsDay,"analyticsDayId":analyticsDayId,"openCountToday":openCountToday]
-        if !defaults.bool(forKey:installReportedKey){payload["installReceiptId"]=receipt}
-        guard let body=try? JSONSerialization.data(withJSONObject:payload) else{return}
-        var request=URLRequest(url:endpoint);request.httpMethod="POST";request.httpBody=body;request.timeoutInterval=8.0;request.setValue("application/json",forHTTPHeaderField:"Content-Type")
-        guard JerkgramTelemetryPreferences.isEnabled else{return}
-        defaults.set(now,forKey:lastAttemptAtKey)
-        let task = URLSession.shared.dataTask(with: request) { [weak self] _, response, error in
-            guard let self else { return }
-            self.queue.async {
-                defer { self.activeTask = nil }
-                guard JerkgramTelemetryPreferences.isEnabled else { return }
-                if let error = error as NSError? {
-                    Logger.shared.log("JerkgramTelemetry", "transport failure code=\(error.code)")
-                }
-                guard let http = response as? HTTPURLResponse else {
-                    Logger.shared.log("JerkgramTelemetry", "missing HTTP response")
-                    return
-                }
-                Logger.shared.log("JerkgramTelemetry", "activity HTTP status=\(http.statusCode)")
-                guard (200..<300).contains(http.statusCode) else { return }
-                defaults.set(Date(), forKey: self.lastSuccessKey)
-                if !defaults.bool(forKey: self.installReportedKey) {
-                    defaults.set(true, forKey: self.installReportedKey)
-                    defaults.removeObject(forKey: self.receiptKey)
-                }
-            }
-        }
-        activeTask=task;task.resume()
-    }
-    private func hardwareModel()->String {
-        var info=utsname()
-        guard uname(&info) == 0 else { return "unknown" }
-        let capacity=MemoryLayout.size(ofValue:info.machine)
-        return withUnsafePointer(to:&info.machine) { pointer in
-            pointer.withMemoryRebound(to:CChar.self,capacity:capacity) { String(cString:$0) }
-        }
-    }
-    private func localSecret(defaults:UserDefaults)->[UInt8]{if let data=defaults.data(forKey:secretKey),data.count==32{return Array(data)};let bytes=randomBytes(32);defaults.set(Data(bytes),forKey:secretKey);return bytes}
-    private func randomBytes(_ count:Int)->[UInt8]{var generator=SystemRandomNumberGenerator();return(0..<count).map{_ in UInt8.random(in:UInt8.min...UInt8.max,using:&generator)}}
-    private func hmac(_ key:[UInt8],_ value:String)->String{let block=64;var k=key;if k.count>block{k=sha256(k)};if k.count<block{k += [UInt8](repeating:0,count:block-k.count)};let inner=sha256(zip(k,[UInt8](repeating:0x36,count:block)).map{$0.0 ^ $0.1}+Array(value.utf8));let out=sha256(zip(k,[UInt8](repeating:0x5c,count:block)).map{$0.0 ^ $0.1}+inner);return out.map{String(format:"%02x",$0)}.joined()}
-    private func sha256(_ input:[UInt8])->[UInt8]{let constants:[UInt32]=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];var m=input;let bits=UInt64(m.count)*8;m.append(0x80);while m.count%64 != 56{m.append(0)};for s in stride(from:56,through:0,by:-8){m.append(UInt8((bits>>UInt64(s))&0xff))};var h:[UInt32]=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];for off in stride(from:0,to:m.count,by:64){var w=[UInt32](repeating:0,count:64);for i in 0..<16{let j=off+i*4;w[i]=UInt32(m[j])<<24|UInt32(m[j+1])<<16|UInt32(m[j+2])<<8|UInt32(m[j+3])};for i in 16..<64{let a=w[i-15],b=w[i-2];let s0=(a>>7|a<<25)^(a>>18|a<<14)^(a>>3);let s1=(b>>17|b<<15)^(b>>19|b<<13)^(b>>10);w[i]=w[i-16]&+s0&+w[i-7]&+s1};var a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],x=h[7];for i in 0..<64{let s1=(e>>6|e<<26)^(e>>11|e<<21)^(e>>25|e<<7);let ch=(e&f)^((~e)&g);let t1=x&+s1&+ch&+constants[i]&+w[i];let s0=(a>>2|a<<30)^(a>>13|a<<19)^(a>>22|a<<10);let maj=(a&b)^(a&c)^(b&c);let t2=s0&+maj;x=g;g=f;f=e;e=d&+t1;d=c;c=b;b=a;a=t1&+t2};for i in 0..<8{h[i]=h[i]&+[a,b,c,d,e,f,g,x][i]}};return h.flatMap{v in[UInt8(v>>24),UInt8((v>>16)&255),UInt8((v>>8)&255),UInt8(v&255)]}}
-}
-
 final class JerkgramMemorySampler {
     static let shared = JerkgramMemorySampler()
 
@@ -695,6 +549,7 @@ final class JerkgramMemorySampler {
     private var isInForegroundValue = false
     private let isActivePromise = ValuePromise<Bool>(false, ignoreRepeated: true)
     private var isActiveValue = false
+    private let chatReadHold = ApplicationChatReadHold()
     let hasActiveAudioSession = Promise<Bool>(false)
     
     private let sharedContextPromise = Promise<SharedApplicationContext>()
@@ -714,6 +569,7 @@ final class JerkgramMemorySampler {
     
     private let openNotificationSettingsWhenReadyDisposable = MetaDisposable()
     private let openChatWhenReadyDisposable = MetaDisposable()
+    private var openChatWhenReadyChatReadHold: NotificationOpenChatReadHold?
     private let openUrlWhenReadyDisposable = MetaDisposable()
     
     private let badgeDisposable = MetaDisposable()
@@ -797,10 +653,20 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     private var recaptchaClientsBySiteKey: [String: Promise<RecaptchaClient>] = [:]
         
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // MARK: Jerkgram ANALYTICS_V3_LIFECYCLE
+        JerkgramAnalyticsV3Bridge.shared.bootstrap(appGroupURL: FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: jerkgramResolvedApplicationGroupIdentifier(
+                fallback: "group.\(Bundle.main.bundleIdentifier ?? "")"
+            )
+        ))
         JerkGramLegacyDefaultsMigration.run()
+        JerkgramAnalyticsV3Bridge.shared.synchronizeConsent()
+        jerkgramScheduleArchiveStagingMaintenance()
         precondition(!testIsLaunched)
         testIsLaunched = true
         CrashReportCollector.shared.start()
+        // Before any account asks for the speech model list: the library's version and this build.
+        ChatInputDictationModels.registerClient()
         
         let _ = voipTokenPromise.get().start(next: { token in
             self.voipDeviceToken.set(.single(token))
@@ -1025,9 +891,9 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     sharedContainerPath: nil,
     detail: "selected app-group identifier"
 )
-        try! PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .mainApp, biometricKeychainService: walletBiometricKeychainService), privateAccessGroup: {
+        let passcodeConfigured = (try? PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .mainApp, biometricKeychainService: walletBiometricKeychainService), privateAccessGroup: {
             BuildConfig.keychainAccessGroup(baseAppBundleId: baseAppBundleId)
-        })
+        })) != nil
         let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
 BuildConfig.jerkgramRecordExtensionDiagnostic(
     process: "app",
@@ -1102,7 +968,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                         Recaptcha.fetchClient(withSiteKey: siteKey) { client, error in
                             Queue.mainQueue().async {
                                 guard let client else {
-                                    Logger.shared.log("App \(self.episodeId)", "RecaptchaClient creation error: \(String(describing: error)).")
+                                    Logger.shared.log("App \(self.episodeId)", "RecaptchaClient creation failed")
                                     return
                                 }
                                 recaptchaClient.set(.single(client))
@@ -1134,7 +1000,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                                     Logger.shared.log("App \(self.episodeId)", "RecaptchaClient executed successfully")
                                 } else {
                                     subscriber.putNext(nil)
-                                    Logger.shared.log("App \(self.episodeId)", "RecaptchaClient execute error: \(String(describing: error))")
+                                    Logger.shared.log("App \(self.episodeId)", "RecaptchaClient execution failed")
                                 }
                                 subscriber.putCompletion()
                             }
@@ -1158,8 +1024,13 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             networkEngineFactory: RustNetworkEngineFactory()
         )
         
-        guard let appGroupUrl = maybeAppGroupUrl else {
-            self.mainWindow?.presentNative(UIAlertController(title: nil, message: "Error 2", preferredStyle: .alert))
+        guard let appGroupUrl = maybeAppGroupUrl, passcodeConfigured else {
+            let russian = Locale.preferredLanguages.first?.hasPrefix("ru") == true
+            let alert = UIAlertController(title: russian ? "Хранилище недоступно" : "Storage unavailable",
+                message: russian ? "Групповой контейнер приложения недоступен с текущей подписью. Данные не сброшены. Не удаляйте приложение; проверьте совместимость подписи и App Groups." : "The shared app container is unavailable with this signature. No data reset was performed. Do not delete the app; verify compatible signing and App Groups.",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            self.mainWindow?.presentNative(alert)
             return true
         }
         
@@ -1192,7 +1063,15 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             performAppGroupUpgrades(appGroupPath: appGroupUrl.path, rootPath: rootPath)
         }
         
-        let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
+        guard let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId) else {
+            let russian = Locale.preferredLanguages.first?.hasPrefix("ru") == true
+            let alert = UIAlertController(title: russian ? "Хранилище недоступно" : "Storage unavailable",
+                message: russian ? "Не удалось безопасно открыть локальный ключ аккаунта. Существующие данные не сброшены. Разблокируйте устройство и повторно откройте приложение." : "The local account key could not be opened safely. Existing data was not reset. Unlock the device and reopen the app.",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            self.mainWindow?.presentNative(alert)
+            return true
+        }
 BuildConfig.jerkgramRecordExtensionDiagnostic(
     process: "app",
     stage: "root",
@@ -1264,26 +1143,16 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             Logger.shared.log("ManagedAudioSession", s)
             Logger.shared.shortLog("ManagedAudioSession", s)
         })
-        
-        if let contents = try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: rootPath + "/accounts-metadata"), includingPropertiesForKeys: nil, options: [.skipsSubdirectoryDescendants]) {
-            for url in contents {
-                Logger.shared.log("App \(self.episodeId)", "metadata: \(url.path)")
+        setKeyboardFrameLogger({ f in
+            if Logger.shared.logToFile || Logger.shared.logToConsole {
+                Logger.shared.log("Keyboard", f())
             }
-        }
+        })
         
-        if let contents = try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: rootPath), includingPropertiesForKeys: nil, options: [.skipsSubdirectoryDescendants]) {
-            for url in contents {
-                Logger.shared.log("App \(self.episodeId)", "root: \(url.path)")
-                if url.lastPathComponent.hasPrefix("account-") {
-                    if let subcontents = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsSubdirectoryDescendants]) {
-                        for suburl in subcontents {
-                            Logger.shared.log("App \(self.episodeId)", "account \(url.lastPathComponent): \(suburl.path)")
-                        }
-                    }
-                }
-            }
-        }
-        
+        // Avoid enumerating or logging account/container paths at startup.
+        // Storage diagnostics are categorical; private account paths are not
+        // needed for normal launch or for diagnosing signing availability.
+
         //ASDisableLogging()
         
         initializeLegacyComponents(application: application, currentSizeClassGetter: {
@@ -1519,11 +1388,22 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 UIDevice.current.setValue(value, forKey: "orientation")
                 UINavigationController.attemptRotationToDeviceOrientation()
             }
-        })
+        }, chatReadsHeld: self.chatReadHold.isHeld)
         
-        let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: false, isReadOnly: false, useCaches: true, removeDatabaseOnError: true, resetLocalSecrets: {
+        // The preserving open is synchronous; register native decoders first.
+        telegramUIDeclareEncodables()
+        initializeAccountManagement()
+        guard let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManagerPreservingData(basePath: rootPath + "/accounts-metadata", useCaches: true, resetLocalSecrets: {
             try resetWalletLocalSecrets()
-        })
+        }) else {
+            let russian = Locale.preferredLanguages.first?.hasPrefix("ru") == true
+            let alert = UIAlertController(title: russian ? "Хранилище недоступно" : "Storage unavailable",
+                message: russian ? "Не удалось безопасно открыть данные аккаунта. Существующие файлы не сбрасываются. Разблокируйте устройство, проверьте подпись и повторно откройте приложение." : "Account data could not be opened safely. Existing files are not reset. Unlock the device, verify compatible signing and reopen the app.",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            self.mainWindow?.presentNative(alert)
+            return true
+        }
 BuildConfig.jerkgramRecordExtensionDiagnostic(
     process: "app",
     stage: "account",
@@ -1532,9 +1412,6 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     detail: "account metadata owner initialized"
 )
         self.accountManager = accountManager
-
-        telegramUIDeclareEncodables()
-        initializeAccountManagement()
 
         if isUITest,
            let deleteIdx = CommandLine.arguments.firstIndex(of: "--delete-test-account"),
@@ -1656,6 +1533,42 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 }
             }
             #endif
+            #if DEBUG
+            // The message widget runtime extension's self-test (Debug Settings ▸ "Widget extension self-test"), run at
+            // launch and printed, for a check from the command line: `simctl launch --console-pty … -widget-extension-self-test`.
+            if CommandLine.arguments.contains("-widget-extension-self-test"), #available(iOS 26.0, *) {
+                Task {
+                    let text = await widgetExtensionDebugSelfTest()
+                    print("widget extension self-test (app pid \(ProcessInfo.processInfo.processIdentifier)): \(text)")
+                }
+            }
+            // The extension's release check (M8): every widget document under Documents/widget-corpus (copied in with
+            // `devicectl device copy to --domain-type appDataContainer`) through the runtime extension, then the budget and
+            // (on a device) the tag-fault control; each outcome and the report printed (`devicectl device process launch
+            // --console … -- -widget-extension-release-check`) and the report written to Documents/widget-release-check.json.
+            if CommandLine.arguments.contains("-widget-extension-release-check"), #available(iOS 26.0, *) {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let documentsUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    let reportUrl = documentsUrl.appendingPathComponent("widget-release-check.json")
+                    try? FileManager.default.removeItem(at: reportUrl)
+                    let found = MessageWidgetExtensionReleaseCheck.documents(in: documentsUrl.appendingPathComponent("widget-corpus", isDirectory: true))
+                    print("widget extension release check: \(found.documents.count) documents, \(found.unreadable.count) unreadable")
+                    var options = MessageWidgetExtensionReleaseCheck.Options()
+                    #if !targetEnvironment(simulator)
+                    options.tagFaultControl = true
+                    #endif
+                    let report = MessageWidgetExtensionReleaseCheck.runInTheExtension(documents: found.documents, unreadable: found.unreadable, options: options, log: { line in
+                        print("widget extension release check: \(line)")
+                    })
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    if let data = try? encoder.encode(report) {
+                        try? data.write(to: reportUrl)
+                        print("widget extension release check report (\(report.passed ? "passed" : "FAILED")): \(String(decoding: data, as: UTF8.self))")
+                    }
+                }
+            }
+            #endif
             
             sharedContext.presentGlobalController = { [weak self] c, a in
                 guard let strongSelf = self else {
@@ -1719,6 +1632,20 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 }
             }
             
+            // The connection waits for the wakeup manager's `.always`, which waited for every account to be published.
+            // On a cold start with several accounts the primary is handed to the chat list first
+            // (`launchPrimaryAccountContext`): from then on it keeps its connection, so its first getDifference goes out
+            // before the other accounts have opened (launch sync time, Part 1). Once every account is published the
+            // wakeup manager sees the published list, as before.
+            let publishedWakeupAccounts: Signal<(primary: Account?, accounts: [(AccountRecordId, Account)]), NoError> = sharedContext.activeAccountContexts
+            |> map { ($0.0?.account, $0.1.map { ($0.0, $0.1.account) }) }
+            let launchPrimaryWakeupAccounts: Signal<(primary: Account?, accounts: [(AccountRecordId, Account)]), NoError> = sharedContext.launchPrimaryAccountContext
+            |> mapToSignal { context -> Signal<(primary: Account?, accounts: [(AccountRecordId, Account)]), NoError> in
+                guard let account = context?.account else {
+                    return .complete()
+                }
+                return .single((account, [(account.id, account)]))
+            }
             let wakeupManager = SharedWakeupManager(beginBackgroundTask: { name, expiration in
                 let id = application.beginBackgroundTask(withName: name, expirationHandler: expiration)
                 Logger.shared.log("App \(self.episodeId)", "Begin background task \(name): \(id)")
@@ -1730,12 +1657,17 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 application.endBackgroundTask(id)
             }, backgroundTimeRemaining: { application.backgroundTimeRemaining }, acquireIdleExtension: {
                 return applicationBindings.pushIdleTimerExtension()
-            }, activeAccounts: sharedContext.activeAccountContexts |> map { ($0.0?.account, $0.1.map { ($0.0, $0.1.account) }) }, liveLocationPolling: liveLocationPolling, watchTasks: .single(nil), inForeground: applicationBindings.applicationInForeground, hasActiveAudioSession: self.hasActiveAudioSession.get(), notificationManager: notificationManager, mediaManager: sharedContext.mediaManager, callManager: sharedContext.callManager, accountUserInterfaceInUse: { id in
+            }, activeAccounts: earlyValuesUntilPublished(early: launchPrimaryWakeupAccounts, published: publishedWakeupAccounts), liveLocationPolling: liveLocationPolling, watchTasks: .single(nil), inForeground: applicationBindings.applicationInForeground, hasActiveAudioSession: self.hasActiveAudioSession.get(), notificationManager: notificationManager, mediaManager: sharedContext.mediaManager, callManager: sharedContext.callManager, accountUserInterfaceInUse: { id in
                 return sharedContext.accountUserInterfaceInUse(id)
             }, presentationData: {
                 return sharedContext.currentPresentationData.with({ $0 })
             })
             let sharedApplicationContext = SharedApplicationContext(sharedContext: sharedContext, notificationManager: notificationManager, wakeupManager: wakeupManager)
+            // The dictation's speech models follow the accounts' stored lists (messages.getTranscriptionModels).
+            ChatInputDictationModels.bind(sharedContext: sharedContext)
+            #if DEBUG
+            ChatInputDictationModels.runBenchmarkIfAsked()
+            #endif
             sharedApplicationContext.sharedContext.mediaManager.overlayMediaManager.attachOverlayMediaController(sharedApplicationContext.overlayMediaController)
             
             return accountManager.transaction { transaction -> (SharedApplicationContext, LoggingSettings) in
@@ -1747,17 +1679,67 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             Logger.shared.logToFile = loggingSettings.logToFile
             Logger.shared.logToConsole = loggingSettings.logToConsole
             Logger.shared.redactSensitiveData = loggingSettings.redactSensitiveData
-            
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["TG_LOG_TO_CONSOLE"] == "1" {
+                // Launched by a developer tool that reads stdout (`xcrun devicectl device process launch
+                // --console`): the log files are in the app group container, which device tools cannot read.
+                // Line-buffered, so lines arrive as they are written.
+                setvbuf(stdout, nil, _IOLBF, 0)
+                Logger.shared.logToConsole = true
+            }
+            #endif
+
             return .single(sharedApplicationContext)
         })
-            
+
+        let _ = (self.sharedContextPromise.get()
+        |> take(1)
+        |> delay(30.0, queue: Queue.concurrentBackgroundQueue())
+        |> mapToSignal { sharedApplicationContext -> Signal<Int64, NoError> in
+            return sharedApplicationContext.sharedContext.activeAccountContexts
+            |> take(1)
+            |> deliverOn(Queue.concurrentBackgroundQueue())
+            |> mapToSignal { _, accountContexts, _ -> Signal<Int64, NoError> in
+                for (_, accountContext, _) in accountContexts {
+                    cleanupGroupCallLogs(account: accountContext.account)
+                }
+                return chatMediaSendRemoveStaleConvertedMedia(engines: accountContexts.map { $0.1.engine })
+            }
+        }).startStandalone(next: { removedSize in
+            if removedSize != 0 {
+                Logger.shared.log("App", "Removed \(removedSize) bytes of stale converted media")
+            }
+        })
+
         self.context.set(self.sharedContextPromise.get()
         |> deliverOnMainQueue
         |> mapToSignal { sharedApplicationContext -> Signal<AuthorizedApplicationContext?, NoError> in
-            return sharedApplicationContext.sharedContext.activeAccountContexts
+            // Read while the accounts are still opening, so that the primary account's context is not followed by a
+            // transaction on the account manager's queue and another hop to the main queue before the root is made.
+            let callListSettings = Promise<CallListSettings>()
+            callListSettings.set(sharedApplicationContext.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.callListSettings])
+            |> map { sharedData -> CallListSettings in
+                return sharedData.entries[ApplicationSpecificSharedDataKeys.callListSettings]?.get(CallListSettings.self) ?? .defaultSettings
+            })
+
+            // On a cold start with several accounts the primary one arrives before the others are open
+            // (`launchPrimaryAccountContext`); `activeAccountContexts` later carries the same context object.
+            let launchPrimary = sharedApplicationContext.sharedContext.launchPrimaryAccountContext
+            let activePrimary = sharedApplicationContext.sharedContext.activeAccountContexts
             |> map { primary, _, _ -> AccountContext? in
                 return primary
             }
+            return Signal<AccountContext?, NoError> { subscriber in
+                let disposables = DisposableSet()
+                disposables.add(launchPrimary.start(next: { value in
+                    subscriber.putNext(value)
+                }))
+                disposables.add(activePrimary.start(next: { value in
+                    subscriber.putNext(value)
+                }))
+                return disposables
+            }
+            |> deliverOnMainQueue
             |> distinctUntilChanged(isEqual: { lhs, rhs in
                 if lhs !== rhs {
                     return false
@@ -1765,21 +1747,11 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 return true
             })
             |> mapToSignal { context -> Signal<(AccountContext, CallListSettings)?, NoError> in
-                return sharedApplicationContext.sharedContext.accountManager.transaction { transaction -> CallListSettings? in
-                    return transaction.getSharedData(ApplicationSpecificSharedDataKeys.callListSettings)?.get(CallListSettings.self)
-                }
-                |> reduceLeft(value: nil) { current, updated -> CallListSettings? in
-                    var result: CallListSettings?
-                    if let updated = updated {
-                        result = updated
-                    } else if let current = current {
-                        result = current
-                    }
-                    return result
-                }
+                return callListSettings.get()
+                |> take(1)
                 |> map { callListSettings -> (AccountContext, CallListSettings)? in
                     if let context = context {
-                        return (context, callListSettings ?? .defaultSettings)
+                        return (context, callListSettings)
                     } else {
                         return nil
                     }
@@ -1896,13 +1868,14 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                     #if DEBUG
                     if firstTime {
                         self.runCommentsCacheResetLaunchArguments(context: context.context)
+                        self.runStateSyncLaunchArguments(context: context.context)
                     }
                     #endif
                     
                     if firstTime {
                         let layer = context.rootController.view.layer
                         layer.allowsGroupOpacity = true
-                        layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.2, completion: { [weak layer] _ in
+                        layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.16, completion: { [weak layer] _ in
                             if let layer = layer {
                                 layer.allowsGroupOpacity = false
                             }
@@ -2071,6 +2044,10 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         })
         let _ = self.isActivePromise.get().start(next: { value in
             Logger.shared.log("App \(self.episodeId)", "isActive = \(value)")
+        })
+        // With the "isActive" and "notification open" lines, shows whether a tapped notification came before activation.
+        let _ = self.chatReadHold.isHeld.start(next: { value in
+            Logger.shared.log("App \(self.episodeId)", "chatReadsHeld = \(value)")
         })
         
         if let url = launchOptions?[.url] {
@@ -2448,7 +2425,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     }
     
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        Logger.shared.log("App \(self.episodeId)", "completed download task \(String(describing: task.originalRequest?.url)) error: \(String(describing: error))")
+        Logger.shared.log("App \(self.episodeId)", "Download task completed; failed: \(error != nil)")
         if let response = task.response as? HTTPURLResponse {
             if let originalRequest = task.originalRequest {
                 if let requestResourceId = originalRequest.value(forHTTPHeaderField: "tresource") {
@@ -2508,6 +2485,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     }
 
     func handleWillResignActive() {
+        JerkgramAnalyticsV3Bridge.shared.didResignActive()
         self.isActiveValue = false
         self.isActivePromise.set(false)
         self.clearNotificationsManager?.commitNow()
@@ -2535,7 +2513,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     }
 
     func handleDidEnterBackground() {
-        JerkgramTelemetry.shared.applicationDidEnterBackground()
+        JerkgramAnalyticsV3Bridge.shared.didEnterBackground()
         let _ = (self.sharedContextPromise.get()
         |> take(1)
         |> deliverOnMainQueue).start(next: { sharedApplicationContext in
@@ -2563,6 +2541,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         self.isInForegroundPromise.set(false)
         self.isActiveValue = false
         self.isActivePromise.set(false)
+        self.chatReadHold.didEnterBackground()
         
         final class TaskIdHolder {
             var taskId: UIBackgroundTaskIdentifier?
@@ -2583,6 +2562,8 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     }
 
     func handleWillEnterForeground() {
+        self.chatReadHold.willEnterForeground()
+        
         if self.isActiveValue {
             self.isInForegroundValue = true
             self.isInForegroundPromise.set(true)
@@ -2615,11 +2596,13 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     }
 
     func handleDidBecomeActive() {
-        JerkgramTelemetry.shared.applicationDidBecomeActive()
+        JerkgramAnalyticsV3Bridge.shared.didBecomeActive()
+        jerkgramScheduleArchiveStagingMaintenance()
         self.isInForegroundValue = true
         self.isInForegroundPromise.set(true)
         self.isActiveValue = true
         self.isActivePromise.set(true)
+        self.chatReadHold.didBecomeActive()
 
         self.resetBadge()
         
@@ -3130,6 +3113,56 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     }
 
     #if DEBUG
+    /// `-leanSyncCore on|off|key` sets Debug Settings' Lean sync core override (true, false, or nil: the server key), the
+    /// app's, which every account opens on from the next launch; `-ptsTotalLimit <n>|none` sets this account's pts total
+    /// limit override (a small one makes a short offline gap answer differenceTooLong, a real reset); `-networkEngine
+    /// mtProtoKit|rust` sets Debug Settings' network engine, from the next launch too (M8b: the first launch's batch on
+    /// each engine). Either way the settings and this launch's path are logged ("StateSyncDebug"). For checks on a
+    /// simulator that nothing taps (M5's simulator check).
+    private func runStateSyncLaunchArguments(context: AccountContext) {
+        let arguments = ProcessInfo.processInfo.arguments
+        func value(after flag: String) -> String? {
+            guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count else {
+                return nil
+            }
+            return arguments[index + 1]
+        }
+        let leanSyncCore = value(after: "-leanSyncCore")
+        let ptsTotalLimit = value(after: "-ptsTotalLimit")
+        if let engine = value(after: "-networkEngine").flatMap(NetworkEngineKind.init(rawValue:)) {
+            let _ = (updateNetworkEngineSettings(accountManager: context.sharedContext.accountManager, { settings in
+                var settings = settings
+                settings.engine = engine
+                Logger.shared.log("StateSyncDebug", "network engine from the next launch: \(engine.rawValue)")
+                return settings
+            })).start()
+        }
+        let usesLeanSyncCore = context.account.stateManager.usesLeanSyncCore
+        let _ = (updateLeanSyncCoreSettings(accountManager: context.sharedContext.accountManager, { settings in
+            var settings = settings
+            switch leanSyncCore {
+            case "on":
+                settings.useLeanSyncCore = true
+            case "off":
+                settings.useLeanSyncCore = false
+            case "key":
+                settings.useLeanSyncCore = nil
+            default:
+                break
+            }
+            Logger.shared.log("StateSyncDebug", "this launch runs on the Lean sync core: \(usesLeanSyncCore); override (every account) now \(String(describing: settings.useLeanSyncCore))")
+            return settings
+        })).start()
+        let _ = (updateStateSyncDebugSettings(engine: context.engine, { settings in
+            var settings = settings
+            if let ptsTotalLimit {
+                settings.ptsTotalLimitOverride = ptsTotalLimit == "none" ? nil : Int32(ptsTotalLimit)
+            }
+            Logger.shared.log("StateSyncDebug", "pts total limit override \(String(describing: settings.ptsTotalLimitOverride))")
+            return settings
+        })).start()
+    }
+
     /// `-resetCommentsCache designmdk/6860,contest/462` forgets those posts' stored comments before anything
     /// opens them (`-resetCommentsCacheDropPosts` forgets the posts too); `-resetForumCache twochannel` forgets
     /// those forums' stored messages; `-debugOpenUrl <url>` then opens a link through the universal-link path.
@@ -3193,7 +3226,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 if (WalletContext.isTonConnectUrl(url.absoluteString) || url.scheme?.lowercased() == "ton"), !WalletConfiguration.with(appConfiguration: context.context.currentAppConfiguration.with { $0 }).isAvailable {
                     self.presentWalletUnavailable(in: context)
                 } else if WalletContext.isTonConnectUrl(url.absoluteString) {
-                    context.context.walletContext?.processTonConnectUrl(url.absoluteString)
+                    openWalletTonConnect(context: context.context) { $0.processTonConnectUrl(url.absoluteString) }
                 } else if url.scheme?.lowercased() == "ton" {
                     if isTonTransferUrl(url), let walletContext = context.context.walletContext {
                         context.rootController.pushViewController(WalletSendScreen(
@@ -3237,12 +3270,9 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         if #available(iOS 10.0, *) {
             var startCallContacts: [INPerson]?
             var isVideo = false
-            if let startCallIntent = userActivity.interaction?.intent as? SupportedStartCallIntent {
+            if let startCallIntent = userActivity.interaction?.intent as? INStartCallIntent {
                 startCallContacts = startCallIntent.contacts
-                isVideo = false
-            } else if let startCallIntent = userActivity.interaction?.intent as? SupportedStartVideoCallIntent {
-                startCallContacts = startCallIntent.contacts
-                isVideo = true
+                isVideo = startCallIntent.callCapability == .videoCall
             }
             
             if let startCallContacts = startCallContacts {
@@ -3467,15 +3497,23 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 |> take(1)
             }
         }
+        self.openChatWhenReadyChatReadHold?.dispose()
+        self.openChatWhenReadyChatReadHold = nil
         self.openChatWhenReadyDisposable.set((signal
         |> deliverOnMainQueue).start(next: { context in
             context.startCall(peerId: peerId, isVideo: isVideo)
         }))
     }
     
-    private func openChatWhenReady(accountId: AccountRecordId?, peerId: PeerId, threadId: Int64?, messageId: MessageId? = nil, activateInput: Bool = false, storyId: StoryId?, openAppIfAny: Bool = false, alwaysKeepMessageId: Bool = false) {
+    /// `chatReadHold` ends once the chats it holds have left the screen, once the open lands on one of them or opens
+    /// nothing, or once this open is superseded by another.
+    private func openChatWhenReady(accountId: AccountRecordId?, peerId: PeerId, threadId: Int64?, messageId: MessageId? = nil, activateInput: Bool = false, storyId: StoryId?, openAppIfAny: Bool = false, alwaysKeepMessageId: Bool = false, chatReadHold: NotificationOpenChatReadHold? = nil) {
         if let messageId, messageId.namespace == Namespaces.Message.Cloud,
            peerId == PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(777000)) {
+            // This route opens after a download and does not report: the chats on screen leaving it, the timeout or the next
+            // open ends the hold.
+            self.openChatWhenReadyChatReadHold?.dispose()
+            self.openChatWhenReadyChatReadHold = chatReadHold
             if self.walletTonConnectNotifications.enqueue(accountId: accountId, messageId: messageId, alwaysKeepMessageId: alwaysKeepMessageId) {
                 self.openNextWalletTonConnectNotification()
             }
@@ -3498,9 +3536,19 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 |> take(1)
             }
         }
+        // A superseded open never completes: its hold goes with it rather than waiting for its timeout.
+        self.openChatWhenReadyChatReadHold?.dispose()
+        self.openChatWhenReadyChatReadHold = chatReadHold
         self.openChatWhenReadyDisposable.set((signal
         |> deliverOnMainQueue).start(next: { context in
-            context.openChatWithPeerId(peerId: peerId, threadId: threadId, messageId: messageId, activateInput: activateInput, storyId: storyId, openAppIfAny: openAppIfAny, alwaysKeepMessageId: alwaysKeepMessageId)
+            context.openChatWithPeerId(peerId: peerId, threadId: threadId, messageId: messageId, activateInput: activateInput, storyId: storyId, openAppIfAny: openAppIfAny, alwaysKeepMessageId: alwaysKeepMessageId, completion: { landedController in
+                // An in-place topic switch reports before swapping the notification's topic in, or without switching:
+                // the topic on screen is still the one left open, so the hold waits for the chat to leave.
+                if let chat = landedController as? ChatControllerImpl, !chat.isShowingHistory(peerId: peerId, threadId: threadId) {
+                    return
+                }
+                chatReadHold?.landed(on: landedController)
+            })
         }))
     }
     
@@ -3528,7 +3576,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             guard let self else { return }
             let isWalletAvailable = WalletConfiguration.with(appConfiguration: context.context.currentAppConfiguration.with { $0 }).isAvailable
             if isWalletAvailable, let message, let request = walletTonConnectRequestRoute(message: message, accountPeerId: context.context.account.peerId) {
-                context.context.walletContext?.openTonConnectRequest(sessionId: request.sessionId, messageId: request.messageId)
+                openWalletTonConnect(context: context.context) { $0.openTonConnectRequest(sessionId: request.sessionId, messageId: request.messageId) }
             } else {
                 context.openChatWithPeerId(peerId: route.messageId.peerId, threadId: nil, messageId: route.messageId,
                     activateInput: false, storyId: nil, openAppIfAny: false, alwaysKeepMessageId: route.alwaysKeepMessageId)
@@ -3566,7 +3614,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             if (WalletContext.isTonConnectUrl(url.absoluteString) || url.scheme?.lowercased() == "ton"), !WalletConfiguration.with(appConfiguration: context.context.currentAppConfiguration.with { $0 }).isAvailable {
                 self?.presentWalletUnavailable(in: context)
             } else if WalletContext.isTonConnectUrl(url.absoluteString) {
-                context.context.walletContext?.processTonConnectUrl(url.absoluteString)
+                openWalletTonConnect(context: context.context) { $0.processTonConnectUrl(url.absoluteString) }
             } else if url.scheme?.lowercased() == "ton" {
                 if isTonTransferUrl(url), let walletContext = context.context.walletContext {
                     context.rootController.pushViewController(WalletSendScreen(
@@ -3585,6 +3633,17 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         }))
     }
     
+    private func chatsOnScreen() -> [ChatControllerImpl] {
+        var result: [ChatControllerImpl] = []
+        self.mainWindow?.forEachViewController({ controller in
+            if let controller = controller as? ChatControllerImpl, controller.isOnScreen {
+                result.append(controller)
+            }
+            return true
+        })
+        return result
+    }
+    
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
         if response.notification.request.content.userInfo[CallUnlockVideoNotificationState.userInfoKey] != nil {
             if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
@@ -3598,6 +3657,16 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             return
         }
         
+        // Taken before anything asynchronous (UIKit calls this on the main thread): the chats left open must not read until
+        // the notification's chat has replaced them.
+        var chatReadHold: NotificationOpenChatReadHold?
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier, response.notification.request.content.userInfo["url"] == nil, peerIdFromNotification(response.notification) != nil {
+            let chats = self.chatsOnScreen()
+            if !chats.isEmpty {
+                chatReadHold = NotificationOpenChatReadHold(hold: self.chatReadHold, chats: chats)
+            }
+            Logger.shared.log("App \(self.episodeId)", "notification open: holding reads of \(chats.count) chat(s) on screen (active: \(self.isActiveValue))")
+        }
         let _ = (accountIdFromNotification(response.notification, sharedContext: self.sharedContextPromise.get())
         |> deliverOnMainQueue).start(next: { accountId in
             if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
@@ -3612,7 +3681,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                             messageId = messageIdFromNotification(peerId: peerId, notification: response.notification)
                         }
                         let storyId = storyIdFromNotification(peerId: peerId, notification: response.notification)
-                        self.openChatWhenReady(accountId: accountId, peerId: peerId, threadId: threadId, messageId: messageId, storyId: storyId)
+                        self.openChatWhenReady(accountId: accountId, peerId: peerId, threadId: threadId, messageId: messageId, storyId: storyId, chatReadHold: chatReadHold)
                     }
                 }
                 completionHandler()
@@ -3842,7 +3911,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 guard buildConfig.isInternalBuild || sharedContext.sharedContext.immediateExperimentalUISettings.enableUpdates else {
                     return
                 }
-                guard let url = urlString.flatMap({ URL(string: $0) }) else {
+                guard let url = urlString.flatMap({ URL(string: $0) }), JerkgramHTTPSPolicy.allows(url) else {
                     return
                 }
                 self.currentCheckForUpdatesDisposable.set((downloadHTTPData(url: url)
@@ -3856,7 +3925,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                     guard let versionString = dict["version"] as? String, let version = Int(versionString) else {
                         return
                     }
-                    guard let releaseNotesUrl = dict["url"] as? String else {
+                    guard let releaseNotesUrl = dict["url"] as? String, let notesURL = URL(string: releaseNotesUrl), JerkgramHTTPSPolicy.allows(notesURL) else {
                         return
                     }
                     guard let currentVersionString = Bundle.main.infoDictionary?["CFBundleVersion"] as? String, let currentVersion = Int(currentVersionString) else {
@@ -4050,23 +4119,16 @@ private enum DownloadFileError {
 
 private func downloadHTTPData(url: URL) -> Signal<Data, DownloadFileError> {
     return Signal { subscriber in
-        let completed = Atomic<Bool>(value: false)
-        let downloadTask = URLSession.shared.downloadTask(with: url, completionHandler: { location, _, error in
-            let _ = completed.swap(true)
-            if let location = location, let data = try? Data(contentsOf: location) {
+        let operation = JerkgramUpdateMetadataDownload(url: url, completion: { data in
+            if let data {
                 subscriber.putNext(data)
                 subscriber.putCompletion()
             } else {
                 subscriber.putError(.network)
             }
         })
-        downloadTask.resume()
-        
-        return ActionDisposable {
-            if !completed.with({ $0 }) {
-                downloadTask.cancel()
-            }
-        }
+        operation.start()
+        return ActionDisposable { operation.cancel() }
     }
 }
 

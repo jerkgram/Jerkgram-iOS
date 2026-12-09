@@ -230,7 +230,7 @@ private final class TokenNode: ASDisplayNode {
 
 public final class EditableTokenListNode: ASDisplayNode, UITextFieldDelegate {
     private let context: AccountContext
-    private let theme: PresentationTheme
+    private var theme: PresentationTheme
     
     private let placeholder: String
     private let shortPlaceholder: String?
@@ -243,6 +243,7 @@ public final class EditableTokenListNode: ASDisplayNode, UITextFieldDelegate {
     private let textFieldScrollNode: ASScrollNode
     private let textFieldNode: TextFieldNode
     private var selectedTokenId: AnyHashable?
+    private var lastLayoutInput: (tokens: [EditableTokenListToken], width: CGFloat, leftInset: CGFloat, rightInset: CGFloat)?
     
     public var textUpdated: ((String) -> Void)?
     public var deleteToken: ((AnyHashable) -> Void)?
@@ -310,7 +311,28 @@ public final class EditableTokenListNode: ASDisplayNode, UITextFieldDelegate {
         self.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.tapGesture(_:))))
     }
     
+    // Update the native token editor without rebuilding its text field or selection.
+    public func updateTheme(_ theme: PresentationTheme) {
+        guard self.theme !== theme else { return }
+        self.theme = theme
+        self.textFieldNode.textField.textColor = theme.list.itemPrimaryTextColor
+        self.textFieldNode.textField.keyboardAppearance = theme.rootController.keyboardColor.keyboardAppearance
+        self.textFieldNode.textField.tintColor = theme.list.itemAccentColor
+        let placeholder = self.placeholderNode.attributedText?.string ?? self.placeholder
+        self.placeholderNode.attributedText = NSAttributedString(string: placeholder, font: Font.regular(15.0), textColor: theme.list.itemPlaceholderTextColor)
+        // Native updateLayout recreates decorative token views from editableTokens;
+        // the text, selectedTokenId and controller's selected peer ids are unchanged.
+        for node in self.tokenNodes { node.removeFromSupernode() }
+        self.tokenNodes.removeAll()
+        // A theme signal need not schedule a parent layout. Rebuild the chips now
+        // using the last native layout input; do not wait for typing or rotation.
+        if let input = self.lastLayoutInput {
+            let _ = self.updateLayout(tokens: input.tokens, width: input.width, leftInset: input.leftInset, rightInset: input.rightInset, transition: .immediate)
+        }
+    }
+
     public func updateLayout(tokens: [EditableTokenListToken], width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, transition: ContainedViewLayoutTransition) -> CGFloat {
+        self.lastLayoutInput = (tokens, width, leftInset, rightInset)
         let validTokens = Set<AnyHashable>(tokens.map { $0.id })
         
         var placeholderSnapshot: UIView?

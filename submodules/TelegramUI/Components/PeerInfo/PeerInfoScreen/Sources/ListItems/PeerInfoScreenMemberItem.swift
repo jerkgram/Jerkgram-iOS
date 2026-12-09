@@ -8,9 +8,22 @@ import SwiftSignalKit
 import AccountContext
 import TelegramCore
 import ItemListUI
+import PeerInfoData
 
-private func jerkgramBotAccountBadge(languageCode: String) -> String {
-    return languageCode.lowercased().hasPrefix("ru") ? "БОТ" : "BOT"
+public enum JerkgramBotAccountBadge {
+    public static let textColor = UIColor(rgb: 0x8f5bd7)
+    public static let backgroundColor = textColor.withAlphaComponent(0.18)
+    public static let font = Font.semibold(10.0)
+    public static let height: CGFloat = 18.0
+    public static let horizontalPadding: CGFloat = 10.0
+
+    public static func title(peer: EnginePeer, languageCode: String) -> String? {
+        guard case let .user(user) = peer,
+              user.botInfo != nil || UserDefaults.standard.bool(forKey: "jerkgram.BotAccount.\(user.id.toInt64())") else {
+            return nil
+        }
+        return languageCode.lowercased().hasPrefix("ru") ? "БОТ" : "BOT"
+    }
 }
 
 enum PeerInfoScreenMemberItemAction {
@@ -132,14 +145,7 @@ private final class PeerInfoScreenMemberItemNode: PeerInfoScreenItemNode {
         
         self.item = item
 
-        let ghostBaseIsBotAccountRow: Bool
-        if item.isAccount,
-           case let .user(user) = item.member.peer,
-           (user.botInfo != nil || UserDefaults.standard.bool(forKey: "jerkgram.BotAccount.\(user.id.toInt64())")) {
-            ghostBaseIsBotAccountRow = true
-        } else {
-            ghostBaseIsBotAccountRow = false
-        }
+        let botBadgeTitle = item.isAccount ? JerkgramBotAccountBadge.title(peer: item.member.peer, languageCode: presentationData.strings.baseLanguageCode) : nil
         
         let sideInset: CGFloat = 16.0 + safeInsets.left
         
@@ -283,13 +289,13 @@ private final class PeerInfoScreenMemberItemNode: PeerInfoScreenItemNode {
         
         let height = itemNode.contentSize.height
         
-        if ghostBaseIsBotAccountRow {
-            let badgeTextColor = UIColor(rgb: 0x8f5bd7)
-            let badgeBackgroundColor = badgeTextColor.withAlphaComponent(0.18)
-            let badgeFont = Font.semibold(10.0)
+        if let botBadgeTitle {
+            let badgeTextColor = JerkgramBotAccountBadge.textColor
+            let badgeBackgroundColor = JerkgramBotAccountBadge.backgroundColor
+            let badgeFont = JerkgramBotAccountBadge.font
 
             self.ghostBaseBotBadgeTextNode.attributedText = NSAttributedString(
-                string: jerkgramBotAccountBadge(languageCode: presentationData.strings.baseLanguageCode),
+                string: botBadgeTitle,
                 font: badgeFont,
                 textColor: badgeTextColor
             )
@@ -298,8 +304,8 @@ private final class PeerInfoScreenMemberItemNode: PeerInfoScreenItemNode {
                 CGSize(width: 40.0, height: 20.0)
             )
             let badgeSize = CGSize(
-                width: ceil(textSize.width) + 10.0,
-                height: 18.0
+                width: ceil(textSize.width) + JerkgramBotAccountBadge.horizontalPadding,
+                height: JerkgramBotAccountBadge.height
             )
 
             let displayTitle = item.member.peer.displayTitle(

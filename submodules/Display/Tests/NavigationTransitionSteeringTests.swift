@@ -8,6 +8,17 @@ private final class SteeringController: ViewController {
     var events: [String] = []
     var barSource: NavigationBarTransitionSource?
     var nodeView: UIView?
+    var usesSystemKeyboard = false
+    var lastInputHeight: CGFloat?
+
+    override func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
+        self.lastInputHeight = layout.inputHeight
+        super.containerLayoutUpdated(layout, transition: transition)
+    }
+
+    override var usesSystemKeyboardForInteractivePop: Bool {
+        return self.usesSystemKeyboard
+    }
 
     override var navigationBarTransitionSource: NavigationBarTransitionSource? {
         return self.barSource
@@ -87,12 +98,11 @@ private final class EndEditingRecordingView: UIView {
     }
 }
 
-private struct NoKeyboardHost: StatusBarHost {
+private struct SteeringKeyboardHost: StatusBarHost {
+    let keyboardWindow: UIWindow?
+
     var statusBarFrame: CGRect {
         return CGRect()
-    }
-    var keyboardWindow: UIWindow? {
-        return nil
     }
     var keyboardView: UIView? {
         return nil
@@ -296,7 +306,7 @@ final class NavigationTransitionSteeringTests: XCTestCase {
         view.addSubview(FirstResponderStandIn())
         b.nodeView = view
         let container = self.makeContainer()
-        container.keyboardViewManager = KeyboardViewManager(host: NoKeyboardHost())
+        container.keyboardViewManager = KeyboardViewManager(host: SteeringKeyboardHost(keyboardWindow: nil))
         self.push(container, a, b)
         self.tick(container, seconds: 0.1)
         container.update(layout: self.layout, canBeClosed: false, controllers: [a], transition: .animated(duration: 0.5, curve: .spring))
@@ -471,6 +481,139 @@ final class NavigationTransitionSteeringTests: XCTestCase {
         XCTAssertEqual(stack.removed.count, 1)
         XCTAssertEqual(a.events, ["willAppear", "didAppear"])
         XCTAssertEqual(b.events, ["willDisappear", "didDisappear"])
+    }
+
+    func test_swipeBack_keyboardStaysWithTheChatUntilTheSwipeLands() {
+        let a = SteeringController()
+        let b = SteeringController()
+        let editingView = EndEditingRecordingView()
+        editingView.addSubview(FirstResponderStandIn())
+        b.nodeView = editingView
+        let stack = self.filtering([a, b])
+        let container = stack.container
+        let keyboardWindow = UIWindow(frame: CGRect(origin: .zero, size: self.size))
+        container.keyboardViewManager = KeyboardViewManager(host: SteeringKeyboardHost(keyboardWindow: keyboardWindow))
+        container.canHaveKeyboardFocus = true
+
+        container.interactivePopBegan(translation: 0.0, velocity: 250.0, time: 0.0)
+        container.interactivePopChanged(translation: 120.0, velocity: 250.0, time: 0.1)
+        container.interactivePopEnded(translation: 120.0, velocity: 0.0, isCancelled: true, time: 0.2)
+        self.tick(container, seconds: 2.0)
+        self.assertSettled(container, top: b)
+        XCTAssertEqual(editingView.endEditingCalls, 0)
+        XCTAssertEqual(keyboardWindow.layer.sublayerTransform.m41, 0.0)
+
+        self.swipeBackCommitted(container)
+        XCTAssertTrue(container.topControllerForTesting === a)
+        XCTAssertNotNil(keyboardWindow.layer.animation(forKey: navigationKeyboardTransitionKey))
+        stack.set([a], animated: false)
+        XCTAssertNotNil(keyboardWindow.layer.animation(forKey: navigationKeyboardTransitionKey))
+        XCTAssertEqual(editingView.endEditingCalls, 0)
+        self.tick(container, seconds: 2.0)
+        self.assertSettled(container, top: a)
+        XCTAssertEqual(editingView.endEditingCalls, 1)
+        XCTAssertNil(keyboardWindow.layer.animation(forKey: navigationKeyboardTransitionKey))
+        XCTAssertEqual(keyboardWindow.layer.sublayerTransform.m41, 0.0)
+    }
+
+    func test_committedSystemKeyboardSwipeDoesNotGiveStaleInsetToRevealedScreen() {
+        let list = SteeringController()
+        let chat = SteeringController()
+        chat.usesSystemKeyboard = true
+        let layout = self.layout.withUpdatedInputHeight(300.0)
+        let container = self.makeContainer()
+        container.canHaveKeyboardFocus = true
+        let stack = FilteringStack(container: container, layout: layout)
+        stack.set([list, chat], animated: false)
+        // The window has not received keyboardDidHide yet: it still reports the
+        // outgoing keyboard height when the navigation animation completes.
+        self.swipeBackCommitted(container)
+        self.tick(container, seconds: 2.0)
+        self.assertSettled(container, top: list)
+        XCTAssertNil(list.lastInputHeight)
+    }
+
+    @MainActor
+    func test_chatSwipeReleasesRealResponderAndReopenedChatsCanType() throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: {
+            $0.activationState == .foregroundActive
+        }) else {
+            throw XCTSkip("Requires the foreground UIKit test host")
+        }
+        let previousKeyWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let hostController = UIViewController()
+        window.rootViewController = hostController
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            previousKeyWindow?.makeKey()
+        }
+
+        let list = SteeringController()
+        let first = SteeringController()
+        let second = SteeringController()
+        let firstField = UITextView(frame: CGRect(x: 10.0, y: 120.0, width: 200.0, height: 44.0))
+        let secondField = UITextView(frame: firstField.frame)
+        for (chat, field) in [(first, firstField), (second, secondField)] {
+            let view = UIView()
+            view.addSubview(field)
+            chat.nodeView = view
+            chat.usesSystemKeyboard = true
+        }
+
+        let stack = self.filtering([list, first])
+        let container = stack.container
+        hostController.view.addSubview(container.view)
+        container.canHaveKeyboardFocus = true
+
+        func showKeyboard(for field: UITextView) {
+            let shown = self.expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil) { notification in
+                guard let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
+                    return false
+                }
+                return frame.height > 100.0
+            }
+            XCTAssertTrue(field.becomeFirstResponder())
+            self.wait(for: [shown], timeout: 5.0)
+        }
+
+        showKeyboard(for: firstField)
+        let keyboardGuide = hostController.view.keyboardLayoutGuide
+        XCTAssertGreaterThan(keyboardGuide.layoutFrame.height, 100.0)
+        container.interactivePopBegan(translation: 0.0, velocity: 250.0, time: 0.0)
+        container.interactivePopChanged(translation: 120.0, velocity: 250.0, time: 0.1)
+        container.interactivePopEnded(translation: 120.0, velocity: 0.0, isCancelled: true, time: 0.2)
+        self.tick(container, seconds: 2.0)
+        self.assertSettled(container, top: first)
+        XCTAssertTrue(firstField.isFirstResponder)
+        XCTAssertGreaterThan(keyboardGuide.layoutFrame.height, 100.0)
+        firstField.insertText("a")
+        XCTAssertEqual(firstField.text, "a")
+
+        let hidden = self.expectation(forNotification: UIResponder.keyboardDidHideNotification, object: nil)
+        self.swipeBackCommitted(container)
+        XCTAssertFalse(firstField.isFirstResponder, "the outgoing field resigns before detachment")
+        XCTAssertTrue(firstField.window === window)
+        self.tick(container, seconds: 2.0)
+        self.assertSettled(container, top: list)
+        XCTAssertNil(firstField.window)
+        self.wait(for: [hidden], timeout: 5.0)
+        XCTAssertLessThan(keyboardGuide.layoutFrame.height, 100.0)
+
+        for (chat, field, expected) in [(first, firstField, "ab"), (second, secondField, "b")] {
+            stack.set([list, chat], animated: false)
+            showKeyboard(for: field)
+            field.insertText("b")
+            XCTAssertEqual(field.text, expected)
+            let hidden = self.expectation(forNotification: UIResponder.keyboardDidHideNotification, object: nil)
+            self.swipeBackCommitted(container)
+            self.tick(container, seconds: 2.0)
+            self.assertSettled(container, top: list)
+            XCTAssertFalse(field.isFirstResponder)
+            self.wait(for: [hidden], timeout: 5.0)
+            XCTAssertLessThan(keyboardGuide.layoutFrame.height, 100.0)
+        }
     }
 
     // A push from the revealed screen while the committed swipe runs on (a tap from 0.25 s after the release): the pop

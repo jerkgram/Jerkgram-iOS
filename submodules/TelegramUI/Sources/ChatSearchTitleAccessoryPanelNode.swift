@@ -4,6 +4,7 @@ import Display
 import AsyncDisplayKit
 import TelegramPresentationData
 import PresentationDataUtils
+import AlertComponent
 import ChatPresentationInterfaceState
 import AccountContext
 import ComponentFlow
@@ -506,7 +507,7 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
     private var localReactionFiles: [(MessageReaction.Reaction, TelegramMediaFile)] = []
     private let localMutation = MetaDisposable()
     private let localPromptLoad = MetaDisposable()
-    private weak var localNamePrompt: AlertController?
+    private weak var localNamePrompt: AlertScreen?
     private var showingCloudTags = false
 
     private var itemsDisposable: Disposable?
@@ -545,7 +546,7 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
             self.localCatalogue.set((service.catalogueUpdates() |> deliverOnMainQueue).start(next: { [weak self] result in
                 guard let self, self.localService != nil else { return }
                 if case .failure = result {
-                    self.localNamePrompt?.dismissAnimated(); self.localNamePrompt = nil
+                    self.localNamePrompt?.dismiss(); self.localNamePrompt = nil
                     self.localTags = []; self.localRevision = -1; self.update(transition: .immediate)
                 }
                 if case let .success(catalogue) = result {
@@ -559,7 +560,7 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
                 guard let primary = value.primary, primary.account.id == context.account.id,
                     primary.account.peerId == context.account.peerId,
                     primary.account.testingEnvironment == context.account.testingEnvironment else {
-                    self.localNamePrompt?.dismissAnimated(); self.localNamePrompt = nil
+                    self.localNamePrompt?.dismiss(); self.localNamePrompt = nil
                     self.localCatalogue.set(nil); self.localService?.dispose(); self.localService = nil
                     self.localTags = []; self.update(transition: .immediate)
                     return
@@ -638,7 +639,7 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
     }
     
     deinit {
-        if let prompt = self.localNamePrompt { DispatchQueue.main.async { [weak prompt] in prompt?.dismissAnimated() } }
+        if let prompt = self.localNamePrompt { DispatchQueue.main.async { [weak prompt] in prompt?.dismiss() } }
         self.localMutation.dispose(); self.localPromptLoad.dispose()
         self.itemsDisposable?.dispose()
         self.localCatalogue.dispose(); self.localAccounts.dispose(); self.localService?.dispose()

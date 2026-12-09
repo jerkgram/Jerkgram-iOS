@@ -423,9 +423,35 @@ final class BotBridgeDiagnosticSink {
         if !scheduled { scheduled = true; queue.async { self.drain() } }
         lock.unlock()
     }
+    private func prepareDirectory() throws {
+        #if os(iOS)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+        try self.protect(root)
+        #else
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        #endif
+    }
+    private func protect(_ url: URL) throws {
+        #if os(iOS)
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
+        var owned = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try owned.setResourceValues(values)
+        #endif
+    }
+    private func write(_ data: Data, to url: URL) throws {
+        #if os(iOS)
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try self.protect(url)
+        #else
+        try data.write(to: url, options: .atomic)
+        #endif
+    }
     private func prepare() {
         do {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try self.prepareDirectory()
             try prune()
             try removeStaleExports()
         } catch { botBridgeIncrement(&failures) }
@@ -439,9 +465,11 @@ final class BotBridgeDiagnosticSink {
         }
     }
     private func prune() throws {
+        try self.prepareDirectory()
         let now = Date().timeIntervalSince1970
         var retained: [URL] = []
         for url in try files() {
+            try self.protect(url)
             let values = try url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
             if now - (values.contentModificationDate?.timeIntervalSince1970 ?? 0) > 86400 || (values.fileSize ?? Int.max) > 256 * 1024 {
                 try FileManager.default.removeItem(at: url); botBridgeIncrement(&expiredFiles)
@@ -467,7 +495,7 @@ final class BotBridgeDiagnosticSink {
                 kept.append(contentsOf: line); kept.append(10)
             }
             if kept != bytes {
-                try kept.write(to: url, options: .atomic)
+                try self.write(kept, to: url)
                 // Count physical losses only after the replacement succeeds.
                 self.expiredRecords += min(expired, UInt64.max - self.expiredRecords)
                 self.malformedRecords += min(malformed, UInt64.max - self.malformedRecords)
@@ -493,7 +521,7 @@ final class BotBridgeDiagnosticSink {
                 guard encoded.count <= 32 * 1024 else { throw CocoaError(.fileWriteUnknown) }
                 var line = encoded; line.append(10)
                 if bytes.count + line.count > 256 * 1024 {
-                    try bytes.write(to: url, options: .atomic)
+                    try self.write(bytes, to: url)
                     url = newFile(); bytes = Data()
                     urls = try files()
                     while urls.count >= 8 {
@@ -502,7 +530,7 @@ final class BotBridgeDiagnosticSink {
                 }
                 bytes.append(line)
             }
-            try bytes.write(to: url, options: .atomic)
+            try self.write(bytes, to: url)
             try prune()
             return true
         } catch { botBridgeIncrement(&failures); return false }
@@ -542,7 +570,7 @@ final class BotBridgeDiagnosticSink {
                 records.removeFirst(min(records.count, 64))
             } while true
             let url = self.root.appendingPathComponent("BOTBRIDGE1-export-\(UUID().uuidString).json")
-            do { try output!.write(to: url, options: .atomic); self.activeExport = url; completion(.success(url)) }
+            do { try self.write(output!, to: url); self.activeExport = url; completion(.success(url)) }
             catch { botBridgeIncrement(&self.failures); self.unlockExport(); completion(.failure(.storage)) }
         }
     }

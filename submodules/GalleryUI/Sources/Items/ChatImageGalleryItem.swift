@@ -363,7 +363,8 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
     }
     
     private func setupImageRecognition(_ generate: @escaping (TransformImageArguments) -> DrawingContext?, dimensions: PixelDimensions) {
-        guard let message = self.message, !message.isCopyProtected() && message.paidContent == nil else {
+        guard let message = self.message, message.paidContent == nil,
+              (!message.isCopyProtected() && !self.peerIsCopyProtected) || JerkgramProtectedContentPolicy.allows(.galleryCopy, for: message) else {
             return
         }
         let displaySize = dimensions.cgSize.fitted(CGSize(width: 1280.0, height: 1280.0)).dividedByScreenScale().integralFloor
@@ -392,7 +393,7 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
                             }
                         case .share:
                             if let controller = strongSelf.baseNavigationController()?.topViewController as? ViewController {
-                                let shareController = strongSelf.context.sharedContext.makeShareScreen(context: strongSelf.context, params: ShareControllerParams(subject: .text(string), externalShare: true, immediateExternalShare: false, updatedPresentationData: (strongSelf.context.sharedContext.currentPresentationData.with({ $0 }), strongSelf.context.sharedContext.presentationData)))
+                                let shareController = strongSelf.context.sharedContext.makeShareScreen(context: strongSelf.context, params: ShareControllerParams(subject: .text(string), externalShare: true, updatedPresentationData: (strongSelf.context.sharedContext.currentPresentationData.with({ $0 }), strongSelf.context.sharedContext.presentationData)))
                                 controller.present(shareController, in: .window(.root))
                             }
                         case .lookup:
@@ -428,8 +429,7 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
                                             let tooltipController = UndoOverlayController(presentationData: presentationData, content: .copy(text: presentationData.strings.Conversation_TextCopied), elevatedLayout: true, animateInAsReplacement: false, action: { _ in return false })
                                             parentController?.present(tooltipController, in: .window(.root))
                                         },
-                                        translateChat: nil,
-                                        localOnly: strongSelf.message?.id.peerId.namespace == Namespaces.Peer.SecretChat
+                                        translateChat: nil
                                     )
                                     parentController?.present(controller, in: .window(.root))
                                 }
@@ -465,7 +465,8 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
         self.translateToLanguage = translateToLanguage
         self.peerIsCopyProtected = peerIsCopyProtected
         self.isSecret = isSecret
-        self.imageNode.captureProtected = message.id.peerId.namespace == Namespaces.Peer.SecretChat || isSecret || message.paidContent != nil || (!(((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.AllowScreenshots") as? Bool) ?? true) && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.AllowScreenRecording") as? Bool) ?? true)) && (message.isCopyProtected() || peerIsCopyProtected))
+        self.imageNode.captureProtected = message.id.peerId.namespace == Namespaces.Peer.SecretChat || isSecret || message.paidContent != nil
+            || ((message.isCopyProtected() || peerIsCopyProtected) && !(JerkgramProtectedContentPolicy.allowsCapture && JerkgramProtectedContentPolicy.isOrdinaryMessage(message)))
         self.updateFooter(animated: false)
         
         var title: String?
@@ -739,16 +740,9 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
                     f(.default)
                 })))
                 
-                let ghostBaseProtectedEnabled = ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true)
-                let ghostBaseProtectedSave = ghostBaseProtectedEnabled && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.GallerySave") as? Bool) ?? true)
-                let ghostBaseProtectedCopy = ghostBaseProtectedEnabled && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.GalleryCopy") as? Bool) ?? true)
-                let ghostBaseProtectedOriginalAllowed = !message.isCopyProtected() && !self.peerIsCopyProtected
-
-                let ghostBaseTimedImageSave = ghostBaseProtectedEnabled && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeSave") as? Bool) ?? false) && message.id.peerId.namespace != Namespaces.Peer.SecretChat && message.paidContent == nil && message.minAutoremoveOrClearTimeout != nil
-
-                if (!self.isSecret || ghostBaseTimedImageSave) && message.paidContent == nil, let media = self.contextAndMedia?.1, (ghostBaseProtectedSave || ghostBaseProtectedCopy || ghostBaseProtectedOriginalAllowed || ghostBaseTimedImageSave) {
-                    // Save/Copy are controlled separately; Create Sticker keeps original gate.
-                    if ghostBaseProtectedOriginalAllowed {
+                if !message.containsSecretMedia && message.paidContent == nil,
+                   (!message.isCopyProtected() && !self.peerIsCopyProtected) || JerkgramProtectedContentPolicy.allows(.galleryCopy, for: message),
+                   let media = self.contextAndMedia?.1 {
                     items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.Gallery_CreateSticker, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Sticker"), color: theme.actionSheet.primaryTextColor) }, action: { [weak self] _, f in
                         f(.default)
                         guard let self else {
@@ -777,9 +771,6 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
                         })
                     })))
                     
-                    }
-
-                    if ghostBaseProtectedSave || ghostBaseProtectedOriginalAllowed || ghostBaseTimedImageSave {
                     items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.Gallery_SaveImage, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Download"), color: theme.actionSheet.primaryTextColor) }, action: { [weak self] _, f in
                         f(.default)
                                                 
@@ -794,7 +785,6 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
                             controller.present(UndoOverlayController(presentationData: strongSelf.presentationData, content: .mediaSaved(text: strongSelf.presentationData.strings.Gallery_ImageSaved), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), in: .window(.root))
                         })
                     })))
-                    }
                 }
             }
             

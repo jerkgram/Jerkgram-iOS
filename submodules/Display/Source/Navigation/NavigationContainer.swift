@@ -66,6 +66,7 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
         /// whether the stack has dropped it (then the transition lands on the screen beneath itself).
         var committedTop: ViewController?
         var committedTopLeftStack = false
+        var usesSystemKeyboard = false
         
         init(type: PendingChild.TransitionType, previous: Child, destination: Child, coordinator: NavigationTransitionCoordinator) {
             self.type = type
@@ -307,7 +308,7 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
             return
         }
         
-        topController.viewWillDisappear(true)
+        topController.beginInteractiveNavigationPopAppearance()
         let topNode = topController.displayNode
         var bottomControllerLayout = layout
         if bottomController.view.disableAutomaticKeyboardHandling.isEmpty {
@@ -329,7 +330,9 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
         let navigationTransitionCoordinator = NavigationTransitionCoordinator(transition: .Pop, isInteractive: true, isFlat: self.isFlat, container: self, topNode: topNode, topNavigationBar: topController.transitionNavigationBar, topTransitionSource: topController.navigationBarTransitionSource, bottomNode: bottomNode, bottomNavigationBar: bottomController.transitionNavigationBar, bottomTransitionSource: bottomController.navigationBarTransitionSource, screenCornerRadii: screenCornerRadii, didUpdateProgress: { [weak self, weak topController, weak bottomController] progress, transition, topFrame, bottomFrame in
             if let strongSelf = self {
                 if let topController {
-                    strongSelf.syncKeyboard(leftEdge: topController.displayNode.frame.minX, transition: transition)
+                    if !topController.usesSystemKeyboardForInteractivePop {
+                        strongSelf.syncKeyboard(leftEdge: topController.displayNode.frame.minX, transition: transition)
+                    }
                     strongSelf.updateSwipeStatusBarStyle(top: topController, beneath: bottomController ?? topController, popProgress: progress)
                 }
             }
@@ -337,16 +340,23 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
             guard let self, let topController else {
                 return
             }
-            self.animateKeyboard(timeline: timeline, leftEdge: { topFrame, _ in
-                return topFrame.minX
-            })
+            if !topController.usesSystemKeyboardForInteractivePop {
+                self.animateKeyboard(timeline: timeline, leftEdge: { topFrame, _ in
+                    return topFrame.minX
+                })
+            }
             if let bottomController {
                 self.scheduleSwipeStatusBarStyle(timeline: timeline, top: topController, beneath: bottomController)
             }
         }, style: style)
         bottomController.displayNode.recursivelyEnsureDisplaySynchronously(true)
         let transition = TopTransition(type: .pop, previous: Child(value: bottomController, layout: layout), destination: self.state.top ?? Child(value: topController, layout: layout), coordinator: navigationTransitionCoordinator)
+        transition.usesSystemKeyboard = topController.usesSystemKeyboardForInteractivePop
         self.state.transition = transition
+        if transition.usesSystemKeyboard {
+            self.syncKeyboard(leftEdge: 0.0, transition: .immediate)
+            self.logKeyboardOwnership("swipe.begin", controller: topController)
+        }
 
         var tracker = NavigationInteractivePopTracker(totalDistance: self.view.bounds.width)
         tracker.addSample(time: time, translation: translation, velocity: velocity, isChange: false)
@@ -381,12 +391,20 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
             base = 0.0
             if !transition.isSteeredBack {
                 transition.isSteeredBack = true
-                topController.viewWillDisappear(true)
+                topController.beginInteractiveNavigationPopAppearance()
                 transition.previous.value.viewWillAppear(true)
             }
         case .pop:
             // A pop springing back is paused where it is (RE §1.2). Its screens are still leaving and coming back.
             base = coordinator.popProgress
+        }
+        if topController.usesSystemKeyboardForInteractivePop && !transition.usesSystemKeyboard {
+            // A push already in flight can have a navigation-owned keyboard transform.
+            self.syncKeyboard(leftEdge: 0.0, transition: .immediate)
+            transition.usesSystemKeyboard = true
+        }
+        if transition.usesSystemKeyboard {
+            self.logKeyboardOwnership("swipe.catch", controller: topController)
         }
         var statusBarTurned = true
         if coordinator.isExpansion {
@@ -444,7 +462,7 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
                 if let leaving {
                     // Heading for the chat: its status bar at once.
                     self.updateSwipeStatusBarStyle(top: leaving, beneath: transition.previous.value, popProgress: 1.0)
-                    leaving.viewWillLeaveNavigation()
+                    leaving.viewWillCommitInteractiveNavigationPop()
                 }
                 transition.coordinator.commitExpansionPose(completion: { [weak self, weak transition] in
                     guard let strongSelf = self, let transition, strongSelf.state.transition === transition, let leaving = transition.committedTop else {
@@ -471,7 +489,7 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
             let width = max(1.0, self.view.bounds.width)
             if !isCancelled && navigationExpansionCommits(dx: travel, velocity: travelVelocity, width: width) {
                 let leaving = self.state.top?.value
-                leaving?.viewWillLeaveNavigation()
+                leaving?.viewWillCommitInteractiveNavigationPop()
                 transition.coordinator.commitExpansionPose(completion: { [weak self, weak transition] in
                     guard let strongSelf = self, let transition, strongSelf.state.transition === transition, let leaving = transition.committedTop else {
                         return
@@ -487,6 +505,7 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
                         return
                     }
                     strongSelf.state.transition = nil
+                    strongSelf.restoreKeyboardAfterSwipe(transition)
                     transition.destination.value.viewDidAppear(true)
                     transition.previous.value.viewDidDisappear(true)
                 })
@@ -502,7 +521,7 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
         case .pop:
             if decision.finish {
                 let leaving = self.state.top?.value
-                leaving?.viewWillLeaveNavigation()
+                leaving?.viewWillCommitInteractiveNavigationPop()
                 navigationTransitionCoordinator.animateCompletion(decision.velocity, completion: { [weak self, weak transition] in
                     guard let strongSelf = self, let transition, strongSelf.state.transition === transition, let leaving = transition.committedTop else {
                         return
@@ -520,6 +539,7 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
                     }
                     strongSelf.state.transition = nil
                     
+                    strongSelf.restoreKeyboardAfterSwipe(transition)
                     transition.destination.value.viewDidAppear(true)
                     transition.previous.value.viewDidDisappear(true)
                 })
@@ -530,7 +550,7 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
             let width = max(1.0, self.view.bounds.width)
             if decision.finish {
                 let leaving = self.state.top?.value
-                leaving?.viewWillLeaveNavigation()
+                leaving?.viewWillCommitInteractiveNavigationPop()
                 navigationTransitionCoordinator.animateCancel(velocity: -decision.velocity / width, spring: .interactive, { [weak self, weak transition] in
                     guard let strongSelf = self, let transition, strongSelf.state.transition === transition, let leaving = transition.committedTop else {
                         return
@@ -799,7 +819,7 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
                 guard let self else {
                     return nil
                 }
-                if isExpansion {
+                if isExpansion || self.state.transition?.usesSystemKeyboard == true {
                     return nil
                 }
                 switch transitionType {
@@ -925,6 +945,15 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
     /// (`NavigationController.filterController`), and the transition runs on to the screen beneath (`update`).
     private func commitSwipe(_ transition: TopTransition, leaving: ViewController) {
         transition.committedTop = leaving
+        if transition.usesSystemKeyboard {
+            self.logKeyboardOwnership("swipe.commit.before", controller: leaving)
+            // Release the outgoing responder while it is still attached to its window.
+            // UIKit owns the resulting keyboard transition and notifications.
+            if viewTreeContainsFirstResponder(view: leaving.view) {
+                leaving.view.endEditing(true)
+            }
+            self.logKeyboardOwnership("swipe.commit.after", controller: leaving)
+        }
         self.controllerRemoved(leaving)
     }
 
@@ -935,11 +964,9 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
         if transition.committedTopLeftStack {
             self.landOnScreenBeneath(transition, leaving: leaving)
         } else {
-            if viewTreeContainsFirstResponder(view: leaving.view) {
-                self.ignoreInputHeight = true
-            }
-            self.keyboardViewManager?.dismissEditingWithoutAnimation(view: leaving.view)
+            self.dismissKeyboardForLeavingScreen(leaving, usesSystemKeyboard: transition.usesSystemKeyboard)
             self.state.transition = nil
+            self.restoreKeyboardAfterSwipe(transition)
             self.ignoreInputHeight = false
         }
     }
@@ -949,23 +976,59 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
     private func landOnScreenBeneath(_ transition: TopTransition, leaving: ViewController) {
         self.state.transition = nil
         self.expansionStatusBar = nil
-        if viewTreeContainsFirstResponder(view: leaving.view) {
-            self.ignoreInputHeight = true
-        }
-        self.keyboardViewManager?.dismissEditingWithoutAnimation(view: leaving.view)
+        self.dismissKeyboardForLeavingScreen(leaving, usesSystemKeyboard: transition.usesSystemKeyboard)
+        self.restoreKeyboardAfterSwipe(transition)
         leaving.setIgnoreAppearanceMethodInvocations(true)
         leaving.displayNode.removeFromSupernode()
         leaving.setIgnoreAppearanceMethodInvocations(false)
+        if transition.usesSystemKeyboard {
+            self.logKeyboardOwnership("swipe.detached", controller: leaving)
+        }
         leaving.viewDidDisappear(true)
         let destination = transition.previous
         if let layout = self.state.layout, destination.value.displayNode.supernode === self {
             destination.value.displayNode.frame = CGRect(origin: CGPoint(), size: layout.size)
-            self.applyLayout(layout: layout, to: destination, isMaster: true, transition: .immediate)
+            // UIKit may not have published keyboardDidHide yet. The outgoing
+            // responder's inset must not be assigned to the screen underneath.
+            var destinationLayout = layout
+            if transition.usesSystemKeyboard, destination.value.view.disableAutomaticKeyboardHandling.isEmpty,
+               !viewTreeContainsFirstResponder(view: destination.value.view) {
+                destinationLayout = destinationLayout.withUpdatedInputHeight(nil)
+            }
+            self.applyLayout(layout: destinationLayout, to: destination, isMaster: true, transition: .immediate)
             destination.value.viewDidAppear(true)
         }
         self.ignoreInputHeight = false
     }
     
+    private func restoreKeyboardAfterSwipe(_ transition: TopTransition) {
+        if !transition.usesSystemKeyboard {
+            self.syncKeyboard(leftEdge: 0.0, transition: .immediate)
+        }
+    }
+
+    private func logKeyboardOwnership(_ event: String, controller: ViewController) {
+        keyboardFrameLog("\(event) attached=\(controller.view.window != nil) responder=\(getFirstResponderAndAccessoryHeight(controller.view).0.map { String(describing: type(of: $0)) } ?? "none") \(self.keyboardViewManager?.systemKeyboardStateForLogging() ?? "keyboardHost=none")")
+    }
+
+    private func dismissKeyboardForLeavingScreen(_ controller: ViewController, usesSystemKeyboard: Bool) {
+        guard viewTreeContainsFirstResponder(view: controller.view) else {
+            return
+        }
+        self.ignoreInputHeight = true
+        if usesSystemKeyboard {
+            controller.view.endEditing(true)
+            return
+        }
+        UIView.performWithoutAnimation {
+            if let keyboardViewManager = self.keyboardViewManager {
+                keyboardViewManager.dismissEditingWithoutAnimation(view: controller.view)
+            } else {
+                controller.view.endEditing(true)
+            }
+        }
+    }
+
     /// A tap push or pop has run to its end (or a push a swipe caught was let go and ran on to it): the previous screen
     /// leaves.
     private func completeTopTransition(_ topTransition: TopTransition) {
@@ -1019,7 +1082,9 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
             childFrame.origin.x = child.value.displayNode.frame.origin.x
             switch transition.type {
             case .pop:
-                if transition.previous.value === child.value {
+                // After a swipe commits, the stack already shows the destination as its top. The transition
+                // still owns the outgoing keyboard's position until the swipe lands.
+                if !transition.committedTopLeftStack && transition.previous.value === child.value {
                     shouldSyncKeyboard = true
                 }
             case .push:
@@ -1044,10 +1109,13 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
         if child.value.displayNode.frame != childFrame {
             transition.updateFrame(node: child.value.displayNode, frame: childFrame)
         }
-        if shouldSyncKeyboard && isMaster {
+        if shouldSyncKeyboard && isMaster && self.state.transition?.usesSystemKeyboard != true {
             self.syncKeyboard(leftEdge: childFrame.minX, transition: transition)
         }
         if child.layout != updatedLayout {
+            if case .tablet = updatedLayout.deviceMetrics.type, child.layout.inputHeight != updatedLayout.inputHeight {
+                keyboardFrameLog("NavigationContainer \(type(of: child.value)) width=\(updatedLayout.size.width) inputHeight=\(String(describing: updatedLayout.inputHeight)) of \(String(describing: layout.inputHeight))")
+            }
             child.layout = updatedLayout
             child.value.containerLayoutUpdated(updatedLayout, transition: transition)
         }
@@ -1189,6 +1257,11 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
     }
 
     // Tests.
+    /// A transition that expands a screen out of another, or closes it back into it, is running.
+    var isRunningExpansionTransition: Bool {
+        return self.state.transition?.coordinator.isExpansion ?? false
+    }
+
     var transitionCoordinatorForTesting: NavigationTransitionCoordinator? {
         return self.state.transition?.coordinator
     }

@@ -76,6 +76,25 @@ final class ItemCacheTable: Table {
         return nil
     }
     
+    /// Bounded ascending collection scan. The cursor is the item key, not
+    /// the table's section/collection prefix; continuation is exclusive.
+    func keys(collectionId: ItemCacheCollectionId, after: ValueBoxKey?, limit: Int) -> [ValueBoxKey] {
+        guard limit > 0 else { return [] }
+        let lower = self.lowerBound(collectionId: collectionId)
+        let upper = self.upperBound(collectionId: collectionId)
+        let start = after.map { self.itemKey(id: ItemCacheEntryId(collectionId: collectionId, key: $0)) } ?? lower
+        guard start >= lower, start < upper else { return [] }
+        var result: [ValueBoxKey] = []
+        self.valueBox.range(self.table, start: start, end: upper, keys: { key in
+            guard key.length > 2 else { return true }
+            let item = ValueBoxKey(length: key.length - 2)
+            memcpy(item.memory, key.memory.advanced(by: 2), item.length)
+            result.append(item)
+            return true
+        }, limit: min(limit, 128))
+        return result
+    }
+
     func remove(id: ItemCacheEntryId, metaTable: ItemCacheMetaTable) {
         self.valueBox.remove(self.table, key: self.itemKey(id: id), secure: false)
     }

@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import UIKitRuntimeUtils
 import Display
 import CheckNode
 import GridMessageSelectionNode
@@ -13,6 +14,7 @@ struct MediaGridPaneCellState {
     var spoilerImage: UIImage?
     var isSelected: Bool?
     var isHidden: Bool
+    var captureProtected: Bool
 }
 
 struct MediaGridPaneShimmerColors: Equatable {
@@ -149,6 +151,10 @@ final class MediaGridPaneCellLayer: MediaGridCellLayer {
 
     func refresh(animated: Bool) {
         let state = self.index >= 0 ? self.provider?.cellState(at: self.index) : nil
+        let captureProtected = state?.captureProtected ?? false
+        if getLayerDisableScreenshots(self) != captureProtected {
+            setLayerDisableScreenshots(self, captureProtected)
+        }
         let isFull = self.detail == .full
         self.isHidden = state?.isHidden ?? false
         self.updateDuration(isFull ? state?.duration : nil, isLivePhoto: isFull && (state?.isLivePhoto ?? false))

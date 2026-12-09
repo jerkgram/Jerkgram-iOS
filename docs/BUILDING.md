@@ -6,15 +6,15 @@ This guide describes the public build contract for Jerkgram Stable source snapsh
 
 ```text
 TelegramMessenger/Telegram-iOS
-release-13.2
-24638bc69bd083981b178dd1e7f921eebbf7fc46
+release-13.5
+4334a025cfdfcbf10ed5d98d5f07914797e7c19f
 ```
 
 ## Stable source snapshot
 
 The public Stable snapshot contains the release source tree and the corresponding build material included with that source, including the relevant Bazel/build definitions and source dependencies.
 
-For Jerkgram 1.2.0, use the public source tag `v1.2.0` and verify the release metadata in `JERKGRAM_RELEASE.json` before building.
+For Jerkgram 1.3.0 / Build202, use the public source tag `v1.3.0` and verify the release metadata in `JERKGRAM_RELEASE.json` before building.
 
 ## What you provide yourself
 

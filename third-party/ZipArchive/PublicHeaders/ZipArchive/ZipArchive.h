@@ -9,6 +9,9 @@
 #ifndef _SSZIPARCHIVE_H
 #define _SSZIPARCHIVE_H
 
+#include <ZipArchive/JerkgramBoundedZip.h>
+#include <ZipArchive/JerkgramProtectedZip.h>
+
 #import <Foundation/Foundation.h>
 
 #if COCOAPODS

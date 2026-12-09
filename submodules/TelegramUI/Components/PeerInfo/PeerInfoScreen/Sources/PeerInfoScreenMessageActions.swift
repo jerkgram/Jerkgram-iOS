@@ -7,6 +7,7 @@ import TelegramCore
 import TextFormat
 import UndoUI
 import ChatInterfaceState
+import AlertComponent
 
 extension PeerInfoScreenNode {
     func deleteMessages(messageIds: Set<EngineMessage.Id>?) {
@@ -14,8 +15,8 @@ extension PeerInfoScreenNode {
             self.activeActionDisposable.set((self.context.sharedContext.chatAvailableMessageActions(engine: self.context.engine, accountPeerId: self.context.account.peerId, messageIds: messageIds, keepUpdated: false)
             |> deliverOnMainQueue).startStrict(next: { [weak self] actions in
                 if let strongSelf = self, let peer = strongSelf.data?.peer, !actions.options.isEmpty {
-                    let actionSheet = ActionSheetController(presentationData: strongSelf.presentationData)
-                    var items: [ActionSheetItem] = []
+                    let presentationData = strongSelf.presentationData
+                    var items: [AlertScreen.Action] = []
                     var personalPeerName: String?
                     var isChannel = false
                     if case .user = peer {
@@ -33,8 +34,7 @@ extension PeerInfoScreenNode {
                         } else {
                             globalTitle = strongSelf.presentationData.strings.Conversation_DeleteMessagesForEveryone
                         }
-                        items.append(ActionSheetButtonItem(title: globalTitle, color: .destructive, action: { [weak actionSheet] in
-                            actionSheet?.dismissAnimated()
+                        items.append(AlertScreen.Action(title: globalTitle, type: .destructive, action: {
                             if let strongSelf = self {
                                 strongSelf.performNavigationButtonAction?(.selectionDone, nil, nil)
                                 let _ = strongSelf.context.engine.messages.deleteMessagesInteractively(messageIds: Array(messageIds), type: .forEveryone).startStandalone()
@@ -50,29 +50,43 @@ extension PeerInfoScreenNode {
                                 localOptionText = strongSelf.presentationData.strings.Conversation_DeleteManyMessages
                             }
                         }
-                        items.append(ActionSheetButtonItem(title: localOptionText, color: .destructive, action: { [weak actionSheet] in
-                            actionSheet?.dismissAnimated()
+                        items.append(AlertScreen.Action(title: localOptionText, type: .destructive, action: {
                             if let strongSelf = self {
                                 strongSelf.performNavigationButtonAction?(.selectionDone, nil, nil)
                                 let _ = strongSelf.context.engine.messages.deleteMessagesInteractively(messageIds: Array(messageIds), type: .forLocalPeer).startStandalone()
                             }
                         }))
                     }
-                    actionSheet.setItemGroups([ActionSheetItemGroup(items: items), ActionSheetItemGroup(items: [
-                        ActionSheetButtonItem(title: strongSelf.presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                            actionSheet?.dismissAnimated()
-                        })
-                    ])])
+                    items.append(AlertScreen.Action(title: presentationData.strings.Common_Cancel))
+                    let alertController = AlertScreen(
+                        configuration: AlertScreen.Configuration(actionAlignment: .vertical),
+                        title: presentationData.strings.PeerInfo_DeleteMessagesConfirmation_Title(Int32(messageIds.count)),
+                        text: "",
+                        actions: items,
+                        updatedPresentationData: (initial: presentationData, signal: .single(presentationData))
+                    )
                     strongSelf.view.endEditing(true)
-                    strongSelf.controller?.present(actionSheet, in: .window(.root))
+                    strongSelf.controller?.present(alertController, in: .window(.root))
                 }
             }))
         }
     }
     
-    func forwardMessages(messageIds: Set<EngineMessage.Id>?) {
+    func jerkgramCanForwardFromProfile(message: EngineRawMessage, actions: ChatAvailableMessageActions, isScreenCopyProtected: Bool) -> Bool {
+        guard actions.options.contains(.forward), message.id.peerId.namespace != Namespaces.Peer.SecretChat,
+              !message.containsSecretMedia, message.minAutoremoveOrClearTimeout == nil,
+              !message.media.contains(where: { $0 is TelegramMediaPaidContent || $0 is TelegramMediaAction || $0 is TelegramMediaExpiredContent }) else {
+            return false
+        }
+        let sourceProtected = actions.isCopyProtected || message.isCopyProtected() || isScreenCopyProtected
+            || message.peers[message.id.peerId]?.isCopyProtectionEnabled == true
+        return !sourceProtected || (((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true)
+            && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.ChatForward") as? Bool) ?? true))
+    }
+
+    func forwardMessages(messageIds: Set<EngineMessage.Id>?, options: ChatInterfaceForwardOptionsState? = nil) {
         if let messageIds = messageIds ?? self.state.selectedMessageIds, !messageIds.isEmpty {
-            let peerSelectionController = self.context.sharedContext.makePeerSelectionController(PeerSelectionControllerParams(context: self.context, updatedPresentationData: self.controller?.updatedPresentationData, filter: [.onlyWriteable, .excludeDisabled], hasFilters: true, multipleSelection: true, selectForumThreads: true))
+            let peerSelectionController = self.context.sharedContext.makePeerSelectionController(PeerSelectionControllerParams(context: self.context, updatedPresentationData: self.controller?.updatedPresentationData, filter: [.onlyWriteable, .excludeDisabled, .displaySearchPeerDetails, .displayChatListRows], hasFilters: true, multipleSelection: true, forwardedMessageIds: options == nil ? [] : Array(messageIds), selectForumThreads: true))
             peerSelectionController.multiplePeersSelected = { [weak self, weak peerSelectionController] peers, peerMap, messageText, mode, forwardOptions, _ in
                 guard let strongSelf = self, let strongController = peerSelectionController else {
                     return
@@ -95,7 +109,7 @@ extension PeerInfoScreenNode {
                 }
                 
                 var attributes: [EngineMessage.Attribute] = []
-                attributes.append(ForwardOptionsMessageAttribute(hideNames: forwardOptions?.hideNames == true, hideCaptions: forwardOptions?.hideCaptions == true))
+                attributes.append(ForwardOptionsMessageAttribute(hideNames: options?.hideNames == true || forwardOptions?.hideNames == true, hideCaptions: options?.hideCaptions == true || forwardOptions?.hideCaptions == true))
                 
                 result.append(contentsOf: messageIds.map { messageId -> EnqueueMessage in
                     return .forward(source: messageId, threadId: nil, grouping: .auto, attributes: attributes, correlationId: nil)
@@ -208,7 +222,7 @@ extension PeerInfoScreenNode {
                         strongSelf.performNavigationButtonAction?(.selectionDone, nil, nil)
                         
                         let _ = (enqueueMessages(account: strongSelf.context.account, peerId: peerId, messages: messageIds.map { id -> EnqueueMessage in
-                            return .forward(source: id, threadId: nil, grouping: .auto, attributes: [], correlationId: nil)
+                            return .forward(source: id, threadId: nil, grouping: .auto, attributes: options.map { [ForwardOptionsMessageAttribute(hideNames: $0.hideNames, hideCaptions: $0.hideCaptions)] as [EngineMessage.Attribute] } ?? [], correlationId: nil)
                         })
                         |> deliverOnMainQueue).startStandalone(next: { [weak self] messageIds in
                             if let strongSelf = self {
@@ -235,7 +249,7 @@ extension PeerInfoScreenNode {
                         }
                     } else {
                         let _ = (ChatInterfaceState.update(engine: strongSelf.context.engine, peerId: peerId, threadId: threadId, { currentState in
-                            return currentState.withUpdatedForwardMessageIds(Array(messageIds))
+                            return currentState.withUpdatedForwardMessageIds(Array(messageIds)).withUpdatedForwardOptionsState(options ?? currentState.forwardOptionsState)
                         })
                         |> deliverOnMainQueue).startStandalone(completed: {
                             if let strongSelf = self {

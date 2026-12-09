@@ -7,7 +7,6 @@ import TelegramPresentationData
 
 final class PeerInfoScreenItemSectionContainerNode: ASDisplayNode {
     private var ghostBaseGlassEnabled: Bool
-    private var ghostBaseDarkBackgroundAlpha: CGFloat?
     private let backgroundNode: ASDisplayNode
     private let topSeparatorNode: ASDisplayNode
     private let bottomSeparatorNode: ASDisplayNode
@@ -39,18 +38,14 @@ final class PeerInfoScreenItemSectionContainerNode: ASDisplayNode {
         self.addSubnode(self.bottomSeparatorNode)
     }
     
-    func updateJerkgramVisualState(glassEnabled: Bool, darkBackgroundAlpha: CGFloat? = nil) {
+    func updateJerkgramVisualState(glassEnabled: Bool) {
         self.ghostBaseGlassEnabled = glassEnabled
-        self.ghostBaseDarkBackgroundAlpha = darkBackgroundAlpha
     }
 
     func update(context: AccountContext, width: CGFloat, safeInsets: UIEdgeInsets, hasCorners: Bool, presentationData: PresentationData, items: [PeerInfoScreenItem], transition: ContainedViewLayoutTransition) -> CGFloat {
         if self.ghostBaseGlassEnabled {
             let isDark = presentationData.theme.overallDarkAppearance
-            self.backgroundNode.backgroundColor = UIColor(
-                white: isDark ? 0.0 : 1.0,
-                alpha: isDark ? (self.ghostBaseDarkBackgroundAlpha ?? 0.26) : 0.18
-            )
+            self.backgroundNode.backgroundColor = jerkgramProfileCardTint(isDark: isDark)
             self.itemContainerNode.backgroundColor = .clear
             self.topSeparatorNode.backgroundColor = .clear
             self.bottomSeparatorNode.backgroundColor = .clear

@@ -271,6 +271,10 @@ private class MessagePriceItemNode: ListViewItemNode, ItemListItemNode {
         super.didLoad()
         
         let sliderView = TGPhotoEditorSliderView()
+        // The row owns the card fill. A second full-bounds UIView fill darkens
+        // translucent settings; its custom drawRect only needs the track and thumb.
+        sliderView.isOpaque = false
+        sliderView.backgroundColor = .clear
         sliderView.enableEdgeTap = true
         sliderView.enablePanHandling = true
         sliderView.trackCornerRadius = 1.0
@@ -284,7 +288,6 @@ private class MessagePriceItemNode: ListViewItemNode, ItemListItemNode {
             sliderView.maximumValue = CGFloat(self.amount.maxSliderValue)
             sliderView.displayEdges = true
             sliderView.value = CGFloat(self.amount.sliderValue)
-            sliderView.backgroundColor = item.theme.list.itemBlocksBackgroundColor
             sliderView.backColor = item.theme.list.itemSwitchColors.frameColor
             sliderView.trackColor = item.theme.list.itemAccentColor
             sliderView.knobImage = PresentationResourcesItemList.knobImage(item.theme)
@@ -442,7 +445,6 @@ private class MessagePriceItemNode: ListViewItemNode, ItemListItemNode {
                     
                     if let sliderView = strongSelf.sliderView {
                         if themeUpdated {
-                            sliderView.backgroundColor = item.theme.list.itemBlocksBackgroundColor
                             sliderView.backColor = item.theme.list.itemSecondaryTextColor
                             sliderView.trackColor = item.theme.list.itemAccentColor.withAlphaComponent(0.45)
                             sliderView.knobImage = PresentationResourcesItemList.knobImage(item.theme)

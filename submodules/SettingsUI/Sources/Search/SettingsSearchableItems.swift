@@ -1029,16 +1029,12 @@ private func myProfileSearchableItems(context: AccountContext) -> [SettingsSearc
                     guard let peer = peer else {
                         return
                     }
-                    let controller = context.sharedContext.makePeerInfoController(
-                        context: context,
-                        updatedPresentationData: nil,
-                        peer: peer,
-                        mode: .myProfile,
-                        avatarInitiallyExpanded: false,
-                        fromChat: false,
-                        requestsContext: nil
-                    )
-                    present(.push, controller)
+                    // Not on the main actor. No source: the search's screen isn't known here.
+                    Task { @MainActor in
+                        context.sharedContext.pushPeerInfoController(context: context, peer: peer, mode: .myProfile, push: { controller in
+                            present(.push, controller)
+                        })
+                    }
                 })
             }
         )
@@ -1055,21 +1051,18 @@ private func myProfileSearchableItems(context: AccountContext) -> [SettingsSearc
                     guard let peer = peer else {
                         return
                     }
-                    let controller = context.sharedContext.makePeerInfoController(
-                        context: context,
-                        updatedPresentationData: nil,
-                        peer: peer,
-                        mode: .myProfile,
-                        avatarInitiallyExpanded: false,
-                        fromChat: false,
-                        requestsContext: nil
-                    )
-                    present(.push, controller)
+                    // Not on the main actor. No source: the search's screen isn't known here. Edit mode starts after the
+                    // push, a turn later as before, in the same continuation.
+                    Task { @MainActor in
+                        context.sharedContext.pushPeerInfoController(context: context, peer: peer, mode: .myProfile, push: { controller in
+                            present(.push, controller)
 
-                    Queue.mainQueue().justDispatch {
-                        if let controller = controller as? PeerInfoScreen {
-                            controller.activateEdit()
-                        }
+                            Queue.mainQueue().justDispatch {
+                                if let controller = controller as? PeerInfoScreen {
+                                    controller.activateEdit()
+                                }
+                            }
+                        })
                     }
                 })
             }
@@ -1089,16 +1082,12 @@ private func myProfileSearchableItems(context: AccountContext) -> [SettingsSearc
                     guard let peer = peer else {
                         return
                     }
-                    let controller = context.sharedContext.makePeerInfoController(
-                        context: context,
-                        updatedPresentationData: nil,
-                        peer: peer,
-                        mode: .myProfileGifts,
-                        avatarInitiallyExpanded: false,
-                        fromChat: false,
-                        requestsContext: nil
-                    )
-                    present(.push, controller)
+                    // Not on the main actor. No source: the search's screen isn't known here.
+                    Task { @MainActor in
+                        context.sharedContext.pushPeerInfoController(context: context, peer: peer, mode: .myProfileGifts, push: { controller in
+                            present(.push, controller)
+                        })
+                    }
                 })
             }
         )
@@ -1269,56 +1258,7 @@ private func chatFoldersSearchableItems(context: AccountContext) -> [SettingsSea
             breadcrumbs: [strings.Settings_ChatFolders],
             isVisible: false,
             present: { context, _, present in
-                let filtersWithCounts = context.engine.peers.updatedChatListFilters()
-                |> distinctUntilChanged
-                |> mapToSignal { filters -> Signal<[(ChatListFilter, Int)], NoError> in
-                    return .single(filters.map { filter -> (ChatListFilter, Int) in
-                        return (filter, 0)
-                    })
-                }
-                
-                let _ = combineLatest(
-                    queue: Queue.mainQueue(),
-                    context.engine.data.get(
-                        TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId),
-                        TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false),
-                        TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: true)
-                    ),
-                    filtersWithCounts |> take(1)
-                ).start(next: { result, filters in
-                    let (accountPeer, limits, premiumLimits) = result
-                    let isPremium = accountPeer?.isPremium ?? false
-                    
-                    let filters = filters.filter { filter in
-                        if case .allChats = filter.0 {
-                            return false
-                        }
-                        return true
-                    }
-                    
-                    let limit = limits.maxFoldersCount
-                    let premiumLimit = premiumLimits.maxFoldersCount
-                    if filters.count >= premiumLimit {
-                        let controller = PremiumLimitScreen(context: context, subject: .folders, count: Int32(filters.count), action: {
-                            return true
-                        })
-                        present(.push, controller)
-                        return
-                    } else if filters.count >= limit && !isPremium {
-                        var replaceImpl: ((ViewController) -> Void)?
-                        let controller = PremiumLimitScreen(context: context, subject: .folders, count: Int32(filters.count), action: {
-                            let controller = PremiumIntroScreen(context: context, source: .folders)
-                            replaceImpl?(controller)
-                            return true
-                        })
-                        replaceImpl = { [weak controller] c in
-                            controller?.replace(with: c)
-                        }
-                        present(.push, controller)
-                        return
-                    }
-                    present(.push, chatListFilterPresetController(context: context, currentPreset: nil, updated: { _ in }))
-                })
+                present(.push, chatListFilterPresetController(context: context, currentPreset: nil, updated: { _ in }))
             }
         )
     )
@@ -3221,7 +3161,7 @@ private func dataSearchableItems(context: AccountContext) -> [SettingsSearchable
                 }
             }
             
-            present(.push, DataUsageScreen(context: context, stats: stats, mediaAutoDownloadSettings: mediaAutoDownloadSettings, makeAutodownloadSettingsController: { isCellular in
+            present(.push, DataUsageScreen(context: context, stats: stats, mediaAutoDownloadSettings: mediaAutoDownloadSettings, showsCellularAutoDownloadSettings: currentDeviceHasCellularCapability(), makeAutodownloadSettingsController: { isCellular in
                 return autodownloadMediaConnectionTypeController(context: context, connectionType: isCellular ? .cellular : .wifi)
             }, focusOnItemTag: itemTag))
         })
@@ -3341,6 +3281,7 @@ private func dataSearchableItems(context: AccountContext) -> [SettingsSearchable
             alternate: synonyms(strings.SettingsSearch_Synonyms_Data_AutoDownloadUsingCellular),
             icon: icon,
             breadcrumbs: [strings.Settings_ChatSettings, strings.ChatSettings_AutoDownloadTitle.capitalized],
+            isVisible: currentDeviceHasCellularCapability(),
             present: { context, _, present in
                 presentAutodownloadMediaSettings(context, present, .cellular, nil)
             }
@@ -3584,14 +3525,17 @@ private func dataSearchableItems(context: AccountContext) -> [SettingsSearchable
                 presentSaveIncomingMediaSettings(context, present, .channels, .deleteExceptions)
             }
         ),
+        // "Use Less Data for Calls" is gone (no call engine read it); its link (tg://settings/data/less-data-calls)
+        // still opens Data and Storage, and search no longer lists it.
         SettingsSearchableItem(
             id: "data/less-data-calls",
             title: strings.CallSettings_UseLessData,
             alternate: synonyms(strings.SettingsSearch_Synonyms_Data_CallsUseLessData),
             icon: icon,
             breadcrumbs: [strings.Settings_ChatSettings, strings.Settings_CallSettings],
+            isVisible: false,
             present: { context, _, present in
-                presentDataSettings(context, present, .useLessVoiceData)
+                presentDataSettings(context, present, nil)
             }
         ),
         SettingsSearchableItem(

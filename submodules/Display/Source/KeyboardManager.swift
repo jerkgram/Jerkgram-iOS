@@ -154,6 +154,16 @@ public final class KeyboardViewManager {
         self.host = host
     }
     
+    func systemKeyboardStateForLogging() -> String {
+        guard let window = self.host.keyboardWindow else {
+            return "keyboardWindow=none"
+        }
+        let keyboard = self.host.keyboardView
+        let visible = keyboard.map { isViewVisibleInHierarchy($0) } ?? false
+        let frame = keyboard.map { $0.convert($0.bounds, to: nil) } ?? .zero
+        return "keyboardWindow=\(type(of: window)) keyboardViewVisible=\(visible) frame=\(frame) offset=\(window.layer.sublayerTransform.m41)"
+    }
+
     public func dismissEditingWithoutAnimation(view: UIView) {
         if viewTreeContainsFirstResponder(view: view) {
             view.endEditing(true)

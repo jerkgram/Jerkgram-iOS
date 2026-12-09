@@ -11,8 +11,58 @@ import AppLockState
 import UIKit
 import GeneratedSources
 import WidgetItems
+import AvatarPlaceholderColors
 
+/// The account the extension opened for an earlier request. The process outlives a single
+/// request, and opening an account costs time Siri does not give us, so it is kept - but only
+/// while it is still the account the app has current (see `usableAccountRecordId`). Read and
+/// written on the main queue only.
+private var accountCache: Account?
+/// The open of the current record's account, shared by the handlers that ask for it while it
+/// runs (`SharedOpening`). Main queue only.
+private let accountOpening = SharedOpening<AccountRecordId, Account>()
 
+/// The account record the extension may answer from: the app's current record, unless that
+/// record has been logged out. Logging out marks the record before the app moves its
+/// selection, so a request in that window, or a cached account opened for that record, must
+/// not read or send with the revoked session; `currentAccount` yields nothing for such a
+/// record, and the cache must agree.
+func usableAccountRecordId(_ record: AccountRecord<TelegramAccountManagerTypes.Attribute>?) -> AccountRecordId? {
+    guard let record else {
+        return nil
+    }
+    for attribute in record.attributes {
+        if case .loggedOut = attribute {
+            return nil
+        }
+    }
+    return record.id
+}
+
+/// The first value of `signal`, or nil if it completes without one. The account signal does
+/// exactly that for a logged-out or upgrading record, and every handler waits for its first
+/// value; without this that wait never ended and the intent's completion never ran.
+func firstValueOrNil<T>(_ signal: Signal<T?, NoError>) -> Signal<T?, NoError> {
+    return (signal |> take(1) |> map { Optional<T?>.some($0) })
+    |> then(.single(nil))
+    |> take(1)
+    |> map { $0 ?? nil }
+}
+
+/// What every handler of this process works from.
+private struct ExtensionEnvironment {
+    let appGroupUrl: URL
+    let rootPath: String
+    let baseAppBundleId: String
+    let encryptionParameters: ValueBoxEncryptionParameters
+}
+
+/// The process-wide setup, run once. Intents asks for handlers on concurrent queues (the two
+/// widget configuration intents arrive together), and each handler's init used to run this
+/// itself: two of them wrote `TempBox`'s shared instance and the shared logger at the same
+/// time, which crashed in the release of a torn reference. A global's initializer runs under
+/// `swift_once`, so every other handler waits for the first one and reads its result. Nothing
+/// in it may read `extensionEnvironment` (a once that re-enters itself deadlocks).
 private func jerkgramResolvedApplicationGroupIdentifier(
     fallback: String
 ) -> String {
@@ -151,50 +201,37 @@ private func jerkgramResolvedApplicationGroupIdentifier(
     return fallback
 }
 
-/// The account the extension opened for an earlier request. The process outlives a single
-/// request, and opening an account costs time Siri does not give us, so it is kept - but only
-/// while it is still the account the app has current (see `usableAccountRecordId`). Read and
-/// written on the main queue only.
-private var accountCache: Account?
-/// The open of the current record's account, shared by the handlers that ask for it while it
-/// runs (`SharedOpening`). Main queue only.
-private let accountOpening = SharedOpening<AccountRecordId, Account>()
-
-/// The account record the extension may answer from: the app's current record, unless that
-/// record has been logged out. Logging out marks the record before the app moves its
-/// selection, so a request in that window, or a cached account opened for that record, must
-/// not read or send with the revoked session; `currentAccount` yields nothing for such a
-/// record, and the cache must agree.
-func usableAccountRecordId(_ record: AccountRecord<TelegramAccountManagerTypes.Attribute>?) -> AccountRecordId? {
-    guard let record else {
+private let extensionEnvironment: ExtensionEnvironment? = {
+    guard let appBundleIdentifier = Bundle.main.bundleIdentifier, let lastDotRange = appBundleIdentifier.range(of: ".", options: [.backwards]) else {
         return nil
     }
-    for attribute in record.attributes {
-        if case .loggedOut = attribute {
-            return nil
-        }
+    
+    let baseAppBundleId = String(appBundleIdentifier[..<lastDotRange.lowerBound])
+    
+    let appGroupName = jerkgramResolvedApplicationGroupIdentifier(fallback: "group.\(baseAppBundleId)")
+    guard let appGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName) else {
+        return nil
     }
-    return record.id
-}
-
-/// The first value of `signal`, or nil if it completes without one. The account signal does
-/// exactly that for a logged-out or upgrading record, and every handler waits for its first
-/// value; without this that wait never ended and the intent's completion never ran.
-func firstValueOrNil<T>(_ signal: Signal<T?, NoError>) -> Signal<T?, NoError> {
-    return (signal |> take(1) |> map { Optional<T?>.some($0) })
-    |> then(.single(nil))
-    |> take(1)
-    |> map { $0 ?? nil }
-}
-
-private var installedSharedLogger = false
-
-private func setupSharedLogger(rootPath: String, path: String) {
-    if !installedSharedLogger {
-        installedSharedLogger = true
-        Logger.setSharedLogger(Logger(rootPath: rootPath, basePath: path))
+    
+    let rootPath = rootPathForBasePath(appGroupUrl.path)
+    performAppGroupUpgrades(appGroupPath: appGroupUrl.path, rootPath: rootPath)
+    
+    TempBox.initializeShared(basePath: rootPath, processType: "siri", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
+    
+    let logsPath = rootPath + "/logs/siri-logs"
+    let _ = try? FileManager.default.createDirectory(atPath: logsPath, withIntermediateDirectories: true, attributes: nil)
+    
+    Logger.setSharedLogger(Logger(rootPath: rootPath, basePath: logsPath))
+    
+    initializeAccountManagement()
+    
+    guard let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId) else {
+        return nil
     }
-}
+    let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: ValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: ValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
+    
+    return ExtensionEnvironment(appGroupUrl: appGroupUrl, rootPath: rootPath, baseAppBundleId: baseAppBundleId, encryptionParameters: encryptionParameters)
+}()
 
 private let accountAuxiliaryMethods = AccountAuxiliaryMethods(fetchResource: { account, resource, ranges, _ in
     return nil
@@ -279,10 +316,8 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         guard let appBundleIdentifier = Bundle.main.bundleIdentifier, let lastDotRange = appBundleIdentifier.range(of: ".", options: [.backwards]) else {
             return
         }
-        _ = lastDotRange
         
         let baseAppBundleId = String(appBundleIdentifier[..<lastDotRange.lowerBound])
-        
         let buildConfig = BuildConfig(baseAppBundleId: baseAppBundleId)
         
         let apiId: Int32 = buildConfig.apiId
@@ -290,71 +325,23 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         let languagesCategory = "ios"
         
         let appGroupName = jerkgramResolvedApplicationGroupIdentifier(fallback: "group.\(baseAppBundleId)")
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "siri",
-    stage: "profile",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: nil,
-    detail: "selected app-group identifier"
-)
+        guard (try? PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))) != nil else { return }
         
-        try! PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))
-        let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "siri",
-    stage: "container",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: maybeAppGroupUrl?.path,
-    detail: "containerURL resolved"
-)
-        
-        guard let appGroupUrl = maybeAppGroupUrl else {
+        guard let environment = extensionEnvironment else {
             return
         }
         
-        self.appGroupUrl = appGroupUrl
+        self.appGroupUrl = environment.appGroupUrl
         
-        let rootPath = rootPathForBasePath(appGroupUrl.path)
-        performAppGroupUpgrades(appGroupPath: appGroupUrl.path, rootPath: rootPath)
-        
+        let rootPath = environment.rootPath
         self.rootPath = rootPath
-        
-        TempBox.initializeShared(basePath: rootPath, processType: "siri", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
-        
-        let logsPath = rootPath + "/logs/siri-logs"
-        let _ = try? FileManager.default.createDirectory(atPath: logsPath, withIntermediateDirectories: true, attributes: nil)
-        
-        setupSharedLogger(rootPath: logsPath, path: logsPath)
         
         let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
         
-        initializeAccountManagement()
         let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: true, isReadOnly: false, useCaches: false, removeDatabaseOnError: false)
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "siri",
-    stage: "account",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: appGroupUrl.path,
-    detail: "account metadata owner initialized"
-)
         self.accountManager = accountManager
         
-        let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "siri",
-    stage: "root",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: appGroupUrl.path,
-    detail: "telegram-data root ready"
-)
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "siri",
-    stage: "encryption",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: appGroupUrl.path,
-    detail: "encryption parameters ready"
-)
-        let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: ValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: ValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
+        let encryptionParameters = environment.encryptionParameters
         self.encryptionParameters = encryptionParameters
         
         // One read of the account records serves both the account list and the choice of the
@@ -1000,7 +987,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         }))
     }
     
-    // MARK: - INStartAudioCallIntentHandling
+    // MARK: - INStartCallIntentHandling
     public func resolveContacts(for intent: INStartCallIntent, with completion: @escaping ([INStartCallContactResolutionResult]) -> Void) {
         if let appGroupUrl = self.appGroupUrl {
             let rootPath = rootPathForBasePath(appGroupUrl.path)
@@ -1032,6 +1019,14 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 completion(response)
                 return
             }
+        }
+        
+        if let contact = intent.contacts?.first, !(contact.customIdentifier ?? "").hasPrefix("tg") {
+            // resolveContacts didn't match the person (no contacts access): the app matches the
+            // contact identifier or phone number Siri passes against the account's contacts.
+            let userActivity = NSUserActivity(activityType: NSStringFromClass(INStartCallIntent.self))
+            completion(INStartCallIntentResponse(code: .continueInApp, userActivity: userActivity))
+            return
         }
         
         self.actionDisposable.set((self.accountPromise.get()
@@ -1122,7 +1117,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                         }
                     }
                     
-                    let items = mapPeersToFriends(accountId: accountId, accountPeerId: accountPeerId, mediaBox: postbox.mediaBox, peers: peers)
+                    let items = mapPeersToFriends(accountId: accountId, accountPeerId: accountPeerId, mediaBox: postbox.mediaBox, availableReplyColors: currentAvailableColorOptions(transaction: transaction, scope: .replies), peers: peers)
                     
                     return INObjectSection<Friend>(title: accountTitle, items: items)
                 })
@@ -1161,57 +1156,25 @@ private final class WidgetIntentHandler {
     private var appGroupUrl: URL?
     
     init() {
-        guard let appBundleIdentifier = Bundle.main.bundleIdentifier, let lastDotRange = appBundleIdentifier.range(of: ".", options: [.backwards]) else {
-            return
-        }
-        _ = lastDotRange
-        
-        let baseAppBundleId = String(appBundleIdentifier[..<lastDotRange.lowerBound])
-        
-        
-        let appGroupName = jerkgramResolvedApplicationGroupIdentifier(fallback: "group.\(baseAppBundleId)")
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "siri",
-    stage: "profile",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: nil,
-    detail: "selected app-group identifier"
-)
-        
-        let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "siri",
-    stage: "container",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: maybeAppGroupUrl?.path,
-    detail: "containerURL resolved"
-)
-        
-        guard let appGroupUrl = maybeAppGroupUrl else {
+        guard let environment = extensionEnvironment else {
             return
         }
         
-        self.appGroupUrl = appGroupUrl
+        self.appGroupUrl = environment.appGroupUrl
         
-        let rootPath = rootPathForBasePath(appGroupUrl.path)
-        performAppGroupUpgrades(appGroupPath: appGroupUrl.path, rootPath: rootPath)
-        
+        let rootPath = environment.rootPath
         self.rootPath = rootPath
+        self.encryptionParameters = environment.encryptionParameters
         
-        TempBox.initializeShared(basePath: rootPath, processType: "siri", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
-        
-        let logsPath = rootPath + "/logs/siri-logs"
-        let _ = try? FileManager.default.createDirectory(atPath: logsPath, withIntermediateDirectories: true, attributes: nil)
-        
-        setupSharedLogger(rootPath: rootPath, path: logsPath)
-        
-        initializeAccountManagement()
-        
-        let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
-        let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: ValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: ValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
-        self.encryptionParameters = encryptionParameters
-        
-        let view = AccountManager<TelegramAccountManagerTypes>.getCurrentRecords(basePath: rootPath + "/accounts-metadata")
+        // Read for every handler, not once per process: the app adds, removes and switches
+        // accounts while the extension's process lives. It is a read of one file that touches
+        // no shared state, so handlers made at the same time may each do it.
+        // Nil (no account yet, or the file is still protected before the first unlock) is
+        // answered as no accounts.
+        guard let view = AccountManager<TelegramAccountManagerTypes>.getCurrentRecords(basePath: rootPath + "/accounts-metadata") else {
+            self.allAccounts.set(.single([]))
+            return
+        }
         
         var result: [(AccountRecordId, Int, PeerId, Bool)] = []
         for record in view.records {
@@ -1312,7 +1275,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                         }
                     }
                     
-                    let items = mapPeersToFriends(accountId: accountId, accountPeerId: accountPeerId, mediaBox: postbox.mediaBox, peers: peers)
+                    let items = mapPeersToFriends(accountId: accountId, accountPeerId: accountPeerId, mediaBox: postbox.mediaBox, availableReplyColors: currentAvailableColorOptions(transaction: transaction, scope: .replies), peers: peers)
                     
                     return INObjectSection<Friend>(title: accountTitle, items: items)
                 })
@@ -1375,7 +1338,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                         }
                     }
                     
-                    let items = mapPeersToFriends(accountId: accountId, accountPeerId: accountPeerId, mediaBox: postbox.mediaBox, peers: peers)
+                    let items = mapPeersToFriends(accountId: accountId, accountPeerId: accountPeerId, mediaBox: postbox.mediaBox, availableReplyColors: currentAvailableColorOptions(transaction: transaction, scope: .replies), peers: peers)
                     
                     return items
                 })
@@ -1491,17 +1454,19 @@ private extension UIColor {
     }
 }
 
-private let gradientColors: [NSArray] = [
-    [UIColor(rgb: 0xff516a).cgColor, UIColor(rgb: 0xff885e).cgColor],
-    [UIColor(rgb: 0xffa85c).cgColor, UIColor(rgb: 0xffcd6a).cgColor],
-    [UIColor(rgb: 0x665fff).cgColor, UIColor(rgb: 0x82b1ff).cgColor],
-    [UIColor(rgb: 0x54cb68).cgColor, UIColor(rgb: 0xa0de7e).cgColor],
-    [UIColor(rgb: 0x4acccd).cgColor, UIColor(rgb: 0x00fcfd).cgColor],
-    [UIColor(rgb: 0x2a9ef1).cgColor, UIColor(rgb: 0x72d5fd).cgColor],
-    [UIColor(rgb: 0xd669ed).cgColor, UIColor(rgb: 0xe0a2f3).cgColor],
-]
+/// The gradient of `peer`'s placeholder, as the app's `AvatarNode` picks it (nil: none, drawn gray).
+func intentsAvatarGradientIndex(peer: Peer, availableReplyColors: EngineAvailableColorOptions) -> Int? {
+    return avatarPlaceholderGradientIndex(peer: EnginePeer(peer), availableReplyColors: availableReplyColors)
+}
 
-private func avatarViewLettersImage(size: CGSize, peerId: Int64, accountPeerId: Int64, letters: [String]) -> UIImage? {
+/// The cache key of a placeholder avatar: peers with the same letters can have different colours.
+func intentsLettersAvatarCacheKey(letters: [String], gradientIndex: Int?) -> String {
+    return "lettersAvatar2-\(avatarPlaceholderCacheKey(letters: letters, gradientIndex: gradientIndex))"
+}
+
+/// The placeholder of `peer` without a photo, in the app's colour.
+func avatarViewLettersImage(size: CGSize, peer: Peer, availableReplyColors: EngineAvailableColorOptions) -> UIImage? {
+    let letters = peer.displayLetters
     UIGraphicsBeginImageContextWithOptions(size, false, 2.0)
     let context = UIGraphicsGetCurrentContext()
     
@@ -1509,9 +1474,7 @@ private func avatarViewLettersImage(size: CGSize, peerId: Int64, accountPeerId: 
     context?.addEllipse(in: CGRect(x: 0.0, y: 0.0, width: size.width, height: size.height))
     context?.clip()
     
-    let colorIndex = abs(Int(accountPeerId + peerId))
-    
-    let colorsArray = gradientColors[colorIndex % gradientColors.count]
+    let colorsArray = avatarPlaceholderColors(gradientIndex: intentsAvatarGradientIndex(peer: peer, availableReplyColors: availableReplyColors)).map(\.cgColor) as NSArray
     var locations: [CGFloat] = [1.0, 0.0]
     let gradient = CGGradient(colorsSpace: deviceColorSpace, colors: colorsArray, locations: &locations)!
     
@@ -1543,11 +1506,11 @@ private func avatarViewLettersImage(size: CGSize, peerId: Int64, accountPeerId: 
     return image
 }
 
-private func avatarImage(path: String?, peerId: Int64, accountPeerId: Int64, letters: [String], size: CGSize, style: AvatarClipStyle) -> UIImage {
+private func avatarImage(path: String?, peer: Peer, availableReplyColors: EngineAvailableColorOptions, size: CGSize, style: AvatarClipStyle) -> UIImage {
     if let path = path, let image = UIImage(contentsOfFile: path), let roundImage = avatarRoundImage(size: size, source: image, style: style) {
         return roundImage
     } else {
-        return avatarViewLettersImage(size: size, peerId: peerId, accountPeerId: accountPeerId, letters: letters)!
+        return avatarViewLettersImage(size: size, peer: peer, availableReplyColors: availableReplyColors)!
     }
 }
 
@@ -1620,7 +1583,7 @@ private func savedMessagesImage(size: CGSize) -> UIImage? {
 }
 
 @available(iOSApplicationExtension 14.0, iOS 14.0, *)
-private func mapPeersToFriends(accountId: AccountRecordId, accountPeerId: PeerId, mediaBox: MediaBox, peers: [Peer]) -> [Friend] {
+private func mapPeersToFriends(accountId: AccountRecordId, accountPeerId: PeerId, mediaBox: MediaBox, availableReplyColors: EngineAvailableColorOptions, peers: [Peer]) -> [Friend] {
     var items: [Friend] = []
     for peer in peers {
         autoreleasepool {
@@ -1659,7 +1622,7 @@ private func mapPeersToFriends(accountId: AccountRecordId, accountPeerId: PeerId
                     } catch {
                     }
                 } else {
-                    let image = avatarImage(path: path, peerId: peer.id.toInt64(), accountPeerId: accountPeerId.toInt64(), letters: peer.displayLetters, size: CGSize(width: 50.0, height: 50.0), style: isForum ? .roundedRect : .round)
+                    let image = avatarImage(path: path, peer: peer, availableReplyColors: availableReplyColors, size: CGSize(width: 50.0, height: 50.0), style: isForum ? .roundedRect : .round)
                     if let data = image.pngData() {
                         let _ = try? data.write(to: URL(fileURLWithPath: cachedPath), options: .atomic)
                     }
@@ -1671,7 +1634,7 @@ private func mapPeersToFriends(accountId: AccountRecordId, accountPeerId: PeerId
                 }
             }
             if profileImage == nil {
-                let cachedPath = mediaBox.cachedRepresentationPathForId("lettersAvatar-\(peer.displayLetters.joined(separator: ","))", representationId: "intents.png", keepDuration: .shortLived)
+                let cachedPath = mediaBox.cachedRepresentationPathForId(intentsLettersAvatarCacheKey(letters: peer.displayLetters, gradientIndex: intentsAvatarGradientIndex(peer: peer, availableReplyColors: availableReplyColors)), representationId: "intents.png", keepDuration: .shortLived)
                 if let _ = fileSize(cachedPath) {
                     do {
                         let data = try Data(contentsOf: URL(fileURLWithPath: cachedPath), options: .alwaysMapped)
@@ -1679,7 +1642,7 @@ private func mapPeersToFriends(accountId: AccountRecordId, accountPeerId: PeerId
                     } catch {
                     }
                 } else {
-                    let image = avatarImage(path: nil, peerId: peer.id.toInt64(), accountPeerId: accountPeerId.toInt64(), letters: peer.displayLetters, size: CGSize(width: 50.0, height: 50.0), style: isForum ? .roundedRect : .round)
+                    let image = avatarImage(path: nil, peer: peer, availableReplyColors: availableReplyColors, size: CGSize(width: 50.0, height: 50.0), style: isForum ? .roundedRect : .round)
                     if let data = image.pngData() {
                         let _ = try? data.write(to: URL(fileURLWithPath: cachedPath), options: .atomic)
                     }

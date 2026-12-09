@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import UIKitRuntimeUtils
 import AsyncDisplayKit
 import Display
 import SwiftSignalKit
@@ -16,6 +17,7 @@ import TelegramNotices
 import TelegramStringFormatting
 import PeerInfoPaneNode
 import MediaGrid
+import CoreList
 
 private final class MediaGridPaneHostNode: ASDisplayNode {
     let gridView: MediaGridView
@@ -33,6 +35,11 @@ private final class MediaGridPaneHostNode: ASDisplayNode {
 }
 
 public final class PeerInfoMediaGridPaneNode: ASDisplayNode, PeerInfoVisualMediaPane, MediaGridPaneCellProvider, SparseItemGridScrollingTarget {
+    /// The grid's engine: the profile page links to it (render-server motion plan 2).
+    public var scrollEngine: PhysicsScrollEngine? {
+        return self.gridView.scrollEngine
+    }
+
     private let context: AccountContext
     private let peerId: EnginePeer.Id
     private let chatLocation: ChatLocation
@@ -138,6 +145,7 @@ public final class PeerInfoMediaGridPaneNode: ASDisplayNode, PeerInfoVisualMedia
         }
 
         super.init()
+        setLayerDisableScreenshots(self.layer, captureProtected)
 
         cellProvider = { [weak self] in
             return self
@@ -251,7 +259,7 @@ public final class PeerInfoMediaGridPaneNode: ASDisplayNode, PeerInfoVisualMedia
             spoilerImage = UIImage(cgImage: thumbnail.image)
         }
         let isSelected = self.chatControllerInteraction.selectionState.flatMap { $0.selectedIds.contains(message.id) }
-        return MediaGridPaneCellState(duration: duration, isLivePhoto: isLivePhoto, hasSpoiler: hasSpoiler, spoilerImage: spoilerImage, isSelected: isSelected, isHidden: isHidden)
+        return MediaGridPaneCellState(duration: duration, isLivePhoto: isLivePhoto, hasSpoiler: hasSpoiler, spoilerImage: spoilerImage, isSelected: isSelected, isHidden: isHidden, captureProtected: peerInfoMediaRequiresCaptureProtection(rawMessage))
     }
 
     func shimmerDidChange(_ cell: MediaGridPaneCellLayer, isActive: Bool) {
@@ -310,6 +318,32 @@ public final class PeerInfoMediaGridPaneNode: ASDisplayNode, PeerInfoVisualMedia
         }
         self.gridView.onTapItem = { [weak self] index in
             self?.handleTap(index: index)
+        }
+        // VoiceOver: tiles read as on the SparseItemGrid pane (`visualMediaAccessibilityText`), `.selected` when picked;
+        // activation is the tap, "More" the long-press menu at the levels that have it.
+        self.gridView.accessibilityItem = { [weak self] index in
+            guard let self, let message = self.dataSource.message(at: index) else {
+                return nil
+            }
+            let (label, value) = visualMediaAccessibilityText(message: message, strings: self.presentationData.strings, dateTimeFormat: self.presentationData.dateTimeFormat)
+            var traits: UIAccessibilityTraits = .button
+            if let selectionState = self.chatControllerInteraction.selectionState, selectionState.selectedIds.contains(message.id) {
+                traits.insert(.selected)
+            }
+            var customActions: [UIAccessibilityCustomAction] = []
+            if self.gridView.level.isInteractive {
+                customActions.append(UIAccessibilityCustomAction(name: self.presentationData.strings.Common_More, actionHandler: { [weak self] _ in
+                    guard let self, let message = self.dataSource.message(at: index), let frame = self.gridView.frameForItem(at: index) else {
+                        return false
+                    }
+                    self.chatControllerInteraction.openMessageContextActions(message._asMessage(), self, self.view.convert(frame, from: self.gridView), nil)
+                    return true
+                }))
+            }
+            return MediaGridView.AccessibilityItem(label: label, value: value, traits: traits, customActions: customActions, activate: { [weak self] in
+                self?.handleTap(index: index)
+                return true
+            })
         }
         self.gridView.isItemSelected = { [weak self] index in
             guard let self, let message = self.dataSource.message(at: index) else {

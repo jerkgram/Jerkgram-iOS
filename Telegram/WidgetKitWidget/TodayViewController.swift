@@ -15,6 +15,7 @@ import SwiftSignalKit
 import TelegramCore
 import OpenSSLEncryptionProvider
 import WidgetItemsUtils
+import AvatarPlaceholderColors
 
 import GeneratedSources
 
@@ -231,7 +232,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     detail: "selected app-group identifier"
 )
     
-    try! PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))
+    let passcodeConfigured = (try? PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))) != nil
     let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
 BuildConfig.jerkgramRecordExtensionDiagnostic(
     process: "widget",
@@ -241,7 +242,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     detail: "containerURL resolved"
 )
     
-    guard let appGroupUrl = maybeAppGroupUrl else {
+    guard let appGroupUrl = maybeAppGroupUrl, passcodeConfigured else {
         let message = BuildConfig.jerkgramExtensionBoundarySummary(
             process: "Widget", stage: "container", path: nil
         )
@@ -268,7 +269,10 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     
     initializeAccountManagement()
     
-    let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
+    guard let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId) else {
+        completion(Timeline(entries: [SimpleEntry(date: entryDate, contents: .diagnostic("Account storage unavailable; existing data was not reset."))], policy: .atEnd))
+        return
+    }
 BuildConfig.jerkgramRecordExtensionDiagnostic(
     process: "widget",
     stage: "root",
@@ -324,6 +328,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             }
             
             var result: [ParsedPeer] = []
+            let availableReplyColors = currentAvailableColorOptions(transaction: transaction, scope: .replies)
             
             for (peerId, _) in items {
                 guard let peer = transaction.getPeer(EnginePeer.Id(peerId)) else {
@@ -371,9 +376,9 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                     isForum = true
                 }
                 
-                let widgetPeer = WidgetDataPeer(id: peer.id.toInt64(), name: name, lastName: lastName, letters: peer.displayLetters, avatarPath: smallestImageRepresentation(peer.profileImageRepresentations).flatMap { representation in
+                let widgetPeer = makeWidgetDataPeer(peer: EnginePeer(peer), name: name, lastName: lastName, avatarPath: smallestImageRepresentation(peer.profileImageRepresentations).flatMap { representation in
                     return postbox.mediaBox.resourcePath(representation.resource)
-                }, badge: badge, message: mappedMessage, isForum: isForum)
+                }, badge: badge, message: mappedMessage, isForum: isForum, availableReplyColors: availableReplyColors)
                 
                 result.append(ParsedPeer(accountId: accountId, accountPeerId: state.peerId.toInt64(), peer: widgetPeer))
             }
@@ -402,6 +407,11 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         let result = ParsedPeers(peers: orderedPeers, updateTimestamp: Int32(Date().timeIntervalSince1970))
         completion(Timeline(entries: [SimpleEntry(date: entryDate, contents: .peers(result))], policy: .atEnd))
     })
+}
+
+/// What the chat widgets show for `peer`: its placeholder takes the app's gradient (`AvatarPlaceholderColors`).
+func makeWidgetDataPeer(peer: EnginePeer, name: String, lastName: String?, avatarPath: String?, badge: WidgetDataPeer.Badge?, message: WidgetDataPeer.Message?, isForum: Bool, availableReplyColors: EngineAvailableColorOptions) -> WidgetDataPeer {
+    return WidgetDataPeer(id: peer.id.toInt64(), name: name, lastName: lastName, letters: peer.displayLetters, avatarPath: avatarPath, badge: badge, message: message, isForum: isForum, placeholderGradientIndex: avatarPlaceholderGradientIndex(peer: peer, availableReplyColors: availableReplyColors))
 }
 
 @available(iOSApplicationExtension 14.0, iOS 14.0, *)

@@ -205,6 +205,15 @@ final class VideoRecorder {
         case failed
     }
 
+    private struct AudioEncoding: Equatable {
+        let format: CameraAudioWriterFormat?
+        let bitRate: Int
+
+        var description: String {
+            return "AAC \(self.format?.logDescription ?? "the encoder's choice"), \(self.bitRate) bps"
+        }
+    }
+
     private static let minimumDuration: Double = 1.5
     private static let maximumPendingAudioDuration: Double = 1.0
     private static let transitionDuration: Double = 0.2
@@ -215,6 +224,7 @@ final class VideoRecorder {
     private let statistics: VideoRecordingStatistics
     private let url: URL
     private let hasAudio: Bool
+    private let log: ((String) -> Void)?
     private let durationUpdated: (Double) -> Void
     private let transitionImageUpdated: (UIImage?) -> Void
     private let runtimeFailure: (CameraRecordingError) -> Void
@@ -271,6 +281,7 @@ final class VideoRecorder {
         self.statistics = VideoRecordingStatistics(mode: mode, usesMultiCam: usesMultiCam, log: log)
         self.url = url
         self.hasAudio = hasAudio
+        self.log = log
         self.activePosition = initialPosition
         self.durationUpdated = durationUpdated
         self.transitionImageUpdated = transitionImageUpdated
@@ -525,9 +536,6 @@ final class VideoRecorder {
 
         if self.audioFormatDescription == nil {
             self.audioFormatDescription = formatDescription
-            if self.assetWriter != nil {
-                self.addAudioInputIfPossible(formatDescription: formatDescription)
-            }
         }
 
         self.pendingAudioBuffers.append(PendingAudioSample(
@@ -582,7 +590,7 @@ final class VideoRecorder {
             return
         }
         self.state = .failed
-        self.assetWriter?.cancelWriting()
+        self.discardWriter()
         self.discardSingleCameraSwitch()
         self.pendingAudioBuffers.removeAll()
         self.pendingFirstVideoFrame = nil
@@ -660,67 +668,184 @@ final class VideoRecorder {
             assetWriterInput: videoInput,
             sourcePixelBufferAttributes: sourcePixelBufferAttributes
         )
-
-        if let audioFormatDescription = self.audioFormatDescription {
-            self.addAudioInputIfPossible(formatDescription: audioFormatDescription)
-        }
     }
 
-    private func addAudioInputIfPossible(formatDescription: CMFormatDescription) {
+    private func addAudioInput(formatDescription: CMFormatDescription, encodings: [AudioEncoding]) -> AudioEncoding? {
         guard self.hasAudio, self.audioInput == nil, let assetWriter = self.assetWriter, assetWriter.status == .unknown else {
-            return
+            return nil
         }
 
-        var audioSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVEncoderBitRateKey: 64_000
-        ]
-        if let streamDescription = CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription) {
-            audioSettings[AVSampleRateKey] = streamDescription.pointee.mSampleRate
-            audioSettings[AVNumberOfChannelsKey] = streamDescription.pointee.mChannelsPerFrame
-        }
-
+        let streamDescription = CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription)?.pointee
         var channelLayoutSize = 0
-        if let channelLayout = CMAudioFormatDescriptionGetChannelLayout(formatDescription, sizeOut: &channelLayoutSize), channelLayoutSize > 0 {
-            audioSettings[AVChannelLayoutKey] = Data(bytes: channelLayout, count: channelLayoutSize)
+        let channelLayout = CMAudioFormatDescriptionGetChannelLayout(formatDescription, sizeOut: &channelLayoutSize)
+        let inputDescription: String
+        if let streamDescription {
+            inputDescription = "\(Int(streamDescription.mSampleRate)) Hz, \(streamDescription.mChannelsPerFrame) ch, \(streamDescription.mBitsPerChannel) bit, layout tag \(channelLayout.map { String($0.pointee.mChannelLayoutTag) } ?? "none")"
+        } else {
+            inputDescription = "no stream description"
         }
 
-        guard assetWriter.canApply(outputSettings: audioSettings, forMediaType: .audio) else {
-            self.fail(.audioInitializationError)
-            return
+        var rejected: [String] = []
+        for encoding in encodings {
+            let format = encoding.format
+            var audioSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVEncoderBitRateKey: encoding.bitRate
+            ]
+            if let format {
+                audioSettings[AVSampleRateKey] = format.sampleRate
+                audioSettings[AVNumberOfChannelsKey] = format.channelCount
+            }
+            if format?.isInputFormat ?? true {
+                if let channelLayout, channelLayoutSize > 0 {
+                    audioSettings[AVChannelLayoutKey] = Data(bytes: channelLayout, count: channelLayoutSize)
+                }
+            } else if let format {
+                var layout = AudioChannelLayout()
+                layout.mChannelLayoutTag = format.channelCount == 1 ? kAudioChannelLayoutTag_Mono : kAudioChannelLayoutTag_Stereo
+                audioSettings[AVChannelLayoutKey] = Data(bytes: &layout, count: MemoryLayout<AudioChannelLayout>.size)
+            }
+            let formatName = encoding.description
+
+            guard assetWriter.canApply(outputSettings: audioSettings, forMediaType: .audio) else {
+                rejected.append("\(formatName): settings not applicable")
+                continue
+            }
+            // The hint describes the actual capture buffers. When the AAC output rate
+            // differs, AVAssetWriterInput converts to the output format on the same timeline.
+            let audioInput = AVAssetWriterInput(
+                mediaType: .audio,
+                outputSettings: audioSettings,
+                sourceFormatHint: formatDescription
+            )
+            audioInput.expectsMediaDataInRealTime = true
+            guard assetWriter.canAdd(audioInput) else {
+                rejected.append("\(formatName): input not addable")
+                continue
+            }
+            assetWriter.add(audioInput)
+            self.audioInput = audioInput
+            if rejected.isEmpty {
+                self.log?("audio track: microphone \(inputDescription), written as \(formatName)")
+            } else {
+                self.log?("audio track: microphone \(inputDescription), written as \(formatName), rejected [\(rejected.joined(separator: "; "))], \(CameraAudioRoute.current.description)")
+            }
+            return encoding
         }
-        let audioInput = AVAssetWriterInput(
-            mediaType: .audio,
-            outputSettings: audioSettings,
-            sourceFormatHint: formatDescription
-        )
-        audioInput.expectsMediaDataInRealTime = true
-        guard assetWriter.canAdd(audioInput) else {
-            self.fail(.audioInitializationError)
-            return
-        }
-        assetWriter.add(audioInput)
-        self.audioInput = audioInput
+
+        self.log?("no audio track for microphone \(inputDescription), rejected [\(rejected.joined(separator: "; "))], \(CameraAudioRoute.current.description)")
+        return nil
     }
 
     private func tryStartWriting() {
         guard self.state == .arming,
-              let assetWriter = self.assetWriter,
+              self.assetWriter != nil,
               let pendingFirstVideoFrame = self.pendingFirstVideoFrame,
-              !self.hasAudio || self.audioInput != nil else {
+              !self.hasAudio || self.audioFormatDescription != nil else {
             return
         }
 
-        guard assetWriter.startWriting() else {
-            self.fail()
-            return
+        let initialEncoding: AudioEncoding?
+        if let formatDescription = self.audioFormatDescription {
+            let formats: [CameraAudioWriterFormat?]
+            if let stream = CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription)?.pointee {
+                formats = CameraAudioWriterFormat(inputSampleRate: stream.mSampleRate, inputChannelCount: Int(stream.mChannelsPerFrame)).candidates
+            } else {
+                formats = [nil, CameraAudioWriterFormat.fallback]
+            }
+            let encodings = formats.map { AudioEncoding(format: $0, bitRate: 64_000) }
+            guard let encoding = self.addAudioInput(formatDescription: formatDescription, encodings: encodings) else {
+                self.fail(.audioInitializationError)
+                return
+            }
+            initialEncoding = encoding
+        } else {
+            initialEncoding = nil
         }
-        assetWriter.startSession(atSourceTime: pendingFirstVideoFrame.presentationTime)
+
+        if !self.startConfiguredWriter(at: pendingFirstVideoFrame.presentationTime, encoding: initialEncoding) {
+            guard self.writerRejectedOutputSettings,
+                  let initialEncoding,
+                  let formatDescription = self.audioFormatDescription,
+                  self.retryBluetoothWriter(firstVideoFrame: pendingFirstVideoFrame, formatDescription: formatDescription, initialEncoding: initialEncoding) else {
+                self.fail()
+                return
+            }
+        }
+
         self.state = self.stopRequested ? .stopping : .writing
         self.pendingFirstVideoFrame = nil
 
         self.appendPreparedVideoFrame(pendingFirstVideoFrame)
         self.drainPendingAudioBuffers()
+    }
+
+    private func retryBluetoothWriter(firstVideoFrame: PendingVideoFrame, formatDescription: CMFormatDescription, initialEncoding: AudioEncoding) -> Bool {
+        let route = CameraAudioRoute.current
+        guard route.hasBluetoothHFPInput else {
+            return false
+        }
+        let fallbackFormat = CameraAudioWriterFormat(sampleRate: 48_000, channelCount: 1, isInputFormat: false)
+        let sampleRate = initialEncoding.format?.sampleRate ?? fallbackFormat.sampleRate
+        let candidates = [
+            AudioEncoding(format: CameraAudioWriterFormat(sampleRate: sampleRate, channelCount: 1, isInputFormat: false), bitRate: 32_000),
+            AudioEncoding(format: fallbackFormat, bitRate: 64_000)
+        ]
+        self.log?("retrying writer for Bluetooth HFP, \(route.description)")
+
+        for encoding in candidates where encoding != initialEncoding {
+            // No samples have been appended. Keep the pending camera buffers and
+            // reuse the same first video timestamp to start the new writer's session.
+            self.discardWriter()
+            self.prepareWriterIfNeeded(firstVideoFrame: firstVideoFrame)
+            guard self.assetWriter != nil else {
+                return false
+            }
+            guard self.addAudioInput(formatDescription: formatDescription, encodings: [encoding]) != nil else {
+                continue
+            }
+            if self.startConfiguredWriter(at: firstVideoFrame.presentationTime, encoding: encoding) {
+                return true
+            }
+            // Other failures (e.g. disk full) will also affect the next writer.
+            guard self.writerRejectedOutputSettings else {
+                return false
+            }
+        }
+        return false
+    }
+
+    private var writerRejectedOutputSettings: Bool {
+        guard let error = self.assetWriter?.error as NSError? else {
+            return false
+        }
+        return error.domain == AVFoundationErrorDomain && error.code == AVError.Code.unsupportedOutputSettings.rawValue
+    }
+
+    private func startConfiguredWriter(at presentationTime: CMTime, encoding: AudioEncoding?) -> Bool {
+        guard let assetWriter = self.assetWriter else {
+            return false
+        }
+        let description = encoding?.description ?? "video only"
+        guard assetWriter.startWriting() else {
+            self.log?("writer did not start: \(description), \(assetWriter.error.map { String(describing: $0) } ?? "no error")")
+            return false
+        }
+        assetWriter.startSession(atSourceTime: presentationTime)
+        self.log?("writer started: \(description)")
+        return true
+    }
+
+    private func discardWriter() {
+        // A failed writer is already terminal. Cancel only an ongoing write, then
+        // release the inputs and adaptor before reopening or deleting the file.
+        if let assetWriter = self.assetWriter, assetWriter.status == .writing {
+            assetWriter.cancelWriting()
+        }
+        self.videoAdaptor = nil
+        self.videoInput = nil
+        self.audioInput = nil
+        self.assetWriter = nil
     }
 
     private func appendPreparedVideoFrame(_ frame: PendingVideoFrame) {
@@ -872,6 +997,7 @@ final class VideoRecorder {
                 continue
             }
             guard audioInput.append(sample.sampleBuffer) else {
+                self.log?("audio sample not appended: \(self.assetWriter?.error.map { String(describing: $0) } ?? "no error")")
                 self.fail(.audioInitializationError)
                 return
             }
@@ -1003,7 +1129,7 @@ final class VideoRecorder {
             return
         }
         self.state = .failed
-        self.assetWriter?.cancelWriting()
+        self.discardWriter()
         self.discardSingleCameraSwitch()
         self.pendingAudioBuffers.removeAll()
         self.pendingFirstVideoFrame = nil

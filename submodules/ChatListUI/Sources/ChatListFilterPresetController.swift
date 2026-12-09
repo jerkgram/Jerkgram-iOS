@@ -688,6 +688,11 @@ private func chatListFilterPresetControllerEntries(context: AccountContext, pres
     entries.append(.tagColor(colors: context.peerNameColors, currentColor: tagColor, isPremium: isPremium))
     entries.append(.tagColorFooter)
     
+    if currentPreset?.isJerkgramLocal == true {
+        entries.append(.inviteLinkInfo(text: presentationData.strings.jerkgram.localChatFolderInfo))
+        return entries
+    }
+
     var hasLinks = false
     if let inviteLinks, !inviteLinks.isEmpty {
         hasLinks = true
@@ -726,7 +731,7 @@ private enum AdditionalExcludeCategoryId: Int {
     case archived
 }
 
-func chatListFilterAddChatsController(context: AccountContext, filter: ChatListFilter, allFilters: [ChatListFilter], limit: Int32, premiumLimit: Int32, isPremium: Bool, presentUndo: @escaping (UndoOverlayContent) -> Void) -> ViewController {
+public func chatListFilterAddChatsController(context: AccountContext, filter: ChatListFilter, allFilters: [ChatListFilter], limit: Int32, premiumLimit: Int32, isPremium: Bool, presentUndo: @escaping (UndoOverlayContent) -> Void) -> ViewController {
     return internalChatListFilterAddChatsController(context: context, filter: filter, allFilters: allFilters, applyAutomatically: true, limit: limit, premiumLimit: premiumLimit, isPremium: isPremium, updated: { _ in }, presentUndo: presentUndo)
 }
     
@@ -1491,7 +1496,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
     var pushPremiumController: ((ViewController) -> Void)?
     
     let sharedLinks = Promise<[ExportedChatFolderLink]?>(nil)
-    if let initialPreset {
+    if let initialPreset, !initialPreset.isJerkgramLocal {
         sharedLinks.set(Signal<[ExportedChatFolderLink]?, NoError>.single(nil) |> then(context.engine.peers.getExportedChatFolderLinks(id: initialPreset.id)))
     }
     
@@ -1761,6 +1766,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
             }
         },
         createLink: {
+            guard initialPreset?.isJerkgramLocal != true else { return }
             if initialPreset == nil {
                 let presentationData = context.sharedContext.currentPresentationData.with { $0 }
                 let text = presentationData.strings.ChatListFilter_AlertCreateFolderBeforeSharingText
@@ -2012,15 +2018,12 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
             var includePeers = ChatListFilterIncludePeers()
             includePeers.setPeers(state.additionallyIncludePeers)
             
-            let _ = (context.engine.peers.updateChatListFiltersInteractively { filters in
-                var filterId = currentPreset?.id ?? -1
-                if currentPreset == nil {
-                    filterId = context.engine.peers.generateNewChatListFilterId(filters: filters)
-                }
-                var updatedFilter: ChatListFilter = .filter(id: filterId, title: state.name, emoticon: currentPreset?.emoticon, data: ChatListFilterData(isShared: currentPreset?.data?.isShared ?? false, hasSharedLinks: currentPreset?.data?.hasSharedLinks ?? false, categories: state.includeCategories, excludeMuted: state.excludeMuted, excludeRead: state.excludeRead, excludeArchived: state.excludeArchived, includePeers: includePeers, excludePeers: state.additionallyExcludePeers, color: state.color))
-                
-                var filters = filters
-                if let _ = currentPreset {
+            let save: Signal<[ChatListFilter], NoError>
+            if let currentPreset {
+                save = context.engine.peers.updateChatListFiltersInteractively { filters in
+                    let filterId = currentPreset.id
+                    var updatedFilter: ChatListFilter = .filter(id: filterId, title: state.name, emoticon: currentPreset.emoticon, data: ChatListFilterData(isShared: currentPreset.data?.isShared ?? false, hasSharedLinks: currentPreset.data?.hasSharedLinks ?? false, categories: state.includeCategories, excludeMuted: state.excludeMuted, excludeRead: state.excludeRead, excludeArchived: state.excludeArchived, includePeers: includePeers, excludePeers: state.additionallyExcludePeers, color: state.color))
+                    var filters = filters
                     var found = false
                     for i in 0 ..< filters.count {
                         if filters[i].id == updatedFilter.id, case let .filter(_, _, _, data) = filters[i] {
@@ -2028,7 +2031,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
                             var includePeers = data.includePeers
                             includePeers.setPeers(state.additionallyIncludePeers)
                             updatedData.includePeers = includePeers
-                            updatedFilter = .filter(id: filterId, title: state.name, emoticon: currentPreset?.emoticon, data: updatedData)
+                            updatedFilter = .filter(id: filterId, title: state.name, emoticon: currentPreset.emoticon, data: updatedData)
                             filters[i] = updatedFilter
                             found = true
                         }
@@ -2042,13 +2045,13 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
                         }
                         filters.append(updatedFilter)
                     }
-                    //currentPreset = updatedFilter
-                } else {
-                    filters.append(updatedFilter)
+                    return filters
                 }
-                return filters
+            } else {
+                let data = ChatListFilterData(isShared: false, hasSharedLinks: false, categories: state.includeCategories, excludeMuted: state.excludeMuted, excludeRead: state.excludeRead, excludeArchived: state.excludeArchived, includePeers: includePeers, excludePeers: state.additionallyExcludePeers, color: state.color)
+                save = context.engine.peers.createJerkgramChatFolder(title: state.name, emoticon: nil, data: data)
             }
-            |> deliverOnMainQueue).start(next: { filters in
+            let _ = (save |> deliverOnMainQueue).start(next: { filters in
                 updated(filters)
                 
                 if waitForSync {
@@ -2246,7 +2249,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
     return controller
 }
 
-func openCreateChatListFolderLink(context: AccountContext, folderId: Int32, checkIfExists: Bool, title: ChatFolderTitle, peerIds: [EnginePeer.Id], pushController: @escaping (ViewController) -> Void, presentController: @escaping (ViewController) -> Void, pushPremiumController: @escaping (ViewController) -> Void, completed: @escaping () -> Void, linkUpdated: @escaping (ExportedChatFolderLink?) -> Void) {
+public func openCreateChatListFolderLink(context: AccountContext, folderId: Int32, checkIfExists: Bool, title: ChatFolderTitle, peerIds: [EnginePeer.Id], pushController: @escaping (ViewController) -> Void, presentController: @escaping (ViewController) -> Void, pushPremiumController: @escaping (ViewController) -> Void, completed: @escaping () -> Void, linkUpdated: @escaping (ExportedChatFolderLink?) -> Void) {
     if peerIds.isEmpty {
         completed()
         return

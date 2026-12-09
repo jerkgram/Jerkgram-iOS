@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import Postbox
+import JerkgramCore
 internal import TelegramApi
 import SwiftSignalKit
 import Emoji
@@ -517,18 +518,18 @@ private func ephemeralReplyTargetBotPeerId(transaction: Transaction, accountPeer
     guard replySubject.messageId.namespace == Namespaces.Message.EphemeralLocal, replySubject.messageId.id > 0, let replyMessage = transaction.getMessage(replySubject.messageId) else {
         return nil
     }
+    return ephemeralReplyBotPeerId(replyMessage, accountPeerId: accountPeerId)
+}
 
-    if replyMessage.flags.contains(.Incoming) {
-        guard let authorId = replyMessage.author?.id, authorId != accountPeerId else {
-            return nil
-        }
-        return authorId
+/// The `EphemeralLocal` message that `message`, which was not routed as an ephemeral message, replies to: no bot could
+/// be resolved for it (`ephemeralReplyBotPeerId`: the bot is not stored, or the message is gone), so the reply has
+/// nowhere to go and is not sent. Not sent rather than sent without the reply: the user wrote it as an ephemeral reply,
+/// visible to the bot only, and without the reply it would be a normal message, visible to everyone in the chat. The UI
+/// does not offer such a reply; this is the send path's guard.
+func unroutableEphemeralReplyTarget(_ message: EnqueueMessage) -> MessageId? {
+    if case let .message(_, _, _, _, _, replyToMessageId, _, _, _, _) = message, let replyToMessageId, replyToMessageId.messageId.namespace == Namespaces.Message.EphemeralLocal {
+        return replyToMessageId.messageId
     }
-
-    if let attribute = replyMessage.attributes.first(where: { $0 is EphemeralMessageAttribute }) as? EphemeralMessageAttribute, attribute.receiverId != 0 {
-        return PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(attribute.receiverId))
-    }
-
     return nil
 }
 
@@ -661,6 +662,7 @@ private func enqueueEphemeralOutgoingMessage(transaction: Transaction, account: 
     }
     let storeMessage = StoreMessage(id: localId, customStableId: nil, globallyUniqueId: randomId, groupingKey: nil, threadId: threadId, timestamp: timestamp, flags: flags, tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: isWelcomeTemplate ? peerId : account.peerId, text: text, attributes: attributes, media: mediaList)
     let _ = transaction.addMessages([storeMessage], location: .Random)
+    markPendingEphemeralSend(transaction: transaction, peerId: peerId)
 
     return localId
 }
@@ -710,9 +712,11 @@ func opportunisticallyTransformMessageWithMedia(network: Network, postbox: Postb
     |> timeout(2.0, queue: Queue.concurrentDefaultQueue(), alternate: .single(nil))
 }
 
-private func forwardedMessageToBeReuploaded(transaction: Transaction, id: MessageId) -> Message? {
+/// The message a forward of `id` sends again as a new one: a message the server does not know by an id of its own. A
+/// sending copy kept for its Cloud id is the server's message by that id, and is forwarded as it.
+func forwardedMessageToBeReuploaded(transaction: Transaction, id: MessageId) -> Message? {
     if let message = transaction.getMessage(id) {
-        if message.id.namespace != Namespaces.Message.Cloud && !Namespaces.Message.allEphemeral.contains(message.id.namespace) {
+        if forwardSourceId(transaction: transaction, sourceMessage: message) == nil {
             return message
         } else {
             return nil
@@ -720,6 +724,16 @@ private func forwardedMessageToBeReuploaded(transaction: Transaction, id: Messag
     } else {
         return nil
     }
+}
+
+/// The id a forward of `sourceMessage` names to the server (its `ForwardSourceInfoAttribute`): its own, or a sending
+/// copy's kept Cloud id (`sentMessageReferenceId`); nil for one the server does not know.
+func forwardSourceId(transaction: Transaction, sourceMessage: Message) -> MessageId? {
+    let id = sentMessageReferenceId(transaction: transaction, messageId: sourceMessage.id)
+    if id.namespace == Namespaces.Message.Cloud || Namespaces.Message.allEphemeral.contains(id.namespace) {
+        return id
+    }
+    return nil
 }
 
 // Deferred deleted-reply materialization. Composer/reply preview stay stock;
@@ -730,10 +744,6 @@ private let ghostBaseSaveDeletedKey =
     "jerkgram.Messages.SaveDeleted"
 private let ghostBasePreserveDeletedMediaKey =
     "jerkgram.Messages.PreserveDeletedMedia"
-private let ghostBaseDeletedMediaCacheLimitKey =
-    "jerkgram.Messages.DeletedMediaCacheLimit"
-private let ghostBaseDeletedMediaRetentionDaysKey =
-    "jerkgram.Messages.DeletedMediaRetentionDays"
 
 private func ghostBaseDeletedBool(
     _ key: String,
@@ -839,7 +849,7 @@ private enum GhostBaseDeletedMediaCache {
         return queue
     }()
     private static let cleanupLock = NSLock()
-    private static var lastCleanupTimestamp: TimeInterval = 0.0
+    private static var lastCleanupTimestamp: [String: TimeInterval] = [:]
 
     static func root(mediaBox: MediaBox) -> URL {
         return URL(fileURLWithPath: mediaBox.basePath, isDirectory: true)
@@ -936,10 +946,32 @@ private enum GhostBaseDeletedMediaCache {
         guard let attributes = try? FileManager.default.attributesOfItem(
             atPath: url.path
         ),
+        attributes[.type] as? FileAttributeType == .typeRegular,
         let size = attributes[.size] as? NSNumber else {
             return false
         }
         return size.int64Value > 0
+    }
+
+    /// Apply only to this retained-copy owner; Telegram's app-group root
+    /// keeps its own upstream backup boundary. Metadata changes must not
+    /// refresh the retention observation timestamp.
+    private static func protectRetained(_ url: URL, backupEligible: Bool = true) throws {
+        #if os(iOS)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard let type = attributes[.type] as? FileAttributeType, type == .typeRegular || type == .typeDirectory else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        if attributes[.protectionKey] as? FileProtectionType != .completeUntilFirstUserAuthentication {
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
+        }
+        if try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup != !backupEligible {
+            var owned = url
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = !backupEligible
+            try owned.setResourceValues(values)
+        }
+        #endif
     }
 
     private static func copyCompleteResource(
@@ -957,11 +989,12 @@ private enum GhostBaseDeletedMediaCache {
         )
         let fm = FileManager.default
 
+        // An existing retained copy belongs to its original capture;
+        // neither duplicate admission nor read access may extend retention.
         if self.validFile(at: destination) {
-            try? fm.setAttributes(
-                [.modificationDate: Date()],
-                ofItemAtPath: destination.path
-            )
+            for url in [self.root(mediaBox: mediaBox), destination.deletingLastPathComponent(), destination] {
+                try? self.protectRetained(url)
+            }
             return destination.path
         }
 
@@ -971,21 +1004,31 @@ private enum GhostBaseDeletedMediaCache {
         }
 
         do {
-            try fm.createDirectory(
-                at: destination.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            if fm.fileExists(atPath: destination.path) {
-                try fm.removeItem(at: destination)
+            let folder = destination.deletingLastPathComponent()
+            // Do not overwrite an occupied/ambiguous destination, even if it
+            // is incomplete. It may be the only existing retained bytes.
+            if fm.fileExists(atPath: destination.path) { return nil }
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            try self.protectRetained(self.root(mediaBox: mediaBox))
+            try self.protectRetained(folder)
+            let stage = folder.appendingPathComponent(".retained-stage-" + UUID().uuidString)
+            defer { try? fm.removeItem(at: stage) }
+            try fm.copyItem(at: URL(fileURLWithPath: sourcePath), to: stage)
+            try self.protectRetained(stage, backupEligible: false)
+            guard self.validFile(at: stage) else { return nil }
+            try fm.setAttributes([.modificationDate: Date()], ofItemAtPath: stage.path)
+            let handle = try FileHandle(forWritingTo: stage)
+            do {
+                try handle.synchronize()
+                try handle.close()
+            } catch {
+                try? handle.close()
+                throw error
             }
-            try fm.copyItem(
-                at: URL(fileURLWithPath: sourcePath),
-                to: destination
-            )
-            guard self.validFile(at: destination) else {
-                try? fm.removeItem(at: destination)
-                return nil
-            }
+            try self.protectRetained(stage)
+            // A complete stage in the same directory, never destructive
+            // replacement of existing retained bytes.
+            try fm.moveItem(at: stage, to: destination)
             return destination.path
         } catch {
             return nil
@@ -993,25 +1036,30 @@ private enum GhostBaseDeletedMediaCache {
     }
 
     static func resolvePath(
+        accountPeerId: Int64,
         mediaBox: MediaBox,
         messageId: MessageId,
         media: Media
     ) -> String? {
-        guard let spec = self.spec(media: media) else {
-            return nil
+        guard JerkgramCaptureRecorder.nativeMediaAccessAllowed(accountPeerId: accountPeerId, mediaOwner: mediaBox),
+              let spec = self.spec(media: media) else { return nil }
+        // This route reconstructs deleted-reply media automatically. A
+        // lookup must never turn ordinary completed cache data into a new
+        // retained copy, especially after explicit clear or finite expiry.
+        // Missing bytes use the existing portable reply text fallback.
+        return self.withExclusiveAccess {
+            guard JerkgramCaptureRecorder.nativeMediaAccessAllowed(accountPeerId: accountPeerId, mediaOwner: mediaBox) else { return nil }
+            let retained = self.fileURL(mediaBox: mediaBox, messageId: messageId, spec: spec)
+            return JerkgramRetainedMediaReadLookup.existingPath(root: self.root(mediaBox: mediaBox), file: retained)
         }
-        let path = self.copyCompleteResource(
-            mediaBox: mediaBox,
-            messageId: messageId,
-            spec: spec
-        )
-        self.cleanupIfNeeded(mediaBox: mediaBox)
-        return path
     }
 
     static func preserve(
+        accountPeerId: Int64,
         mediaBox: MediaBox,
-        message: Message
+        message: Message,
+        captureTicket: JerkgramArchiveCaptureTicket? = nil,
+        supplementaryAuthorized: Bool = false
     ) {
         guard ghostBaseDeletedBool(
             ghostBasePreserveDeletedMediaKey,
@@ -1027,6 +1075,11 @@ private enum GhostBaseDeletedMediaCache {
         }
 
         self.queue.async {
+            if let captureTicket {
+                guard JerkgramCaptureRecorder.mediaPreservationIsCurrent(captureTicket) else { return }
+            } else {
+                guard supplementaryAuthorized else { return }
+            }
             for spec in specs {
                 _ = self.copyCompleteResource(
                     mediaBox: mediaBox,
@@ -1034,7 +1087,7 @@ private enum GhostBaseDeletedMediaCache {
                     spec: spec
                 )
             }
-            self.cleanupIfNeeded(mediaBox: mediaBox)
+            self.cleanupIfNeeded(accountPeerId: accountPeerId, mediaBox: mediaBox)
         }
     }
 
@@ -1058,90 +1111,210 @@ private enum GhostBaseDeletedMediaCache {
         }
     }
 
-    private static func cleanupIfNeeded(mediaBox: MediaBox) {
+    static func cleanupIfNeeded(accountPeerId: Int64, mediaBox: MediaBox, force: Bool = false) {
         if DispatchQueue.getSpecific(key: self.queueKey) != true {
-            self.queue.async { self.cleanupIfNeeded(mediaBox: mediaBox) }
+            self.queue.async { self.cleanupIfNeeded(accountPeerId: accountPeerId, mediaBox: mediaBox, force: force) }
             return
         }
+        guard JerkgramCaptureRecorder.nativeMediaAccessAllowed(accountPeerId: accountPeerId, mediaOwner: mediaBox),
+              let policy = JerkgramRetentionRuntime.nativeMediaMaintenancePolicy(accountPeerId: accountPeerId) else { return }
         let now = Date().timeIntervalSince1970
+        let owner = mediaBox.basePath
         self.cleanupLock.lock()
-        if now - self.lastCleanupTimestamp < 300.0 {
+        if !force, let last = self.lastCleanupTimestamp[owner], now - last < 300.0 {
             self.cleanupLock.unlock()
             return
         }
-        self.lastCleanupTimestamp = now
         self.cleanupLock.unlock()
+        guard let lease = JerkgramLocalStorageOperations.begin(accountPeerId: accountPeerId) else {
+            if force {
+                self.queue.asyncAfter(deadline: .now() + 1.0) { self.cleanupIfNeeded(accountPeerId: accountPeerId, mediaBox: mediaBox, force: true) }
+            }
+            return
+        }
+        defer { JerkgramLocalStorageOperations.end(accountPeerId: accountPeerId, lease: lease) }
+        self.cleanupLock.lock()
+        self.lastCleanupTimestamp[owner] = now
+        self.cleanupLock.unlock()
+        _ = try? self.cleanupFiles(mediaBox: mediaBox, configuration: policy.configuration,
+            accountPolicy: policy.accountPolicy, now: now, removeFile: { url in
+                // Only a metadata unlink under the owner/policy locks, not
+                // the directory enumeration/sort or expensive I/O.
+                try JerkgramCaptureRecorder.withNativeMediaAccess(accountPeerId: accountPeerId, mediaOwner: mediaBox) {
+                    try JerkgramRetentionRuntime.publishNativeMediaMaintenance(policy) {
+                        try FileManager.default.removeItem(at: url)
+                    }
+                }
+            })
+    }
 
-        let defaults = UserDefaults.standard
-        let retentionDays = (
-            defaults.object(forKey: ghostBaseDeletedMediaRetentionDaysKey)
-            as? NSNumber
-        )?.intValue ?? 30
-        let limitBytes = (
-            defaults.object(forKey: ghostBaseDeletedMediaCacheLimitKey)
-            as? NSNumber
-        )?.int64Value ?? (1024 * 1024 * 1024)
+    // JG settings2 native cleanup boundary begin
+    static func withExclusiveAccess<T>(_ body: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: self.queueKey) == true {
+            return try body()
+        }
+        return try self.queue.sync(execute: body)
+    }
 
+    // Keep queue-confined Observer/SQL work on its original calling queue.
+    // The body must not dispatch to this paused native queue, including nesting.
+    static func withQueuePaused<T>(_ body: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: self.queueKey) == true {
+            return try body()
+        }
+        let acquired = DispatchSemaphore(value: 0)
+        let released = DispatchSemaphore(value: 0)
+        self.queue.async {
+            acquired.signal()
+            released.wait()
+        }
+        acquired.wait()
+        defer { released.signal() }
+        return try body()
+    }
+
+    static func cleanupManually(account: Account, configuration: JerkgramRetentionConfiguration) throws -> Int {
+        let accountPeerId = account.peerId.toInt64()
+        guard configuration.accountPeerId == accountPeerId else {
+            throw JerkgramCoreError.accountScopeMismatch(expected: accountPeerId, actual: configuration.accountPeerId)
+        }
+        // Preserve legacy custom days/bytes when the caller passes the current
+        // stored configuration; a deliberately different snapshot is explicit.
+        let accountPolicy = configuration == JerkgramRetentionRuntime.configuration(accountPeerId: accountPeerId)
+            ? JerkgramRetentionRuntime.nativeMediaAccountPolicy(accountPeerId: accountPeerId)
+            : JerkgramNativeMediaRetentionPolicy(policy: configuration.accountPolicy)
+        return try self.withExclusiveAccess {
+            try self.cleanupFiles(
+                mediaBox: account.postbox.mediaBox, configuration: configuration,
+                accountPolicy: accountPolicy,
+                now: Date().timeIntervalSince1970
+            )
+        }
+    }
+
+    private static func cleanupFiles(mediaBox: MediaBox, configuration: JerkgramRetentionConfiguration, accountPolicy: JerkgramNativeMediaRetentionPolicy, now: TimeInterval,
+                                     removeFile: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }) throws -> Int {
         let root = self.root(mediaBox: mediaBox)
         let fm = FileManager.default
+        if (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true { return 0 }
         guard let enumerator = fm.enumerator(
             at: root,
             includingPropertiesForKeys: [
                 .isRegularFileKey,
+                .isSymbolicLinkKey,
                 .fileSizeKey,
                 .contentModificationDateKey,
             ],
             options: [.skipsHiddenFiles]
         ) else {
-            return
+            return 0
         }
 
-        var files: [(URL, Int64, Date)] = []
-        let cutoff: Date? = retentionDays < 0
-            ? nil
-            : Date(timeIntervalSinceNow: -Double(retentionDays) * 86400.0)
-
+        var files: [JerkgramNativeMediaFile] = []
+        var urls: [String: URL] = [:]
         for case let url as URL in enumerator {
-            guard let values = try? url.resourceValues(
-                forKeys: [
-                    .isRegularFileKey,
-                    .fileSizeKey,
-                    .contentModificationDateKey,
-                ]
-            ), values.isRegularFile == true else {
+            guard let values = try? url.resourceValues(forKeys: [
+                .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey
+            ]) else { continue }
+            if values.isSymbolicLink == true {
+                enumerator.skipDescendants()
                 continue
             }
-            let date = values.contentModificationDate ?? .distantPast
-            if let cutoff, date < cutoff {
-                try? fm.removeItem(at: url)
-                continue
-            }
-            files.append((url, Int64(values.fileSize ?? 0), date))
+            guard values.isRegularFile == true else { continue }
+            // Native folders are <fullPeerRaw>_<namespace>_<messageId>.
+            // Unknown layouts are preserved rather than assigned another policy.
+            guard url.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL == root.standardizedFileURL else { continue }
+            guard (try? url.deletingLastPathComponent().resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { continue }
+            let folder = url.deletingLastPathComponent().lastPathComponent
+            let parts = folder.split(separator: "_", omittingEmptySubsequences: false)
+            guard parts.count == 3, let chatPeerId = Int64(parts[0]),
+                  Int32(parts[1]) != nil, Int32(parts[2]) != nil else { continue }
+            // Existing copies may carry an old exclusion flag. This owner
+            // walk is off-main and never edits content or modification date.
+            try? self.protectRetained(root)
+            try? self.protectRetained(url.deletingLastPathComponent())
+            try? self.protectRetained(url)
+            let relativePath = folder + "/" + url.lastPathComponent
+            guard let size = values.fileSize, size >= 0, let modified = values.contentModificationDate else { continue }
+            let milliseconds = modified.timeIntervalSince1970 * 1000.0
+            guard milliseconds.isFinite, milliseconds >= 0, milliseconds < Double(Int64.max) else { continue }
+            files.append(JerkgramNativeMediaFile(
+                relativePath: relativePath, chatPeerId: chatPeerId,
+                bytes: Int64(size), modifiedAtMs: Int64(milliseconds)
+            ))
+            urls[relativePath] = url
         }
-
-        if limitBytes >= 0 {
-            var total = files.reduce(Int64(0)) { $0 + max(0, $1.1) }
-            if total > limitBytes {
-                for item in files.sorted(by: { $0.2 < $1.2 }) {
-                    if total <= limitBytes {
-                        break
-                    }
-                    try? fm.removeItem(at: item.0)
-                    total -= max(0, item.1)
-                }
+        let paths = JerkgramNativeMediaRetentionEngine.cleanupPaths(
+            files: files, configuration: configuration, accountPolicy: accountPolicy,
+            nowMs: Int64(now * 1000.0)
+        )
+        var removedCount = 0
+        var failure: Error?
+        for path in paths {
+            guard let url = urls[path] else { continue }
+            do {
+                try removeFile(url)
+                removedCount += 1
+            } catch {
+                if failure == nil { failure = error }
+                if let coreError = error as? JerkgramCoreError,
+                   coreError == .archiveOwnerUnavailable || coreError == .retentionPolicyChanged { break }
             }
         }
-        ghostBasePruneEmptyDeletedMediaDirectories(root: root)
+        if failure == nil { ghostBasePruneEmptyDeletedMediaDirectories(root: root) }
+        if let failure { throw failure }
+        return removedCount
     }
+    // JG settings2 native cleanup boundary end
+
+}
+
+/// Exact account-native media retention. All I/O runs on the existing
+/// media owner queue, never the main thread or a shared Postbox transaction.
+public func jerkgramRequestNativeMediaMaintenance(account: Account, force: Bool = true) {
+    guard account.jerkgramArchiveAccessAllowed() else { return }
+    GhostBaseDeletedMediaCache.cleanupIfNeeded(accountPeerId: account.peerId.toInt64(), mediaBox: account.postbox.mediaBox, force: force)
+}
+
+func managedJerkgramNativeMediaRetention(account: Account) -> Signal<Never, NoError> {
+    let poll = Signal<Never, NoError> { [weak account] subscriber in
+        if let account { jerkgramRequestNativeMediaMaintenance(account: account, force: false) }
+        subscriber.putCompletion()
+        return EmptyDisposable
+    }
+    return (poll |> then(.complete() |> suspendAwareDelay(6 * 60 * 60, granularity: 15 * 60, queue: Queue.concurrentDefaultQueue()))) |> restart
+}
+
+/// Invoke from a background worker while holding the SettingsUI account operation lease.
+/// Keep Observer/store locks outside this boundary: Observer/store -> native queue only.
+public func jerkgramWithRetainedMediaExclusiveAccess<T>(_ body: () throws -> T) rethrows -> T {
+    return try GhostBaseDeletedMediaCache.withExclusiveAccess(body)
+}
+
+/// Pause native preservation through an Observer transaction without moving its
+/// SQL work off the calling session queue. Background callers only; body must
+/// never invoke APIs dispatching to the paused native queue or nest this API.
+public func jerkgramWithRetainedMediaQueuePaused<T>(_ body: () throws -> T) rethrows -> T {
+    return try GhostBaseDeletedMediaCache.withQueuePaused(body)
+}
+
+/// Manual retention cleanup bypasses the automatic five-minute throttle.
+/// Returns the number of removed native files; failures propagate to the caller.
+public func jerkgramCleanupPreservedNativeMedia(account: Account, configuration: JerkgramRetentionConfiguration) throws -> Int {
+    return try GhostBaseDeletedMediaCache.cleanupManually(account: account, configuration: configuration)
 }
 
 func ghostBaseScheduleDeletedMediaPreservation(
+    accountPeerId: Int64,
     mediaBox: MediaBox,
-    message: Message
+    message: Message,
+    captureTicket: JerkgramArchiveCaptureTicket? = nil,
+    supplementaryAuthorized: Bool = false
 ) {
     GhostBaseDeletedMediaCache.preserve(
+        accountPeerId: accountPeerId,
         mediaBox: mediaBox,
-        message: message
+        message: message, captureTicket: captureTicket, supplementaryAuthorized: supplementaryAuthorized
     )
 }
 
@@ -1380,7 +1553,8 @@ private func ghostBaseShiftEntities(
 }
 
 private func ghostBaseOriginalPortableEntities(
-    source: Message
+    source: Message,
+    allowBlockQuotes: Bool = false
 ) -> [MessageTextEntity] {
     guard !source.text.isEmpty else {
         return []
@@ -1411,7 +1585,7 @@ private func ghostBaseOriginalPortableEntities(
         range: NSRange(location: 0, length: length),
         onlyQuoteable: false
     ).filter { entity in
-        if case .BlockQuote = entity.type {
+        if !allowBlockQuotes, case .BlockQuote = entity.type {
             return false
         }
         return true
@@ -1702,11 +1876,13 @@ private func ghostBaseReconstructedMedia(
     // let the existing deleted-media reconstruction path rebuild it.
     // The textual Sticker label remains only as the missing-media fallback.
 
-    guard let path = GhostBaseDeletedMediaCache.resolvePath(
+    guard account.jerkgramArchiveAccessAllowed(),
+          let path = GhostBaseDeletedMediaCache.resolvePath(
+        accountPeerId: account.peerId.toInt64(),
         mediaBox: account.postbox.mediaBox,
         messageId: source.id,
         media: media
-    ) else {
+    ), account.jerkgramArchiveAccessAllowed() else {
         return nil
     }
 
@@ -2130,8 +2306,14 @@ private func opportunisticallyTransformOutgoingMedia(network: Network, postbox: 
 }
 
 private func ghostBaseEnqueueResolvedMessages(account: Account, peerId: PeerId, messages: [EnqueueMessage]) -> Signal<[MessageId?], NoError> {
+    let scheduledBatch = messages.allSatisfy { message in
+        message.attributes.contains { attribute in
+            guard let schedule = attribute as? OutgoingScheduleInfoMessageAttribute else { return false }
+            return schedule.scheduleTime != scheduleWhenOnlineTimestamp
+        }
+    }
     let signal: Signal<[(Bool, EnqueueMessage)], NoError>
-    if let transformOutgoingMessageMedia = account.transformOutgoingMessageMedia {
+    if !scheduledBatch, let transformOutgoingMessageMedia = account.transformOutgoingMessageMedia {
         signal = opportunisticallyTransformOutgoingMedia(network: account.network, postbox: account.postbox, transformOutgoingMessageMedia: transformOutgoingMessageMedia, messages: messages, userInteractive: true)
     } else {
         signal = .single(messages.map { (false, $0) })
@@ -2151,6 +2333,8 @@ private func ghostBaseEnqueueResolvedMessages(account: Account, peerId: PeerId, 
                         resultIds[i] = messageId
                         ephemeralMessageIds.append(messageId)
                     }
+                } else if let replyTargetId = unroutableEphemeralReplyTarget(message) {
+                    Logger.shared.log("EnqueueMessage", "not sending a reply to ephemeral message \(replyTargetId): no bot to send it to")
                 } else {
                     normalMessages.append((transformedMedia, message))
                     normalMessageIndices.append(i)
@@ -2225,7 +2409,12 @@ private func ghostBaseProtectedForwardEnabled(enabled: Bool, chatForward: Bool, 
 }
 
 private func ghostBaseProtectedForwardText(title: String, link: String?, mentionPeerId: PeerId?, body: String, bodyEntities: [MessageTextEntity], hideNames: Bool, limit: Int, languageCode: String) -> (text: String, entities: [MessageTextEntity]) {
-    let header = hideNames ? "" : title
+    if hideNames {
+        let fitted = JerkgramDeletedReplyText.fittedQuote(body, reply: "", limit: limit, languageCode: languageCode)
+        let entities = messageTextEntitiesInRange(entities: bodyEntities, range: NSRange(location: 0, length: fitted.retainedLength), onlyQuoteable: false)
+        return (fitted.text, entities)
+    }
+    let header = title
     let separator = header.isEmpty || body.isEmpty ? "" : "\n"
     let prefix = header + separator
     let fitted = JerkgramDeletedReplyText.fittedQuote(prefix + body, reply: "", limit: limit, languageCode: languageCode)
@@ -2262,7 +2451,8 @@ private func ghostBaseBuildProtectedForward(outgoing: EnqueueMessage, source: Me
     let quoteBody = binaryMedia ? GhostBaseDeletedQuoteBody(text: source.text, originalTextOffset: source.text.isEmpty ? nil : 0, entities: []) : ghostBaseQuoteBody(source: source, recoveredMedia: mediaReference != nil, languageCode: languageCode)
     var bodyEntities = quoteBody.entities
     if let offset = quoteBody.originalTextOffset {
-        bodyEntities.append(contentsOf: ghostBaseShiftEntities(ghostBaseOriginalPortableEntities(source: source), by: offset))
+        let sourceEntities = hideNames ? ghostBaseOriginalPortableEntities(source: source, allowBlockQuotes: true) : ghostBaseOriginalPortableEntities(source: source)
+        bodyEntities.append(contentsOf: ghostBaseShiftEntities(sourceEntities, by: offset))
     }
     let text = ghostBaseProtectedForwardText(title: title, link: attributionLink, mentionPeerId: mentionPeerId,
         body: hideCaptions ? "" : quoteBody.text, bodyEntities: hideCaptions ? [] : bodyEntities, hideNames: hideNames,
@@ -2356,8 +2546,7 @@ private func ghostBaseProtectedLocalMedia(account: Account, source: Message, can
 }
 
 private func ghostBaseResolveProtectedForwards(account: Account, peerId: PeerId, messages: [EnqueueMessage]) -> Signal<[EnqueueMessage]?, NoError> {
-    let enabled = (JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true
-    let chatForward = (JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.ChatForward") as? Bool) ?? true
+    let chatForward = JerkgramProtectedContentPolicy.isEnabled(.chatForward)
     guard (peerId.namespace == Namespaces.Peer.CloudUser || peerId.namespace == Namespaces.Peer.CloudGroup || peerId.namespace == Namespaces.Peer.CloudChannel),
         messages.contains(where: { if case .forward = $0 { return true }; return false }) else { return .single(messages) }
     return account.postbox.transaction { transaction -> [(EnqueueMessage, Message?, Int64?, UserLimitsConfiguration, Bool, Bool, Peer?)] in
@@ -2375,7 +2564,7 @@ private func ghostBaseResolveProtectedForwards(account: Account, peerId: PeerId,
         }
         var groupingKeys: [Int64: Int64] = [:]
         return messages.map { outgoing in
-            guard case let .forward(id, _, grouping, _, _) = outgoing, id.namespace == Namespaces.Message.Cloud,
+            guard case let .forward(id, _, grouping, attributes, _) = outgoing, id.namespace == Namespaces.Message.Cloud,
                 id.peerId.namespace != Namespaces.Peer.SecretChat, let source = transaction.getMessage(id),
                 !source.containsSecretMedia, !source.media.contains(where: { $0 is TelegramMediaPaidContent || $0 is TelegramMediaAction || $0 is TelegramMediaExpiredContent }) else { return (outgoing, nil, nil, limits, polls, todos, nil) }
             let cached = transaction.getPeerCachedData(peerId: source.id.peerId) as? CachedUserData
@@ -2383,7 +2572,9 @@ private func ghostBaseResolveProtectedForwards(account: Account, peerId: PeerId,
             let actualPeer = transaction.getPeer(source.id.peerId) ?? source.peers[source.id.peerId]
             let sourceChannel = actualPeer as? TelegramChannel
             let channelRestricted = sourceChannel.map { $0.flags.contains(.isScam) || $0.flags.contains(.isFake) } ?? false
-            let protected = ghostBaseProtectedForwardEnabled(enabled: enabled, chatForward: chatForward,
+            let hideNames = attributes.compactMap { $0 as? ForwardOptionsMessageAttribute }.last?.hideNames == true
+            let mayUseProtectedCopy = JerkgramProtectedContentPolicy.isOrdinaryMessage(source) && (!hideNames || !channelRestricted)
+            let protected = mayUseProtectedCopy && ghostBaseProtectedForwardEnabled(enabled: chatForward, chatForward: true,
                 messageProtected: source.isCopyProtected(), peerProtected: actualPeer?.isCopyProtectionEnabled == true,
                 dmProtected: dmProtected, myDmProtected: false, channelRestricted: channelRestricted)
             // Forwarding OUT of retained history uses the existing portable copy transport.
@@ -2525,7 +2716,7 @@ func enqueueMessages(transaction: Transaction, account: Account, peerId: PeerId,
     // offer stays. A scheduled message reaches no one yet and changes nothing.
     if peerId.namespace == Namespaces.Peer.CloudUser, messages.contains(where: { !$0.1.attributes.contains(where: { $0 is OutgoingScheduleInfoMessageAttribute }) }) {
         transaction.updatePeerCachedData(peerIds: Set([peerId]), update: { _, current in
-            guard let current = current as? CachedUserData, current.isSuspiciousPeer, var peerStatusSettings = current.peerStatusSettings else {
+            guard let current = current as? CachedUserData, current.isSuspiciousPeer, var peerStatusSettings = current.peerStatusSettings, peerStatusSettings.botInviterId == nil else {
                 return current
             }
             peerStatusSettings.flags.subtract(.suspiciousPeer)
@@ -2727,7 +2918,8 @@ func enqueueMessages(transaction: Transaction, account: Account, peerId: PeerId,
                                 }
                             }
                         }
-                        attributes.append(ReplyMessageAttribute(messageId: replyToMessageId.messageId, threadMessageId: threadMessageId, quote: quote, isQuote: isQuote, innerSubject: replyToMessageId.innerSubject))
+                        // A reply to a sending copy kept for its Cloud id names that id, which the server knows it by.
+                        attributes.append(ReplyMessageAttribute(messageId: sentMessageReferenceId(transaction: transaction, messageId: replyToMessageId.messageId), threadMessageId: threadMessageId, quote: quote, isQuote: isQuote, innerSubject: replyToMessageId.innerSubject))
                     }
                     if let replyToStoryId = replyToStoryId {
                         attributes.append(ReplyStoryAttribute(storyId: replyToStoryId))
@@ -2967,11 +3159,11 @@ func enqueueMessages(transaction: Transaction, account: Account, peerId: PeerId,
                             }
                         }
                         
-                        if (sourceMessage.id.namespace == Namespaces.Message.Cloud || Namespaces.Message.allEphemeral.contains(sourceMessage.id.namespace)) && peerId.namespace != Namespaces.Peer.SecretChat {
-                            attributes.append(ForwardSourceInfoAttribute(messageId: sourceMessage.id))
-                        
-                            if sourceMessage.id.namespace == Namespaces.Message.Cloud && peerId == account.peerId {
-                                attributes.append(SourceReferenceMessageAttribute(messageId: sourceMessage.id))
+                        if let sourceId = forwardSourceId(transaction: transaction, sourceMessage: sourceMessage), peerId.namespace != Namespaces.Peer.SecretChat {
+                            attributes.append(ForwardSourceInfoAttribute(messageId: sourceId))
+
+                            if sourceId.namespace == Namespaces.Message.Cloud && peerId == account.peerId {
+                                attributes.append(SourceReferenceMessageAttribute(messageId: sourceId))
                             }
                             
                             attributes.append(contentsOf: forwardedMessageAttributes(requestedAttributes: requestedAttributes, sourceAttributes: sourceMessage.attributes, forwardedMessageIds: forwardedMessageIds))

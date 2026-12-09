@@ -92,3 +92,27 @@ public func setupAccountManager<Types: AccountManagerTypes>(basePath: String, is
         )
     )
 }
+
+/// Opt-in for the actual main-app owner. The normal extension/test setup
+/// above is unchanged; only startup can surface the unavailable-data result.
+@available(macOS 10.15, *)
+public func setupAccountManagerPreservingData<Types: AccountManagerTypes>(basePath: String, useCaches: Bool, resetLocalSecrets: @escaping () throws -> Void) -> AccountManager<Types>? {
+    guard PasscodeEnvironment.shared.isMainApp else { return nil }
+    return AccountManager<Types>.openPreservingData(basePath: basePath, useCaches: useCaches,
+        accessChallenge: AccountManagerAccessChallenge(
+            prepare: { isFreshInstallation in
+                let _ = try PasscodeEnvironment.shared.sharedAccessGroup()
+                PasscodeCredentialStore.shared.configureLock(directory: basePath)
+                if isFreshInstallation {
+                    try resetLocalSecrets()
+                }
+            },
+            resolve: { current, allowMigration in
+                return try resolveAccessChallenge(current, allowMigration: allowMigration)
+            },
+            finishInitialization: {
+                try PasscodeCredentialStore.shared.resumeCleanup()
+            }
+        )
+    )
+}

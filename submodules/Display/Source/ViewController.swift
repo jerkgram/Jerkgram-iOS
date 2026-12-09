@@ -179,7 +179,9 @@ public protocol CustomViewControllerNavigationDataSummary: AnyObject {
         didSet { self.jerkgramRefreshSettingsSurface(invalidateBackdrop: true) }
     }
     open var jerkgramAcceptsSettingsSurface: Bool { return true }
-    public let jerkgramSettingsStyleRevision = ValuePromise<Int>(0, ignoreRepeated: true)
+    // A child's first backdrop can become available without a new global style revision.
+    public let jerkgramSettingsStyleRevision = ValuePromise<Int>(0, ignoreRepeated: false)
+    public var jerkgramPreparesInheritedSettingsSurface = false
     public var jerkgramTracksVisualSettings = false { didSet { self.jerkgramRefreshSettingsSurface() } }
     open func jerkgramSettingsVisualStateUpdated() {}
     private var jerkgramSettingsAppearanceVisible = false
@@ -196,11 +198,20 @@ public protocol CustomViewControllerNavigationDataSummary: AnyObject {
         guard self.jerkgramSettingsScope == nil, self.jerkgramAcceptsSettingsSurface, source.jerkgramSettingsScope == true else { return }
         self.jerkgramSettingsBackdropProvider = source.jerkgramSettingsBackdropProvider
         self.jerkgramSettingsScope = true
+        if self.jerkgramPreparesInheritedSettingsSurface {
+            self.jerkgramRefreshSettingsSurface(invalidateBackdrop: false, preparesPresentation: true)
+        }
     }
 
     public func jerkgramRefreshSettingsSurface(invalidateBackdrop: Bool = false) {
+        self.jerkgramRefreshSettingsSurface(invalidateBackdrop: invalidateBackdrop, preparesPresentation: false)
+    }
+
+    private func jerkgramRefreshSettingsSurface(invalidateBackdrop: Bool, preparesPresentation: Bool) {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in self?.jerkgramRefreshSettingsSurface(invalidateBackdrop: invalidateBackdrop) }
+            DispatchQueue.main.async { [weak self] in
+                self?.jerkgramRefreshSettingsSurface(invalidateBackdrop: invalidateBackdrop, preparesPresentation: preparesPresentation)
+            }
             return
         }
         guard self.jerkgramTracksVisualSettings || (self.jerkgramSettingsScope == true && self.jerkgramAcceptsSettingsSurface) else {
@@ -215,12 +226,13 @@ public protocol CustomViewControllerNavigationDataSummary: AnyObject {
         }
         let revision = GhostBaseGlassStyle.visualRevision
         if invalidateBackdrop { self.jerkgramSettingsAppliedRevision = nil }
-        guard self.jerkgramSettingsAppearanceVisible else {
+        let canReconcile = self.jerkgramSettingsAppearanceVisible || preparesPresentation
+        guard canReconcile else {
             JerkgramWave1Instrumentation.add("deferredStyleCallbacks")
             self.jerkgramSettingsDirtyRevision = revision
             return
         }
-        guard JerkgramVisualPolicy.shouldReconcile(visible: self.jerkgramSettingsAppearanceVisible, applied: self.jerkgramSettingsAppliedRevision, current: revision, dirty: self.jerkgramSettingsDirtyRevision != nil) else { return }
+        guard JerkgramVisualPolicy.shouldReconcile(visible: canReconcile, applied: self.jerkgramSettingsAppliedRevision, current: revision, dirty: self.jerkgramSettingsDirtyRevision != nil) else { return }
         JerkgramWave1Instrumentation.add(self.jerkgramSettingsAppearanceVisible ? "visibleOwnerRefreshes" : "hiddenOwnerRefreshes")
         self.jerkgramSettingsDirtyRevision = nil
         self.jerkgramSettingsAppliedRevision = revision
@@ -231,6 +243,19 @@ public protocol CustomViewControllerNavigationDataSummary: AnyObject {
             // background at construction or released it during a master change.
             self.jerkgramSettingsBackdropView = self.jerkgramSettingsBackdropProvider?(self.jerkgramSettingsBackdropView) ?? self.jerkgramSettingsBackdropView
         }
+        if preparesPresentation && admitted && !self.jerkgramSettingsHasOwnBackdrop && self.jerkgramSettingsBackdropView == nil {
+            // The root may not have supplied its scene yet. Let the usual
+            // appearance reconciliation retry instead of consuming the revision.
+            self.jerkgramSettingsAppliedRevision = nil
+            return
+        }
+        // The picker must project its initial theme before constructing any
+        // UIKit views. Ordinary lifecycle refreshes still project after attach.
+        let projectsBeforeLoad = preparesPresentation && admitted && self.jerkgramSettingsBackdropView != nil && !self.isViewLoaded
+        if projectsBeforeLoad {
+            self.jerkgramSettingsVisualStateUpdated()
+            _ = self.view
+        }
         if self.isViewLoaded, let backdrop = self.jerkgramSettingsBackdropView {
             if admitted && backdrop.superview !== self.view { self.view.insertSubview(backdrop, at: 0) }
             backdrop.frame = self.view.bounds
@@ -239,7 +264,9 @@ public protocol CustomViewControllerNavigationDataSummary: AnyObject {
         }
         // Successor has entered its window and acquired the shared native lease.
         if predecessor !== self.jerkgramSettingsBackdropView { predecessor?.removeFromSuperview() }
-        self.jerkgramSettingsVisualStateUpdated()
+        if !projectsBeforeLoad {
+            self.jerkgramSettingsVisualStateUpdated()
+        }
         self.jerkgramSettingsStyleRevision.set(Int(truncatingIfNeeded: revision))
         if let layout = self.validLayout, self.isViewLoaded { self.containerLayoutUpdated(layout, transition: .immediate) }
     }
@@ -796,6 +823,24 @@ public protocol CustomViewControllerNavigationDataSummary: AnyObject {
         super.viewDidDisappear(animated)
     }
     
+    public private(set) var isBeginningInteractiveNavigationPop = false
+
+    func beginInteractiveNavigationPopAppearance() {
+        self.isBeginningInteractiveNavigationPop = true
+        defer { self.isBeginningInteractiveNavigationPop = false }
+        self.viewWillDisappear(true)
+    }
+
+    /// Keep the system keyboard under UIKit ownership during an interactive return from this controller.
+    open var usesSystemKeyboardForInteractivePop: Bool {
+        return false
+    }
+
+    /// Called when a swipe will finish, before the outgoing screen and keyboard finish moving.
+    open func viewWillCommitInteractiveNavigationPop() {
+        self.viewWillLeaveNavigation()
+    }
+
     open func viewWillLeaveNavigation() {
     }
     
@@ -874,6 +919,20 @@ public protocol CustomViewControllerNavigationDataSummary: AnyObject {
     }
     
     open func tabBarItemSwipeAction(direction: TabBarItemSwipeDirection) {
+    }
+
+    /// The directions a horizontal swipe that starts at `point` (in this controller's view) may switch tabs in, when the
+    /// controller is a tab of the tab bar controller: `.rightCenter` is the finger moving right (to the previous tab),
+    /// `.leftCenter` the finger moving left (to the next tab). Empty refuses the swipe.
+    open func tabBarSwipeAllowedDirections(at point: CGPoint) -> InteractiveTransitionGestureRecognizerDirections {
+        return [.leftCenter, .rightCenter]
+    }
+
+    /// Whether the tab bar controller loads this tab ahead of time beside the selected one, for a swipe between tabs to
+    /// find it laid out. A tab whose loading starts work of its own (requests to the server) says no: a swipe to it
+    /// loads it then, as a tap does.
+    open var preloadsAsTabNeighbour: Bool {
+        return true
     }
 
     public func updateTabBarSearchState(_ tabBarSearchState: TabBarSearchState?, transition: ContainedViewLayoutTransition) {

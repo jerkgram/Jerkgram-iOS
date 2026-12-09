@@ -11,6 +11,7 @@ import ButtonComponent
 import BundleIconComponent
 import TelegramStringFormatting
 import TelegramCore
+import PremiumDiamondComponent
 
 private func ghostBaseLocalStarsAmountForDisplay() -> StarsAmount? {
     guard ((UserDefaults.standard.object(forKey: "jerkgram.Stars.LocalBalance.Enabled") as? Bool) ?? false) else {
@@ -66,6 +67,7 @@ private func ghostBaseLocalStarsAmountForDisplay() -> StarsAmount? {
 }
 
 final class StarsBalanceComponent: Component {
+    let localPresentation: (amount: String, title: String)?
     let theme: PresentationTheme
     let strings: PresentationStrings
     let dateTimeFormat: PresentationDateTimeFormat
@@ -101,8 +103,10 @@ final class StarsBalanceComponent: Component {
         secondaryActionIcon: UIImage? = nil,
         secondaryActionCooldownUntilTimestamp: Int32? = nil,
         secondaryAction: (() -> Void)? = nil,
-        additionalAction: AnyComponent<Empty>? = nil
+        additionalAction: AnyComponent<Empty>? = nil,
+        localPresentation: (amount: String, title: String)? = nil
     ) {
+        self.localPresentation = localPresentation
         self.theme = theme
         self.strings = strings
         self.dateTimeFormat = dateTimeFormat
@@ -123,6 +127,7 @@ final class StarsBalanceComponent: Component {
     }
     
     static func ==(lhs: StarsBalanceComponent, rhs: StarsBalanceComponent) -> Bool {
+        if lhs.localPresentation?.amount != rhs.localPresentation?.amount || lhs.localPresentation?.title != rhs.localPresentation?.title { return false }
         if lhs.theme !== rhs.theme {
             return false
         }
@@ -164,6 +169,7 @@ final class StarsBalanceComponent: Component {
     
     final class View: UIView {
         private let icon = UIImageView()
+        private let diamond = ComponentView<Empty>()
         private let title = ComponentView<Empty>()
         private let subtitle = ComponentView<Empty>()
         private var button = ComponentView<Empty>()
@@ -192,7 +198,7 @@ final class StarsBalanceComponent: Component {
             if self.component == nil {
                 switch component.currency {
                 case .ton:
-                    self.icon.image = UIImage(bundleImageName: "Ads/GramBig")
+                    break
                 case .stars:
                     self.icon.image = UIImage(bundleImageName: "Premium/Stars/BalanceStar")
                 }
@@ -232,13 +238,18 @@ final class StarsBalanceComponent: Component {
             let sideInset: CGFloat = 16.0
             var contentHeight: CGFloat = sideInset
             
+            let isLocalPresentation = component.localPresentation.map { _ in true } ?? false
             let formattedLabel: String
+            if let local = component.localPresentation {
+                formattedLabel = local.amount
+            } else {
             switch component.currency {
             case .ton:
                 formattedLabel = formatTonAmountText(component.count.value, dateTimeFormat: component.dateTimeFormat, maxDecimalPositions: 3)
             case .stars:
                 let ghostBaseStarsCount = ghostBaseLocalStarsAmountForDisplay() ?? component.count
                 formattedLabel = formatStarsAmountText(ghostBaseStarsCount, dateTimeFormat: component.dateTimeFormat)
+            }
             }
             let labelFont: UIFont
             if formattedLabel.contains(component.dateTimeFormat.decimalSeparator) {
@@ -252,17 +263,55 @@ final class StarsBalanceComponent: Component {
                 transition: .immediate,
                 component: AnyComponent(
                     MultilineTextComponent(
-                        text: .plain(balanceString)
+                        text: .plain(balanceString),
+                        maximumNumberOfLines: !isLocalPresentation ? 1 : 0
                     )
                 ),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 50.0)
+                containerSize: CGSize(width: availableSize.width - sideInset * 2.0 - (!isLocalPresentation ? 0.0 : (self.icon.image?.size.width ?? 0.0) + 4.0), height: !isLocalPresentation ? 50.0 : .greatestFiniteMagnitude)
             )
             if let titleView = self.title.view {
                 if titleView.superview == nil {
                     self.addSubview(titleView)
                 }
-                if let icon = self.icon.image {
+                if case .ton = component.currency {
+                    // The interactive stone, as tall as the 48pt digits (as in the design): it sits in a
+                    // slot of its width and draws into a larger frame, which it needs to spin and expand.
+                    let diamondSlotWidth: CGFloat = 46.0
+                    let diamondFrameSize = CGSize(width: 112.0, height: 112.0)
+                    let spacing: CGFloat = 8.0
+                    let totalWidth = titleSize.width + diamondSlotWidth + spacing
+                    let origin = floorToScreenPixels((availableSize.width - totalWidth) / 2.0)
+                    let titleFrame = CGRect(origin: CGPoint(x: origin + diamondSlotWidth + spacing, y: contentHeight - 3.0), size: titleSize)
+                    titleView.frame = titleFrame
+                    
+                    let _ = self.diamond.update(
+                        transition: .immediate,
+                        component: AnyComponent(InteractiveDiamondComponent(
+                            size: diamondFrameSize,
+                            diamondWidth: 46.0,
+                            isVisible: true,
+                            theme: component.theme,
+                            tapToSpin: true
+                        )),
+                        environment: {},
+                        containerSize: diamondFrameSize
+                    )
+                    if let diamondView = self.diamond.view {
+                        if diamondView.superview == nil {
+                            diamondView.accessibilityElementsHidden = true
+                            diamondView.layer.zPosition = 1.0
+                            self.addSubview(diamondView)
+                        }
+                        diamondView.frame = CGRect(
+                            origin: CGPoint(
+                                x: origin + floorToScreenPixels((diamondSlotWidth - diamondFrameSize.width) / 2.0),
+                                y: floorToScreenPixels(titleFrame.midY - diamondFrameSize.height / 2.0)
+                            ),
+                            size: diamondFrameSize
+                        )
+                    }
+                } else if let icon = self.icon.image {
                     let spacing: CGFloat = 4.0
                     let totalWidth = titleSize.width + icon.size.width + spacing
                     let origin = floorToScreenPixels((availableSize.width - totalWidth) / 2.0)
@@ -274,32 +323,48 @@ final class StarsBalanceComponent: Component {
             }
             contentHeight += titleSize.height
         
-            let subtitleText: String
-            if let rate = component.rate {
-                subtitleText = "~\(formatTonUsdValue(component.count.value, divide: false, rate: rate, dateTimeFormat: component.dateTimeFormat))"
-            } else {
-                subtitleText = component.strings.Stars_Intro_YourBalance
+            // TON shows the balance's value in fiat (none for a zero balance or before the rate is known); Stars say
+            // "your balance".
+            var subtitleText: String?
+            switch component.currency {
+            case .ton:
+                if let rate = component.rate, rate > 0.0, component.count > StarsAmount.zero {
+                    subtitleText = "~\(formatTonUsdValue(component.count.value, divide: true, rate: rate, dateTimeFormat: component.dateTimeFormat))"
+                }
+            case .stars:
+                if let rate = component.rate {
+                    subtitleText = "~\(formatTonUsdValue(component.count.value, divide: false, rate: rate, dateTimeFormat: component.dateTimeFormat))"
+                } else {
+                    subtitleText = component.strings.Stars_Intro_YourBalance
+                }
+            }
+            if let local = component.localPresentation {
+                subtitleText = local.title
             }
             
-            let subtitleSize = self.subtitle.update(
-                transition: .immediate,
-                component: AnyComponent(
-                    MultilineTextComponent(
-                        text: .plain(NSAttributedString(string: subtitleText, font: Font.regular(17.0), textColor: component.theme.list.itemSecondaryTextColor)),
-                        horizontalAlignment: .center
-                    )
-                ),
-                environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 50.0)
-            )
-            if let subtitleView = self.subtitle.view {
-                if subtitleView.superview == nil {
-                    self.addSubview(subtitleView)
+            if let subtitleText {
+                let subtitleSize = self.subtitle.update(
+                    transition: .immediate,
+                    component: AnyComponent(
+                        MultilineTextComponent(
+                            text: .plain(NSAttributedString(string: subtitleText, font: Font.regular(17.0), textColor: component.theme.list.itemSecondaryTextColor)),
+                            horizontalAlignment: .center
+                        )
+                    ),
+                    environment: {},
+                    containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 50.0)
+                )
+                if let subtitleView = self.subtitle.view {
+                    if subtitleView.superview == nil {
+                        self.addSubview(subtitleView)
+                    }
+                    let subtitleFrame = CGRect(origin: CGPoint(x: floorToScreenPixels((availableSize.width - subtitleSize.width) / 2.0), y: contentHeight - 4.0), size: subtitleSize)
+                    subtitleView.frame = subtitleFrame
                 }
-                let subtitleFrame = CGRect(origin: CGPoint(x: floorToScreenPixels((availableSize.width - subtitleSize.width) / 2.0), y: contentHeight - 4.0), size: subtitleSize)
-                subtitleView.frame = subtitleFrame
+                contentHeight += subtitleSize.height
+            } else {
+                self.subtitle.view?.removeFromSuperview()
             }
-            contentHeight += subtitleSize.height
             
             if component.actionAvailable {
                 contentHeight += 12.0
@@ -475,4 +540,14 @@ func stringForRemainingTime(_ duration: Int32) -> String {
         durationString = String(format: "%02d:%02d", minutes, seconds)
     }
     return durationString
+}
+
+// Data-only adapter for local editors. The original currency component owns all
+// typography, currency resources, alignment and layout; no duplicate renderer.
+public func jerkgramNativeLocalBalanceComponent(theme: PresentationTheme, strings: PresentationStrings,
+    dateTimeFormat: PresentationDateTimeFormat, formattedAmount: String, title: String, isGram: Bool) -> AnyComponent<Empty> {
+    return AnyComponent(StarsBalanceComponent(theme: theme, strings: strings, dateTimeFormat: dateTimeFormat,
+        count: StarsAmount(value: 0, nanos: 0), currency: isGram ? .ton : .stars, rate: nil,
+        actionTitle: "", actionAvailable: false, actionIsEnabled: false, action: {},
+        localPresentation: (formattedAmount, title)))
 }

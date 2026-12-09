@@ -4,24 +4,24 @@
   "project": "Jerkgram",
   "repository": "jerkgram/Jerkgram-iOS",
   "status": "stable",
-  "jerkgramVersion": "1.2.0",
-  "buildNumber": 183,
+  "jerkgramVersion": "1.3.0",
+  "buildNumber": 202,
   "upstream": {
     "repository": "TelegramMessenger/Telegram-iOS",
-    "tag": "release-13.2",
-    "commit": "24638bc69bd083981b178dd1e7f921eebbf7fc46"
+    "tag": "release-13.5",
+    "commit": "4334a025cfdfcbf10ed5d98d5f07914797e7c19f"
   },
-  "publicSourceTag": "v1.2.0",
+  "publicSourceTag": "v1.3.0",
   "ipa": {
-    "filename": "Jerkgram-1.2.0.ipa",
-    "sha256": "4c520eb3cf8cade914903a1cdc08f54c7b0dc73c8916dbec6361bfe8f76254f1"
+    "filename": "Jerkgram-1.3.0-Build202.ipa",
+    "sha256": "7789d2f3f35efa09aae684372fb7f4c9c83920563282c7f285c265de8d9002f1"
   },
   "sourceSnapshot": {
-    "filename": "Jerkgram-1.2.0-source.tar.xz",
-    "sha256": "71ee50b4a664a21371ff03a816d9ef3a291b93192b4b99d72b92d482f7566ce5"
+    "filename": "Jerkgram-1.3.0-source.tar.xz",
+    "sha256": "9d672440748410c5a5e01a6481f923042b12e6df8571ad1f4c17568894c4a230"
   },
   "sourceManifest": {
     "filename": "public-source-manifest.json",
-    "sha256": "06860e60c1ea7302a6ff9ff04d6746d0404246566b2fc7b7b6ceafce2f9d7776"
+    "sha256": "cfd1effc5e6f2c57b6f934fd98a9d1c7da19e208b3fb36655b3e404f84e484e3"
   }
 }

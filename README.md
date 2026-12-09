@@ -12,7 +12,7 @@
 
 <p align="center">
   <img alt="iOS" src="https://img.shields.io/badge/iOS-client-111820?style=flat-square">
-  <img alt="Telegram iOS 13.2" src="https://img.shields.io/badge/Telegram%20iOS-13.2-111820?style=flat-square">
+  <img alt="Telegram iOS 13.5" src="https://img.shields.io/badge/Telegram%20iOS-13.5-111820?style=flat-square">
   <img alt="GPL-2.0-or-later" src="https://img.shields.io/badge/license-GPL--2.0--or--later-111820?style=flat-square">
 </p>
 
@@ -23,7 +23,7 @@
 It keeps Telegram's native iOS experience as the foundation, then adds the missing layer: **what changed, what disappeared, and what still belongs to the conversation.**
 
 > [!NOTE]
-> Jerkgram 1.2.0 is the current Stable public-source release. The canonical source tag is `v1.2.0`; release artifact hashes are recorded in `JERKGRAM_RELEASE.json`.
+> Jerkgram 1.3.0 / Build202 is the Stable public-source release. The canonical source tag is `v1.3.0`; release artifact hashes are recorded in `JERKGRAM_RELEASE.json`.
 
 ## Context survives
 
@@ -33,7 +33,6 @@ Jerkgram is designed around a simple idea: deleting or editing something on the 
 - **Edit history** — inspect earlier locally observed states of edited messages.
 - **Recovered replies** — preserve useful quote context around recovered messages.
 - **Recovered media** — retain supported downloaded media and its surrounding context.
-- **Time Machine** — inspect message changes and recovered history from one place.
 - **Privacy controls** — additional control over read, typing and presence behavior.
 - **Extended tools** — transcription, profile, media and power-user additions that build on Telegram's native architecture.
 
@@ -43,8 +42,8 @@ Feature availability is release-specific. The source tag and release notes for a
 
 ```text
 Upstream repository   TelegramMessenger/Telegram-iOS
-Upstream tag          release-13.2
-Upstream commit       24638bc69bd083981b178dd1e7f921eebbf7fc46
+Upstream tag          release-13.5
+Upstream commit       4334a025cfdfcbf10ed5d98d5f07914797e7c19f
 ```
 
 Jerkgram is independent and is **not an official Telegram application**. It is intended to use its own Telegram API credentials and its own application/signing identity.

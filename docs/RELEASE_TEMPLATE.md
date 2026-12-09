@@ -12,8 +12,8 @@ Git tag             v<VERSION>
 IPA                  Jerkgram-<VERSION>.ipa
 Source archive       Jerkgram-<VERSION>-source.tar.xz
 Manifest             public-source-manifest.json
-Upstream tag         release-13.2
-Upstream commit      24638bc69bd083981b178dd1e7f921eebbf7fc46
+Upstream tag         release-13.5
+Upstream commit      4334a025cfdfcbf10ed5d98d5f07914797e7c19f
 ```
 
 The public source tag, `JERKGRAM_RELEASE.json`, uploaded artifacts and hashes must all describe the same Stable build.
@@ -52,8 +52,8 @@ See the source tag and release-specific notes for the authoritative contents of 
 | Jerkgram version | `<VERSION>` |
 | Build number | `<BUILD_NUMBER>` |
 | Public source tag | `v<VERSION>` |
-| Telegram iOS upstream tag | `release-13.2` |
-| Telegram iOS upstream commit | `24638bc69bd083981b178dd1e7f921eebbf7fc46` |
+| Telegram iOS upstream tag | `release-13.5` |
+| Telegram iOS upstream commit | `4334a025cfdfcbf10ed5d98d5f07914797e7c19f` |
 | IPA SHA-256 | `<IPA_SHA256>` |
 | Source archive SHA-256 | `<SOURCE_ARCHIVE_SHA256>` |
 | Source manifest SHA-256 | `<SOURCE_MANIFEST_SHA256>` |
@@ -88,7 +88,7 @@ See [`LICENSE`](https://github.com/jerkgram/Jerkgram-iOS/blob/v<VERSION>/LICENSE
 - [ ] Final IPA was produced from that exact release tree.
 - [ ] No release-blocking runtime issue remains.
 - [ ] Jerkgram version and build number are final.
-- [ ] Telegram upstream tag and commit are still `release-13.2` / `24638bc69bd083981b178dd1e7f921eebbf7fc46`.
+- [ ] Telegram upstream tag and commit are still `release-13.5` / `4334a025cfdfcbf10ed5d98d5f07914797e7c19f`.
 
 ### 2. Verify public source
 

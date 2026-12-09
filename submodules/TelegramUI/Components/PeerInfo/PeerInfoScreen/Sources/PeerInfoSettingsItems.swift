@@ -6,6 +6,7 @@ import TelegramPresentationData
 import TelegramCore
 import PhoneNumberFormat
 import ItemListUI
+import SettingsUI
 import SwiftSignalKit
 import PhotoResources
 import ItemListPeerItem
@@ -13,49 +14,8 @@ import DeviceAccess
 import TelegramStringFormatting
 import PeerNameColorItem
 import WalletContext
-
-// Login persists bot identity before account activation; ownPeer can lack botInfo.
-private func jerkgramSettingsIsBotAccount(hasBotInfo: Bool, persistentMarker: Bool) -> Bool {
-    return hasBotInfo || persistentMarker
-}
-
-private func jerkgramMainSettingsIcon(
-    _ name: String
-) -> UIImage? {
-    let background: UInt32
-
-    switch name {
-    case "Jerkgram/Settings/Airplane":
-        background = 0x53606A
-    case "Chat/Context Menu/Eye":
-        background = 0x4B5064
-    case "Chat/Context Menu/MessageBubble":
-        background = 0x4B6F83
-    case "Premium/CopyProtection/NoForward":
-        background = 0x87452F
-    case "Item List/Icons/Stories":
-        background = 0x6A5C78
-    case "Chat/Context Menu/ApplyTheme":
-        background = 0x676C43
-    case "Chat/Context Menu/FormatCode":
-        background = 0x8A6138
-    case "Chat/Context Menu/Info":
-        background = 0x4B4F54
-
-    default:
-        return nil
-    }
-
-    return renderSettingsIcon(
-        name: name,
-        scaleFactor: 1.0,
-        backgroundColors: [
-            UIColor(
-                rgb: background
-            )
-        ]
-    )
-}
+import NewsFeedSupport
+import PeerInfoData
 
 enum SettingsSection: Int, CaseIterable {
     case edit
@@ -78,16 +38,8 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
         return []
     }
     
-    let hasBotInfo: Bool
-    if case let .user(user) = data.peer {
-        hasBotInfo = user.botInfo != nil
-    } else {
-        hasBotInfo = false
-    }
-    let isBotAccount = jerkgramSettingsIsBotAccount(
-        hasBotInfo: hasBotInfo,
-        persistentMarker: UserDefaults.standard.bool(forKey: "jerkgram.BotAccount.\(context.account.peerId.toInt64())")
-    )
+    let hideOwnPhone = jerkgramOwnPhoneHidden(accountPeerId: context.account.peerId.toInt64())
+    let isBotAccount = jerkgramSettingsIsBotAccount(context: context, peer: data.peer)
     var items: [SettingsSection: [PeerInfoScreenItem]] = [:]
     for section in SettingsSection.allCases {
         items[section] = []
@@ -143,12 +95,12 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
             }))
         } else if settings.suggestPhoneNumberConfirmation, case let .user(peer) = data.peer {
             let phoneNumber = formatPhoneNumber(context: context, number: peer.phone ?? "")
-            items[.phone]!.append(PeerInfoScreenInfoItem(id: 0, title: presentationData.strings.Settings_CheckPhoneNumberTitle(phoneNumber).string, text: .markdown(presentationData.strings.Settings_CheckPhoneNumberText), usesContainerBackground: true, linkAction: { link in
+            items[.phone]!.append(PeerInfoScreenInfoItem(id: 0, title: hideOwnPhone ? presentationData.strings.Settings_PhoneNumber : presentationData.strings.Settings_CheckPhoneNumberTitle(phoneNumber).string, text: .markdown(presentationData.strings.Settings_CheckPhoneNumberText), usesContainerBackground: true, linkAction: { link in
                 if case .tap = link {
                     interaction.openFaq(presentationData.strings.Settings_CheckPhoneNumberFAQAnchor)
                 }
             }))
-            items[.phone]!.append(PeerInfoScreenActionItem(id: 1, text: presentationData.strings.Settings_KeepPhoneNumber(phoneNumber).string, action: {
+            items[.phone]!.append(PeerInfoScreenActionItem(id: 1, text: hideOwnPhone ? presentationData.strings.jerkgram.keepCurrentPhoneNumber : presentationData.strings.Settings_KeepPhoneNumber(phoneNumber).string, action: {
                 let _ = context.engine.notices.dismissServerProvidedSuggestion(suggestion: ServerProvidedSuggestion.validatePhoneNumber.id).startStandalone()
             }))
             items[.phone]!.append(PeerInfoScreenActionItem(id: 2, text: presentationData.strings.Settings_ChangePhoneNumber, action: {
@@ -207,121 +159,13 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
             interaction.openSettings(.profile)
         }))
 
-    items[.ghostbase]!.append(
-    PeerInfoScreenDisclosureItem(
-        id: 0,
-        text: presentationData.strings.jerkgram.settingsTitle,
-        icon: jerkgramMainSettingsIcon("Jerkgram/Settings/Airplane"),
-        action: {
-            UserDefaults.standard.set(
-                "home",
-                forKey: "jerkgram.Settings.InitialPage"
-            )
-            interaction.openSettings(.ghostbase)
-        }
-    )
-)
-    if !isBotAccount {
-        items[.ghostbase]!.append(
-        PeerInfoScreenDisclosureItem(
-            id: 1,
-            text: presentationData.strings.jerkgram.ghostMode,
-            icon: jerkgramMainSettingsIcon("Chat/Context Menu/Eye"),
-            action: {
-                UserDefaults.standard.set(
-                    "ghostMode",
-                    forKey: "jerkgram.Settings.InitialPage"
-                )
+        for entry in jerkgramSettingsRootEntries(strings: presentationData.strings, isBotAccount: isBotAccount) {
+            items[.ghostbase]!.append(PeerInfoScreenDisclosureItem(id: entry.id, text: entry.title, icon: entry.icon, action: {
+                UserDefaults.standard.set(entry.page, forKey: "jerkgram.Settings.InitialPage")
                 interaction.openSettings(.ghostbase)
-            }
-        )
-    )
-    }
-    items[.ghostbase]!.append(
-    PeerInfoScreenDisclosureItem(
-        id: 2,
-        text: presentationData.strings.jerkgram.messages,
-        icon: jerkgramMainSettingsIcon("Chat/Context Menu/MessageBubble"),
-        action: {
-            UserDefaults.standard.set(
-                "messages",
-                forKey: "jerkgram.Settings.InitialPage"
-            )
-            interaction.openSettings(.ghostbase)
+            }))
         }
-    )
-)
-    items[.ghostbase]!.append(
-    PeerInfoScreenDisclosureItem(
-        id: 3,
-        text: presentationData.strings.jerkgram.protectedContent,
-        icon: jerkgramMainSettingsIcon("Premium/CopyProtection/NoForward"),
-        action: {
-            UserDefaults.standard.set(
-                "protectedContent",
-                forKey: "jerkgram.Settings.InitialPage"
-            )
-            interaction.openSettings(.ghostbase)
-        }
-    )
-)
-    items[.ghostbase]!.append(
-    PeerInfoScreenDisclosureItem(
-        id: 4,
-        text: presentationData.strings.jerkgram.mediaAndStories,
-        icon: jerkgramMainSettingsIcon("Item List/Icons/Stories"),
-        action: {
-            UserDefaults.standard.set(
-                "mediaStories",
-                forKey: "jerkgram.Settings.InitialPage"
-            )
-            interaction.openSettings(.ghostbase)
-        }
-    )
-)
-    items[.ghostbase]!.append(
-    PeerInfoScreenDisclosureItem(
-        id: 5,
-        text: presentationData.strings.jerkgram.appearance,
-        icon: jerkgramMainSettingsIcon("Chat/Context Menu/ApplyTheme"),
-        action: {
-            UserDefaults.standard.set(
-                "appearance",
-                forKey: "jerkgram.Settings.InitialPage"
-            )
-            interaction.openSettings(.ghostbase)
-        }
-    )
-)
-    items[.ghostbase]!.append(
-    PeerInfoScreenDisclosureItem(
-        id: 6,
-        text: presentationData.strings.jerkgram.debugResearch,
-        icon: jerkgramMainSettingsIcon("Chat/Context Menu/FormatCode"),
-        action: {
-            UserDefaults.standard.set(
-                "debugResearch",
-                forKey: "jerkgram.Settings.InitialPage"
-            )
-            interaction.openSettings(.ghostbase)
-        }
-    )
-)
-    items[.ghostbase]!.append(
-    PeerInfoScreenDisclosureItem(
-        id: 7,
-        text: presentationData.strings.jerkgram.about,
-        icon: jerkgramMainSettingsIcon("Chat/Context Menu/Info"),
-        action: {
-            UserDefaults.standard.set(
-                "about",
-                forKey: "jerkgram.Settings.InitialPage"
-            )
-            interaction.openSettings(.ghostbase)
-        }
-    )
-)
-        
+
         if WalletConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 }).isAvailable {
             let balanceText: NSAttributedString
             if let balance = settings.walletBalance, balance > 10_000_000 {
@@ -399,11 +243,18 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
             interaction.openSettings(.recentCalls)
         }))
     }
-    // Contacts live here rather than in the tab bar, which News took; so does its tab's "!" for contacts access.
-    let contactsWarning = data.globalSettings?.contactsWarning ?? false
-    items[.shortcuts]!.append(PeerInfoScreenDisclosureItem(id: 21, label: contactsWarning ? .badge("!", presentationData.theme.list.itemDestructiveColor) : .none, text: presentationData.strings.Contacts_Title, icon: PresentationResourcesSettings.contacts, action: {
-        interaction.openSettings(.contacts)
-    }))
+    // Premium from the settings data's own account peer, which rebuilds these rows: `context.isPremium` follows it later,
+    // so a purchase made here would leave Contacts' row out while the tab bar already swapped Contacts for News.
+    var isAccountPremium = context.isPremium
+    if case let .user(user) = data.peer {
+        isAccountPremium = user.isPremium
+    }
+    if isNewsFeedEnabled(appConfiguration: context.currentAppConfiguration.with { $0 }, isPremium: isAccountPremium) {
+        let contactsWarning = data.globalSettings?.contactsWarning ?? false
+        items[.shortcuts]!.append(PeerInfoScreenDisclosureItem(id: 21, label: contactsWarning ? .badge("!", presentationData.theme.list.itemDestructiveColor) : .none, text: presentationData.strings.Contacts_Title, icon: PresentationResourcesSettings.contacts, action: {
+            interaction.openSettings(.contacts)
+        }))
+    }
     
     let devicesLabel: String
     if let settings = data.globalSettings, let otherSessionsCount = settings.otherSessionsCount {
@@ -646,7 +497,8 @@ func settingsEditingItems(data: PeerInfoScreenData?, state: PeerInfoState, conte
     }
     
     if case let .user(user) = data.peer {
-        items[.info]!.append(PeerInfoScreenDisclosureItem(id: ItemPhoneNumber, label: .text(((UserDefaults.standard.object(forKey: "jerkgram.Appearance.HideOwnPhone") as? Bool) ?? false) ? "" : (user.phone.flatMap({ formatPhoneNumber(context: context, number: $0) }) ?? "")), text: presentationData.strings.Settings_PhoneNumber, icon: PresentationResourcesSettings.recentCalls, action: {
+        let hideOwnPhone = user.id == context.account.peerId && jerkgramOwnPhoneHidden(accountPeerId: context.account.peerId.toInt64())
+        items[.info]!.append(PeerInfoScreenDisclosureItem(id: ItemPhoneNumber, label: .text(hideOwnPhone ? "" : (user.phone.flatMap({ formatPhoneNumber(context: context, number: $0) }) ?? "")), text: presentationData.strings.Settings_PhoneNumber, icon: PresentationResourcesSettings.recentCalls, action: {
             interaction.openSettings(.phoneNumber)
         }))
     }

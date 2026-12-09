@@ -247,7 +247,7 @@ public final class LiquidLensView: UIView {
     public var isLiftedAnimationCompleted: (() -> Void)?
 
     /// `backgroundTintColor` tints the glass behind the items, when the kind has one.
-    public init(kind: Kind, backgroundTintColor: GlassBackgroundView.TintColor = GlassBackgroundView.TintColor(kind: .panel)) {
+    public init(kind: Kind, backgroundTintColor: GlassBackgroundView.TintColor = GlassBackgroundView.TintColor(kind: .panel), usesRoundedSelection: Bool = false) {
         self.containerView = UIView()
         self.backgroundTintColor = backgroundTintColor
 
@@ -294,7 +294,7 @@ public final class LiquidLensView: UIView {
         }
         self.containerView.isUserInteractionEnabled = false
         
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), !usesRoundedSelection {
             if let viewClass = NSClassFromString("_UILiquidLensView") as AnyObject as? NSObjectProtocol {
                 let allocSelector = NSSelectorFromString("alloc")
                 let initSelector = NSSelectorFromString("initWithRestingBackground:")

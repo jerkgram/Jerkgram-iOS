@@ -668,6 +668,11 @@ public extension TelegramEngine {
             return _internal_toggleCommunityPeerLink(account: self.account, communityId: communityId, peerId: peerId, action: action)
         }
 
+        /// Unlinks the peer, then updates the community's linked chats and a channel's link locally.
+        public func unlinkCommunityPeer(communityId: PeerId, peerId: PeerId) -> Signal<Never, CommunityPeerLinkError> {
+            return _internal_unlinkCommunityPeer(account: self.account, communityId: communityId, peerId: peerId)
+        }
+
         public func communityPeerLinkRequests(communityId: PeerId, offset: String?, limit: Int32) -> Signal<CommunityPeerLinkRequests, NoError> {
             return _internal_communityPeerLinkRequests(account: self.account, communityId: communityId, offset: offset, limit: limit)
         }
@@ -764,6 +769,10 @@ public extension TelegramEngine {
             return _internal_updateChannelSlowModeInteractively(postbox: self.account.postbox, network: self.account.network, accountStateManager: self.account.stateManager, peerId: peerId, timeout: timeout)
         }
 
+        public func reportBotInvitationSpam(botPeerId: PeerId) -> Signal<Bool, NoError> {
+            return _internal_reportBotInvitationSpam(account: self.account, botPeerId: botPeerId)
+        }
+
         public func reportPeer(peerId: PeerId, sourceMessageId: MessageId? = nil) -> Signal<Void, NoError> {
             return _internal_reportPeer(account: self.account, peerId: peerId, sourceMessageId: sourceMessageId)
         }
@@ -790,6 +799,12 @@ public extension TelegramEngine {
 
         public func dismissPeerStatusOptions(peerId: PeerId) -> Signal<Void, NoError> {
             return _internal_dismissPeerStatusOptions(account: self.account, peerId: peerId)
+        }
+
+        /// "Not Spam" on a chat the server marked as spam: moves it to the main list, resets its notification
+        /// settings and clears the mark.
+        public func reportPeerNotSpam(peerId: PeerId) -> Signal<Never, NoError> {
+            return _internal_reportPeerNotSpam(account: self.account, peerId: peerId)
         }
 
         public func reportRepliesMessage(messageId: MessageId, deleteMessage: Bool, deleteHistory: Bool, reportSpam: Bool) -> Signal<Never, NoError> {
@@ -883,6 +898,12 @@ public extension TelegramEngine {
             return _internal_updateChannelMemberBannedRights(account: self.account, peerId: peerId, memberId: memberId, rights: rights)
         }
 
+        /// A member removed from a supergroup's members list: `updateChannelMemberBannedRights`, except that a member
+        /// with no access hash is still named and a refusal fails instead of being retried.
+        public func removeChannelMember(peerId: PeerId, memberId: PeerId, rights: TelegramChatBannedRights) -> Signal<(ChannelParticipant?, RenderedChannelParticipant?, Bool), RemovePeerMemberError> {
+            return _internal_removeChannelMember(account: self.account, peerId: peerId, memberId: memberId, rights: rights)
+        }
+
         public func updateDefaultChannelMemberBannedRights(peerId: PeerId, rights: TelegramChatBannedRights) -> Signal<Never, NoError> {
             return _internal_updateDefaultChannelMemberBannedRights(account: self.account, peerId: peerId, rights: rights)
         }
@@ -895,8 +916,8 @@ public extension TelegramEngine {
             return _internal_createChannel(account: self.account, title: title, description: description, username: username)
         }
 
-        public func createSupergroup(title: String, description: String?, username: String? = nil, isForum: Bool = false, location: (latitude: Double, longitude: Double, address: String)? = nil, isForHistoryImport: Bool = false, ttlPeriod: Int32? = nil) -> Signal<PeerId, CreateChannelError> {
-            return _internal_createSupergroup(postbox: self.account.postbox, network: self.account.network, stateManager: account.stateManager, title: title, description: description, username: username, isForum: isForum, location: location, isForHistoryImport: isForHistoryImport, ttlPeriod: ttlPeriod)
+        public func createSupergroup(title: String, description: String?, username: String? = nil, isForum: Bool = false, isForHistoryImport: Bool = false, ttlPeriod: Int32? = nil) -> Signal<PeerId, CreateChannelError> {
+            return _internal_createSupergroup(postbox: self.account.postbox, network: self.account.network, stateManager: account.stateManager, title: title, description: description, username: username, isForum: isForum, isForHistoryImport: isForHistoryImport, ttlPeriod: ttlPeriod)
         }
 
         public func deleteChannel(peerId: PeerId) -> Signal<Void, DeleteChannelError> {
@@ -970,7 +991,7 @@ public extension TelegramEngine {
             return _internal_joinChannel(account: self.account, peerId: peerId, hash: hash, forNews: forNews)
         }
 
-        public func removePeerMember(peerId: PeerId, memberId: PeerId) -> Signal<Void, NoError> {
+        public func removePeerMember(peerId: PeerId, memberId: PeerId) -> Signal<Void, RemovePeerMemberError> {
             return _internal_removePeerMember(account: self.account, peerId: peerId, memberId: memberId)
         }
 
@@ -1156,6 +1177,18 @@ public extension TelegramEngine {
             return _internal_requestUpdateChatListFilterOrder(account: self.account, ids: ids)
         }
 
+        public func createJerkgramChatFolder(title: ChatFolderTitle, emoticon: String?, data: ChatListFilterData) -> Signal<[ChatListFilter], NoError> {
+            return jerkgramCreateChatFolder(account: self.account, title: title, emoticon: emoticon, data: data)
+        }
+
+        public func localChatFolderBackup(admission: JerkgramArchiveFolderAdmission) -> Signal<JerkgramLocalChatFolderBackup?, NoError> {
+            return jerkgramLocalChatFolderBackup(account: self.account, admission: admission)
+        }
+
+        public func restoreLocalChatFolders(_ backup: JerkgramLocalChatFolderBackup, admission: JerkgramArchiveFolderAdmission) -> Signal<Bool, NoError> {
+            return jerkgramRestoreLocalChatFolders(account: self.account, backup: backup, admission: admission)
+        }
+
         public func generateNewChatListFilterId(filters: [ChatListFilter]) -> Int32 {
             return _internal_generateNewChatListFilterId(filters: filters)
         }
@@ -1337,6 +1370,26 @@ public extension TelegramEngine {
         
         public func toggleBotEmojiStatusAccess(peerId: PeerId, enabled: Bool) -> Signal<Never, ToggleBotEmojiStatusAccessError> {
             return _internal_toggleBotEmojiStatusAccess(account: self.account, peerId: peerId, enabled: enabled)
+        }
+
+        public func requestBotProfileWidgetQueryAnswer(botId: PeerId, data: Data, queryType: BotWidgetQueryType = .data(withWallet: false)) -> Signal<Data?, BotWidgetQueryError> {
+            return _internal_requestBotProfileWidgetQueryAnswer(account: self.account, botId: botId, data: data, queryType: queryType)
+        }
+
+        public func requestBotProfileWidgetPublicData(botId: PeerId, hash: Int64? = nil) -> Signal<BotProfileWidgetPublicData, BotProfileWidgetError> {
+            return _internal_requestBotProfileWidgetPublicData(account: self.account, botId: botId, hash: hash)
+        }
+
+        public func pollBotProfileWidgetPublicData(botId: PeerId) -> Signal<Never, NoError> {
+            return _internal_pollBotProfileWidgetPublicData(account: self.account, botId: botId)
+        }
+
+        public func editBotProfileWidgetData(publicData: String, cacheTime: Int32? = nil) -> Signal<Never, BotProfileWidgetError> {
+            return _internal_editBotProfileWidgetData(account: self.account, publicData: publicData, cacheTime: cacheTime)
+        }
+
+        public func editBotProfileWidgetChatData(userId: PeerId, chatData: String) -> Signal<Never, BotProfileWidgetError> {
+            return _internal_editBotProfileWidgetChatData(account: self.account, userId: userId, chatData: chatData)
         }
         
         public func updateCustomVerification(botId: PeerId, peerId: PeerId, value: UpdateCustomVerificationValue) -> Signal<Never, UpdateCustomVerificationError> {
@@ -1562,11 +1615,25 @@ public extension TelegramEngine {
 
         public func setOpaqueChatInterfaceState(peerId: PeerId, threadId: Int64?, state: OpaqueChatInterfaceState) -> Signal<Never, NoError> {
             return self.account.postbox.transaction { transaction -> Void in
+                // A cleared draft keeps when it was cleared, by the device's clock as a draft's timestamp is (the truth
+                // server's drafts, finding C'; owner, 2026-11-05: "Timestamp clears (Recommended)"): a server draft older
+                // than the clear does not undo it. A draft that stays empty keeps its earlier clear.
+                let previousData = threadId.flatMap { transaction.getPeerChatThreadInterfaceState(peerId, threadId: $0)?.data } ?? (threadId == nil ? transaction.getPeerChatInterfaceState(peerId)?.data : nil)
+                let previousState = previousData.flatMap { try? AdaptedPostboxDecoder().decode(InternalChatInterfaceState.self, from: $0) }
+                var clearedAt: Int32?
+                if state.synchronizeableInputState == nil {
+                    if previousState?.synchronizeableInputState != nil {
+                        clearedAt = Int32(Date().timeIntervalSince1970)
+                    } else {
+                        clearedAt = previousState?.clearedAt
+                    }
+                }
                 guard let data = try? AdaptedPostboxEncoder().encode(InternalChatInterfaceState(
                     synchronizeableInputState: state.synchronizeableInputState,
                     historyScrollMessageIndex: state.historyScrollMessageIndex,
                     mediaDraftState: state.mediaDraftState,
-                    opaqueData: state.opaqueData
+                    opaqueData: state.opaqueData,
+                    clearedAt: clearedAt
                 )) else {
                     return
                 }
@@ -1731,7 +1798,7 @@ public extension TelegramEngine {
             |> ignoreValues
         }
         
-        public func setChannelForumMode(id: EnginePeer.Id, isForum: Bool, displayForumAsTabs: Bool, displayForumAsSidebar: Bool) -> Signal<Never, NoError> {
+        public func setChannelForumMode(id: EnginePeer.Id, isForum: Bool, displayForumAsTabs: Bool, displayForumAsSidebar: Bool = false) -> Signal<Never, NoError> {
             return _internal_setChannelForumMode(postbox: self.account.postbox, network: self.account.network, stateManager: self.account.stateManager, peerId: id, isForum: isForum, displayForumAsTabs: displayForumAsTabs, displayForumAsSidebar: displayForumAsSidebar)
         }
         
@@ -2302,6 +2369,7 @@ public extension TelegramEngine {
                 return .single("PROFILEINTEL2\nerror: EMPTY_USERNAME")
             }
 
+            let historyToken = jerkgramLegacyProfileHistoryToken(account: self.account)
             return _internal_resolvePeerByName(
                 account: self.account,
                 name: username,
@@ -2350,7 +2418,14 @@ public extension TelegramEngine {
                         )
 
                         return combineLatest(fullUser, photos)
-                        |> map { fullUser, photos -> String in
+                        |> mapToSignal { fullUser, photos -> Signal<String, NoError> in
+                            return Signal { subscriber in
+                                JerkgramLegacyProfileHistoryLifecycle.shared.enqueue(historyToken) { token in
+                                    guard let token else {
+                                        subscriber.putNext("PROFILEINTEL2\nerror: HISTORY_UNAVAILABLE")
+                                        subscriber.putCompletion()
+                                        return
+                                    }
                             var about: String? = nil
                             var settings: Api.PeerSettings? = nil
                             var apiUser: Api.User? = nil
@@ -2408,7 +2483,7 @@ public extension TelegramEngine {
 
                             let canonical = ghostBaseProfileIntel2Canonical(fields)
                             let defaults = UserDefaults.standard
-                            let baseKey = "jerkgram.ProfileIntel2.\(self.account.peerId.toInt64()).\(peerId.toInt64())."
+                            let baseKey = token.defaultsPrefix + "ProfileIntel2.\(token.accountPeerId).\(peerId.toInt64())."
                             let snapshotKey = baseKey + "Snapshot"
                             let historyKey = baseKey + "History"
                             let startedKey = baseKey + "Started"
@@ -2463,7 +2538,7 @@ public extension TelegramEngine {
                             let started = defaults.string(forKey: startedKey) ?? nowText
                             let latestPhotoDate = photos.first?.date
 
-                            return """
+                            let report = """
                             PROFILEINTEL2
                             target: @\(username)
                             peerId: \(String(describing: peerId))
@@ -2507,6 +2582,17 @@ public extension TelegramEngine {
                             phoneCountryNumber is the country of the phone number, not residence.
                             Exact-status privacy mutation was not performed by this read-only snapshot.
                             """
+                                    // A clear/logout that began while formatting the report must
+                                    // not publish its former history to the UI.
+                                    if JerkgramLegacyProfileHistoryLifecycle.shared.isCurrent(token) {
+                                        subscriber.putNext(report)
+                                    } else {
+                                        subscriber.putNext("PROFILEINTEL2\nerror: HISTORY_UNAVAILABLE")
+                                    }
+                                    subscriber.putCompletion()
+                                }
+                                return EmptyDisposable
+                            }
                         }
                     }
                 }

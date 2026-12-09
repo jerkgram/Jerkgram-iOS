@@ -27,6 +27,24 @@ final class AccountManagerRecordTable<Attribute: AccountRecordAttribute>: Table 
         return records
     }
     
+    /// The explicit missing-snapshot migration must not silently skip a
+    /// malformed legacy record, unlike the historical loose lookup.
+    func preservingMigrationRecords() -> [AccountRecord<Attribute>]? {
+        var records: [AccountRecord<Attribute>] = []
+        var seen = Set<AccountRecordId>()
+        var valid = true
+        self.valueBox.scan(self.table, values: { _, value in
+            guard let record = try? AdaptedPostboxDecoder().decode(AccountRecord<Attribute>.self, from: value.makeData()),
+                  seen.insert(record.id).inserted else {
+                valid = false
+                return false
+            }
+            records.append(record)
+            return true
+        })
+        return valid ? records : nil
+    }
+
     func getRecord(id: AccountRecordId) -> AccountRecord<Attribute>? {
         if let value = self.valueBox.get(self.table, key: self.key(id)) {
             if let record = try? AdaptedPostboxDecoder().decode(AccountRecord<Attribute>.self, from: value.makeData()) {

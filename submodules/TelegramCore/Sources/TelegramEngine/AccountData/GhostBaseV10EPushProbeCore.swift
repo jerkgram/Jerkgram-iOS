@@ -1,25 +1,105 @@
 import Foundation
 
-enum GhostBaseV10EPushProbeCore {
-    static func record(_ name: String, amount: Int = 1) {
-        guard amount > 0 else {
-            return
-        }
+/// Process-local diagnostic snapshot shared by the core and UI. These are
+/// disposable push implementation counters, never user history/preferences.
+public struct JerkgramPushProbeSnapshot {
+    fileprivate let integers: [String: Int]
+    fileprivate let strings: [String: String]
+    public func integer(forKey key: String) -> Int { self.integers[key] ?? 0 }
+    public func string(forKey key: String) -> String? { self.strings[key] }
+}
+
+public enum JerkgramPushProbe {
+    private static let lock = NSLock()
+    private static let prefix = "jerkgram.V10E.Push."
+    private static let baseEvents = [
+        "authorizedRegisterForRemoteNotifications", "didFailRegisterDeviceToken", "didReceiveRemoteNotification",
+        "didRegisterDeviceToken", "invalidationRegisterForRemoteNotifications", "notificationSettingsRead",
+        "pushRegistryBase64Failed", "pushRegistryDecryptFailed", "pushRegistryDecryptedPayload",
+        "pushRegistryEncryptedPayload", "pushRegistryEncryptedPayloadNil", "pushRegistryJson",
+        "pushRegistryJsonFailed", "pushRegistryKeyId", "pushRegistryKeyIdFailed", "pushRegistryMsgId",
+        "pushRegistryNotificationKeyFound", "pushRegistryNotificationKeyMissing", "remoteEncryptedPayload",
+        "requestNotificationTokenInvalidation", "requestAuthorizationTrue", "requestAuthorizationFalse",
+    ]
+    private static let events = Set(baseEvents + ["", "Type1", "Type9"].flatMap { type in
+        ["Entry", "Request", "Success", "Invalidated", "Error"].map { "registerDevice" + type + $0 }
+    })
+    private static let stringKeys: Set<String> = [
+        "LastDeviceTokenLength", "LastRegisterFail", "LastUserInfoKeys", "LastAPSKeys",
+        "LastPushRegistryKeys", "LastPushRegistryPayloadKeys", "LastAuthorizationStatus",
+        "LastRegisterDeviceKind", "LastRegisterDeviceSandbox", "LastRegisterDeviceTokenLength",
+        "LastRegisterDeviceType", "LastRegisterDeviceTypeRaw", "LastRegisterDeviceSecretLength",
+        "LastRegisterDeviceType1Error", "LastRegisterDeviceType9Error", "LastRegisterDeviceError",
+    ]
+    private static var integers: [String: Int] = [:]
+    private static var strings: [String: String] = [:]
+    // Exact finite migration; never enumerate/remove a user preferences domain.
+    private static let dropObsoletePersistedDiagnostics: Void = {
         let defaults = UserDefaults.standard
-        let prefix = "jerkgram.V10E.Push."
-        let key = prefix + name + ".Count"
-        defaults.set(defaults.integer(forKey: key) + amount, forKey: key)
-        defaults.set(defaults.integer(forKey: prefix + "Total") + amount, forKey: prefix + "Total")
-        defaults.set(name, forKey: prefix + "Last")
-        defaults.set(amount, forKey: prefix + "LastAmount")
-        defaults.set(Int(Date().timeIntervalSince1970), forKey: prefix + "LastTime")
+        for key in events.map({ $0 + ".Count" }) + Array(stringKeys) + ["Total", "Last", "LastTime", "LastAmount"] {
+            defaults.removeObject(forKey: prefix + key)
+        }
+    }()
+
+    public static func record(_ name: String, amount: Int = 1) {
+        guard amount > 0, events.contains(name) else { return }
+        _ = dropObsoletePersistedDiagnostics
+        lock.lock(); defer { lock.unlock() }
+        func increment(_ key: String) {
+            let old = integers[key] ?? 0
+            let next = old.addingReportingOverflow(amount)
+            integers[key] = next.overflow ? Int.max : next.partialValue
+        }
+        increment(prefix + name + ".Count")
+        increment(prefix + "Total")
+        strings[prefix + "Last"] = name
+        integers[prefix + "LastAmount"] = amount
+        // No persisted timestamp; even the transient debug view only needs
+        // process uptime, not a new user activity history.
+        integers[prefix + "LastTime"] = Int(ProcessInfo.processInfo.systemUptime)
     }
 
-    static func set(_ key: String, _ value: String) {
-        UserDefaults.standard.set(value, forKey: "jerkgram.V10E.Push." + key)
+    public static func set(_ key: String, _ value: String) {
+        guard stringKeys.contains(key) else { return }
+        _ = dropObsoletePersistedDiagnostics
+        let safe: String
+        switch key {
+        case "LastRegisterDeviceKind":
+            safe = ["Type1", "Type9"].contains(value) ? value : "unknown"
+        case "LastRegisterDeviceSandbox":
+            safe = value == "true" ? "true" : value == "false" ? "false" : "unknown"
+        case "LastRegisterDeviceType", "LastRegisterDeviceTypeRaw":
+            safe = ["1", "9"].contains(value) ? value : "observed"
+        case "LastDeviceTokenLength", "LastRegisterDeviceTokenLength", "LastRegisterDeviceSecretLength":
+            // Only length, never credential bytes.
+            safe = Int(value).map { $0 >= 0 && $0 <= 16384 ? String($0) : "unknown" } ?? "unknown"
+        case "LastRegisterDeviceType1Error", "LastRegisterDeviceType9Error", "LastRegisterDeviceError", "LastRegisterFail":
+            safe = value == "none" ? "none" : value == "TOKEN_WAS_INVALIDATED" ? "invalidated" : "error"
+        default:
+            // Notification key names, arbitrary error/context strings and
+            // signing/runtime identity details do not enter the sink.
+            safe = "observed"
+        }
+        lock.lock(); strings[prefix + key] = safe; lock.unlock()
     }
+
+    fileprivate static func setTypeSummary(_ summary: String) {
+        _ = dropObsoletePersistedDiagnostics
+        lock.lock(); strings[prefix + "LastRegisterDeviceType"] = summary; lock.unlock()
+    }
+
+    public static func snapshot() -> JerkgramPushProbeSnapshot {
+        _ = dropObsoletePersistedDiagnostics
+        lock.lock(); defer { lock.unlock() }
+        return JerkgramPushProbeSnapshot(integers: integers, strings: strings)
+    }
+}
+
+enum GhostBaseV10EPushProbeCore {
+    static func record(_ name: String, amount: Int = 1) { JerkgramPushProbe.record(name, amount: amount) }
+    static func set(_ key: String, _ value: String) { JerkgramPushProbe.set(key, value) }
     static func count(_ name: String) -> Int {
-        return UserDefaults.standard.integer(forKey: "jerkgram.V10E.Push." + name + ".Count")
+        return JerkgramPushProbe.snapshot().integer(forKey: "jerkgram.V10E.Push." + name + ".Count")
     }
 
     static func typeStatus(prefix: String) -> String {
@@ -58,7 +138,7 @@ enum GhostBaseV10EPushProbeCore {
         let t9Status = typeStatus(prefix: "registerDeviceType9")
 
         let summary = "last=\(lastType)/\(kind); type1=\(t1Status) E/R/S/I/ERR=\(t1Entry)/\(t1Request)/\(t1Success)/\(t1Invalidated)/\(t1Error); type9=\(t9Status) E/R/S/I/ERR=\(t9Entry)/\(t9Request)/\(t9Success)/\(t9Invalidated)/\(t9Error)"
-        set("LastRegisterDeviceType", summary)
+        JerkgramPushProbe.setTypeSummary(summary)
     }
 
 }
