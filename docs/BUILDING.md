@@ -14,7 +14,7 @@ release-13.5
 
 The public Stable snapshot contains the release source tree and the corresponding build material included with that source, including the relevant Bazel/build definitions and source dependencies.
 
-For Jerkgram 1.3.0 / Build202, use the public source tag `v1.3.0` and verify the release metadata in `JERKGRAM_RELEASE.json` before building.
+For Jerkgram 1.3.1 / Build203, use the public source tag `v1.3.1` and verify the release metadata in `JERKGRAM_RELEASE.json` before building.
 
 ## What you provide yourself
 

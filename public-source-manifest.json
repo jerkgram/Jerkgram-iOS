@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "project": "Jerkgram",
-  "version": "1.3.0",
-  "build": 202,
-  "publicSourceTag": "v1.3.0",
+  "version": "1.3.1",
+  "build": 203,
+  "publicSourceTag": "v1.3.1",
   "upstream": {
     "repository": "TelegramMessenger/Telegram-iOS",
     "tag": "release-13.5",
@@ -12,7 +12,7 @@
   "hashAlgorithm": "SHA-256",
   "scope": "All files and symlinks of the public source snapshot except this manifest. JERKGRAM_RELEASE.json is recorded separately to avoid circular hashing. Symlink hashes cover target text.",
   "counts": {
-    "file": 40680,
+    "file": 40681,
     "symlink": 26
   },
   "files": [
@@ -160,14 +160,14 @@
       "path": "README.md",
       "type": "file",
       "size": 6890,
-      "sha256": "ce753604166a2a38433bceee51460cc9a6d665164c30f7e4d9d687f4becd912b",
+      "sha256": "1f90111754e25657153285fe12767186cc58fd2cb646eaf0782c1481b01b7f1e",
       "executable": false
     },
     {
       "path": "README_RU.md",
       "type": "file",
       "size": 8786,
-      "sha256": "1639e420dbdf593c3deb98195b35a929d517581b0039dddad38a0941467da281",
+      "sha256": "8fd98f93c066ea8c420002a26f6836c6a5c4e9b94004e48515a5edb108c58e76",
       "executable": false
     },
     {
@@ -19725,7 +19725,7 @@
       "path": "docs/BUILDING.md",
       "type": "file",
       "size": 1539,
-      "sha256": "22f72fd89ed42e6b645d711581bbba13d0d27302db00a7b561301d63ff1abc85",
+      "sha256": "c2221a39405d1f6e7d251004c4ae79bec95107cb8e30dcff5be9bf7865d02411",
       "executable": false
     },
     {
@@ -19738,8 +19738,8 @@
     {
       "path": "docs/RELEASES.md",
       "type": "file",
-      "size": 26498,
-      "sha256": "209c1fed2c5c90997ba5710b9edf2da85f42261deac8ae7babbec015b09535c1",
+      "size": 26936,
+      "sha256": "7488cfc4921b0961b5f2af89c643473397f53e87aa4550c9b52f1d8b21a9885f",
       "executable": false
     },
     {
@@ -25219,15 +25219,15 @@
     {
       "path": "submodules/BuildConfig/Sources/BuildConfig.m",
       "type": "file",
-      "size": 26128,
-      "sha256": "60e51fbc2e0c9a06a4ca4eb74583e3ecae12e4e6cf9c48f8b35dd3328fec170d",
+      "size": 26947,
+      "sha256": "f550ae5881d7ff75944c29235f23e46427648d1f08a26cbf574ac1972e03986e",
       "executable": false
     },
     {
       "path": "submodules/BuildConfig/Sources/JerkgramNativeKeyFile.c",
       "type": "file",
-      "size": 6042,
-      "sha256": "156e4d000b4f0587dfc2d0d37dbdb4a920196888c1659a4efc49d0ecd248b4c8",
+      "size": 7621,
+      "sha256": "76a6680fc796decb5cf0592bbc52dc877c19ce3bc677ad3f8217874e2add6be2",
       "executable": false
     },
     {
@@ -41530,6 +41530,13 @@
       "executable": false
     },
     {
+      "path": "submodules/LegacyMediaPickerUI/Sources/DocumentExportLifetime.swift",
+      "type": "file",
+      "size": 741,
+      "sha256": "111163a5fa2920f24111e4ca84cb18983845393c33957e4a72a163a428942996",
+      "executable": false
+    },
+    {
       "path": "submodules/LegacyMediaPickerUI/Sources/DocumentPickerPresentation.swift",
       "type": "file",
       "size": 3042,
@@ -41553,8 +41560,8 @@
     {
       "path": "submodules/LegacyMediaPickerUI/Sources/LegacyICloudFilePicker.swift",
       "type": "file",
-      "size": 10614,
-      "sha256": "6a341511125e8dc9971544c229aae6815edb392f1497d525e6d9e37998692714",
+      "size": 12933,
+      "sha256": "50dce75ce663faf0a3f7f9afd370013e85bd7c0b0f54762a07dc58d9a1186901",
       "executable": false
     },
     {
@@ -41588,8 +41595,8 @@
     {
       "path": "submodules/LegacyMediaPickerUI/Tests/DocumentPickerPresentationTests.swift",
       "type": "file",
-      "size": 3834,
-      "sha256": "76304408e109de2b56bbdf9676930e04d9f479d71e61f99d3284b5b305aba63c",
+      "size": 6642,
+      "sha256": "82e2de951dbd2cf9415819b1f5f25083146c071f08983c7759f3652c10ba46bd",
       "executable": false
     },
     {
@@ -51520,8 +51527,8 @@
     {
       "path": "submodules/SettingsUI/Sources/Jerkgram/JerkgramArchiveFlowController.swift",
       "type": "file",
-      "size": 91560,
-      "sha256": "dba969edc5f5e82a084ae7e73838b440dc41832e03834a5737725372a32a8432",
+      "size": 92572,
+      "sha256": "a918e84f87c5f8140df91fb52e2a43c545b4a6e4837c3d3d2e20059fa08505fb",
       "executable": false
     },
     {
@@ -126301,8 +126308,8 @@
     {
       "path": "submodules/TelegramUI/Sources/AppDelegate.swift",
       "type": "file",
-      "size": 208960,
-      "sha256": "e821998f5639f393e3ba84d404e14ea9e1e97c7c2b0bf3d91c0130c0fcf61874",
+      "size": 209895,
+      "sha256": "0d54e0dade1fbed1407195ca587f2b192c6e4c88add0b8bf45de064219da3abb",
       "executable": false
     },
     {

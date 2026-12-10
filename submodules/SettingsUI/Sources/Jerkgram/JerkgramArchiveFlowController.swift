@@ -321,7 +321,8 @@ private func jerkgramPresentArchiveExportError(
     controller: ViewController,
     text: String
 ) {
-    Queue.mainQueue().async {
+    Queue.mainQueue().async { [weak controller] in
+        guard let controller, controller.viewIfLoaded?.window != nil else { return }
         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
         let alert = textAlertController(
             context: context,
@@ -388,13 +389,18 @@ private func jerkgramPresentConfirmedArchiveExport(context: AccountContext, cont
     let operationURL = FileManager.default.temporaryDirectory
         .appendingPathComponent("jerkgram-export-\(UUID().uuidString)", isDirectory: true)
     let workURL = operationURL.appendingPathComponent("payload", isDirectory: true)
-    guard let operation = JerkgramArchiveOperation(accountPeerId: accountPeerId, directory: operationURL) else { return }
+    guard let operation = JerkgramArchiveOperation(accountPeerId: accountPeerId, directory: operationURL) else {
+        let ru = context.sharedContext.currentPresentationData.with { $0.strings.jerkgram.languageCode.hasPrefix("ru") }
+        jerkgramPresentArchiveExportError(context: context, controller: controller,
+            text: ru ? "Не удалось начать экспорт. Дождитесь окончания других операций с данными и повторите попытку." : "Could not start the export. Wait for other data operations to finish and try again.")
+        return
+    }
 
     // Full event snapshotting, JSON encoding and ZIP creation are intentionally
     // kept off the UI thread. Flush the recorder on this worker first so the
     // archive does not race the 250 ms capture buffer and silently miss the
     // newest deleted/edited events.
-    Queue.concurrentDefaultQueue().async {
+    Queue.concurrentDefaultQueue().async { [weak controller] in
         let outputURL = operationURL.appendingPathComponent("Jerkgram-Archive.jerkgram")
         do {
             try jerkgramRequireArchiveAccess(context.account)
@@ -503,36 +509,36 @@ private func jerkgramPresentConfirmedArchiveExport(context: AccountContext, cont
             // Keep only the provider handoff copy, not its plaintext staging tree.
             try FileManager.default.removeItem(at: workURL)
 
-            Queue.mainQueue().async {
-                guard context.account.jerkgramArchiveAccessAllowed() else {
+            Queue.mainQueue().async { [weak controller] in
+                guard let controller, controller.viewIfLoaded?.window != nil else {
                     operation.finish()
                     return
                 }
+                guard context.account.jerkgramArchiveAccessAllowed() else {
+                    operation.finish()
+                    jerkgramPresentArchiveExportError(context: context, controller: controller,
+                        text: context.sharedContext.currentPresentationData.with { $0.strings.jerkgram.archiveErrorAccount })
+                    return
+                }
                 let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-                let picker = legacyICloudFilePicker(
-                    theme: presentationData.theme,
-                    mode: .export,
-                    url: outputURL,
-                    documentTypes: [],
-                    dismissed: {
-                        operation.finish()
-                        try? FileManager.default.removeItem(at: outputURL)
-                    },
-                    completion: { _ in
-                        operation.finish()
-                        try? FileManager.default.removeItem(at: outputURL)
-                    }
-                )
-                controller.present(picker, in: .window(.root), with: nil)
+                if !presentNativeFileExport(from: controller, url: outputURL,
+                    forceDarkTheme: presentationData.theme.overallDarkAppearance,
+                    releaseSource: { operation.finish() }) {
+                    operation.finish()
+                    jerkgramPresentArchiveExportError(context: context, controller: controller,
+                        text: presentationData.strings.jerkgram.archiveErrorGeneric)
+                }
             }
         } catch {
             operation.finish()
             try? FileManager.default.removeItem(at: outputURL)
-            jerkgramPresentArchiveExportError(
-                context: context,
-                controller: controller,
-                text: jerkgramLocalizedArchiveError(error, context: context)
-            )
+            if let controller {
+                jerkgramPresentArchiveExportError(
+                    context: context,
+                    controller: controller,
+                    text: jerkgramLocalizedArchiveError(error, context: context)
+                )
+            }
         }
     }
 }
@@ -970,12 +976,13 @@ public func jerkgramPresentBotBridgeDiagnosticExport(context: AccountContext, co
             case let .success(url):
                 let lease = JerkgramBotBridgeDiagnosticExportLease(url)
                 let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-                let picker = legacyICloudFilePicker(theme: presentationData.theme, mode: .export, url: url, documentTypes: [], dismissed: {
+                if !presentNativeFileExport(from: controller, url: url,
+                    forceDarkTheme: presentationData.theme.overallDarkAppearance,
+                    releaseSource: { lease.release() }) {
                     lease.release()
-                }, completion: { _ in
-                    lease.release()
-                })
-                controller.present(picker, in: .window(.root), with: nil)
+                    jerkgramPresentArchiveExportError(context: context, controller: controller,
+                        text: presentationData.strings.jerkgram.archiveErrorGeneric)
+                }
             case let .failure(error):
                 let isRussian = context.sharedContext.currentPresentationData.with { $0.strings.jerkgram.languageCode == "ru" }
                 let text: String

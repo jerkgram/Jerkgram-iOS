@@ -82,12 +82,20 @@ Before a release is marked Stable:
 
 ## Current Stable
 
-Jerkgram 1.3.0 / Build202 is the current Stable release.
+Jerkgram 1.3.1 / Build203 is the current Stable release.
 
-- **Canonical release:** [Jerkgram 1.3.0](https://github.com/jerkgram/Jerkgram-iOS/releases/tag/v1.3.0)
-- **Canonical source tag:** `v1.3.0`
-- **Canonical IPA:** `Jerkgram-1.3.0-Build202.ipa`, attached to the GitHub Release above
+- **Canonical release:** [Jerkgram 1.3.1](https://github.com/jerkgram/Jerkgram-iOS/releases/tag/v1.3.1)
+- **Canonical source tag:** `v1.3.1`
+- **Canonical IPA:** `Jerkgram-1.3.1-Build203.ipa`, attached to the GitHub Release above
 - **Exact artifact hashes and provenance:** [`JERKGRAM_RELEASE.json`](../JERKGRAM_RELEASE.json)
+
+## 1.3.1 / Build203
+
+- Telegram base: 13.5
+- Channel: Stable
+- [Release notes (English / Русский)](https://github.com/jerkgram/Jerkgram-iOS/releases/tag/v1.3.1)
+- [IPA](https://github.com/jerkgram/Jerkgram-iOS/releases/download/v1.3.1/Jerkgram-1.3.1-Build203.ipa) · 110802672 bytes · SHA-256 `bd153636b3ded188f2f200a61a28db92b5f0a1a742c0f78c1265b09ddd4525f8`
+- [Source tag](https://github.com/jerkgram/Jerkgram-iOS/tree/v1.3.1)
 
 ## 1.3.0 / Build202
 

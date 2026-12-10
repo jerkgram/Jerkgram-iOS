@@ -6,7 +6,7 @@ import TelegramPresentationData
 import LegacyUI
 import TelegramCore
 
-private class DocumentPickerViewController: UIDocumentPickerViewController {
+class DocumentPickerViewController: UIDocumentPickerViewController {
     var forceDarkTheme = false
     var didDisappear: (() -> Void)?
     
@@ -23,6 +23,50 @@ private class DocumentPickerViewController: UIDocumentPickerViewController {
         
         self.didDisappear?()
     }
+}
+
+/// A copy-out transfer owns its source until UIKit releases the native picker.
+/// Disappearance alone is not a result: Files can disappear before its delegate
+/// notification (or during a system transition).
+final class NativeFileExportPicker: DocumentPickerViewController, UIDocumentPickerDelegate {
+    var exportLifetime: DocumentExportLifetime?
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        self.exportLifetime?.finish([])
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        self.exportLifetime?.finish(urls)
+    }
+}
+
+/// Presents a user-selected copy-out operation directly from the attached native
+/// window, without an invisible intermediate host. On success UIKit owns the
+/// picker and the source lease. On failure the caller still owns the source.
+/// Do not use this for imports, which have distinct security-scoped URL semantics.
+@discardableResult
+public func presentNativeFileExport(from origin: UIViewController, url: URL, forceDarkTheme: Bool,
+                                    releaseSource: @escaping () -> Void, completion: @escaping ([URL]) -> Void = { _ in }) -> Bool {
+    precondition(Thread.isMainThread)
+    guard url.isFileURL,
+          let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+          attributes[.type] as? FileAttributeType == .typeRegular,
+          let size = attributes[.size] as? NSNumber, size.int64Value > 0,
+          let window = origin.viewIfLoaded?.window,
+          let presenter = window.rootViewController,
+          presenter.viewIfLoaded?.window === window,
+          presenter.presentedViewController == nil,
+          !presenter.isBeingDismissed, !origin.isBeingDismissed else {
+        return false
+    }
+    let picker = NativeFileExportPicker(forExporting: [url], asCopy: true)
+    picker.forceDarkTheme = forceDarkTheme
+    picker.exportLifetime = DocumentExportLifetime(releaseSource: releaseSource, receiveResult: completion)
+    picker.delegate = picker
+    picker.popoverPresentationController?.sourceView = window
+    picker.popoverPresentationController?.sourceRect = CGRect(x: window.bounds.midX, y: window.bounds.maxY - 1, width: 1, height: 1)
+    presenter.present(picker, animated: true)
+    return true
 }
 
 /// The host's own content: it draws nothing, so a touch that reaches it means the picker is not on top.

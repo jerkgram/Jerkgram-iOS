@@ -36,6 +36,39 @@ static int readKey(const char *path, uint8_t data[48]) {
     return result;
 }
 
+/* Build201/202 wrote categorical diagnostic receipts into the native root
+ * before key creation. Recognize only that exact legacy non-database owner;
+ * unknown names, directories, links, oversized data and unreadable entries
+ * still fail closed. Do not remove or modify any legacy receipt. */
+static bool legacyDiagnosticsOnly(int rootFD) {
+    static const char *roles[] = {
+        "app.json", "broadcast.json", "notificationContent.json",
+        "notificationService.json", "share.json", "widget.json", "siri.json"
+    };
+    int fd = openat(rootFD, "jerkgram-extension-diagnostics", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return false; }
+    bool result = false;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { result = errno == 0; break; }
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        bool known = false;
+        for (size_t i = 0; i < sizeof(roles) / sizeof(roles[0]); i++) {
+            if (!strcmp(name, roles[i])) { known = true; break; }
+        }
+        struct stat state;
+        if (!known || fstatat(fd, name, &state, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(state.st_mode) || state.st_nlink != 1 ||
+            state.st_size < 0 || state.st_size > 8192) break;
+    }
+    closedir(dir);
+    return result;
+}
+
 /* A keyless/missing-salt root must be provably fresh. Account metadata,
  * account-* directories, or any unknown owner make generation unsafe.
  * Plaintext-looking SQLite headers cannot prove absence of native encryption. */
@@ -52,6 +85,8 @@ static bool freshRoot(const char *root) {
             !strcmp(name, "logs") || !strcmp(name, "temp") ||
             !strcmp(name, ".tempkey") || !strcmp(name, ".tempkey.lock") ||
             !strcmp(name, ".tempkey.stage")) continue;
+        if (!strcmp(name, "jerkgram-extension-diagnostics") &&
+            legacyDiagnosticsOnly(dirfd(dir))) continue;
         break;
     }
     closedir(dir);

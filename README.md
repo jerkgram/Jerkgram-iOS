@@ -23,7 +23,7 @@
 It keeps Telegram's native iOS experience as the foundation, then adds the missing layer: **what changed, what disappeared, and what still belongs to the conversation.**
 
 > [!NOTE]
-> Jerkgram 1.3.0 / Build202 is the Stable public-source release. The canonical source tag is `v1.3.0`; release artifact hashes are recorded in `JERKGRAM_RELEASE.json`.
+> Jerkgram 1.3.1 / Build203 is the Stable public-source release. The canonical source tag is `v1.3.1`; release artifact hashes are recorded in `JERKGRAM_RELEASE.json`.
 
 ## Context survives
 

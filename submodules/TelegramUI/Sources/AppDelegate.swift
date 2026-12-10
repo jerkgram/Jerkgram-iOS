@@ -538,6 +538,7 @@ final class JerkgramMemorySampler {
     var nativeWindow: (UIWindow & WindowHost)?
     var mainWindow: Window1!
     private var statusBarHost: ApplicationStatusBarHost?
+    private var launchStorageAlert: UIAlertController?
     private var dataImportSplash: LegacyDataImportSplash?
     private var memoryUsageOverlayView: UILabel?
     
@@ -1030,7 +1031,9 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 message: russian ? "Групповой контейнер приложения недоступен с текущей подписью. Данные не сброшены. Не удаляйте приложение; проверьте совместимость подписи и App Groups." : "The shared app container is unavailable with this signature. No data reset was performed. Do not delete the app; verify compatible signing and App Groups.",
                 preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default))
-            self.mainWindow?.presentNative(alert)
+            // The scene is not attached yet. Present on its first active
+            // callback, not on the detached startup window.
+            self.launchStorageAlert = alert
             return true
         }
         
@@ -1069,7 +1072,9 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 message: russian ? "Не удалось безопасно открыть локальный ключ аккаунта. Существующие данные не сброшены. Разблокируйте устройство и повторно откройте приложение." : "The local account key could not be opened safely. Existing data was not reset. Unlock the device and reopen the app.",
                 preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default))
-            self.mainWindow?.presentNative(alert)
+            // The scene is not attached yet. Present on its first active
+            // callback, not on the detached startup window.
+            self.launchStorageAlert = alert
             return true
         }
 BuildConfig.jerkgramRecordExtensionDiagnostic(
@@ -1401,7 +1406,9 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 message: russian ? "Не удалось безопасно открыть данные аккаунта. Существующие файлы не сбрасываются. Разблокируйте устройство, проверьте подпись и повторно откройте приложение." : "Account data could not be opened safely. Existing files are not reset. Unlock the device, verify compatible signing and reopen the app.",
                 preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default))
-            self.mainWindow?.presentNative(alert)
+            // The scene is not attached yet. Present on its first active
+            // callback, not on the detached startup window.
+            self.launchStorageAlert = alert
             return true
         }
 BuildConfig.jerkgramRecordExtensionDiagnostic(
@@ -2603,6 +2610,17 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         self.isActiveValue = true
         self.isActivePromise.set(true)
         self.chatReadHold.didBecomeActive()
+
+        if let alert = self.launchStorageAlert {
+            // A genuinely unavailable native owner remains fail-closed, but
+            // the user can now see the original error after scene attachment.
+            if let root = self.window?.rootViewController,
+               root.viewIfLoaded?.window != nil, root.presentedViewController == nil {
+                self.launchStorageAlert = nil
+                root.present(alert, animated: true)
+            }
+            return
+        }
 
         self.resetBadge()
         

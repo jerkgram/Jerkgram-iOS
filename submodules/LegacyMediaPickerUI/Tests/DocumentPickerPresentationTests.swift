@@ -85,3 +85,67 @@ final class DocumentPickerPresentationTests: XCTestCase {
         XCTAssertFalse(presentation.finish())
     }
 }
+
+
+/// Actual native export owner tests. No network, user account, or system
+/// provider is required; use disposable synthetic documents.
+@MainActor
+final class NativeFileExportPickerTests: XCTestCase {
+    private func makeSource() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("export-test-\(UUID().uuidString).json")
+        try Data("{}".utf8).write(to: url)
+        return url
+    }
+
+    func testDisappearanceDoesNotReleaseSourceBeforeLateResult() throws {
+        let url = try self.makeSource()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var released = 0
+        var results: [[URL]] = []
+        autoreleasepool {
+            let picker = NativeFileExportPicker(forExporting: [url], asCopy: true)
+            picker.exportLifetime = DocumentExportLifetime(releaseSource: {
+                released += 1
+                try? FileManager.default.removeItem(at: url)
+            }, receiveResult: { results.append($0) })
+            picker.viewDidDisappear(false)
+            XCTAssertEqual(released, 0)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+            let savedCopy = url.appendingPathExtension("saved")
+            picker.documentPicker(picker, didPickDocumentsAt: [savedCopy])
+            picker.documentPickerWasCancelled(picker)
+            XCTAssertEqual(results, [[savedCopy]])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        }
+        XCTAssertEqual(released, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testCancelAndRelease() throws {
+        let url = try self.makeSource()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var results: [[URL]] = []
+        var released = 0
+        autoreleasepool {
+            let picker = NativeFileExportPicker(forExporting: [url], asCopy: true)
+            picker.exportLifetime = DocumentExportLifetime(releaseSource: { released += 1 },
+                receiveResult: { results.append($0) })
+            picker.documentPickerWasCancelled(picker)
+            picker.documentPickerWasCancelled(picker)
+            XCTAssertEqual(results, [[]])
+            XCTAssertEqual(released, 0)
+        }
+        XCTAssertEqual(released, 1)
+    }
+
+    func testDetachedPresenterReturnsOwnershipToCaller() throws {
+        let url = try self.makeSource()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var released = 0
+        let accepted = presentNativeFileExport(from: UIViewController(), url: url, forceDarkTheme: false,
+            releaseSource: { released += 1 })
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(released, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    }
+}

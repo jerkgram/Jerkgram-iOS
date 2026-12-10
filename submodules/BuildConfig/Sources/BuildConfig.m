@@ -479,7 +479,9 @@ static bool fillNativeKeyRandom(uint8_t *bytes, size_t count) {
 
 
 static NSString *JerkgramDiagnosticsDirectory(NSString *sharedContainerPath) {
-    return [sharedContainerPath stringByAppendingPathComponent:@"telegram-data/jerkgram-extension-diagnostics"];
+    // Diagnostics can run before the native database key exists. Keep their
+    // independent owner outside telegram-data so logging cannot provision it.
+    return [sharedContainerPath stringByAppendingPathComponent:@"jerkgram-extension-diagnostics"];
 }
 
 static NSString *JerkgramResolvedDiagnosticsGroup(void) {
@@ -582,17 +584,27 @@ static NSDictionary *JerkgramCategoricalExtensionRecord(NSDictionary *record) {
     NSURL *container = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:group];
     if (container == nil) return @"{\"schemaVersion\":2,\"error\":\"shared-container-unavailable\"}";
     NSURL *directory = [NSURL fileURLWithPath:JerkgramDiagnosticsDirectory(container.path) isDirectory:YES];
+    NSURL *legacyDirectory = [container URLByAppendingPathComponent:@"telegram-data/jerkgram-extension-diagnostics" isDirectory:YES];
     NSMutableArray *records = [[NSMutableArray alloc] init];
     // Read only the known finite per-role files. Sanitize older schema-1
     // records rather than exposing historic group/path/detail values.
     for (NSString *role in @[@"app", @"broadcast", @"notificationContent", @"notificationService", @"share", @"widget", @"siri"]) {
-        NSURL *url = [directory URLByAppendingPathComponent:[role stringByAppendingPathExtension:@"json"]];
-        NSDictionary *values = [url resourceValuesForKeys:@[NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey, NSURLFileSizeKey] error:nil];
-        if (![values[NSURLIsRegularFileKey] boolValue] || [values[NSURLIsSymbolicLinkKey] boolValue] || [values[NSURLFileSizeKey] unsignedLongLongValue] > 8192) continue;
-        NSData *data = [NSData dataWithContentsOfURL:url];
-        if (data.length == 0 || data.length > 8192) continue;
-        id raw = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if ([raw isKindOfClass:NSDictionary.class]) [records addObject:JerkgramCategoricalExtensionRecord(raw)];
+        // Prefer a current receipt. Fall back to the old location per role
+        // without moving, deleting, or modifying legacy files.
+        for (NSURL *owner in @[directory, legacyDirectory]) {
+            NSDictionary *ownerValues = [owner resourceValuesForKeys:@[NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey] error:nil];
+            if (![ownerValues[NSURLIsDirectoryKey] boolValue] || [ownerValues[NSURLIsSymbolicLinkKey] boolValue]) continue;
+            NSURL *url = [owner URLByAppendingPathComponent:[role stringByAppendingPathExtension:@"json"]];
+            NSDictionary *values = [url resourceValuesForKeys:@[NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey, NSURLFileSizeKey] error:nil];
+            if (![values[NSURLIsRegularFileKey] boolValue] || [values[NSURLIsSymbolicLinkKey] boolValue] || [values[NSURLFileSizeKey] unsignedLongLongValue] > 8192) continue;
+            NSData *data = [NSData dataWithContentsOfURL:url];
+            if (data.length == 0 || data.length > 8192) continue;
+            id raw = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([raw isKindOfClass:NSDictionary.class]) {
+                [records addObject:JerkgramCategoricalExtensionRecord(raw)];
+                break;
+            }
+        }
     }
     NSDictionary *report = @{@"schemaVersion": @2, @"containerClass": [self jerkgramExtensionContainerClassificationForPath:container.path], @"records": records};
     NSData *json = [NSJSONSerialization dataWithJSONObject:report options:(NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys) error:nil];
