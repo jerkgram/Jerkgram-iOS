@@ -277,7 +277,7 @@ final class ShareScreenSendCoordinator {
             return false
         case let .messages(messages):
             for message in messages {
-                if message.isCopyProtected() && !JerkgramProtectedContentPolicy.allows(.chatForward, for: message) { return true }
+                if message.isCopyProtected() && !JerkgramProtectedContentPolicy.allows(.chatForward, for: message, options: self.context.account.jerkgramOptions) { return true }
                 if !message.text.isEmpty && banned(.banSendText) { return true }
                 for media in message.media {
                     if media is TelegramMediaImage && banned(.banSendPhotos) { return true }
@@ -325,17 +325,8 @@ final class ShareScreenSendCoordinator {
         var correlationIds: [Int64] = []
         var signals: [Signal<[EngineMessage.Id?], NoError>] = []
         for peer in peers {
-            var messages = Self.outgoingMessages(subject: self.subject, peerId: peer.id, threadId: topics[peer.id], caption: caption, stars: stars[peer.id], silently: self.silently, hidesSenderNames: self.hidesSenderNames, mediaStartTimestamp: self.mediaStartTimestamp, correlationIds: &correlationIds)
-            // Existing optional delayed send, through the native enqueue coordinator.
-            if ((JerkgramHotSettings.object(forKey: "jerkgram.GhostMode.ScheduledSend") as? Bool) ?? false) && peer.id.namespace != Namespaces.Peer.SecretChat {
-                let scheduleTime = Int32(Date().timeIntervalSince1970) + 12
-                messages = messages.map { message in
-                    message.withUpdatedAttributes { attributes in
-                        guard !attributes.contains(where: { $0 is OutgoingScheduleInfoMessageAttribute }) else { return attributes }
-                        return attributes + [OutgoingScheduleInfoMessageAttribute(scheduleTime: scheduleTime, repeatPeriod: nil)]
-                    }
-                }
-            }
+            let original = Self.outgoingMessages(subject: self.subject, peerId: peer.id, threadId: topics[peer.id], caption: caption, stars: stars[peer.id], silently: self.silently, hidesSenderNames: self.hidesSenderNames, mediaStartTimestamp: self.mediaStartTimestamp, correlationIds: &correlationIds)
+            let messages = self.context.account.applyingScheduledSend(original, to: peer.id)
             signals.append(enqueueMessages(account: self.context.account, peerId: peer.id, messages: messages))
         }
         self.disposable.set((combineLatest(signals) |> deliverOnMainQueue).start(next: { [weak self] messageIds in

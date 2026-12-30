@@ -8,6 +8,7 @@ import UniversalMediaPlayer
 import AudioFeatureExtraction
 import ProfileMotion
 import ProfileMusicAnalysis
+import JerkgramTide
 
 /// The music's pulse for the page (slice 8c, spec §4.7, F §6.5): the frames of this peer's playing track as the global
 /// player decodes it (`MediaManager.filteredMusicPlayerAudioFeatures`, on demand; the user's decision of 2026-11-13: no
@@ -24,7 +25,12 @@ final class ProfileMusicPulseSource {
     /// The page is on screen and the app active: only then are the frames subscribed to (the player then extracts nothing
     /// for it; the live beat review's M5: with the screen locked it went on).
     private var isActive = true
-    private var isAppActive = UIApplication.shared.applicationState != .background
+    private var playerCoversPage = false
+    private var isAppActive = UIApplication.shared.applicationState == .active
+    private var reduced = UIAccessibility.isReduceMotionEnabled
+    private var stationary = false
+    var canDisplay: Bool { self.isActive && self.isAppActive && !self.playerCoversPage }
+    var onPresentationChanged: (() -> Void)?
     /// The club holds while a fresh subscription catches up with the playhead (about 0.44 s): coming back to the page
     /// dipped the backdrop for that long (the live beat fix's review).
     private var holdUntil: Double = 0.0
@@ -35,7 +41,7 @@ final class ProfileMusicPulseSource {
     private var isCovered = false
     /// How much the music is "on" (`Music.pulse`'s `level`): it eases in with a playing, analysed track and out after.
     private(set) var level: Double = 0.0
-    /// Frames arrived: the page wakes its clock.
+    /// Analysis availability changed. Re-evaluate the page clock.
     var onAnalysis: (() -> Void)?
     /// The last frame's pulse (`step`), read by the orbits, the island's bars, the avatar and the club.
     private(set) var current: (orbit: ProfileOrbitPulse, music: ProfileMusicPulse) = (.silence, ProfileMusicPulse())
@@ -43,12 +49,35 @@ final class ProfileMusicPulseSource {
     init(context: AccountContext) {
         self.context = context
         let center = NotificationCenter.default
-        self.observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main, using: { [weak self] _ in
+        MainActor.assumeIsolated {
+            self.observers.append(TideHeader.observeMusicCoverage(context: context) { [weak self] covered in
+                guard let self, self.playerCoversPage != covered else { return }
+                self.playerCoversPage = covered
+                self.presentationChanged()
+            })
+        }
+        self.observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main, using: { [weak self] _ in
             self?.setAppActive(false)
         }))
-        self.observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main, using: { [weak self] _ in
+        self.observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main, using: { [weak self] _ in
             self?.setAppActive(true)
         }))
+        self.observers.append(center.addObserver(forName: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil, queue: .main, using: { [weak self] _ in
+            guard let self, self.reduced != UIAccessibility.isReduceMotionEnabled else { return }
+            self.reduced = UIAccessibility.isReduceMotionEnabled
+            if !self.reduced && self.stationary {
+                // A static pose has no feature subscription to resume.
+                self.subscribedItem = nil
+                self.stationary = false
+                self.isCovered = false
+            }
+            self.presentationChanged()
+        }))
+    }
+
+    private func presentationChanged() {
+        self.updateSubscription()
+        self.onPresentationChanged?()
     }
 
     deinit {
@@ -61,7 +90,7 @@ final class ProfileMusicPulseSource {
     private func setAppActive(_ isAppActive: Bool) {
         if self.isAppActive != isAppActive {
             self.isAppActive = isAppActive
-            self.updateSubscription()
+            self.presentationChanged()
         }
     }
 
@@ -77,12 +106,12 @@ final class ProfileMusicPulseSource {
     func setActive(_ isActive: Bool) {
         if self.isActive != isActive {
             self.isActive = isActive
-            self.updateSubscription()
+            self.presentationChanged()
         }
     }
 
     private func updateSubscription() {
-        let wanted = self.isActive && self.isAppActive ? self.item : nil
+        let wanted = self.canDisplay ? self.item : nil
         if let wanted, let subscribed = self.subscribedItem, wanted.playlistId.isEqual(to: subscribed.playlistId), wanted.itemId.isEqual(to: subscribed.itemId) {
             return
         }
@@ -93,9 +122,12 @@ final class ProfileMusicPulseSource {
         self.subscribedItem = wanted
         if isResuming && self.isPlaying && self.level > 0.5 {
             self.holdUntil = CACurrentMediaTime() + 1.0
+        } else {
+            self.holdUntil = 0
         }
         // Another item, or frames that stopped coming: the analysis starts over with the next ones.
         self.live.reset()
+        self.stationary = false
         self.isCovered = false
         guard let wanted else {
             self.featuresDisposable.set(nil)
@@ -103,11 +135,16 @@ final class ProfileMusicPulseSource {
         }
         self.featuresDisposable.set((self.context.sharedContext.mediaManager.filteredMusicPlayerAudioFeatures(accountId: self.context.account.id, playlistId: wanted.playlistId, itemId: wanted.itemId)
         |> deliverOnMainQueue).startStrict(next: { [weak self] frames in
-            guard let self else {
+            guard let self, self.canDisplay, !self.stationary, !frames.isEmpty,
+                  let current = self.subscribedItem, current.playlistId.isEqual(to: wanted.playlistId),
+                  current.itemId.isEqual(to: wanted.itemId) else {
                 return
             }
+            // The page clock already samples a running grid. Only its
+            // appearance or loss changes the need for that clock.
+            let hadGrid = self.live.tempo != nil
             self.live.append(frames)
-            self.onAnalysis?()
+            if hadGrid != (self.live.tempo != nil) { self.onAnalysis?() }
         }))
     }
 
@@ -122,10 +159,12 @@ final class ProfileMusicPulseSource {
         return self.isPlaying && (self.isCovered || CACurrentMediaTime() < self.holdUntil)
     }
 
-    /// Whether the clock should keep running for the music: while this peer's track plays with its frames asked for (the
-    /// clock is what sees the analysis reach the position: no status comes while it plays), or the level still easing.
+    /// Only a usable analysis or the remaining fade needs a page clock.
+    /// The playhead can reach the buffered grid without another status.
     var needsFrames: Bool {
-        return (self.isPlaying && self.subscribedItem != nil) || self.level > 0.001
+        // Unsupported formats may never supply a single frame. Their
+        // subscription wakes the page itself when data actually arrives.
+        return self.canDisplay && !self.stationary && ((self.isPlaying && self.live.tempo != nil) || self.level > 0.001)
     }
 
     /// The player's position now (seconds into the track), less the output latency: what the listener hears.
@@ -143,8 +182,18 @@ final class ProfileMusicPulseSource {
     /// The pulse this frame (`Music.pulse(at:)`, `Music.swift:250-275`): the level eases (τ 0.35 s) to 1 while this peer's
     /// analysed track plays, to 0 otherwise; the analysis is sampled at the player's position less the output latency.
     func step(dt: Double) -> (orbit: ProfileOrbitPulse, music: ProfileMusicPulse) {
+        if self.stationary { return self.current }
         let sample = self.position().flatMap { self.live.sample(at: $0) }
         self.isCovered = sample != nil
+        if self.reduced && self.isCovered && self.isPlaying {
+            // The accessibility pose is a steady dim for an analysed
+            // track. Keep that fact, not an audio tap for the entire track.
+            self.stationary = true
+            self.featuresDisposable.set(nil)
+            self.live.reset()
+            self.current = (.silence, ProfileMusicPulse())
+            return self.current
+        }
         let target = self.isPlayingAnalysed ? 1.0 : 0.0
         self.level += (target - self.level) * (1.0 - exp(-min(max(dt, 0.0), 0.1) / 0.35))
         guard self.level > 0.001, let music = sample else {

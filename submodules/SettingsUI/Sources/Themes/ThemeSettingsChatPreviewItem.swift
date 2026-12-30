@@ -38,6 +38,7 @@ struct ChatPreviewMessageItem: Equatable {
     let text: String
     let nameColor: PeerColor
     let backgroundEmojiId: Int64?
+
 }
 
 class ThemeSettingsChatPreviewItem: ListViewItem, ItemListItem {
@@ -53,10 +54,6 @@ class ThemeSettingsChatPreviewItem: ListViewItem, ItemListItem {
     let dateTimeFormat: PresentationDateTimeFormat
     let nameDisplayOrder: PresentationPersonNameOrder
     let messageItems: [ChatPreviewMessageItem]
-    // Settings adapters may supply real Message values while the native
-    // wallpaper, bubble, neighbour, mask and layout pipeline stays shared.
-    var previewMessages: [EngineMessage]?
-    var configurePreviewNode: ((EngineMessage, ListViewItemNode) -> Void)?
     
     init(context: AccountContext, systemStyle: ItemListSystemStyle = .legacy, theme: PresentationTheme, componentTheme: PresentationTheme, strings: PresentationStrings, sectionId: ItemListSectionId, fontSize: PresentationFontSize, chatBubbleCorners: PresentationChatBubbleCorners, wallpaper: TelegramWallpaper, dateTimeFormat: PresentationDateTimeFormat, nameDisplayOrder: PresentationPersonNameOrder, messageItems: [ChatPreviewMessageItem]) {
         self.context = context
@@ -76,26 +73,22 @@ class ThemeSettingsChatPreviewItem: ListViewItem, ItemListItem {
     func nodeConfiguredForParams(async: @escaping (@escaping () -> Void) -> Void, params: ListViewItemLayoutParams, synchronousLoads: Bool, neighbors: ListViewItemNeighbors, completion: @escaping (ListViewItemNode, @escaping () -> (Signal<Void, NoError>?, (ListViewItemApply) -> Void)) -> Void) {
         Queue.mainQueue().async {
             let node = ThemeSettingsChatPreviewItemNode()
-            let (layout, apply) = node.asyncLayout()(self, params, itemListNeighbors(item: self, topFacet: neighbors.previous?.base(ItemListNeighborFacet.self), bottomFacet: neighbors.next?.base(ItemListNeighborFacet.self)))
-            
-            node.contentSize = layout.contentSize
-            node.insets = layout.insets
-            
-            completion(node, {
-                return (nil, { _ in apply() })
-            })
+            node.prepareLayout(self, params, itemListNeighbors(item: self, topFacet: neighbors.previous?.base(ItemListNeighborFacet.self), bottomFacet: neighbors.next?.base(ItemListNeighborFacet.self))) { layout, apply in
+                node.contentSize = layout.contentSize
+                node.insets = layout.insets
+                completion(node, {
+                    return (nil, { _ in apply() })
+                })
+            }
         }
     }
     
     func updateNode(async: @escaping (@escaping () -> Void) -> Void, node: @escaping () -> ListViewItemNode, params: ListViewItemLayoutParams, neighbors: ListViewItemNeighbors, animation: ListViewItemUpdateAnimation, completion: @escaping (ListViewItemNodeLayout, @escaping (ListViewItemApply) -> Void) -> Void) {
         Queue.mainQueue().async {
             if let nodeValue = node() as? ThemeSettingsChatPreviewItemNode {
-                let makeLayout = nodeValue.asyncLayout()
-                
-                let (layout, apply) = makeLayout(self, params, itemListNeighbors(item: self, topFacet: neighbors.previous?.base(ItemListNeighborFacet.self), bottomFacet: neighbors.next?.base(ItemListNeighborFacet.self)))
-                completion(layout, { _ in
-                    apply()
-                })
+                nodeValue.prepareLayout(self, params, itemListNeighbors(item: self, topFacet: neighbors.previous?.base(ItemListNeighborFacet.self), bottomFacet: neighbors.next?.base(ItemListNeighborFacet.self))) { layout, apply in
+                    completion(layout, { _ in apply() })
+                }
             }
         }
     }
@@ -123,6 +116,7 @@ class ThemeSettingsChatPreviewItemNode: ListViewItemNode {
         self.bottomStripeNode.isLayerBacked = true
         
         self.maskNode = ASImageNode()
+        self.maskNode.isUserInteractionEnabled = false
         
         self.containerNode = ASDisplayNode()
         self.containerNode.subnodeTransform = CATransform3DMakeRotation(CGFloat.pi, 0.0, 0.0, 1.0)
@@ -142,112 +136,73 @@ class ThemeSettingsChatPreviewItemNode: ListViewItemNode {
         self.disposable.dispose()
     }
     
-    func asyncLayout() -> (_ item: ThemeSettingsChatPreviewItem, _ params: ListViewItemLayoutParams, _ neighbors: ItemListNeighbors) -> (ListViewItemNodeLayout, () -> Void) {
+    func prepareLayout(_ item: ThemeSettingsChatPreviewItem, _ params: ListViewItemLayoutParams, _ neighbors: ItemListNeighbors, completion: @escaping (ListViewItemNodeLayout, @escaping () -> Void) -> Void) {
         let currentNodes = self.messageNodes
+        let currentBackgroundNode = self.backgroundNode ?? createWallpaperBackgroundNode(context: item.context, forChatDisplay: false)
+        currentBackgroundNode.update(wallpaper: item.wallpaper, animated: false)
+        currentBackgroundNode.updateBubbleTheme(bubbleTheme: item.componentTheme, bubbleCorners: item.chatBubbleCorners)
 
-        var currentBackgroundNode = self.backgroundNode
-        
-        return { [weak self] item, params, neighbors in
-            if currentBackgroundNode == nil {
-                currentBackgroundNode = createWallpaperBackgroundNode(context: item.context, forChatDisplay: false)
-            }
-            currentBackgroundNode?.update(wallpaper: item.wallpaper, animated: false)
-            currentBackgroundNode?.updateBubbleTheme(bubbleTheme: item.componentTheme, bubbleCorners: item.chatBubbleCorners)
-
-            let insets: UIEdgeInsets
-            let separatorHeight = UIScreenPixel
-            
+        let insets = itemListNeighborsGroupedInsets(neighbors, params)
+        let separatorHeight = UIScreenPixel
+        let messages = item.messageItems.reversed()
+        let items: [ListViewItem] = messages.map { messageItem in
             let peerId = EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(1))
             let otherPeerId = EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(2))
-            var items: [ListViewItem] = []
-            if let previewMessages = item.previewMessages {
-                for message in previewMessages.reversed() {
-                    items.append(item.context.sharedContext.makeChatMessagePreviewItem(context: item.context, messages: [message], theme: item.componentTheme, strings: item.strings, wallpaper: item.wallpaper, fontSize: item.fontSize, chatBubbleCorners: item.chatBubbleCorners, dateTimeFormat: item.dateTimeFormat, nameOrder: item.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: currentBackgroundNode, availableReactions: nil, accountPeer: nil, isCentered: false, isPreview: true, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false, activateGiftMessageInput: nil))
-                }
-            } else {
-            for messageItem in item.messageItems.reversed() {
-                var peers = EngineSimpleDictionary<EnginePeer.Id, EngineRawPeer>()
-                var messages = EngineSimpleDictionary<EngineMessage.Id, EngineRawMessage>()
-                
-                let replyMessageId = EngineMessage.Id(peerId: peerId, namespace: 0, id: 3)
-                if let (author, text) = messageItem.reply {
-                    peers[peerId] = TelegramUser(id: peerId, accessHash: nil, firstName: author, lastName: "", username: nil, phone: nil, photo: [], botInfo: nil, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: messageItem.nameColor, backgroundEmojiId: messageItem.backgroundEmojiId, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil)
-                    messages[replyMessageId] = EngineRawMessage(stableId: 3, stableVersion: 0, id: replyMessageId, globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 66000, flags: [.Incoming], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: peers[peerId], text: text, attributes: [], media: [], peers: peers, associatedMessages: EngineSimpleDictionary(), associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
-                }
-                
-                let message = EngineRawMessage(stableId: 1, stableVersion: 0, id: EngineMessage.Id(peerId: messageItem.outgoing ? otherPeerId : peerId, namespace: 0, id: 1), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 66000, flags: messageItem.outgoing ? [] : [.Incoming], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: messageItem.outgoing ? TelegramUser(id: otherPeerId, accessHash: nil, firstName: "", lastName: "", username: nil, phone: nil, photo: [], botInfo: nil, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: nil, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil) : nil, text: messageItem.text, attributes: messageItem.reply != nil ? [ReplyMessageAttribute(messageId: replyMessageId, threadMessageId: nil, quote: nil, isQuote: false, innerSubject: nil)] : [], media: [], peers: peers, associatedMessages: messages, associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
-                items.append(item.context.sharedContext.makeChatMessagePreviewItem(context: item.context, messages: [EngineMessage(message)], theme: item.componentTheme, strings: item.strings, wallpaper: item.wallpaper, fontSize: item.fontSize, chatBubbleCorners: item.chatBubbleCorners, dateTimeFormat: item.dateTimeFormat, nameOrder: item.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: currentBackgroundNode, availableReactions: nil, accountPeer: nil, isCentered: false, isPreview: true, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false, activateGiftMessageInput: nil))
+            var peers = EngineSimpleDictionary<EnginePeer.Id, EngineRawPeer>()
+            var messages = EngineSimpleDictionary<EngineMessage.Id, EngineRawMessage>()
+
+            let replyMessageId = EngineMessage.Id(peerId: peerId, namespace: 0, id: 3)
+            if let (author, text) = messageItem.reply {
+                peers[peerId] = TelegramUser(id: peerId, accessHash: nil, firstName: author, lastName: "", username: nil, phone: nil, photo: [], botInfo: nil, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: messageItem.nameColor, backgroundEmojiId: messageItem.backgroundEmojiId, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil)
+                messages[replyMessageId] = EngineRawMessage(stableId: 3, stableVersion: 0, id: replyMessageId, globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 66000, flags: [.Incoming], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: peers[peerId], text: text, attributes: [], media: [], peers: peers, associatedMessages: EngineSimpleDictionary(), associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
             }
-            
+
+            var attributes: [EngineMessage.Attribute] = []
+            if messageItem.reply != nil {
+                attributes.append(ReplyMessageAttribute(messageId: replyMessageId, threadMessageId: nil, quote: nil, isQuote: false, innerSubject: nil))
             }
-            var nodes: [ListViewItemNode] = []
-            if let messageNodes = currentNodes, messageNodes.count == items.count {
-                nodes = messageNodes
-                for i in 0 ..< items.count {
-                    let itemNode = messageNodes[i]
-                    items[i].updateNode(async: { $0() }, node: {
-                        return itemNode
-                    }, params: params, neighbors: ListViewItemNeighbors(previous: i == 0 ? nil : items[i - 1].neighborDescriptor, next: i == (items.count - 1) ? nil : items[i + 1].neighborDescriptor), animation: .None, completion: { (layout, apply) in
-                        let nodeFrame = CGRect(origin: itemNode.frame.origin, size: CGSize(width: layout.size.width, height: layout.size.height))
-                        
-                        itemNode.contentSize = layout.contentSize
-                        itemNode.insets = layout.insets
-                        itemNode.frame = nodeFrame
-                        itemNode.isUserInteractionEnabled = false
-                        
-                        apply(ListViewItemApply())
-                    })
-                }
-            } else {
-                var messageNodes: [ListViewItemNode] = []
-                for i in 0 ..< items.count {
-                    var itemNode: ListViewItemNode?
-                    items[i].nodeConfiguredForParams(async: { $0() }, params: params, synchronousLoads: false, neighbors: ListViewItemNeighbors(previous: i == 0 ? nil : items[i - 1].neighborDescriptor, next: i == (items.count - 1) ? nil : items[i + 1].neighborDescriptor), completion: { node, apply in
-                        itemNode = node
-                        apply().1(ListViewItemApply())
-                    })
-                    itemNode!.isUserInteractionEnabled = false
-                    messageNodes.append(itemNode!)
-                }
-                nodes = messageNodes
-            }
-            
-            if let previewMessages = item.previewMessages {
-                let messages = Array(previewMessages.reversed())
-                for (index, node) in nodes.enumerated() {
-                    item.configurePreviewNode?(messages[index], node)
-                }
-            }
+            let message = EngineRawMessage(stableId: 1, stableVersion: 0, id: EngineMessage.Id(peerId: messageItem.outgoing ? otherPeerId : peerId, namespace: 0, id: 1), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 66000, flags: messageItem.outgoing ? [] : [.Incoming], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: messageItem.outgoing ? TelegramUser(id: otherPeerId, accessHash: nil, firstName: "", lastName: "", username: nil, phone: nil, photo: [], botInfo: nil, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: nil, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil) : nil, text: messageItem.text, attributes: attributes, media: [], peers: peers, associatedMessages: messages, associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
+            return item.context.sharedContext.makeChatMessagePreviewItem(context: item.context, messages: [EngineMessage(message)], theme: item.componentTheme, strings: item.strings, wallpaper: item.wallpaper, fontSize: item.fontSize, chatBubbleCorners: item.chatBubbleCorners, dateTimeFormat: item.dateTimeFormat, nameOrder: item.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: currentBackgroundNode, availableReactions: nil, accountPeer: nil, isCentered: false, isPreview: true, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false, activateGiftMessageInput: nil)
+        }
+
+        // A child can answer inline or later. Measure only after all responses
+        // and preserve the original order when completions arrive out of order.
+        var pending = items.count
+        typealias Prepared = (node: ListViewItemNode, size: CGSize, apply: () -> Void)
+        var prepared = [Prepared?](repeating: nil, count: items.count)
+        func finish() {
+            let children = prepared.compactMap { $0 }
             var contentSize = CGSize(width: params.width, height: 4.0 + 4.0)
-            for node in nodes {
-                contentSize.height += node.frame.size.height
+            for child in children {
+                contentSize.height += child.size.height
             }
-            insets = itemListNeighborsGroupedInsets(neighbors, params)
             
             let layout = ListViewItemNodeLayout(contentSize: contentSize, insets: insets)
             let layoutSize = layout.size
             
-            return (layout, { [weak self] in
+            completion(layout, { [weak self] in
                 if let strongSelf = self {
                     strongSelf.item = item
                     
                     strongSelf.containerNode.frame = CGRect(origin: CGPoint(), size: contentSize)
                     
-                    strongSelf.accessibilityElementsHidden = item.previewMessages == nil
-                    for previous in strongSelf.messageNodes ?? [] where !nodes.contains(where: { $0 === previous }) {
-                        previous.removeFromSupernode()
+                    if let previous = strongSelf.messageNodes, previous.count != children.count {
+                        previous.forEach { $0.removeFromSupernode() }
                     }
-                    strongSelf.messageNodes = nodes
+                    strongSelf.messageNodes = children.map { $0.node }
                     var topOffset: CGFloat = 4.0
-                    for node in nodes {
+                    for child in children {
+                        child.apply()
+                        let node = child.node
+                        node.isUserInteractionEnabled = false
                         if node.supernode == nil {
                             strongSelf.containerNode.addSubnode(node)
                         }
-                        node.updateFrame(CGRect(origin: CGPoint(x: 0.0, y: topOffset), size: node.frame.size), within: layoutSize)
-                        topOffset += node.frame.size.height
+                        node.updateFrame(CGRect(origin: CGPoint(x: 0.0, y: topOffset), size: child.size), within: layoutSize)
+                        topOffset += child.size.height
                     }
 
-                    if let currentBackgroundNode = currentBackgroundNode, strongSelf.backgroundNode !== currentBackgroundNode {
+                    if strongSelf.backgroundNode !== currentBackgroundNode {
                         strongSelf.backgroundNode = currentBackgroundNode
                         strongSelf.insertSubnode(currentBackgroundNode, at: 0)
                     }
@@ -289,7 +244,7 @@ class ThemeSettingsChatPreviewItemNode: ListViewItemNode {
                             strongSelf.bottomStripeNode.isHidden = hasCorners
                     }
                     
-                    strongSelf.maskNode.image = hasCorners ? PresentationResourcesItemList.cornersImage(item.theme, top: hasTopCorners, bottom: hasBottomCorners, glass: item.systemStyle == .glass) : nil
+                    strongSelf.maskNode.image = hasCorners ? PresentationResourcesItemList.cornersImage(item.componentTheme, top: hasTopCorners, bottom: hasBottomCorners, glass: item.systemStyle == .glass) : nil
                     
                     let backgroundFrame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: params.width, height: contentSize.height + min(insets.top, separatorHeight) + min(insets.bottom, separatorHeight)))
                     
@@ -317,6 +272,36 @@ class ThemeSettingsChatPreviewItemNode: ListViewItemNode {
                     strongSelf.bottomStripeNode.frame = CGRect(origin: CGPoint(x: bottomStripeInset, y: contentSize.height + bottomStripeOffset), size: CGSize(width: layoutSize.width - bottomStripeInset, height: separatorHeight))
                 }
             })
+        }
+        if items.isEmpty {
+            finish()
+            return
+        }
+        func ready(_ node: ListViewItemNode, size: CGSize, at index: Int, apply: @escaping () -> Void) {
+            prepared[index] = (node, size, apply)
+            pending -= 1
+            if pending == 0 {
+                finish()
+            }
+        }
+        for i in items.indices {
+            let adjacent = ListViewItemNeighbors(previous: i == 0 ? nil : items[i - 1].neighborDescriptor, next: i + 1 == items.count ? nil : items[i + 1].neighborDescriptor)
+            if let currentNodes, currentNodes.count == items.count {
+                let node = currentNodes[i]
+                items[i].updateNode(async: { $0() }, node: { node }, params: params, neighbors: adjacent, animation: .None, completion: { layout, apply in
+                    ready(node, size: layout.size, at: i) {
+                        node.contentSize = layout.contentSize
+                        node.insets = layout.insets
+                        apply(ListViewItemApply())
+                    }
+                })
+            } else {
+                items[i].nodeConfiguredForParams(async: { $0() }, params: params, synchronousLoads: false, neighbors: adjacent, completion: { node, apply in
+                    ready(node, size: node.frame.size, at: i) {
+                        apply().1(ListViewItemApply())
+                    }
+                })
+            }
         }
     }
     

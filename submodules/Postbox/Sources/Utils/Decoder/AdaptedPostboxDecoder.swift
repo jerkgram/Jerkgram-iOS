@@ -110,19 +110,17 @@ extension _AdaptedPostboxDecoder: Decoder {
         return KeyedDecodingContainer(container)
     }
 
-    func unkeyedContainer() -> UnkeyedDecodingContainer {
+    func unkeyedContainer() throws -> UnkeyedDecodingContainer {
         assertCanCreateContainer()
 
         let decoder = PostboxDecoder(buffer: MemoryBuffer(data: self.data))
 
-        // Every raw reader returns nil for a malformed value. `unkeyedContainer()`
-        // cannot throw, so the container is created empty with `isCorrupted` set and
-        // reports the corruption from its first `decode` instead.
+        // A malformed array reports corruption on its first element read.
         var content: UnkeyedContainer.Content?
         var isCorrupted = false
         switch self.contentType {
         case .object:
-            preconditionFailure()
+            throw DecodingError.typeMismatch([Any].self, .init(codingPath: self.codingPath, debugDescription: "Object in place of array"))
         case .int32Array:
             if let array = decoder.decodeInt32ArrayRaw() {
                 content = .int32Array(array)

@@ -2,6 +2,7 @@ import Foundation
 import SwiftSignalKit
 import Postbox
 import TelegramCore
+import AccountContext
 import PasscodeCore
 import OpenSSLEncryptionProvider
 
@@ -20,6 +21,10 @@ import OpenSSLEncryptionProvider
 public final class HarnessAccount {
     public let rootPath: String
     public let account: Account
+    // All synthetic accounts have the same peer id. Give each disposable
+    // Postbox its own preference domain, shared by its engine and legacy UI.
+    let preferenceDomain: String
+    let jerkgramGlass: JerkgramGlassPreference
     /// The manager the account was opened through. `SharedAccountContext.accountManager` hands
     /// out this one, so shared-data reads (emoji suggestions read theirs on every keystroke that
     /// produces an emoji) go to the same store the account lives in.
@@ -27,6 +32,9 @@ public final class HarnessAccount {
 
     private init(rootPath: String, account: Account, accountManager: AccountManager<TelegramAccountManagerTypes>) {
         self.rootPath = rootPath
+        let domain = URL(fileURLWithPath: rootPath).lastPathComponent
+        self.preferenceDomain = domain
+        self.jerkgramGlass = JerkgramGlassPreference(accountPeerId: account.jerkgramPreferenceId, defaults: UserDefaults(suiteName: domain)!)
         self.account = account
         self.accountManager = accountManager
     }

@@ -750,7 +750,7 @@ final class ChatListV2HeaderModel {
                                 return
                             }
                             
-                            if let componentView = screen.chatListHeaderView(), let storyPeerListView = componentView.storyPeerListView(), storyPeerListView.isLiveStreaming {
+                            if screen.hasLiveStoryStream {
                                 screen.displayContinueLiveStream()
                             } else {
                                 screen.openStoryCamera(fromList: false, sourceView: sourceView)

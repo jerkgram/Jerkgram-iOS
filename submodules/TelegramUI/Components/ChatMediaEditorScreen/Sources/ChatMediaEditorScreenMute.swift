@@ -6,6 +6,9 @@ import SwiftSignalKit
 import LegacyComponents
 import MediaEditor
 import TooltipUI
+import Photos
+import TelegramPresentationData
+import MediaPickerUI
 
 public let chatMediaEditorMuteButtonSize: CGFloat = 40.0
 let chatMediaEditorMuteButtonLeftInset: CGFloat = 16.0
@@ -42,10 +45,54 @@ extension ChatMediaEditorScreen.Node {
         return !self.isFilePreview && chatMediaEditorMuteButtonIsVisible(isGallery: self.isGallery, isVideo: self.subject.isVideo, isAnimation: self.pageModel.currentItem.isAnimation)
     }
 
+    var isRoundVideoCandidate: Bool {
+        // This runs on scrubber ticks. Use the already-installed subject,
+        // without resolving the page again through the Photos fetch result.
+        guard self.controller?.gallery?.roundVideo?.editingContext.jgRoundVideoAllowed == true,
+              case let .asset(asset) = self.subject else {
+            return false
+        }
+        return asset.mediaType == .video && !asset.mediaSubtypes.contains(.photoLive)
+            && asset.duration.isFinite && asset.duration > 0 && min(asset.pixelWidth, asset.pixelHeight) >= 16
+    }
+
+    private func updateRoundVideoButton(muteFrame: CGRect, hidden: Bool, transition: ContainedViewLayoutTransition) {
+        guard self.isRoundVideoCandidate else {
+            self.roundVideoButton?.removeFromSuperview()
+            self.roundVideoButton = nil
+            return
+        }
+        // The cover action occupies the middle of this row on long videos.
+        let frame = self.isCoverButtonVisible ? muteFrame.offsetBy(dx: 0, dy: -46) : muteFrame.offsetBy(dx: 46, dy: 0)
+        let button: UIButton
+        if let current = self.roundVideoButton {
+            button = current
+        } else {
+            button = UIButton(type: .custom)
+            button.setBackgroundImage(chatMediaEditorMuteButtonBackground, for: .normal)
+            button.setImage(UIImage(systemName: "video.circle"), for: .normal)
+            button.tintColor = .white
+            let presentation = self.context.sharedContext.currentPresentationData.with { $0 }
+            button.accessibilityLabel = mediaPickerRoundVideoLabel(presentation)
+            button.accessibilityHint = presentation.strings.jerkgram.languageCode == "ru" ? "Открывает редактор видеосообщения" : "Opens the video message editor"
+            button.addTarget(self, action: #selector(self.roundVideoButtonPressed), for: .touchUpInside)
+            self.roundVideoButton = button
+            self.view.insertSubview(button, aboveSubview: self.pagerView)
+            button.frame = frame
+        }
+        button.isEnabled = !self.isCurrentVideoMuted
+        button.isUserInteractionEnabled = !hidden
+        button.isAccessibilityElement = !hidden
+        transition.updateFrame(view: button, frame: frame)
+        transition.updateAlpha(layer: button.layer, alpha: hidden ? 0.0 : 1.0)
+    }
+
     func updateMuteButton(layout: ContainerViewLayout, safeInsets: UIEdgeInsets, transition: ContainedViewLayoutTransition) {
         guard self.isMuteButtonVisible else {
             self.muteButton?.removeFromSuperview()
             self.muteButton = nil
+            self.roundVideoButton?.removeFromSuperview()
+            self.roundVideoButton = nil
             self.dismissMuteTooltip()
             return
         }
@@ -70,6 +117,7 @@ extension ChatMediaEditorScreen.Node {
         let isHidden = !self.isVideoScrubberShown || self.activeTool != nil || self.isInterfaceHiddenBySwipe || self.isEditingCaption || (layout.inputHeight ?? 0.0) > 0.0 || self.isSending
         transition.updateAlpha(layer: button.layer, alpha: isHidden ? 0.0 : 1.0)
         button.isUserInteractionEnabled = !isHidden
+        self.updateRoundVideoButton(muteFrame: button.frame, hidden: isHidden, transition: transition)
         if isHidden {
             self.dismissMuteTooltip()
         }

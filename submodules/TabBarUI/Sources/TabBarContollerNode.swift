@@ -17,19 +17,28 @@ final class TabBarControllerNode: ASDisplayNode {
         let currentControllerSearchState: ViewController.TabBarSearchState?
         /// The side placement depends on it, and with it the bottom inset the tab gets.
         let itemCount: Int
+        let accessoryMode: TabBarAccessoryMode
+        let accessoryId: ObjectIdentifier?
+        let tabId: ObjectIdentifier?
         
         init(
             layout: ContainerViewLayout,
             toolbar: Toolbar?,
             isTabBarHidden: Bool,
             currentControllerSearchState: ViewController.TabBarSearchState?,
-            itemCount: Int
+            itemCount: Int,
+            accessoryMode: TabBarAccessoryMode,
+            accessoryId: ObjectIdentifier?,
+            tabId: ObjectIdentifier?
         ) {
             self.layout = layout
             self.toolbar = toolbar
             self.isTabBarHidden = isTabBarHidden
             self.currentControllerSearchState = currentControllerSearchState
             self.itemCount = itemCount
+            self.accessoryMode = accessoryMode
+            self.accessoryId = accessoryId
+            self.tabId = tabId
         }
     }
     
@@ -61,6 +70,22 @@ final class TabBarControllerNode: ASDisplayNode {
     private let contextAction: (Int, ContextExtractedContentContainingView, ContextGesture) -> Void
     
     private let tabBarView = ComponentView<Empty>()
+    var accessory: TabBarBottomAccessory? {
+        didSet {
+            if oldValue !== self.accessory { oldValue?.removeFromSuperview() }
+        }
+    }
+    private(set) var visibleAccessory: TabBarBottomAccessory?
+    var accessoryCollapsed = false
+    var accessoryInHierarchy = false
+    private var allowsInteraction = true
+    var canCollapse: Bool {
+        guard let params = self.layoutResult?.params, self.visibleAccessory != nil,
+              params.layout.metrics.widthClass == .compact && self.allowsInteraction else { return false }
+        let size = params.layout.size
+        return size.width <= size.height && size.width - 2 * max(params.layout.safeInsets.left, params.layout.safeInsets.right) >= 310
+    }
+
     
     private let disabledOverlayNode: ASDisplayNode
     private var toolbar: ComponentView<Empty>?
@@ -99,6 +124,7 @@ final class TabBarControllerNode: ASDisplayNode {
             }
             if let tabBarView = self.tabBarView.view {
                 self.view.bringSubviewToFront(tabBarView)
+                if let accessory = self.visibleAccessory { self.view.bringSubviewToFront(accessory) }
             }
         }
         
@@ -192,6 +218,9 @@ final class TabBarControllerNode: ASDisplayNode {
     }
     
     func updateIsTabBarEnabled(_ value: Bool, transition: ContainedViewLayoutTransition) {
+        self.allowsInteraction = value
+        self.visibleAccessory?.isUserInteractionEnabled = value
+        self.visibleAccessory?.accessibilityElementsHidden = !value
         transition.updateAlpha(node: self.disabledOverlayNode, alpha: value ? 0.0 : 1.0)
     }
     
@@ -211,7 +240,19 @@ final class TabBarControllerNode: ASDisplayNode {
     
     /// The bottom inset the current tab gets, or nil to leave the tab's own.
     func containerLayoutUpdated(_ layout: ContainerViewLayout, toolbar: Toolbar?, transition: ContainedViewLayoutTransition) -> CGFloat? {
-        let params = Params(layout: layout, toolbar: toolbar, isTabBarHidden: self.tabBarHidden, currentControllerSearchState: self.currentController?.tabBarSearchState, itemCount: self.tabBarItems.count)
+        let mode = TabBarAccessoryMode.placement(
+            visible: self.accessory != nil && self.accessoryInHierarchy && !self.tabBarHidden && !self.tabBarItems.isEmpty,
+            hasToolbar: toolbar != nil, searching: self.currentController?.tabBarSearchState?.isActive == true,
+            keyboard: (layout.inputHeight ?? 0) > 0, vertical: self.sidePlacement(for: layout) != nil,
+            width: layout.size.width, height: layout.size.height, safeEdge: max(layout.safeInsets.left, layout.safeInsets.right),
+            compactPhone: layout.metrics.widthClass == .compact, collapsed: self.accessoryCollapsed
+        )
+        self.accessory?.setHostActive(mode != .hidden)
+        let active = mode != .hidden && self.accessory?.isAvailable == true
+        let params = Params(layout: layout, toolbar: toolbar, isTabBarHidden: self.tabBarHidden,
+            currentControllerSearchState: self.currentController?.tabBarSearchState, itemCount: self.tabBarItems.count,
+            accessoryMode: active ? mode : .hidden, accessoryId: self.accessory.map(ObjectIdentifier.init),
+            tabId: active ? self.currentController.map(ObjectIdentifier.init) : nil)
         if let layoutResult = self.layoutResult, layoutResult.params == params {
             return layoutResult.bottomInset
         } else {
@@ -383,7 +424,9 @@ final class TabBarControllerNode: ASDisplayNode {
             if tabBarComponentView.superview == nil {
                 self.view.addSubview(tabBarComponentView)
             }
-            let tabBarAlpha: CGFloat = params.toolbar == nil ? 1.0 : 0.0
+            let showsTabs = params.toolbar == nil && params.accessoryMode != .inline
+            let tabBarAlpha: CGFloat = showsTabs ? 1.0 : 0.0
+            tabBarComponentView.isUserInteractionEnabled = showsTabs && !self.tabBarHidden
             if let crossfadeDuration, let previousAppliedPlacement, let previousPlacement = previousAppliedPlacement.placement {
                 if !previousAppliedPlacement.isHidden && tabBarComponentView.alpha > 0.0, let snapshotView = tabBarComponentView.snapshotView(afterScreenUpdates: false) {
                     snapshotView.frame = previousPlacement.movedFrame(from: previousAppliedPlacement.containerSize, to: params.layout.size)
@@ -399,9 +442,39 @@ final class TabBarControllerNode: ASDisplayNode {
             tabBarFrameTransition.updateFrame(view: tabBarComponentView, frame: tabBarFrame)
             transition.updateAlpha(layer: tabBarComponentView.layer, alpha: tabBarAlpha)
             // A hidden bar is moved below the screen, not removed: VoiceOver must not reach it there.
-            tabBarComponentView.accessibilityElementsHidden = self.tabBarHidden
+            tabBarComponentView.accessibilityElementsHidden = self.tabBarHidden || !showsTabs
         }
         
+        var topEdge = tabBarFrame.minY
+        if let accessory = self.accessory, params.accessoryMode != .hidden, accessory.isAvailable,
+           params.accessoryId == ObjectIdentifier(accessory) {
+            let frame = params.accessoryMode.frame(bar: tabBarFrame, width: params.layout.size.width,
+                safeEdge: max(params.layout.safeInsets.left, params.layout.safeInsets.right))
+            let entering = self.visibleAccessory !== accessory || accessory.superview == nil
+            let transition: ContainedViewLayoutTransition = UIAccessibility.isReduceMotionEnabled ? .immediate : tabBarFrameTransition
+            self.visibleAccessory = accessory
+            if entering {
+                // Native material must enter an opaque hierarchy at
+                // its final size. A zero-alpha ancestor can leave its
+                // backdrop empty after a background/foreground handoff.
+                accessory.frame = frame
+                self.view.addSubview(accessory)
+            }
+            accessory.accessibilityElementsHidden = !self.allowsInteraction
+            accessory.isUserInteractionEnabled = self.allowsInteraction
+            transition.updateFrame(view: accessory, frame: frame)
+            accessory.updateLayout(size: frame.size, inline: params.accessoryMode == .inline,
+                                   selectedItem: self.currentController?.tabBarItem, transition: entering ? .immediate : transition)
+            if entering {
+                transition.animatePositionAdditive(layer: accessory.layer, offset: CGPoint(x: 0.0, y: 8.0))
+            }
+            topEdge = frame.minY
+        } else if let previous = self.visibleAccessory {
+            self.visibleAccessory = nil
+            previous.accessibilityElementsHidden = true
+            previous.isUserInteractionEnabled = false
+            previous.removeFromSuperview()
+        }
         tabBarFrameTransition.updateFrame(node: self.disabledOverlayNode, frame: tabBarFrame)
         
         let toolbarHeight = 44.0
@@ -503,10 +576,14 @@ final class TabBarControllerNode: ASDisplayNode {
             // toolbar at the bottom needs an inset.
             return params.toolbar != nil ? panelsBottomInset + toolbarHeight : nil
         }
-        return params.layout.size.height - tabBarFrame.minY
+        return params.layout.size.height - topEdge
     }
     
     func frameForControllerTab(at index: Int) -> CGRect? {
+        if self.layoutResult?.params.accessoryMode == .inline, let accessory = self.visibleAccessory {
+            guard index == self.selectedIndex else { return nil }
+            return CGRect(origin: accessory.frame.origin, size: CGSize(width: 48, height: 48))
+        }
         guard let tabBarView = self.tabBarView.view as? TabBarComponent.View else {
             return nil
         }
@@ -528,10 +605,7 @@ final class TabBarControllerNode: ASDisplayNode {
                 return point.x < tabBarView.frame.minX
             }
         }
-        if point.y < tabBarView.frame.minY {
-            return true
-        }
-        return false
+        return point.y < (self.visibleAccessory?.frame.minY ?? tabBarView.frame.minY)
     }
     
     func updateTabBarItems(items: [TabBarNodeItem]) {

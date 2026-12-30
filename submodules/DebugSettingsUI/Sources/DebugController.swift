@@ -2178,8 +2178,17 @@ private enum DebugControllerEntry: ItemListNodeEntry {
                     return
                 }
                 let _ = (LocalMessageTranscription.deleteAllMadeOnDevice(context: context)
-                |> deliverOnMainQueue).startStandalone(next: { count in
-                    arguments.presentController(textAlertController(sharedContext: arguments.sharedContext, title: nil, text: "Deleted the transcriptions of \(count) messages made on this phone.", actions: [
+                |> deliverOnMainQueue).startStandalone(next: { result in
+                    let text: String
+                    switch result {
+                    case .busy:
+                        text = "Local transcription cleanup is already running."
+                    case let .finished(verified, batches):
+                        text = "Verified removal of \(verified) local transcriptions in the chat list (\(batches) batches)."
+                    case let .incomplete(verified, batches):
+                        text = "Cleanup incomplete. Verified \(verified) removals in \(batches) batches. Other transcriptions may already be gone. Try again later."
+                    }
+                    arguments.presentController(textAlertController(sharedContext: arguments.sharedContext, title: nil, text: text, actions: [
                         TextAlertAction(type: .defaultAction, title: "OK", action: {})
                     ]), nil)
                 })
@@ -2734,7 +2743,7 @@ public func debugController(sharedContext: SharedAccountContext, context: Accoun
         return getNavigationControllerImpl?()
     })
     
-    let appGroupName = "group.\(Bundle.main.bundleIdentifier!)"
+    let appGroupName = jerkgramResolvedApplicationGroupIdentifier(fallback: "group.\(Bundle.main.bundleIdentifier ?? "")")
     let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
     
     var hasLegacyAppData = false

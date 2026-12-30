@@ -35,7 +35,7 @@ private let chatMediaEditorScrubberTrimTrackingSource = "scrubberTrim"
 
 extension ChatMediaEditorScreen.Node {
     var canResumePlayback: Bool {
-        return chatMediaEditorCanResumePlayback(isSending: self.isSending, isInvalidated: self.isInvalidated, isDismissing: self.controller?.isDismissing ?? true)
+        return self.roundDraft == nil && chatMediaEditorCanResumePlayback(isSending: self.isSending, isInvalidated: self.isInvalidated, isDismissing: self.controller?.isDismissing ?? true)
     }
 
     func setupVideo() {
@@ -67,9 +67,10 @@ extension ChatMediaEditorScreen.Node {
     }
 
     @objc private func previewTapped() {
-        guard self.subject.isVideo, self.activeTool == nil, !self.isSending, !self.isInvalidated else {
+        guard self.subject.isVideo, self.activeTool == nil, self.canResumePlayback else {
             return
         }
+        self.scrubberSeekRevision &+= 1
         self.mediaEditor.togglePlayback()
     }
 
@@ -106,25 +107,28 @@ extension ChatMediaEditorScreen.Node {
                 isCollage: false,
                 allowsTrimming: !self.isFilePreview,
                 positionUpdated: { [weak self, weak mediaEditor] position, apply in
-                    self?.setScrubberTracking(!apply, source: chatMediaEditorScrubberPositionTrackingSource)
-                    mediaEditor?.seek(position, andPlay: apply)
+                    guard let self, let mediaEditor, self.mediaEditor === mediaEditor, self.roundDraft == nil else { return }
+                    self.scrubberSeekRevision &+= 1
+                    self.setScrubberTracking(!apply, source: chatMediaEditorScrubberPositionTrackingSource)
+                    mediaEditor.seek(position, andPlay: apply && self.canResumePlayback)
                 },
                 trackTrimUpdated: { [weak self, weak mediaEditor] _, start, end, updatedEnd, apply in
-                    self?.setScrubberTracking(!apply, source: chatMediaEditorScrubberTrimTrackingSource)
-                    guard let mediaEditor else {
-                        return
-                    }
+                    guard let self, let mediaEditor, self.mediaEditor === mediaEditor, self.roundDraft == nil else { return }
+                    self.scrubberSeekRevision &+= 1
+                    let revision = self.scrubberSeekRevision
+                    self.setScrubberTracking(!apply, source: chatMediaEditorScrubberTrimTrackingSource)
                     mediaEditor.setVideoTrimRange(start ..< end, apply: apply)
                     if apply {
                         mediaEditor.seek(start, completion: { [weak self, weak mediaEditor] in
-                            guard let self else {
+                            guard let self, let mediaEditor, self.mediaEditor === mediaEditor,
+                                  self.scrubberSeekRevision == revision, !self.isScrubberTracking else {
                                 return
                             }
                             guard self.canResumePlayback else {
                                 self.updatePlayButton(transition: .animated(duration: 0.2, curve: .easeInOut))
                                 return
                             }
-                            mediaEditor?.play()
+                            mediaEditor.play()
                         })
                     } else {
                         mediaEditor.seek(updatedEnd ? end : start, andPlay: false)

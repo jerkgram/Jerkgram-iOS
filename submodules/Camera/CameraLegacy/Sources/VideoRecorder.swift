@@ -101,6 +101,10 @@ private final class VideoRecorderImpl {
     private func hasError() -> Error? {
         return self.error.with { $0 }
     }
+
+    var hasFailed: Bool {
+        return self.hasError() != nil || self.assetWriter.status == .failed
+    }
     
     func start() {
         self.queue.async {
@@ -204,10 +208,9 @@ private final class VideoRecorderImpl {
                 }
 
                 if let videoInput = self.videoInput {
-                    while (!videoInput.isReadyForMoreMediaData)
-                    {
-                        let maxDate = Date(timeIntervalSinceNow: 0.05)
-                        RunLoop.current.run(until: maxDate)
+                    guard self.waitForInput(videoInput) else {
+                        self.transitionToFailedStatus(error: .generic)
+                        return
                     }
 
                     let time = CACurrentMediaTime()
@@ -387,7 +390,7 @@ private final class VideoRecorderImpl {
     }
     
     func stopRecording() {
-        self.queue.async {
+        self.queue.async { [self] in
             var stopTime = CMTime(seconds: CACurrentMediaTime(), preferredTimescale: CMTimeScale(NSEC_PER_SEC))
             if self.recordingStartSampleTime.isValid {
                 if (stopTime - self.recordingStartSampleTime).seconds < 1.5 {
@@ -396,12 +399,20 @@ private final class VideoRecorderImpl {
             }
             
             self.recordingStopSampleTime = stopTime
+            if self.configuration.isRoundVideo {
+                // A failed writer or an interrupted microphone may never deliver the last buffer.
+                // As in CameraNeo, allow one second after the requested end to drain both streams.
+                let delay = max(0.0, stopTime.seconds - CACurrentMediaTime()) + 1.0
+                self.queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.maybeFinish(atDeadline: true)
+                }
+            }
         }
     }
     
-    private func maybeFinish() {
+    private func maybeFinish(atDeadline: Bool = false) {
         dispatchPrecondition(condition: .onQueue(self.queue))
-        guard self.hasAllVideoBuffers && (!self.configuration.hasAudio || self.hasAllAudioBuffers) && !self.stopped else {
+        guard !self.stopped, atDeadline || (self.hasAllVideoBuffers && (!self.configuration.hasAudio || self.hasAllAudioBuffers)) else {
             return
         }
         let _ = self._stopped.modify { _ in return true }
@@ -434,7 +445,7 @@ private final class VideoRecorderImpl {
         
         if self.assetWriter.status == .writing {
             self.assetWriter.finishWriting {
-                if let _ = self.assetWriter.error {
+                if self.assetWriter.status != .completed || self.assetWriter.error != nil {
                     Queue.mainQueue().async {
                         completion(false, nil, nil)
                     }
@@ -485,13 +496,24 @@ private final class VideoRecorderImpl {
         return result
     }
     
+    private func waitForInput(_ input: AVAssetWriterInput) -> Bool {
+        if input.isReadyForMoreMediaData { return true }
+        let deadline = CACurrentMediaTime() + 1.0
+        repeat {
+            if self.configuration.isRoundVideo {
+                // The stop request runs on this same serial queue.
+                guard self.assetWriter.status == .writing, CACurrentMediaTime() < deadline else { return false }
+                Thread.sleep(forTimeInterval: 0.005)
+            } else {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+            }
+        } while !input.isReadyForMoreMediaData
+        return true
+    }
+
     private func internalAppendAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) -> Bool {
         if self.startedSession, let audioInput = self.audioInput {
-            while (!audioInput.isReadyForMoreMediaData)
-            {
-                let maxDate = Date(timeIntervalSinceNow: 0.05)
-                RunLoop.current.run(until: maxDate)
-            }
+            guard self.waitForInput(audioInput) else { return false }
             
             if !audioInput.append(sampleBuffer) {
                 if let _ = self.assetWriter.error {
@@ -528,6 +550,12 @@ final class VideoRecorder {
     var duration: Double? {
         return self.impl.duration.seconds
     }
+
+    // The camera's session queue owns stop requests and round recording progress.
+    private var stopRequested = false
+    var failedWhileRecording: Bool {
+        return !self.stopRequested && self.impl.hasFailed
+    }
     
     enum Result {
         enum Error {
@@ -543,10 +571,12 @@ final class VideoRecorder {
     struct Configuration {
         var videoSettings: [String: Any]
         var audioSettings: [String: Any]
+        let isRoundVideo: Bool
 
-        init(videoSettings: [String: Any], audioSettings: [String: Any]) {
+        init(videoSettings: [String: Any], audioSettings: [String: Any], isRoundVideo: Bool) {
             self.videoSettings = videoSettings
             self.audioSettings = audioSettings
+            self.isRoundVideo = isRoundVideo
         }
 
         var hasAudio: Bool {
@@ -596,7 +626,12 @@ final class VideoRecorder {
     }
 
     func stop() {
+        self.stopRequested = true
         self.impl.stopRecording()
+    }
+
+    func cancel() {
+        self.impl.cancelRecording(completion: {})
     }
         
     func markPositionChange(position: Camera.Position, time: CMTime? = nil) {

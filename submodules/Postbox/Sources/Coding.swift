@@ -774,6 +774,99 @@ public final class PostboxDecoder {
     public init(buffer: MemoryBuffer) {
         self.buffer = buffer
     }
+
+    /// Replacing the whole entry is only safe when the root consumes it
+    /// exactly. Normal keyed reads also accept unrelated siblings.
+    public static func isSingleObject(_ data: Data, forKey key: String) -> Bool {
+        guard !data.isEmpty, !key.isEmpty else { return false }
+        return data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return false }
+            var offset = 0
+            // Only a key starting at byte zero can be the sole root.
+            guard self.positionOnKey(base, offset: &offset, maxOffset: 1, length: bytes.count, key: key, valueType: .Object),
+                  self.skipValue(base.assumingMemoryBound(to: Int8.self), offset: &offset, length: bytes.count, valueType: .Object) else {
+                return false
+            }
+            return offset == bytes.count
+        }
+    }
+
+    /// Keep fields outside the writer's ownership, even when a lossy
+    /// model decoder accepts them. Replay only under the original keys.
+    public struct PreservedFields<Key: CodingKey>: Equatable {
+        private struct Field: Equatable {
+            let key: String
+            let type: ValueType
+            let data: Data
+        }
+        private var fields: [Field] = []
+
+        public var keys: [String] { self.fields.map(\.key) }
+
+        public mutating func remove(_ keys: Set<String>) {
+            self.fields.removeAll { keys.contains($0.key) }
+        }
+
+        public init?(from decoder: Decoder, excluding keys: Set<String>) throws {
+            guard decoder is _AdaptedPostboxDecoder else { return nil }
+            _ = try Self.scan(decoder) { key, type, data in
+                if !keys.contains(key) {
+                    self.fields.append(Field(key: key, type: type, data: Data(data)))
+                }
+            }
+        }
+
+        /// A keyed model can ignore unknown fields or coerce noncanonical
+        /// values. Check the original record before allowing a local edit.
+        public static func checkedKeys(in container: KeyedDecodingContainer<Key>, from decoder: Decoder) throws -> Set<String> {
+            guard decoder is _AdaptedPostboxDecoder else {
+                return Set(container.allKeys.map(\.stringValue))
+            }
+            return try Self.scan(decoder) { key, type, data in
+                guard type != .Bool || data[0] <= 1,
+                      type != .String || String(bytes: data.dropFirst(4), encoding: .utf8) != nil else {
+                    throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Unsupported field: \(key)"))
+                }
+            }
+        }
+
+        // Scan independently of the keyed decoder cursor. Ambiguous keys
+        // or broken framing cannot safely be split into writable groups.
+        private static func scan(_ decoder: Decoder, visit: (String, ValueType, UnsafeRawBufferPointer) throws -> Void) throws -> Set<String> {
+            guard let container = (decoder as? _AdaptedPostboxDecoder)?.container as? _AdaptedPostboxDecoder.KeyedContainer<Key> else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Expected a keyed Postbox record"))
+            }
+            let buffer = container.decoder.buffer
+            let bytes = buffer.memory.assumingMemoryBound(to: Int8.self)
+            var seen = Set<String>()
+            var offset = 0
+            while offset < buffer.length {
+                let length = Int(bytes[offset])
+                offset += 1
+                guard length >= 0, offset + length < buffer.length,
+                      let key = String(bytes: UnsafeRawBufferPointer(start: buffer.memory + offset, count: length), encoding: .utf8),
+                      seen.insert(key).inserted, let type = ValueType(rawValue: bytes[offset + length]) else {
+                    throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid or duplicate field"))
+                }
+                offset += length + 1
+                let start = offset
+                guard PostboxDecoder.skipValue(bytes, offset: &offset, length: buffer.length, valueType: type) else {
+                    throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid field length"))
+                }
+                try visit(key, type, UnsafeRawBufferPointer(start: buffer.memory + start, count: offset - start))
+            }
+            return seen
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            guard let container = (encoder as? _AdaptedPostboxEncoder)?.container as? _AdaptedPostboxEncoder.KeyedContainer<Key> else {
+                throw EncodingError.invalidValue(self, .init(codingPath: encoder.codingPath, debugDescription: "Expected a keyed Postbox record"))
+            }
+            for field in self.fields {
+                container.encoder.encodeInnerObjectData(field.data, valueType: field.type, forKey: field.key)
+            }
+        }
+    }
     
     private class func skipValue(_ bytes: UnsafePointer<Int8>, offset: inout Int, length: Int, valueType: ValueType) -> Bool {
         switch valueType {
@@ -845,6 +938,10 @@ public final class PostboxDecoder {
             
             var subLength: Int32 = 0
             memcpy(&subLength, bytes + offset, 4)
+            guard subLength >= 0 else {
+                offset = 0
+                return false
+            }
             offset += 4
             var i: Int32 = 0
             while i < subLength {
@@ -875,6 +972,10 @@ public final class PostboxDecoder {
             
             var valueLength: Int32 = 0
             memcpy(&valueLength, bytes + offset, 4)
+            guard valueLength >= 0 else {
+                offset = 0
+                return false
+            }
             offset += 4
             var i: Int32 = 0
             while i < valueLength {
@@ -928,6 +1029,10 @@ public final class PostboxDecoder {
             
             var valueLength: Int32 = 0
             memcpy(&valueLength, bytes + offset, 4)
+            guard valueLength >= 0 else {
+                offset = 0
+                return false
+            }
             offset += 4
             var i: Int32 = 0
             while i < valueLength {
@@ -973,7 +1078,10 @@ public final class PostboxDecoder {
         while (offset < maxOffset) {
             let keyOffset = offset
             let readKeyLength = bytes[offset]
-            assert(readKeyLength >= 0)
+            guard readKeyLength >= 0 else {
+                offset = 0
+                return false
+            }
             offset += 1
             offset += Int(readKeyLength)
 
@@ -2045,12 +2153,14 @@ public final class PostboxDecoder {
 
     public func decode<T: Decodable>(_ type: T.Type, forKey key: String) -> T? {
         if PostboxDecoder.positionOnKey(self.buffer.memory, offset: &self.offset, maxOffset: self.buffer.length, length: self.buffer.length, key: key, valueType: .Object) {
-            var typeHash: Int32 = 0
-            memcpy(&typeHash, self.buffer.memory + self.offset, 4)
+            // The keyed lookup consumes only the type byte. A truncated
+            // PreferencesEntry can still be missing its hash, length or
+            // part of its payload. Check the envelope before copying it.
+            guard self.offset + 8 <= self.buffer.length else { return nil }
             self.offset += 4
-
             var length: Int32 = 0
             memcpy(&length, self.buffer.memory + self.offset, 4)
+            guard length >= 0, self.offset + 4 + Int(length) <= self.buffer.length else { return nil }
 
             let innerBuffer = ReadBuffer(memory: self.buffer.memory + (self.offset + 4), length: Int(length), freeWhenDone: false)
             let innerData = innerBuffer.makeData()

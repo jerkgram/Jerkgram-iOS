@@ -305,36 +305,6 @@ private final class ContactSyncNode: ASDisplayNode {
     }
 }
 
-private let ghostBaseSafeLoginEnabledKey = "jerkgram.SafeLogin.GhostModeEnabled"
-
-private let ghostBaseSafeLoginGhostModeKeys: [String] = [
-    "jerkgram.GhostMode.ReadMessages",
-    "jerkgram.GhostMode.TypingActions",
-    "jerkgram.GhostMode.RecordingActions",
-    "jerkgram.GhostMode.UploadingActions",
-    "jerkgram.GhostMode.StickerActivity",
-    "jerkgram.GhostMode.GameActivity",
-    "jerkgram.GhostMode.EmojiActivity",
-    "jerkgram.GhostMode.Presence"
-]
-
-private func ghostBaseSafeLoginInitialEnabled() -> Bool {
-    if let value = UserDefaults.standard.object(forKey: ghostBaseSafeLoginEnabledKey) as? Bool {
-        return value
-    }
-    return true
-}
-
-private func ghostBaseSafeLoginApply(enabled: Bool) {
-    UserDefaults.standard.set(enabled, forKey: ghostBaseSafeLoginEnabledKey)
-    for key in ghostBaseSafeLoginGhostModeKeys {
-        UserDefaults.standard.set(enabled, forKey: key)
-    }
-}
-
-private func ghostBaseSafeLoginButtonTitle(_ enabled: Bool, strings: PresentationStrings) -> String {
-    return strings.jerkgram.authGhostModeStatus(enabled: enabled)
-}
 final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
     private let sharedContext: SharedAccountContext
     private var account: UnauthorizedAccount?
@@ -351,10 +321,12 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
     private let phoneAndCountryNode: PhoneAndCountryNode
     private let contactSyncNode: ContactSyncNode
     private let proceedNode: SolidRoundedButtonNode
-    private let ghostBaseBotLoginNode: HighlightableButtonNode
-    private let ghostBaseSafeLoginInfoNode: ImmediateTextNode
-    private let ghostBaseSafeLoginNode: SolidRoundedButtonNode
-    private var ghostBaseSafeLoginEnabled: Bool
+    private var hasLoginNumber = false
+    private let formNode = ASScrollNode()
+    private let botLoginButton: SolidRoundedButtonNode?
+    private(set) var usesNavigationNext = false
+    weak var changeNumberAccount: Account?
+    var loginAsBot: (() -> Void)?
     
     private var qrNode: ASImageNode?
     private let exportTokenDisposable = MetaDisposable()
@@ -362,8 +334,6 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
     var accountUpdated: ((UnauthorizedAccount) -> Void)?
     
     var retryPasskey: (() -> Void)?
-
-    var loginAsBot: (() -> Void)?
     
     private let debugAction: () -> Void
     
@@ -401,8 +371,7 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
             self.phoneAndCountryNode.phoneInputNode.enableEditing = !self.inProgress
             self.phoneAndCountryNode.phoneInputNode.alpha = self.inProgress ? 0.6 : 1.0
             self.phoneAndCountryNode.countryButton.isEnabled = !self.inProgress
-            self.ghostBaseBotLoginNode.isEnabled = !self.inProgress
-            self.ghostBaseBotLoginNode.alpha = self.inProgress ? 0.5 : 1.0
+            self.botLoginButton?.isEnabled = !self.inProgress
             
             if self.inProgress != oldValue {
                 if self.inProgress {
@@ -468,32 +437,14 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
         self.proceedNode.progressType = .embedded
         self.proceedNode.isEnabled = false
         self.proceedNode.accessibilityIdentifier = "Auth.PhoneEntry.ContinueButton"
-
-        self.ghostBaseBotLoginNode = HighlightableButtonNode()
-        self.ghostBaseBotLoginNode.setAttributedTitle(
-            NSAttributedString(
-                string: strings.jerkgram.botLoginButton,
-                font: Font.regular(16.0),
-                textColor: self.theme.list.itemAccentColor,
-                paragraphAlignment: .center
-            ),
-            for: []
-        )
-        self.ghostBaseBotLoginNode.accessibilityLabel = strings.jerkgram.botLoginAccessibility
-        self.ghostBaseBotLoginNode.accessibilityTraits = [.button]
-        self.ghostBaseBotLoginNode.isHidden = false
-
-        let ghostBaseInitialSafeLoginEnabled = ghostBaseSafeLoginInitialEnabled()
-        self.ghostBaseSafeLoginEnabled = ghostBaseInitialSafeLoginEnabled
-        ghostBaseSafeLoginApply(enabled: ghostBaseInitialSafeLoginEnabled)
-
-        self.ghostBaseSafeLoginInfoNode = ImmediateTextNode()
-        self.ghostBaseSafeLoginInfoNode.maximumNumberOfLines = 2
-        self.ghostBaseSafeLoginInfoNode.textAlignment = .center
-        self.ghostBaseSafeLoginInfoNode.attributedText = NSAttributedString(string: strings.jerkgram.authGhostModeHint, font: Font.regular(13.0), textColor: self.theme.list.itemPrimaryTextColor.withAlphaComponent(0.65))
-
-        self.ghostBaseSafeLoginNode = SolidRoundedButtonNode(title: ghostBaseSafeLoginButtonTitle(ghostBaseInitialSafeLoginEnabled, strings: strings), theme: SolidRoundedButtonTheme(theme: self.theme), glass: false, height: 50.0, cornerRadius: 50.0 * 0.5)
-        self.ghostBaseSafeLoginNode.accessibilityIdentifier = "Auth.PhoneEntry.GhostModeButton"
+        if account != nil {
+            let bot = SolidRoundedButtonNode(title: strings.jerkgram.botLoginButton, theme: SolidRoundedButtonTheme(theme: theme), glass: false, height: 50.0, cornerRadius: 25.0)
+            bot.accessibilityIdentifier = "Auth.PhoneEntry.BotLoginButton"
+            bot.accessibilityLabel = strings.jerkgram.botLoginAccessibility
+            self.botLoginButton = bot
+        } else {
+            self.botLoginButton = nil
+        }
 
         super.init()
         
@@ -503,18 +454,23 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
         
         self.backgroundColor = theme.list.plainBackgroundColor
         
-        self.addSubnode(self.titleNode)
-        self.addSubnode(self.noticeNode)
-        self.addSubnode(self.titleActivateAreaNode)
-        self.addSubnode(self.noticeActivateAreaNode)
-        self.addSubnode(self.phoneAndCountryNode)
-        self.addSubnode(self.contactSyncNode)
+        self.addSubnode(self.formNode)
+        self.formNode.addSubnode(self.titleNode)
+        self.formNode.addSubnode(self.noticeNode)
+        self.formNode.addSubnode(self.titleActivateAreaNode)
+        self.formNode.addSubnode(self.noticeActivateAreaNode)
+        self.formNode.addSubnode(self.phoneAndCountryNode)
+        self.formNode.addSubnode(self.contactSyncNode)
         self.addSubnode(self.proceedNode)
-        self.addSubnode(self.ghostBaseBotLoginNode)
-        self.addSubnode(self.ghostBaseSafeLoginInfoNode)
-        self.addSubnode(self.ghostBaseSafeLoginNode)
-        self.addSubnode(self.animationNode)
-        self.addSubnode(self.managedAnimationNode)
+        if let bot = self.botLoginButton {
+            self.addSubnode(bot)
+            bot.pressed = { [weak self] in
+                guard let self, !self.inProgress else { return }
+                self.loginAsBot?()
+            }
+        }
+        self.formNode.addSubnode(self.animationNode)
+        self.formNode.addSubnode(self.managedAnimationNode)
         self.contactSyncNode.isHidden = true
         
         self.noticeNode.highlightAttributeAction = { attributes in
@@ -541,6 +497,7 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
             self?.checkPhone?()
         }
         self.phoneAndCountryNode.hasNumberUpdated = { [weak self] hasNumber in
+            self?.hasLoginNumber = hasNumber
             self?.proceedNode.isEnabled = hasNumber
         }
         self.phoneAndCountryNode.keyPressed = { [weak self] num in
@@ -550,35 +507,18 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
         }
         
         if let account = account {
-            self.tokenEventsDisposable.set((account.updateLoginTokenEvents
-            |> deliverOnMainQueue).startStrict(next: { [weak self] _ in
-                self?.refreshQrToken()
-            }))
+            self.observeLoginEvents(account)
         }
         
         self.proceedNode.pressed = { [weak self] in
             self?.checkPhone?()
         }
-        self.ghostBaseBotLoginNode.addTarget(self, action: #selector(self.ghostBaseBotLoginPressed), forControlEvents: .touchUpInside)
-
-        self.ghostBaseSafeLoginNode.pressed = { [weak self] in
-            guard let strongSelf = self else {
-                return
-            }
-            strongSelf.ghostBaseSafeLoginEnabled = !strongSelf.ghostBaseSafeLoginEnabled
-            ghostBaseSafeLoginApply(enabled: strongSelf.ghostBaseSafeLoginEnabled)
-            strongSelf.ghostBaseSafeLoginNode.title = ghostBaseSafeLoginButtonTitle(strongSelf.ghostBaseSafeLoginEnabled, strings: strongSelf.strings)
-            strongSelf.ghostBaseSafeLoginNode.isEnabled = true
-        }
         
         self.animationNode.completed = { [weak self] _ in
-            self?.animationNode.removeFromSupernode()
-            self?.managedAnimationNode.isHidden = false
+            guard let self else { return }
+            self.animationNode.removeFromSupernode()
+            self.managedAnimationNode.isHidden = self.animationNode.isHidden
         }
-    }
-
-    @objc private func ghostBaseBotLoginPressed() {
-        self.loginAsBot?()
     }
     
     deinit {
@@ -589,6 +529,9 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
     override func didLoad() {
         super.didLoad()
         
+        self.formNode.view.contentInsetAdjustmentBehavior = .never
+        self.formNode.view.delaysContentTouches = false
+        self.formNode.view.keyboardDismissMode = .onDrag
         self.titleNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.debugTap(_:))))
         #if DEBUG && false
         self.noticeNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.debugQrTap(_:))))
@@ -597,8 +540,28 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
     
     private var animationSnapshotView: UIView?
     private var textSnapshotView: UIView?
-    private var forcedButtonFrame: CGRect?
-    
+    var ghostModeSelection: Bool? {
+        let policy = JerkgramGhostModePolicy.shared
+        if let login = self.account?.jerkgramGhostLogin {
+            return policy.selectedBeforeLogin(login)
+        } else if let owner = self.changeNumberAccount {
+            let selection = policy.selection(accountPeerId: owner.jerkgramPreferenceId)
+            return selection.ready ? selection.enabled : nil
+        }
+        return nil
+    }
+
+    func toggleGhostMode() {
+        guard !self.inProgress, let selected = self.ghostModeSelection else { return }
+        let policy = JerkgramGhostModePolicy.shared
+        if let login = self.account?.jerkgramGhostLogin {
+            policy.selectBeforeLogin(login, enabled: !selected)
+        } else if let owner = self.changeNumberAccount {
+            policy.toggleForNumberChange(accountPeerId: owner.jerkgramPreferenceId)
+            owner.refreshJerkgramPresence()
+        }
+    }
+
     func willAnimateIn(buttonFrame: CGRect, buttonTitle: String, animationSnapshot: UIView, textSnapshot: UIView) {
         self.proceedNode.frame = buttonFrame
         
@@ -619,6 +582,7 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
             self.contactSyncNode
         ]
 
+        self.botLoginButton?.alpha = 0.0
         for node in nodes {
             node.alpha = 0.0
         }
@@ -626,6 +590,7 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
     
     func animateIn(buttonFrame: CGRect, buttonTitle: String, animationSnapshot: UIView, textSnapshot: UIView) {
         self.proceedNode.animateTitle(to: self.strings.Login_Continue)
+        self.proceedNode.isEnabled = self.hasLoginNumber
                 
         self.animationSnapshotView?.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.2, removeOnCompletion: false, completion: { [weak self] _ in
             self?.animationSnapshotView?.removeFromSuperview()
@@ -650,6 +615,8 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
         
         self.animationNode.layer.animateScale(from: 0.3, to: 1.0, duration: 0.3)
 
+        self.botLoginButton?.alpha = 1.0
+        self.botLoginButton?.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.3)
         for node in nodes {
             node.alpha = 1.0
             node.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.3)
@@ -690,9 +657,8 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
         }
         
         let titleInset: CGFloat = layout.size.width > 320.0 ? 18.0 : 0.0
-        let ghostBaseSafeLoginExtraBottomInset: CGFloat = 0.0
-        let jerkgramKeyboardVisible = (layout.inputHeight ?? 0.0) > 0.0
-        let additionalBottomInset: CGFloat = (layout.size.width > 320.0 ? 80.0 : 10.0) + ghostBaseSafeLoginExtraBottomInset
+        let keyboardVisible = (layout.inputHeight ?? 0.0) > 0.0
+        let additionalBottomInset: CGFloat = layout.size.width > 320.0 ? 80.0 : 10.0
         
         self.titleNode.attributedText = NSAttributedString(string: self.account == nil ? self.strings.Login_NewNumber : self.strings.Login_PhoneTitle, font: Font.bold(28.0), textColor: self.theme.list.itemPrimaryTextColor)
         self.titleActivateAreaNode.accessibilityLabel = self.titleNode.attributedText?.string ?? ""
@@ -718,8 +684,6 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
         let noticeSize = self.noticeNode.updateLayout(CGSize(width: min(274.0 + noticeInset, maximumWidth - 28.0), height: CGFloat.greatestFiniteMagnitude))
         let proceedHeight = self.proceedNode.updateLayout(width: bottomMaximumWidth - inset * 2.0, transition: transition)
         let proceedSize = CGSize(width: bottomMaximumWidth - inset * 2.0, height: proceedHeight)
-        let ghostBaseSafeLoginInfoSize = self.ghostBaseSafeLoginInfoNode.updateLayout(CGSize(width: proceedSize.width, height: CGFloat.greatestFiniteMagnitude))
-        let ghostBaseSafeLoginHeight = self.ghostBaseSafeLoginNode.updateLayout(width: proceedSize.width, transition: transition)
         
         var items: [AuthorizationLayoutItem] = [
             AuthorizationLayoutItem(node: self.titleNode, size: titleSize, spacingBefore: AuthorizationLayoutItemSpacing(weight: titleInset, maxValue: titleInset), spacingAfter: AuthorizationLayoutItemSpacing(weight: 0.0, maxValue: 0.0)),
@@ -727,126 +691,68 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
             AuthorizationLayoutItem(node: self.phoneAndCountryNode, size: CGSize(width: maximumWidth, height: 115.0), spacingBefore: AuthorizationLayoutItemSpacing(weight: 30.0, maxValue: 30.0), spacingAfter: AuthorizationLayoutItemSpacing(weight: 0.0, maxValue: 0.0)),
         ]
         
-        if layout.size.width > 320.0 {
-            self.proceedNode.isHidden = false
-            if !jerkgramKeyboardVisible {
-                items.insert(AuthorizationLayoutItem(node: self.animationNode, size: animationSize, spacingBefore: AuthorizationLayoutItemSpacing(weight: 10.0, maxValue: 10.0), spacingAfter: AuthorizationLayoutItemSpacing(weight: 0.0, maxValue: 0.0)), at: 0)
-                self.animationNode.isHidden = false
-                self.animationNode.visibility = true
-            } else {
-                // Keyboard compact mode: the decorative phone animation is
-                // the first thing to give up space. It returns immediately
-                // when the keyboard is dismissed.
-                self.animationNode.isHidden = true
-                self.animationNode.visibility = false
-                self.managedAnimationNode.isHidden = true
-            }
-        } else {
-            insets.top = navigationBarHeight
-            self.proceedNode.isHidden = true
-            self.animationNode.isHidden = true
-            self.animationNode.visibility = false
-            self.managedAnimationNode.isHidden = true
-        }
-
         let contactSyncSize = self.contactSyncNode.updateLayout(width: maximumWidth)
-        if self.hasOtherAccounts && !jerkgramKeyboardVisible {
+        if self.hasOtherAccounts && !keyboardVisible {
             self.contactSyncNode.isHidden = false
             items.append(AuthorizationLayoutItem(node: self.contactSyncNode, size: contactSyncSize, spacingBefore: AuthorizationLayoutItemSpacing(weight: 14.0, maxValue: 14.0), spacingAfter: AuthorizationLayoutItemSpacing(weight: 0.0, maxValue: 0.0)))
         } else {
-            // Sync Contacts is still available with the keyboard dismissed;
-            // hiding it only in compact input mode prevents it from being
-            // trapped underneath Safe Login / Continue.
             self.contactSyncNode.isHidden = true
         }
 
-        if layout.size.width > 320.0, items.first?.node === self.animationNode, !authorizationLayoutItemsFit(height: layout.size.height - insets.top - insets.bottom - additionalBottomInset, items: items) {
-            items.removeFirst()
-            insets.top = navigationBarHeight
-        }
-        if items.first?.node === self.animationNode {
-            self.animationNode.isHidden = false
-            self.animationNode.visibility = true
-            // The intro animation hands over to the managed one once it completes (and leaves its supernode).
-            self.managedAnimationNode.isHidden = self.animationNode.supernode != nil
-        } else {
-            self.animationNode.isHidden = true
-            self.managedAnimationNode.isHidden = true
+        // The two actions share the original bottom button's axis. Reserve their
+        // actual height before centering the form, also with a hardware keyboard.
+        let botHeight = self.botLoginButton?.updateLayout(width: proceedSize.width, transition: transition)
+        let bottom = layout.size.height - insets.bottom
+        let available = bottom - navigationBarHeight
+        let formMinimum = items.reduce(CGFloat(0.0)) { $0 + $1.size.height }
+        let actionSpacing: CGFloat = 10.0
+        self.usesNavigationNext = keyboardVisible && (layout.size.width <= 320.0 ||
+            available < formMinimum + proceedHeight + (botHeight.map { $0 + actionSpacing } ?? 0.0) + 22.0)
+        let showContinue = !self.usesNavigationNext
+        let actionsHeight = (showContinue ? proceedHeight : 0.0) + (botHeight ?? 0.0) +
+            (botHeight != nil && showContinue ? actionSpacing : 0.0)
+        let preferredInset: CGFloat = keyboardVisible ? 12.0 : inset + 40.0
+        let bottomInset = min(preferredInset, max(12.0, available - formMinimum - actionsHeight - actionSpacing))
+        let actionsTop = bottom - bottomInset - actionsHeight
+        let x = bottomBandMinX + floorToScreenPixels((bottomBandWidth - proceedSize.width) / 2.0)
+        self.proceedNode.isHidden = !showContinue
+        transition.updateFrame(node: self.proceedNode, frame: CGRect(origin: CGPoint(x: x, y: actionsTop), size: proceedSize))
+        if let bot = self.botLoginButton, let botHeight {
+            transition.updateFrame(node: bot, frame: CGRect(x: x, y: bottom - bottomInset - botHeight, width: proceedSize.width, height: botHeight))
         }
 
-        let botLoginSize = self.ghostBaseBotLoginNode.measure(
-            CGSize(
-                width: maximumWidth - inset * 2.0,
-                height: 44.0
-            )
-        )
-        let botLoginReservedHeight: CGFloat = 40.0
-        
-        let buttonFrame: CGRect
-        if let forcedButtonFrame = self.forcedButtonFrame, (layout.inputHeight ?? 0.0).isZero {
-            buttonFrame = forcedButtonFrame
-        } else {
-            buttonFrame = CGRect(origin: CGPoint(x: bottomBandMinX + floorToScreenPixels((bottomBandWidth - proceedSize.width) / 2.0), y: layout.size.height - insets.bottom - proceedSize.height - inset - botLoginReservedHeight), size: proceedSize)
+        let formHeight = max(0.0, actionsTop - actionSpacing - navigationBarHeight)
+        if layout.size.width > 320.0 && !keyboardVisible {
+            items.insert(AuthorizationLayoutItem(node: self.animationNode, size: animationSize, spacingBefore: AuthorizationLayoutItemSpacing(weight: 10.0, maxValue: 10.0), spacingAfter: AuthorizationLayoutItemSpacing(weight: 0.0, maxValue: 0.0)), at: 0)
+            if !authorizationLayoutItemsFit(height: formHeight, items: items) {
+                items.removeFirst()
+            }
         }
-        
-        transition.updateFrame(
-            node: self.proceedNode,
-            frame: buttonFrame
-        )
-
-        self.ghostBaseBotLoginNode.isHidden = jerkgramKeyboardVisible
-        transition.updateFrame(
-            node: self.ghostBaseBotLoginNode,
-            frame: CGRect(
-                x: floorToScreenPixels(
-                    (layout.size.width - botLoginSize.width) / 2.0
-                ),
-                y: buttonFrame.maxY + 4.0,
-                width: botLoginSize.width,
-                height: 36.0
-            )
-        )
-
-        let ghostBaseSafeLoginButtonFrame = CGRect(origin: CGPoint(x: buttonFrame.minX, y: buttonFrame.minY - 10.0 - ghostBaseSafeLoginHeight), size: CGSize(width: proceedSize.width, height: ghostBaseSafeLoginHeight))
-        let ghostBaseSafeLoginInfoFrame = CGRect(origin: CGPoint(x: buttonFrame.minX, y: ghostBaseSafeLoginButtonFrame.minY - 6.0 - ghostBaseSafeLoginInfoSize.height), size: ghostBaseSafeLoginInfoSize)
-        transition.updateFrame(node: self.ghostBaseSafeLoginNode, frame: ghostBaseSafeLoginButtonFrame)
-        transition.updateFrame(node: self.ghostBaseSafeLoginInfoNode, frame: ghostBaseSafeLoginInfoFrame)
-        // Available for both first authorization and add-account flows.
-        self.ghostBaseSafeLoginNode.isHidden = jerkgramKeyboardVisible
-        self.ghostBaseSafeLoginInfoNode.isHidden = jerkgramKeyboardVisible
-        
+        let showAnimation = items.first?.node === self.animationNode
+        self.animationNode.isHidden = !showAnimation
+        self.animationNode.visibility = showAnimation && self.animationNode.supernode != nil
+        self.managedAnimationNode.isHidden = !showAnimation || self.animationNode.supernode != nil
         self.animationNode.updateLayout(size: animationSize)
-        
-        let jerkgramOfficialAuthorizationBottomY = layout.size.height - insets.bottom - additionalBottomInset
-        let jerkgramAuthorizationBottomY: CGFloat
-        if jerkgramKeyboardVisible && layout.size.width > 320.0 {
-            // Safe Login is positioned above Continue outside Telegram's
-            // AuthorizationLayoutItem array. Clamp the official content area
-            // to the first custom control so country/phone/help can never
-            // overlap that stack when the keyboard reduces available height.
-            jerkgramAuthorizationBottomY = min(
-                jerkgramOfficialAuthorizationBottomY,
-                ghostBaseSafeLoginInfoFrame.minY - 10.0
-            )
-        } else {
-            jerkgramAuthorizationBottomY = jerkgramOfficialAuthorizationBottomY
-        }
 
-        let _ = layoutAuthorizationItems(
-            bounds: CGRect(
-                origin: CGPoint(x: bandMinX, y: insets.top),
-                size: CGSize(
-                    width: bandWidth,
-                    height: max(0.0, jerkgramAuthorizationBottomY - insets.top)
-                )
-            ),
-            items: items,
-            transition: transition,
-            failIfDoesNotFit: false
-        )
-        
+        // Preserve the original centered artwork / number / sync block when it
+        // fits. Short screens can scroll the form independently of both actions.
+        let naturalHeight = items.reduce(CGFloat(0.0)) { $0 + $1.size.height + $1.spacingBefore.maxValue + $1.spacingAfter.maxValue }
+        let contentHeight = max(formMinimum, min(naturalHeight, formHeight))
+        let centeredTop = insets.top + floor((bottom - additionalBottomInset - insets.top - naturalHeight) / 2.0)
+        let originY = max(0.0, min(formHeight - contentHeight, centeredTop - navigationBarHeight))
+        let formFrame = CGRect(x: 0.0, y: navigationBarHeight, width: layout.size.width, height: formHeight)
+        let previousHeight = self.formNode.frame.height
+        transition.updateFrame(node: self.formNode, frame: formFrame)
+        let scroll = self.formNode.view
+        let contentSize = CGSize(width: formFrame.width, height: max(contentHeight, formHeight))
+        if scroll.contentSize != contentSize || (scroll.contentSize.height > formHeight && !scroll.isTracking && !scroll.isDecelerating && formHeight != previousHeight) {
+            scroll.contentSize = contentSize
+            scroll.contentOffset = CGPoint(x: 0.0, y: keyboardVisible ? contentSize.height - formHeight : 0.0)
+        }
+        scroll.alwaysBounceVertical = keyboardVisible
+        let _ = layoutAuthorizationItems(bounds: CGRect(x: bandMinX, y: originY, width: bandWidth, height: contentHeight), items: items, transition: transition, failIfDoesNotFit: false)
         transition.updateFrame(node: self.managedAnimationNode, frame: self.animationNode.frame)
-        
+
         self.titleActivateAreaNode.frame = self.titleNode.frame
         // The notice may carry the "log in using Passkey" link: a link element whose activation is the link's tap.
         self.noticeActivateAreaNode.applyAccessibilityText(self.noticeNode.attributedText ?? NSAttributedString(), linkAttribute: NSAttributedString.Key(rawValue: "URL"), open: { [weak self] _ in
@@ -897,6 +803,20 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
         }
     }
     
+    private func observeLoginEvents(_ account: UnauthorizedAccount) {
+        self.tokenEventsDisposable.set((account.updateLoginTokenEvents
+        |> deliverOnMainQueue).startStrict(next: { [weak self] _ in
+            self?.refreshQrToken()
+        }))
+    }
+
+    func replaceLoginAccount(_ account: UnauthorizedAccount) {
+        self.exportTokenDisposable.set(nil)
+        self.account = account
+        self.observeLoginEvents(account)
+        self.accountUpdated?(account)
+    }
+
     private func refreshQrToken() {
         guard let account = self.account else {
             return
@@ -950,13 +870,7 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
                     strongSelf.refreshQrToken()
                 }))
             case let .changeAccountAndRetry(account):
-                strongSelf.exportTokenDisposable.set(nil)
-                strongSelf.account = account
-                strongSelf.accountUpdated?(account)
-                strongSelf.tokenEventsDisposable.set((account.updateLoginTokenEvents
-                |> deliverOnMainQueue).startStrict(next: { _ in
-                    self?.refreshQrToken()
-                }))
+                strongSelf.replaceLoginAccount(account)
                 strongSelf.refreshQrToken()
             case .loggedIn, .passwordRequested:
                 strongSelf.exportTokenDisposable.set(nil)
@@ -1495,5 +1409,3 @@ private final class ManagedPhoneAnimationNode: ManagedAnimationNode {
         self.nodes[index].animatePress()
     }
 }
-
-

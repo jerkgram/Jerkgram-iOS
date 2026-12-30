@@ -1321,287 +1321,217 @@ public func authorizeWithPasskey(accountManager: AccountManager<TelegramAccountM
     }
 }
 
-
-
-public enum GhostBaseBotAuthorizationError {
-    case alreadyAdded
-    case invalidToken
-    case floodWait
-    case apiIdInvalid
-    case botMethodInvalid
-    case signUpRequired
+public enum JerkgramBotSignInError: Error, Equatable {
+    case invalidToken, alreadyAdded, floodWait, apiIdInvalid, botMethodInvalid, signUpRequired, unavailable
     case rpc(String)
-    case generic
-}
 
-private func ghostBaseBotSafeRpcCode(
-    _ description: String
-) -> String {
-    let normalized = description.uppercased().filter { character in
-        character.isLetter
-        || character.isNumber
-        || character == "_"
-        || character == "-"
-        || character == "."
-    }
-
-    if normalized.isEmpty {
-        return "UNKNOWN_RPC_ERROR"
-    }
-
-    return String(normalized.prefix(96))
-}
-
-private func ghostBaseBotMigrationDatacenterId(
-    _ description: String
-) -> Int32? {
-    for prefix in [
-        "PHONE_MIGRATE_",
-        "USER_MIGRATE_",
-        "NETWORK_MIGRATE_"
-    ] {
-        guard description.hasPrefix(prefix) else {
-            continue
+    static func migration(_ code: String) -> Int32? {
+        for prefix in ["PHONE_MIGRATE_", "USER_MIGRATE_", "NETWORK_MIGRATE_"] where code.hasPrefix(prefix) {
+            let suffix = code.dropFirst(prefix.count)
+            guard let dc = Int32(suffix), dc > 0, String(dc) == suffix else { return nil }
+            return dc
         }
-
-        return Int32(description.dropFirst(prefix.count))
-    }
-
-    return nil
-}
-
-private func ghostBaseImportBotAuthorization(
-    accountManager: AccountManager<TelegramAccountManagerTypes>,
-    account: UnauthorizedAccount,
-    apiId: Int32,
-    apiHash: String,
-    botAuthToken: String,
-    didMigrate: Bool
-) -> Signal<
-    (Api.auth.Authorization, UnauthorizedAccount),
-    GhostBaseBotAuthorizationError
-> {
-    return account.network.request(
-        Api.functions.auth.importBotAuthorization(
-            flags: 0,
-            apiId: apiId,
-            apiHash: apiHash,
-            botAuthToken: botAuthToken
-        ),
-        automaticFloodWait: false
-    )
-    |> map { authorization in
-        return (authorization, account)
-    }
-    |> `catch` {
-        error -> Signal<
-            (Api.auth.Authorization, UnauthorizedAccount),
-            GhostBaseBotAuthorizationError
-        > in
-
-        let description = error.errorDescription ?? ""
-        let safeCode = ghostBaseBotSafeRpcCode(description)
-
-        if !didMigrate,
-           let datacenterId =
-                ghostBaseBotMigrationDatacenterId(description),
-           datacenterId != account.masterDatacenterId {
-            return account.changedMasterDatacenterId(
-                accountManager: accountManager,
-                masterDatacenterId: datacenterId
-            )
-            |> castError(GhostBaseBotAuthorizationError.self)
-            |> mapToSignal { updatedAccount in
-                return ghostBaseImportBotAuthorization(
-                    accountManager: accountManager,
-                    account: updatedAccount,
-                    apiId: apiId,
-                    apiHash: apiHash,
-                    botAuthToken: botAuthToken,
-                    didMigrate: true
-                )
-            }
-        }
-
-        if description == "ACCESS_TOKEN_INVALID"
-            || description == "BOT_TOKEN_INVALID" {
-            return .fail(.invalidToken)
-        } else if description.hasPrefix("FLOOD_WAIT") {
-            return .fail(.floodWait)
-        } else if description == "API_ID_INVALID" {
-            return .fail(.apiIdInvalid)
-        } else if description == "BOT_METHOD_INVALID" {
-            return .fail(.botMethodInvalid)
-        } else {
-            return .fail(.rpc(safeCode))
-        }
-    }
-}
-
-private func ghostBaseBotInitialState(
-    account: UnauthorizedAccount
-) -> Signal<AuthorizedAccountState.State?, NoError> {
-    return account.network.request(
-        Api.functions.updates.getState(),
-        automaticFloodWait: false
-    )
-    |> map { state -> AuthorizedAccountState.State? in
-        switch state {
-        case let .state(data):
-            Logger.shared.log(
-                "jerkgram.BotRepair1",
-                "live state pts=\(data.pts) qts=\(data.qts) date=\(data.date) seq=\(data.seq)"
-            )
-            return AuthorizedAccountState.State(
-                pts: data.pts,
-                qts: data.qts,
-                date: data.date,
-                seq: data.seq
-            )
-        }
-    }
-    |> `catch` { error -> Signal<AuthorizedAccountState.State?, NoError> in
-        Logger.shared.log(
-            "jerkgram.BotRepair1",
-            "getState failed code=\(error.errorCode) description=\(error.errorDescription ?? "nil")"
-        )
-        return .single(nil)
-    }
-}
-
-private func ghostBaseBotPeerIdFromToken(
-    _ botAuthToken: String
-) -> PeerId? {
-    guard let separator = botAuthToken.firstIndex(of: ":") else {
-        return nil
-    }
-    guard let rawId = Int64(String(botAuthToken[..<separator])), rawId > 0 else {
         return nil
     }
 
-    return PeerId(
-        namespace: Namespaces.Peer.CloudUser,
-        id: PeerId.Id._internalFromInt64Value(rawId)
-    )
-}
-
-private func ghostBaseBotAlreadyAdded(
-    _ botAuthToken: String
-) -> Bool {
-    guard let peerId = ghostBaseBotPeerIdFromToken(botAuthToken) else {
-        return false
+    static func rejection(_ code: String) -> Self {
+        switch code {
+        case "ACCESS_TOKEN_INVALID", "BOT_TOKEN_INVALID": return .invalidToken
+        case "API_ID_INVALID": return .apiIdInvalid
+        case "BOT_METHOD_INVALID": return .botMethodInvalid
+        default:
+            if code.hasPrefix("FLOOD_WAIT") { return .floodWait }
+            guard !code.isEmpty, code.utf8.count <= 96, code.utf8.allSatisfy({
+                (65...90).contains($0) || (48...57).contains($0) || $0 == 95 || $0 == 45 || $0 == 46
+            }) else { return .unavailable }
+            return .rpc(code)
+        }
     }
 
-    return UserDefaults.standard.bool(
-        forKey: "jerkgram.BotAccount.\(peerId.toInt64())"
-    )
+    static func peer(_ value: String) -> Int64? {
+        guard let delimiter = value.firstIndex(of: ":"), value.index(after: delimiter) != value.endIndex,
+              let id = Int64(value[..<delimiter]), id > 0, String(id) == value[..<delimiter] else { return nil }
+        return id
+    }
 }
 
-public func ghostBaseAuthorizeBot(
-    accountManager: AccountManager<TelegramAccountManagerTypes>,
-    account: UnauthorizedAccount,
-    apiId: Int32,
-    apiHash: String,
-    botAuthToken: String
-) -> Signal<Never, GhostBaseBotAuthorizationError> {
-    if ghostBaseBotAlreadyAdded(botAuthToken) {
-        Logger.shared.log(
-            "jerkgram.BotDedupe1",
-            "duplicate bot rejected before import"
-        )
-        return .fail(.alreadyAdded)
+private func importJerkgramBot(accountManager: AccountManager<TelegramAccountManagerTypes>, account: UnauthorizedAccount,
+                                apiId: Int32, apiHash: String, token: String, migrate: ((UnauthorizedAccount) -> Void)?)
+    -> Signal<(Api.auth.Authorization, UnauthorizedAccount), JerkgramBotSignInError> {
+    return account.network.request(Api.functions.auth.importBotAuthorization(flags: 0, apiId: apiId,
+        apiHash: apiHash, botAuthToken: token), automaticFloodWait: false)
+    |> map { ($0, account) }
+    |> `catch` { error -> Signal<(Api.auth.Authorization, UnauthorizedAccount), JerkgramBotSignInError> in
+        let code = error.errorDescription ?? ""
+        guard let migrate, let dc = JerkgramBotSignInError.migration(code), dc != account.masterDatacenterId else {
+            return .fail(.rejection(code))
+        }
+        // The native migration replaces the exclusive keychain immediately.
+        // Finish handing it to the phone form even if the bot form goes away.
+        // The retry itself stays cancellable.
+        let replacement = Signal<UnauthorizedAccount, JerkgramBotSignInError> { subscriber in
+            let _ = (account.changedMasterDatacenterId(accountManager: accountManager, masterDatacenterId: dc)
+            |> deliverOnMainQueue).startStandalone(next: { next in
+                guard next.id == account.id, next.testingEnvironment == account.testingEnvironment,
+                      next.masterDatacenterId == dc else { subscriber.putError(.unavailable); return }
+                migrate(next)
+                subscriber.putNext(next)
+                subscriber.putCompletion()
+            })
+            return EmptyDisposable
+        }
+        return replacement |> mapToSignal { next in
+            importJerkgramBot(accountManager: accountManager, account: next, apiId: apiId, apiHash: apiHash,
+                              token: token, migrate: nil)
+        }
     }
+}
 
-    return ghostBaseImportBotAuthorization(
-        accountManager: accountManager,
-        account: account,
-        apiId: apiId,
-        apiHash: apiHash,
-        botAuthToken: botAuthToken,
-        didMigrate: false
-    )
-    |> mapToSignal {
-        result -> Signal<Never, GhostBaseBotAuthorizationError> in
+// A logout marks the current record before cleanup removes it. A late
+// login must never overwrite that mark or move a record across environments.
+func jerkgramBotLoginOwner(_ transaction: AccountManagerModifier<TelegramAccountManagerTypes>, _ id: AccountRecordId,
+                           testing: Bool) -> Bool {
+    let attributes: [TelegramAccountRecordAttribute]
+    if let pending = transaction.getCurrentAuth() {
+        guard pending.id == id else { return false }
+        attributes = pending.attributes
+    } else {
+        guard let (current, values) = transaction.getCurrent(), current == id else { return false }
+        attributes = values
+    }
+    return jerkgramBotRecordAllowed(attributes, testing: testing)
+}
 
-        let (authorization, authorizedAccount) = result
+// Historical sync also runs on non-primary accounts. Only the login path
+// needs current/pending selection, both paths require a live matching record.
+func jerkgramBotRecordAllowed(_ attributes: [TelegramAccountRecordAttribute], testing: Bool) -> Bool {
+    var environment: AccountEnvironment?
+    for attribute in attributes {
+        switch attribute {
+        case .loggedOut:
+            return false
+        case let .environment(value):
+            if let environment, environment != value.environment { return false }
+            environment = value.environment
+        default:
+            break
+        }
+    }
+    // SharedAccountContext treats a missing legacy attribute as production.
+    return (environment ?? .production) == (testing ? .test : .production)
+}
 
-        switch authorization {
-        case let .authorization(data):
-            if let futureAuthToken = data.futureAuthToken {
-                storeFutureLoginToken(
-                    accountManager: accountManager,
-                    token: futureAuthToken.makeData()
-                )
-            }
-
-            let user = TelegramUser(user: data.user)
-
-            var isSupportUser = false
-            if let phone = user.phone, phone.hasPrefix("42") {
-                isSupportUser = true
-            }
-
-            return ghostBaseBotInitialState(account: authorizedAccount)
-            |> castError(GhostBaseBotAuthorizationError.self)
-            |> mapToSignal {
-                initialState -> Signal<Never, GhostBaseBotAuthorizationError> in
-
-                return authorizedAccount.postbox.transaction {
-                    transaction -> Signal<Void, NoError> in
-
-                    let state = AuthorizedAccountState(
-                        isTestingEnvironment:
-                            authorizedAccount.testingEnvironment,
-                        masterDatacenterId:
-                            authorizedAccount.masterDatacenterId,
-                        peerId: user.id,
-                        state: initialState,
-                        invalidatedChannels: []
-                    )
-
-                    initializedAppSettingsAfterLogin(
-                        transaction: transaction,
-                        appVersion:
-                            authorizedAccount.networkArguments.appVersion,
-                        syncContacts: false
-                    )
-
-                    transaction.updatePeersInternal(
-                        [user],
-                        update: { _, updated in
-                            return updated
-                        }
-                    )
-                    transaction.setState(state)
-                    jerkgramRenewBotBridgeGeneration(transaction: transaction, recordId: authorizedAccount.id.int64, user: user, testing: authorizedAccount.testingEnvironment)
-
-                    UserDefaults.standard.set(
-                        true,
-                        forKey:
-                            "jerkgram.BotAccount.\(user.id.toInt64())"
-                    )
-
-                    return accountManager.transaction {
-                        transaction -> Void in
-
-                        switchToAuthorizedAccount(
-                            transaction: transaction,
-                            account: authorizedAccount,
-                            isSupportUser: isSupportUser
-                        )
+private func finishJerkgramBotLogin(accountManager: AccountManager<TelegramAccountManagerTypes>, account: UnauthorizedAccount,
+                                    user: TelegramUser, state: AuthorizedAccountState.State?, future: Data?) -> Signal<Never, JerkgramBotSignInError> {
+    // Once the first store starts committing, leaving the screen must not
+    // interrupt the handoff between Postbox and the account manager.
+    return Signal { subscriber in
+        let start = accountManager.transaction { transaction in
+            (jerkgramBotLoginOwner(transaction, account.id, testing: account.testingEnvironment), transaction.getCurrentAuth()?.id == account.id)
+        }
+        |> mapToSignal { current, creating -> Signal<Bool, NoError> in
+            guard current else { return .single(false) }
+            return account.postbox.transaction { transaction -> Bool in
+                if let state = transaction.getState() {
+                    guard let pending = state as? UnauthorizedAccountState,
+                          pending.isTestingEnvironment == account.testingEnvironment else { return false }
+                    switch pending.contents {
+                    case .empty, .phoneEntry: break
+                    default: return false
                     }
+                } else if !creating {
+                    // With another account present the phone form opens directly,
+                    // before a new auth record has written any Postbox state.
+                    return false
                 }
-                |> switchToLatest
-                |> ignoreValues
-                |> castError(GhostBaseBotAuthorizationError.self)
+                initializedAppSettingsAfterLogin(transaction: transaction, appVersion: account.networkArguments.appVersion, syncContacts: false)
+                transaction.updatePeersInternal([user], update: { _, updated in updated })
+                transaction.setState(AuthorizedAccountState(isTestingEnvironment: account.testingEnvironment,
+                    masterDatacenterId: account.masterDatacenterId, peerId: user.id, state: state, invalidatedChannels: []))
+                JerkgramBotHistoryOwner(record: account.id.int64, peer: user.id, testing: account.testingEnvironment).newLogin(transaction)
+                return true
             }
-
-        case .authorizationSignUpRequired:
-            return .fail(.signUpRequired)
         }
+        |> mapToSignal { written -> Signal<Bool, NoError> in
+            guard written else { return .single(false) }
+            return account.postbox.transaction { transaction -> Bool in
+                guard let actual = transaction.getState() as? AuthorizedAccountState,
+                      actual.peerId == user.id, actual.isTestingEnvironment == account.testingEnvironment,
+                      actual.masterDatacenterId == account.masterDatacenterId,
+                      let peer = transaction.getPeer(user.id) as? TelegramUser, peer.botInfo != nil else { return false }
+                return true
+            }
+        }
+        |> mapToSignal { verified -> Signal<Bool, NoError> in
+            guard verified else { return .single(false) }
+            return accountManager.transaction { transaction -> Bool in
+                guard jerkgramBotLoginOwner(transaction, account.id, testing: account.testingEnvironment) else { return false }
+                switchToAuthorizedAccount(transaction: transaction, account: account, isSupportUser: false)
+                return true
+            }
+        }
+        |> mapToSignal { switched -> Signal<Bool, NoError> in
+            guard switched else { return .single(false) }
+            return accountManager.transaction { transaction in
+                transaction.getCurrentAuth() == nil &&
+                    jerkgramBotLoginOwner(transaction, account.id, testing: account.testingEnvironment)
+            }
+        }
+        let _ = start.startStandalone(next: { ok in
+            guard ok else { subscriber.putError(.unavailable); return }
+            let id = user.id.toInt64()
+            let marker = account.testingEnvironment ? ~id : id
+            // A presentation fallback while the peer for the header loads.
+            // Never use this preference to authorize or exclude an account.
+            UserDefaults.standard.set(true, forKey: "jerkgram.BotAccount.\(marker)")
+            if let future { storeFutureLoginToken(accountManager: accountManager, token: future) }
+            subscriber.putCompletion()
+        })
+        return EmptyDisposable
     }
 }
 
+/// The token is input to Telegram's sign-in request only. Use live accounts
+/// for duplicate detection; a legacy badge can outlive a signed-out bot.
+public func jerkgramSignInBot(accountManager: AccountManager<TelegramAccountManagerTypes>, account: UnauthorizedAccount,
+                              apiId: Int32, apiHash: String, token: String, active: Signal<Set<Int64>, NoError>,
+                              accountUpdated: @escaping (UnauthorizedAccount) -> Void)
+    -> Signal<Never, JerkgramBotSignInError> {
+    guard let expected = JerkgramBotSignInError.peer(token) else { return .fail(.invalidToken) }
+    return combineLatest(active, accountManager.transaction {
+        jerkgramBotLoginOwner($0, account.id, testing: account.testingEnvironment)
+    })
+    |> take(1)
+    |> castError(JerkgramBotSignInError.self)
+    |> mapToSignal { peers, current -> Signal<(Api.auth.Authorization, UnauthorizedAccount), JerkgramBotSignInError> in
+        guard current else { return .fail(.unavailable) }
+        guard !peers.contains(expected) else { return .fail(.alreadyAdded) }
+        return importJerkgramBot(accountManager: accountManager, account: account, apiId: apiId, apiHash: apiHash,
+                                 token: token, migrate: accountUpdated)
+    }
+    |> mapToSignal { result, updated -> Signal<Never, JerkgramBotSignInError> in
+        guard case let .authorization(data) = result else { return .fail(.signUpRequired) }
+        let user = TelegramUser(user: data.user)
+        guard user.botInfo != nil, user.id.id._internalGetInt64Value() == expected,
+              updated.id == account.id, updated.testingEnvironment == account.testingEnvironment else { return .fail(.invalidToken) }
+        let initial = updated.network.request(Api.functions.updates.getState(), automaticFloodWait: false)
+        |> map { response -> AuthorizedAccountState.State? in
+            switch response {
+            case let .state(value):
+                return AuthorizedAccountState.State(pts: value.pts, qts: value.qts, date: value.date, seq: value.seq)
+            }
+        }
+        |> `catch` { _ -> Signal<AuthorizedAccountState.State?, NoError> in .single(nil) }
+        return combineLatest(initial, active)
+        |> take(1)
+        |> castError(JerkgramBotSignInError.self)
+        |> mapToSignal { state, peers -> Signal<Never, JerkgramBotSignInError> in
+            guard !peers.contains(expected) else { return .fail(.alreadyAdded) }
+            return finishJerkgramBotLogin(accountManager: accountManager, account: updated, user: user,
+                                          state: state, future: data.futureAuthToken?.makeData())
+        }
+    }
+}
 
 public enum PasswordRecoveryError {
     case invalidCode

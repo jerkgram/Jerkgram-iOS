@@ -1,139 +1,33 @@
 import Foundation
-import JerkgramCore
 import Postbox
 import SwiftSignalKit
 internal import TelegramApi
 import MtProtoKit
 import EncryptionProvider
 
-private func ghostBaseMergeTranscriptionTextV11H(
-    previous: String,
-    incoming: String
-) -> String {
-    let previous = previous.trimmingCharacters(
-        in: .whitespacesAndNewlines
-    )
-    let incoming = incoming.trimmingCharacters(
-        in: .whitespacesAndNewlines
-    )
-
-    if previous.isEmpty {
-        return incoming
-    }
-    if incoming.isEmpty {
-        return previous
-    }
-
-    // Some transcription providers return the whole accumulated text on
-    // every update, while others return only the next/revised fragment.
-    if incoming.hasPrefix(previous) {
-        return incoming
-    }
-    if previous.hasPrefix(incoming) {
-        return previous
-    }
-
-    // Avoid duplicating a fragment when neighbouring chunks overlap.
-    let maximumOverlap = min(previous.count, incoming.count)
-
-    if maximumOverlap > 0 {
-        for length in stride(
-            from: maximumOverlap,
-            through: 1,
-            by: -1
-        ) {
-            let previousStart = previous.index(
-                previous.endIndex,
-                offsetBy: -length
-            )
-            let incomingEnd = incoming.index(
-                incoming.startIndex,
-                offsetBy: length
-            )
-
-            if previous[previousStart...] == incoming[..<incomingEnd] {
-                let remainder = incoming[incomingEnd...]
-
-                if remainder.isEmpty {
-                    return previous
-                }
-
-                let needsSpace =
-                    previous.last?.isWhitespace == false
-                    && remainder.first?.isWhitespace == false
-
-                return previous
-                    + (needsSpace ? " " : "")
-                    + remainder
-            }
-        }
-    }
-
-    return previous + " " + incoming
-}
-
-
-private enum GhostBaseRuntimeDiagnosticsV11G {
-    private static let queue = DispatchQueue(
-        label: "jerkgram.RuntimeDiagnostics.V11G",
-        qos: .utility
-    )
-    private static let key = "jerkgram.Runtime.Diagnostics.V11G"
-    private static let limit = 200
-    private static var lines: [String] = []
-    private static var didLoad = false
-    private static var eventsSinceFlush = 0
-    private static var lastFlush: Int64 = 0
-
-    static func record(_ event: String) {
-        // Release builds keep no persistent probe log on the update path.
-        _ = event
-    }
-}
-
-
 /// Messages: added (to a history, scheduled, quick replies), edited and deleted, and ephemeral replacements; what hangs
 /// off a message: polls, media and web pages, pins, views, reactions, transcriptions, extended media; drafts and
 /// delivery reports.
 extension ReplayContext {
-    private var allowsSupplementaryNativeHistory: Bool {
-        guard !self.postbox.jerkgramHistoryIsMainProcess,
-              let state = self.transaction.getState() as? AuthorizedAccountState,
-              state.peerId == self.accountPeerId, !state.isTestingEnvironment else { return false }
-        return true
-    }
-    private var nativeHistoryCaptureAllowed: Bool {
-        if self.jerkgramArchiveCaptureTicket != nil {
-            return JerkgramCaptureRecorder.nativeHistoryIsCurrent(self.jerkgramArchiveCaptureTicket)
+    func applyAddMessages(_ incoming: [StoreMessage], _ location: AddMessagesLocation) {
+        // A late difference can include a message already retained as deleted.
+        // Skip it before advancing threads, caching edits or ending typing drafts.
+        func retained(_ message: StoreMessage) -> Bool {
+            guard case let .Id(id) = message.id else { return false }
+            return self.retainedConversationRow(id)
         }
-        return self.allowsSupplementaryNativeHistory
-    }
-
-    private func preserveJerkgramMediaAfterCommit(_ message: Message) {
-        let accountPeerId = self.accountPeerId.toInt64()
-        let mediaBox = self.mediaBox
-        let ticket = self.jerkgramArchiveCaptureTicket
-        let supplementary = self.allowsSupplementaryNativeHistory
-        self.transaction.afterCommit {
-            ghostBaseScheduleDeletedMediaPreservation(accountPeerId: accountPeerId,
-                mediaBox: mediaBox, message: message, captureTicket: ticket, supplementaryAuthorized: supplementary)
+        // Keep the original buffer if nothing is retained. Each id needs
+        // only one probe, even in a mixed page.
+        var messages = incoming
+        if let first = incoming.firstIndex(where: retained) {
+            messages = []
+            messages.reserveCapacity(incoming.count - 1)
+            messages.append(contentsOf: incoming[..<first])
+            for message in incoming[(first + 1)...] where !retained(message) {
+                messages.append(message)
+            }
         }
-    }
-    private func recordJerkgramCapture(accountPeerId: Int64, chatPeerId: Int64, kind: JerkgramEventKind,
-                                        senderPeerId: Int64?, messageNamespace: Int32?, messageId: Int32?,
-                                        observedAtMs: Int64, payload: JerkgramEventPayload) {
-        guard let ticket = self.jerkgramArchiveCaptureTicket, accountPeerId == self.accountPeerId.toInt64() else { return }
-        // Copy value fields only: no transaction/ReplayContext retained. The
-        // canonical archive receives a committed observation, not a pre-commit
-        // replay, and the ticket still fences explicit clear/logout races.
-        self.transaction.afterCommit {
-            JerkgramCaptureRecorder.record(ticket: ticket, chatPeerId: chatPeerId, kind: kind,
-                senderPeerId: senderPeerId, messageNamespace: messageNamespace, messageId: messageId,
-                observedAtMs: observedAtMs, payload: payload)
-        }
-    }
-
-    func applyAddMessages(_ messages: [StoreMessage], _ location: AddMessagesLocation) {
+        guard !messages.isEmpty else { return }
         let atTheTop = location == .UpperHistoryBlock || location == .InOrder
         if atTheTop {
             for message in messages {
@@ -191,8 +85,6 @@ extension ReplayContext {
                 transaction.recordMessageEdit(message)
             }
         }
-
-        var messages = messages
 
         if atTheTop {
             // A stored draft's row goes to the first message by its author that replaces it, once per replay
@@ -253,8 +145,8 @@ extension ReplayContext {
         }
 
         let _ = transaction.addMessages(messages, location: location)
-        if atTheTop {
-            jerkgramIncludeBotMessagePeers(transaction: transaction, accountPeerId: accountPeerId, messages: messages)
+        if self.isBotAccount {
+            jerkgramIncludeStoredBotDialogs(messages, transaction: transaction)
         }
         if atTheTop {
             for message in messages {
@@ -451,382 +343,84 @@ extension ReplayContext {
         deleteEphemeralMessages(transaction: transaction, peerId: peerId, ids: ids)
     }
     
+    private func retainedConversationRow(_ id: MessageId) -> Bool {
+        guard id.namespace == Namespaces.Message.Cloud else { return false }
+        let ns = id.peerId.namespace
+        guard ns == Namespaces.Peer.CloudUser || ns == Namespaces.Peer.CloudGroup || ns == Namespaces.Peer.CloudChannel else { return false }
+        return transaction.hasLocalHistoryDeletion(id)
+    }
+
+    private func retainedForReplay(_ ids: [MessageId]) -> Set<MessageId> {
+        return self.messageHistory.retainedMessageIds(ids, preserving: { resources in
+            self.jerkgramPreservedResources.formUnion(resources)
+        })
+    }
+
     func applyDeleteMessagesWithGlobalIds(_ ids: [Int32]) {
-        // Keep the new counter invalidation and existing local archive capture.
-        let attributed = transaction.messageIdsForGlobalIds(ids).count
-        _internal_removeLocalSavedTagsGlobalIds(transaction: transaction, ids: ids)
-        let ghostBaseMessageIds = transaction.messageIdsForGlobalIds(ids)
-        let historyGeneration = JerkgramCaptureRecorder.nativeHistoryGeneration(self.jerkgramArchiveCaptureTicket)
-            ?? jerkgramNativeHistoryGeneration(transaction: transaction)
-        let ghostBaseSaveDeleted = self.nativeHistoryCaptureAllowed && ghostBaseMessageIds.allSatisfy { id in
-            JerkgramRetentionRuntime.shouldCapture(
-                accountPeerId: accountPeerId.toInt64(),
-                chatPeerId: id.peerId.toInt64(),
-                isSecretChat: id.peerId.namespace == Namespaces.Peer.SecretChat,
-                legacyToggleKey: "jerkgram.Messages.SaveDeleted"
-            )
-        }
-
-        if ghostBaseSaveDeleted {
-            for id in ghostBaseMessageIds {
-                transaction.updateMessage(id, update: { currentMessage in
-                    if (currentMessage.attributes.first(where: { $0 is GhostBaseMessageAttribute }) as? GhostBaseMessageAttribute)?.isDeleted == true {
-                        return .skip
-                    }
-                    self.preserveJerkgramMediaAfterCommit(currentMessage)
-                    self.recordJerkgramCapture(
-                        accountPeerId: accountPeerId.toInt64(),
-                        chatPeerId: currentMessage.id.peerId.toInt64(),
-                        kind: .deletedMessage,
-                        senderPeerId: currentMessage.author?.id.toInt64(),
-                        messageNamespace: currentMessage.id.namespace,
-                        messageId: currentMessage.id.id,
-                        observedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0),
-                        payload: JerkgramEventPayload(text: currentMessage.text)
-                    )
-                    if !currentMessage.media.isEmpty {
-                        self.recordJerkgramCapture(
-                            accountPeerId: accountPeerId.toInt64(),
-                            chatPeerId: currentMessage.id.peerId.toInt64(),
-                            kind: .recoveredMedia,
-                            senderPeerId: currentMessage.author?.id.toInt64(),
-                            messageNamespace: currentMessage.id.namespace,
-                            messageId: currentMessage.id.id,
-                            observedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0),
-                            payload: JerkgramEventPayload(
-                                mediaKind: "message-media",
-                                metadata: ["itemCount": String(currentMessage.media.count)]
-                            )
-                        )
-                    }
-                    var updatedAttributes = currentMessage.attributes
-                    let originalText: String? = currentMessage.text.isEmpty
-                        ? nil
-                        : currentMessage.text
-                    let attribute = (
-                        updatedAttributes.first(
-                            where: { $0 is GhostBaseMessageAttribute }
-                        ) as? GhostBaseMessageAttribute
-                    ).flatMap { previous in
-                        historyGeneration == nil || previous.historyGeneration == historyGeneration ? previous : nil
-                    } ?? GhostBaseMessageAttribute(
-                        originalText: originalText,
-                        editHistoryTexts: [],
-                        editHistoryDates: [],
-                        isDeleted: false,
-                        deletedAt: 0,
-                        originalEntities: currentMessage.textEntitiesAttribute?.entities ?? [],
-                        historyGeneration: historyGeneration
-                    )
-                    updatedAttributes.removeAll(
-                        where: { $0 is GhostBaseMessageAttribute }
-                    )
-                    updatedAttributes.append(
-                        attribute.withUpdatedDeleted(
-                            isDeleted: true,
-                            deletedAt: currentMessage.timestamp,
-                            observedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
-                        )
-                    )
-
-                    jerkgramIndexNativeHistoryCandidate(transaction: transaction, id: currentMessage.id)
-                    return .update(StoreMessage(
-                        id: currentMessage.id,
-                        customStableId: nil,
-                        globallyUniqueId: currentMessage.globallyUniqueId,
-                        groupingKey: currentMessage.groupingKey,
-                        threadId: currentMessage.threadId,
-                        timestamp: currentMessage.timestamp,
-                        flags: StoreMessageFlags(currentMessage.flags),
-                        tags: currentMessage.tags,
-                        globalTags: currentMessage.globalTags,
-                        localTags: currentMessage.localTags,
-                        forwardInfo: currentMessage.forwardInfo.flatMap(
-                            StoreMessageForwardInfo.init
-                        ),
-                        authorId: currentMessage.author?.id,
-                        text: currentMessage.text,
-                        attributes: updatedAttributes,
-                        media: currentMessage.media
-                    ))
-                })
-            }
-            GhostBaseRuntimeDiagnosticsV11G.record(
-                "global-delete preserved=\(ghostBaseMessageIds.count)"
-            )
-        } else {
-            var resourceIds: [MediaResourceId] = []
-            transaction.deleteMessagesWithGlobalIds(
-                ids,
-                forEachMedia: { media in
-                    addMessageMediaResourceIdsToRemove(
-                        media: media,
-                        resourceIds: &resourceIds
-                    )
-                }
-            )
-            if !resourceIds.isEmpty {
-                let _ = mediaBox.removeCachedResources(
-                    Array(Set(resourceIds)),
-                    force: true
-                ).start()
-            }
-            GhostBaseRuntimeDiagnosticsV11G.record(
-                "global-delete removed=\(ids.count)"
-            )
-        }
+        // An id that names no stored message names no chat: the counters that could count it are forgotten.
+        let attributed = transaction.messageIdsForGlobalIds(ids)
+        var resourceIds: [MediaResourceId] = []
+        let retained = Set(self.retainedForReplay(attributed).map(\.id))
+        let removed = retained.isEmpty ? ids : ids.filter { !retained.contains($0) }
+        transaction.deleteMessagesWithGlobalIds(removed, forEachMedia: { media in
+            addMessageMediaResourceIdsToRemove(media: media, resourceIds: &resourceIds)
+        })
+        self.jerkgramCloudRemovalCandidates.formUnion(resourceIds)
         deletedMessageIds.append(contentsOf: ids.map { .global($0) })
-        if attributed < Set(ids).count {
+        pruneDeletedSavedMessageLinks(transaction: transaction, ids: attributed)
+        if attributed.count < Set(ids).count {
             forgetMessageCountersOfUnattributedIds(transaction: transaction)
         }
     }
     
     func applyDeleteMessages(_ ids: [MessageId]) {
-        _internal_removeLocalSavedTagsMessages(transaction: transaction, ids: ids)
-        let historyGeneration = JerkgramCaptureRecorder.nativeHistoryGeneration(self.jerkgramArchiveCaptureTicket)
-            ?? jerkgramNativeHistoryGeneration(transaction: transaction)
-        let ghostBaseSaveDeleted = self.nativeHistoryCaptureAllowed && ids.allSatisfy { id in
-            JerkgramRetentionRuntime.shouldCapture(
-                accountPeerId: accountPeerId.toInt64(),
-                chatPeerId: id.peerId.toInt64(),
-                isSecretChat: id.peerId.namespace == Namespaces.Peer.SecretChat,
-                legacyToggleKey: "jerkgram.Messages.SaveDeleted"
-            )
-        }
-
-        if ghostBaseSaveDeleted {
-            for id in ids {
-                guard let currentMessage = transaction.getMessage(id),
-                      (currentMessage.attributes.first(where: { $0 is GhostBaseMessageAttribute }) as? GhostBaseMessageAttribute)?.isDeleted != true else {
-                    continue
-                }
-                self.preserveJerkgramMediaAfterCommit(currentMessage)
-                self.recordJerkgramCapture(
-                        accountPeerId: accountPeerId.toInt64(),
-                        chatPeerId: currentMessage.id.peerId.toInt64(),
-                        kind: .deletedMessage,
-                        senderPeerId: currentMessage.author?.id.toInt64(),
-                        messageNamespace: currentMessage.id.namespace,
-                        messageId: currentMessage.id.id,
-                        observedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0),
-                        payload: JerkgramEventPayload(text: currentMessage.text)
-                )
-                    if !currentMessage.media.isEmpty {
-                        self.recordJerkgramCapture(
-                            accountPeerId: accountPeerId.toInt64(),
-                            chatPeerId: currentMessage.id.peerId.toInt64(),
-                            kind: .recoveredMedia,
-                            senderPeerId: currentMessage.author?.id.toInt64(),
-                            messageNamespace: currentMessage.id.namespace,
-                            messageId: currentMessage.id.id,
-                            observedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0),
-                            payload: JerkgramEventPayload(
-                                mediaKind: "message-media",
-                                metadata: ["itemCount": String(currentMessage.media.count)]
-                            )
-                        )
-                    }
-                var updatedAttributes = currentMessage.attributes
-                let originalText: String? = currentMessage.text.isEmpty
-                    ? nil
-                    : currentMessage.text
-                let attribute = (
-                    updatedAttributes.first(
-                        where: { $0 is GhostBaseMessageAttribute }
-                    ) as? GhostBaseMessageAttribute
-                ).flatMap { previous in
-                    historyGeneration == nil || previous.historyGeneration == historyGeneration ? previous : nil
-                } ?? GhostBaseMessageAttribute(
-                    originalText: originalText,
-                    editHistoryTexts: [],
-                    editHistoryDates: [],
-                    isDeleted: false,
-                    deletedAt: 0,
-                    originalEntities: currentMessage.textEntitiesAttribute?.entities ?? [],
-                    historyGeneration: historyGeneration
-                )
-                updatedAttributes.removeAll(
-                    where: { $0 is GhostBaseMessageAttribute }
-                )
-                updatedAttributes.append(
-                    attribute.withUpdatedDeleted(
-                        isDeleted: true,
-                        deletedAt: currentMessage.timestamp,
-                        observedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
-                    )
-                )
-
-                jerkgramIndexNativeHistoryCandidate(transaction: transaction, id: id)
-                transaction.updateMessage(id, update: { currentMessage in
-                    return .update(StoreMessage(
-                        id: currentMessage.id,
-                        customStableId: nil,
-                        globallyUniqueId: currentMessage.globallyUniqueId,
-                        groupingKey: currentMessage.groupingKey,
-                        threadId: currentMessage.threadId,
-                        timestamp: currentMessage.timestamp,
-                        flags: StoreMessageFlags(currentMessage.flags),
-                        tags: currentMessage.tags,
-                        globalTags: currentMessage.globalTags,
-                        localTags: currentMessage.localTags,
-                        forwardInfo: currentMessage.forwardInfo.flatMap(
-                            StoreMessageForwardInfo.init
-                        ),
-                        authorId: currentMessage.author?.id,
-                        text: currentMessage.text,
-                        attributes: updatedAttributes,
-                        media: currentMessage.media
-                    ))
-                })
-            }
-            GhostBaseRuntimeDiagnosticsV11G.record(
-                "local-delete preserved=\(ids.count)"
-            )
-        } else {
-            _internal_deleteMessages(
-                transaction: transaction,
-                mediaBox: mediaBox,
-                ids: ids,
-                localSavedTagsAlreadyRemoved: true,
-                manualAddMessageThreadStatsDifference: {
-                    id, add, remove in
-                    self.addMessageThreadStatsDifference(
-                        threadKey: id,
-                        remove: remove,
-                        addedMessagePeer: nil,
-                        addedMessageId: nil,
-                        isOutgoing: false
-                    )
-                }
-            )
-            GhostBaseRuntimeDiagnosticsV11G.record(
-                "local-delete removed=\(ids.count)"
-            )
-        }
-        deletedMessageIds.append(
-            contentsOf: ids.map { .messageId($0) }
-        )
+        let retained = self.retainedForReplay(ids)
+        let removed = retained.isEmpty ? ids : ids.filter { !retained.contains($0) }
+        _internal_deleteMessages(transaction: transaction, mediaBox: mediaBox, ids: removed, manualAddMessageThreadStatsDifference: { id, add, remove in
+            self.addMessageThreadStatsDifference(threadKey: id, remove: remove, addedMessagePeer: nil, addedMessageId: nil, isOutgoing: false)
+        })
+        pruneDeletedSavedMessageLinks(transaction: transaction, ids: ids)
+        deletedMessageIds.append(contentsOf: ids.map { .messageId($0) })
     }
     
     func applyUpdateMinAvailableMessage(_ id: MessageId) {
-        _internal_removeLocalSavedTagsRange(transaction: transaction, peerId: id.peerId, namespaces: .just(Set([id.namespace])), scope: LocalSavedTagsDeletionScope(maxId: id.id))
         if let message = transaction.getMessage(id) {
             updatePeerChatInclusionWithMinTimestamp(transaction: transaction, id: id.peerId, minTimestamp: message.timestamp, forceRootGroupIfNotExists: false)
         }
         var resourceIds: [MediaResourceId] = []
-        transaction.deleteMessagesInRange(peerId: id.peerId, namespace: id.namespace, minId: 1, maxId: id.id, forEachMedia: { media in
+        jerkgramDeleteSynchronizedRange(transaction: transaction, peerId: id.peerId, namespace: id.namespace, minId: 1, maxId: id.id, forEachMedia: { media in
             addMessageMediaResourceIdsToRemove(media: media, resourceIds: &resourceIds)
         })
-        if !resourceIds.isEmpty {
-            let _ = mediaBox.removeCachedResources(Array(Set(resourceIds)), force: true).start()
-        }
+        self.jerkgramCloudRemovalCandidates.formUnion(resourceIds)
     }
     
     func applyEditMessage(_ id: MessageId, _ message: StoreMessage) {
-        let localSavedTagsPrevious = id.peerId == accountPeerId && id.namespace == Namespaces.Message.Cloud ? transaction.getMessage(id) : nil
+        guard case let .Id(updatedId) = message.id, updatedId == id else { return }
+        var skipped = false
         var generatedEvent: (reactionAuthor: Peer, reaction: MessageReaction.Reaction, message: Message, timestamp: Int32)?
         transaction.updateMessage(id, update: { previousMessage in
+            guard !jerkgramIsSavedHistoryDeletion(previousMessage) else {
+                skipped = true
+                return .skip
+            }
             let peers: [PeerId:Peer] = previousMessage.peers.reduce([:], { current, value in
                 var current = current
                 current[value.0] = value.1
                 return current
             })
 
-            let mergedMessage = mergedServerMessageUpdate(previous: previousMessage, updated: message)
-            var updatedAttributes = mergedMessage.attributes
-            let historyGeneration = JerkgramCaptureRecorder.nativeHistoryGeneration(self.jerkgramArchiveCaptureTicket)
-                ?? jerkgramNativeHistoryGeneration(transaction: transaction)
-            let ghostBaseSaveEditHistory = self.nativeHistoryCaptureAllowed
-                && JerkgramRetentionRuntime.shouldCapture(
-                accountPeerId: accountPeerId.toInt64(),
-                chatPeerId: id.peerId.toInt64(),
-                isSecretChat: id.peerId.namespace == Namespaces.Peer.SecretChat,
-                legacyToggleKey: "jerkgram.Messages.SaveEditHistory"
-            )
-
-            if let previousAttribute = previousMessage.attributes.first(
-                where: { $0 is GhostBaseMessageAttribute }
-            ) as? GhostBaseMessageAttribute {
-                updatedAttributes.removeAll(
-                    where: { $0 is GhostBaseMessageAttribute }
-                )
-                updatedAttributes.append(previousAttribute)
-            }
-
-            // Telegram captions and ordinary message bodies both live in message.text.
-            // Keep empty -> caption and caption -> empty transitions as real versions.
-            let previousEntities = previousMessage.textEntitiesAttribute?.entities ?? []
-            let updatedEntities = (message.attributes.first(where: { $0 is TextEntitiesMessageAttribute }) as? TextEntitiesMessageAttribute)?.entities ?? []
-            let previousInlineStickerFiles = (previousMessage.attributes.first(where: { $0 is EmbeddedMediaStickersMessageAttribute }) as? EmbeddedMediaStickersMessageAttribute)?.files ?? []
-            // Capture text transitions and entity-only edits.
-            if ghostBaseSaveEditHistory,
-               (previousMessage.attributes.first(where: { $0 is GhostBaseMessageAttribute }) as? GhostBaseMessageAttribute)?.isDeleted != true,
-               previousMessage.text != message.text || previousEntities != updatedEntities {
-                self.recordJerkgramCapture(
-                    accountPeerId: accountPeerId.toInt64(),
-                    chatPeerId: id.peerId.toInt64(),
-                    kind: .editedMessage,
-                    senderPeerId: previousMessage.author?.id.toInt64(),
-                    messageNamespace: id.namespace,
-                    messageId: id.id,
-                    observedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0),
-                    payload: JerkgramEventPayload(
-                        text: message.text,
-                        previousText: previousMessage.text
-                    )
-                )
-                // A history entry describes an edit event: `previousMessage`
-                // is what existed before the edit, while the date shown above
-                // that saved version must be the date on which it was changed.
-                let editEventDate = (
-                    message.attributes.first(
-                        where: { $0 is EditedMessageAttribute }
-                    ) as? EditedMessageAttribute
-                )?.date ?? message.timestamp
-                var attribute = previousMessage.attributes.first(
-                    where: { $0 is GhostBaseMessageAttribute }
-                ) as? GhostBaseMessageAttribute
-
-                if attribute == nil || (historyGeneration != nil && attribute?.historyGeneration != historyGeneration) {
-                    attribute = GhostBaseMessageAttribute(
-                        originalText: previousMessage.text,
-                        editHistoryTexts: [],
-                        editHistoryDates: [],
-                        isDeleted: false,
-                        deletedAt: 0,
-                        originalEntities: previousEntities,
-                        historyGeneration: historyGeneration,
-                        originalObservedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
-                    )
-                }
-
-                if let updatedAttribute = attribute?.withAddedEditVersion(
-                    text: previousMessage.text,
-                    date: editEventDate,
-                    entities: previousEntities,
-                    inlineStickerFiles: previousInlineStickerFiles,
-                    observedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
-                ) {
-                    updatedAttributes.removeAll(
-                        where: { $0 is GhostBaseMessageAttribute }
-                    )
-                    updatedAttributes.append(updatedAttribute)
-                    jerkgramIndexNativeHistoryCandidate(transaction: transaction, id: id)
-                    GhostBaseRuntimeDiagnosticsV11G.record(
-                        "edit-history peer=\(id.peerId.toInt64())"
-                    )
-                }
-            }
-
-            if let message = locallyRenderedMessage(message: message, peers: peers) {
+            let incoming = locallyRenderedMessage(message: message, peers: peers)
+            if let message = incoming {
                 generatedEvent = reactionGeneratedEvent(previousMessage.reactionsAttribute, message.reactionsAttribute, message: message, transaction: transaction)
             }
 
-            return .update(mergedMessage.withUpdatedAttributes(updatedAttributes))
+            let merged = mergedServerMessageUpdate(previous: previousMessage, updated: message)
+            return .update(self.messageHistory.withPreviousVersion(previousMessage, incoming: incoming, merged: merged))
         })
-        if let previous = localSavedTagsPrevious, let current = transaction.getMessage(id), previous.timestamp != current.timestamp || previous.threadId != current.threadId {
-            _ = transaction.updateLocalSavedTagsMetadata(selfPeerId: accountPeerId, messages: [LocalSavedTagMessage(id: current.id, timestamp: current.timestamp, threadId: current.threadId)])
-        }
+        guard !skipped else { return }
+        // A fetch in flight may be bringing the message with its old content, over the edited one or, with none stored
+        // here, instead of it; it stores this edit in its place (Postbox's record of recent edits,
+        // `fetchedMessagesWithRecentEdits`; owner decision 2026-10-25).
         transaction.recordMessageEdit(message)
         if let generatedEvent = generatedEvent {
             addedReactionEvents.append(generatedEvent)
@@ -1008,27 +602,14 @@ extension ReplayContext {
     }
     
     func applyUpdateAudioTranscription(_ messageId: MessageId, _ id: Int64, _ isPending: Bool, _ text: String) {
-        transaction.updateMessage(messageId, update: { currentMessage in
-            var attributes = currentMessage.attributes
-            var found = false
-            loop: for j in 0 ..< attributes.count {
-                if let attribute = attributes[j] as? AudioTranscriptionMessageAttribute {
-                    let accumulatedText = ghostBaseMergeTranscriptionTextV11H(previous: attribute.text, incoming: text)
-                    attributes[j] = AudioTranscriptionMessageAttribute(id: id, text: accumulatedText, isPending: isPending, didRate: attribute.didRate, error: nil)
-                    found = true
-                    break loop
-                }
-            }
-            if !found {
-                attributes.append(AudioTranscriptionMessageAttribute(id: id, text: text, isPending: isPending, didRate: false, error: nil))
-            }
-
-            return .update(StoreMessage(updating: currentMessage, attributes: attributes, tags: currentMessage.tags))
-        })
+        guard !self.retainedConversationRow(messageId) else { return }
+        let incoming = AudioTranscriptionMessageAttribute(id: id, text: text, isPending: isPending, didRate: false, error: nil)
+        AudioTranscriptionUpdate.push(incoming).apply(transaction: transaction, messageId: messageId, pushSource: self.postbox)
     }
     
     func applyUpdateExtendedMedia(_ messageId: MessageId, _ apiExtendedMedia: [Api.MessageExtendedMedia]) {
         transaction.updateMessage(messageId, update: { currentMessage in
+            guard !jerkgramIsSavedHistoryDeletion(currentMessage) else { return .skip }
             var media = currentMessage.media
             let invoice = media.first(where: { $0 is TelegramMediaInvoice }) as? TelegramMediaInvoice
             let paidContent = media.first(where: { $0 is TelegramMediaPaidContent }) as? TelegramMediaPaidContent
@@ -1064,6 +645,7 @@ extension ReplayContext {
     func applyUpdateMessageWidgetData(_ messageId: MessageId, chatData: MessageWidgetDataChange, publicData: MessageWidgetDataChange, publicDataHash: Int64?) {
         var edited: StoreMessage?
         transaction.updateMessage(messageId, update: { currentMessage in
+            guard !jerkgramIsSavedHistoryDeletion(currentMessage) else { return .skip }
             guard let widget = currentMessage.media.first(where: { $0 is TelegramMediaWidget }) as? TelegramMediaWidget else {
                 return .skip
             }
@@ -1085,366 +667,18 @@ extension ReplayContext {
     }
 }
 
-
-// Dedicated derivative collection; no collision with Next archive collections
-// 41–45 or upstream collection IDs. Only message identities, no copied text.
-private let jerkgramNativeHistoryIndexCollection = applicationSpecificItemCacheCollectionId(57)
-private struct JerkgramNativeHistoryIndexMarker: Codable { let version: Int }
-
-private func jerkgramNativeHistoryIndexKey(_ id: MessageId) -> ValueBoxKey {
-    let key = ValueBoxKey(length: 16)
-    key.setInt64(0, value: id.peerId.toInt64())
-    key.setInt32(8, value: id.namespace)
-    key.setInt32(12, value: id.id)
-    return key
-}
-
-func jerkgramIndexNativeHistoryCandidate(transaction: Transaction, id: MessageId) {
-    if let entry = CodableEntry(JerkgramNativeHistoryIndexMarker(version: 1)) {
-        transaction.putItemCacheEntry(id: ItemCacheEntryId(collectionId: jerkgramNativeHistoryIndexCollection,
-            key: jerkgramNativeHistoryIndexKey(id)), entry: entry)
-    }
-}
-
-private func jerkgramRemoveNativeHistoryIndex(transaction: Transaction, id: MessageId) {
-    transaction.removeItemCacheEntry(id: ItemCacheEntryId(collectionId: jerkgramNativeHistoryIndexCollection,
-        key: jerkgramNativeHistoryIndexKey(id)))
-}
-
-/// Non-content durable intent inside the exact account Postbox. A restarted
-/// sweep can finish old rows without discarding any newer-generation capture.
-private struct JerkgramNativeHistoryClearState: Codable {
-    let generation: String
-    let pending: Bool
-}
-
-private let jerkgramNativeHistoryClearKey = applicationSpecificPreferencesKey(0x4a4b)
-
-private func jerkgramNativeHistoryClearState(transaction: Transaction) -> JerkgramNativeHistoryClearState? {
-    return transaction.getPreferencesEntry(key: jerkgramNativeHistoryClearKey)?.get(JerkgramNativeHistoryClearState.self)
-}
-
-func jerkgramNativeHistoryGeneration(transaction: Transaction) -> String? {
-    return jerkgramNativeHistoryClearState(transaction: transaction)?.generation
-}
-
-/// Remove only the custom history attribute from a still-live Telegram row;
-/// retain current text, media, identities, flags, and every unrelated attribute.
-/// A row explicitly marked retained/deleted is a local ghost copy and may be
-/// removed by the user's local clear, without a server RPC.
-private func jerkgramClearNativeMessageHistoryRow(transaction: Transaction, id: MessageId, generation: String) {
-    guard let message = transaction.getMessage(id),
-          let attribute = message.attributes.first(where: { $0 is GhostBaseMessageAttribute }) as? GhostBaseMessageAttribute else {
-        jerkgramRemoveNativeHistoryIndex(transaction: transaction, id: id)
-        return
-    }
-    guard attribute.historyGeneration != generation else { return }
-    jerkgramRemoveNativeHistoryIndex(transaction: transaction, id: id)
-    if attribute.isDeleted {
-        transaction.deleteMessages([id], forEachMedia: nil)
-    } else {
-        transaction.updateMessage(id, update: { current in
-            let kept = current.attributes.filter { !($0 is GhostBaseMessageAttribute) }
-            return .update(StoreMessage(id: current.id, customStableId: nil,
-                globallyUniqueId: current.globallyUniqueId, groupingKey: current.groupingKey,
-                threadId: current.threadId, timestamp: current.timestamp, flags: StoreMessageFlags(current.flags),
-                tags: current.tags, globalTags: current.globalTags, localTags: current.localTags,
-                forwardInfo: current.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: current.author?.id,
-                text: current.text, attributes: kept, media: current.media))
-        })
-    }
-}
-
-func jerkgramClearNativeMessageHistoryPage(transaction: Transaction, after: MessageIndex?, generation: String) -> MessageIndex? {
-    let page = transaction.scanMessageAttributesPage(after: after, limit: 128, matches: { _, attributes in
-        attributes.contains { ($0 as? GhostBaseMessageAttribute).map { $0.historyGeneration != generation } ?? false }
-    })
-    for id in page.ids {
-        jerkgramClearNativeMessageHistoryRow(transaction: transaction, id: id, generation: generation)
-    }
-    return page.next
-}
-
-private func jerkgramClearNativeHistoryIndexPage(transaction: Transaction, after: ValueBoxKey?, generation: String) -> ValueBoxKey? {
-    let keys = transaction.itemCacheKeys(collectionId: jerkgramNativeHistoryIndexCollection, after: after, limit: 64)
-    for key in keys {
-        if key.length != 16 {
-            transaction.removeItemCacheEntry(id: ItemCacheEntryId(collectionId: jerkgramNativeHistoryIndexCollection, key: key))
-            continue
-        }
-        let id = MessageId(peerId: PeerId(key.getInt64(0)), namespace: key.getInt32(8), id: key.getInt32(12))
-        jerkgramClearNativeMessageHistoryRow(transaction: transaction, id: id, generation: generation)
-    }
-    return keys.count == 64 ? keys.last : nil
-}
-
-/// Called only from the explicit Data & Backup action after its canonical
-/// clear commits and publishes a new generation. Each page is a native
-/// transaction; fresh-generation captures continue while the sweep yields.
-public func jerkgramClearNativeMessageHistory(account: Account, generation: String) -> Signal<Bool, NoError> {
-    return jerkgramSweepNativeMessageHistory(account: account, generation: generation, explicitStart: true)
-}
-
-private func jerkgramSweepNativeMessageHistory(account: Account, generation: String, explicitStart: Bool) -> Signal<Bool, NoError> {
-    let queue = Queue.concurrentDefaultQueue()
-    let peer = account.peerId
-    let testing = account.testingEnvironment
-    func sweepIndex(after: ValueBoxKey?) -> Signal<Bool, NoError> {
-        return account.postbox.transaction { transaction -> (valid: Bool, next: ValueBoxKey?) in
-            guard account.jerkgramArchiveAccessAllowed(),
-                  let state = transaction.getState() as? AuthorizedAccountState,
-                  state.peerId == peer, state.isTestingEnvironment == testing,
-                  let saved = jerkgramNativeHistoryClearState(transaction: transaction),
-                  saved.pending && saved.generation == generation else { return (false, nil) }
-            let next = jerkgramClearNativeHistoryIndexPage(transaction: transaction, after: after, generation: generation)
-            if next == nil {
-                transaction.updatePreferencesEntry(key: jerkgramNativeHistoryClearKey, { _ in
-                    PreferencesEntry(JerkgramNativeHistoryClearState(generation: generation, pending: false))
-                })
-            }
-            return (true, next)
-        }
-        |> mapToSignal { result -> Signal<Bool, NoError> in
-            guard result.valid else { return .single(false) }
-            if let next = result.next { return sweepIndex(after: next) |> delay(0.025, queue: queue) }
-            return .single(account.jerkgramArchiveAccessAllowed())
-        }
-    }
-    func sweep(after: MessageIndex?, first: Bool) -> Signal<Bool, NoError> {
-        return account.postbox.transaction { transaction -> (valid: Bool, next: MessageIndex?) in
-            guard account.jerkgramArchiveAccessAllowed(),
-                  let state = transaction.getState() as? AuthorizedAccountState,
-                  state.peerId == peer, state.isTestingEnvironment == testing else { return (false, nil) }
-            if first && explicitStart {
-                // Install marker and first page in the same native transaction.
-                transaction.updatePreferencesEntry(key: jerkgramNativeHistoryClearKey, { _ in
-                    PreferencesEntry(JerkgramNativeHistoryClearState(generation: generation, pending: true))
-                })
-            } else {
-                guard let saved = jerkgramNativeHistoryClearState(transaction: transaction),
-                      saved.pending && saved.generation == generation else { return (false, nil) }
-            }
-            let next = jerkgramClearNativeMessageHistoryPage(transaction: transaction, after: after, generation: generation)
-            return (true, next)
-        }
-        |> mapToSignal { result -> Signal<Bool, NoError> in
-            guard result.valid else { return .single(false) }
-            if let next = result.next { return sweep(after: next, first: false) |> delay(0.025, queue: queue) }
-            return sweepIndex(after: nil)
-        }
-    }
-    return sweep(after: nil, first: true)
-}
-
-/// Resume only explicitly persisted user clear intents. Never manufacture a
-/// cleanup generation on ambiguous owner/defaults or read-only extensions.
-func jerkgramResumeNativeMessageHistoryClear(account: Account) -> Signal<Never, NoError> {
-    let peer = account.peerId.toInt64()
-    return account.postbox.transaction { transaction -> String? in
-        guard account.jerkgramArchiveAccessAllowed(),
-              let saved = jerkgramNativeHistoryClearState(transaction: transaction),
-              saved.pending else { return nil }
-        return saved.generation
-    }
-    |> mapToSignal { generation -> Signal<Never, NoError> in
-        guard let generation else { return .complete() }
-        guard let lease = JerkgramLocalStorageOperations.begin(accountPeerId: peer) else {
-            return (Signal<Never, NoError>.complete() |> delay(1.0, queue: Queue.concurrentDefaultQueue()))
-                |> then(jerkgramResumeNativeMessageHistoryClear(account: account))
-        }
-        return jerkgramSweepNativeMessageHistory(account: account, generation: generation, explicitStart: false)
-        |> ignoreValues
-        |> afterCompleted { JerkgramLocalStorageOperations.end(accountPeerId: peer, lease: lease) }
-        |> afterDisposed { JerkgramLocalStorageOperations.end(accountPeerId: peer, lease: lease) }
-    }
-}
-
-
-public struct JerkgramNativeHistoryPortablePage {
-    public let rows: [JerkgramNativeHistoryPortableRow]
-    public let next: MessageIndex?
-}
-
-/// Read only explicitly retained cloud-message attributes from the exact
-/// accepted account. No raw native messages/peer/session payloads are exported.
-public func jerkgramPortableNativeHistoryPage(account: Account, after: MessageIndex?, admission: JerkgramArchiveFolderAdmission) -> Signal<JerkgramNativeHistoryPortablePage?, NoError> {
-    return account.postbox.transaction { transaction -> JerkgramNativeHistoryPortablePage? in
-        return admission.execute { () -> JerkgramNativeHistoryPortablePage? in
-            guard account.jerkgramArchiveAccessAllowed(), let state = transaction.getState() as? AuthorizedAccountState,
-                  state.peerId == account.peerId, state.isTestingEnvironment == account.testingEnvironment,
-                  !account.testingEnvironment else { return nil }
-            if let entry = transaction.getPreferencesEntry(key: jerkgramNativeHistoryClearKey) {
-                guard let clear = entry.get(JerkgramNativeHistoryClearState.self), !clear.pending else { return nil }
-            }
-            let page = transaction.scanMessageAttributesPage(after: after, limit: 64, matches: { id, attributes in
-                id.namespace == Namespaces.Message.Cloud && id.peerId.namespace != Namespaces.Peer.SecretChat &&
-                    attributes.contains { $0 is GhostBaseMessageAttribute }
-            })
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            func entityJSON(_ entities: [MessageTextEntity]) -> String? {
-                guard !entities.isEmpty, let bytes = try? encoder.encode(entities) else { return nil }
-                return String(data: bytes, encoding: .utf8)
-            }
-            var rows: [JerkgramNativeHistoryPortableRow] = []
-            for id in page.ids {
-                guard let message = transaction.getMessage(id),
-                      let attribute = message.attributes.first(where: { $0 is GhostBaseMessageAttribute }) as? GhostBaseMessageAttribute else { continue }
-                // The native writer bounds its recent versions. Reject an
-                // impossible legacy array rather than silently truncate it.
-                guard attribute.editHistoryTexts.count <= 64 else { return nil }
-                let observationsAligned = attribute.editObservedAtMs.count == attribute.editHistoryTexts.count
-                let datesAligned = attribute.editHistoryDates.count == attribute.editHistoryTexts.count
-                let versions = attribute.editHistoryTexts.enumerated().map { index, text in
-                    JerkgramNativeHistoryPortableVersion(text: text,
-                        observedAtMs: observationsAligned ? attribute.editObservedAtMs[index] : nil,
-                        legacyDate: datesAligned ? attribute.editHistoryDates[index] : nil,
-                        entities: entityJSON(attribute.entitiesForEditVersion(index)))
-                }
-                let original = attribute.originalText.map {
-                    JerkgramNativeHistoryPortableVersion(text: $0, observedAtMs: attribute.originalObservedAtMs,
-                        legacyDate: nil, entities: entityJSON(attribute.originalEntities))
-                }
-                rows.append(JerkgramNativeHistoryPortableRow(accountPeerId: account.peerId.toInt64(),
-                    chatPeerId: id.peerId.toInt64(), namespace: id.namespace, messageId: id.id,
-                    senderPeerId: message.author?.id.toInt64(), currentText: message.text, deleted: attribute.isDeleted,
-                    deletedObservedAtMs: attribute.deletedObservedAtMs, legacyDeletedAt: attribute.deletedAt,
-                    original: original, versions: versions, currentEntities: entityJSON(message.textEntitiesAttribute?.entities ?? [])))
-            }
-            return JerkgramNativeHistoryPortablePage(rows: rows, next: page.next)
-        } ?? nil
-    }
-}
-
-enum JerkgramNativeHistoryExpiry {
-    case unchanged
-    case removeRetainedRow
-    case replaceAttribute(GhostBaseMessageAttribute?)
-}
-
-/// Called with a verified finite policy; undated and mixed legacy edit
-/// arrays are preserved. The live message body is never an expiry target.
-func jerkgramNativeHistoryExpiry(_ attribute: GhostBaseMessageAttribute,
-                                duration: JerkgramHistoryDuration, nowMs: Int64, currentText: String? = nil,
-                                currentEntities: [MessageTextEntity]? = nil) -> JerkgramNativeHistoryExpiry {
-    guard duration != .disabled, let milliseconds = duration.durationMs, nowMs > milliseconds else { return .unchanged }
-    let cutoff = nowMs - milliseconds
-    let count = attribute.editHistoryTexts.count
-    if attribute.isDeleted, let observed = attribute.deletedObservedAtMs, observed > 0, observed < cutoff {
-        // A retained row can also own older edit observations. Deleting the
-        // row would erase independent unknown or still-live versions.
-        let aligned = attribute.editObservedAtMs.count == count
-            && attribute.editHistoryDates.count == count && attribute.editHistoryEntities.count == count
-            && attribute.editHistorySnapshots.count == count
-        let editsExpired = aligned && attribute.editObservedAtMs.allSatisfy { $0 > 0 && $0 < cutoff }
-        let originalIsDeletionSnapshot = count == 0 && attribute.originalText == currentText
-            && currentEntities.map { $0 == attribute.originalEntities } == true
-        let originalExpired = attribute.originalText == nil || originalIsDeletionSnapshot
-            || (attribute.originalObservedAtMs.map { $0 > 0 && $0 < cutoff } ?? false)
-        if editsExpired && originalExpired { return .removeRetainedRow }
-        return .unchanged
-    }
-    // A legacy entity/snapshot alignment or unknown timestamp must not be
-    // guessed. Future capture into a fresh attr carries aligned arrays.
-    guard count > 0, attribute.editObservedAtMs.count == count,
-          attribute.editHistoryDates.count == count, attribute.editHistoryEntities.count == count,
-          attribute.editHistorySnapshots.count == count,
-          attribute.editObservedAtMs.allSatisfy({ $0 > 0 }),
-          attribute.originalText == nil || (attribute.originalObservedAtMs ?? 0) > 0 else { return .unchanged }
-    let kept = (0..<count).filter { attribute.editObservedAtMs[$0] >= cutoff }
-    let originalExpired = attribute.originalObservedAtMs.map { $0 > 0 && $0 < cutoff } ?? false
-    guard kept.count != count || originalExpired else { return .unchanged }
-    if kept.isEmpty && !attribute.isDeleted { return .replaceAttribute(nil) }
-    let replacementOriginal = originalExpired ? kept.first.map { attribute.editHistoryTexts[$0] } : attribute.originalText
-    let replacementEntities = originalExpired ? (kept.first.map { attribute.editHistorySnapshots[$0].entities } ?? []) : attribute.originalEntities
-    let replacementObservation = originalExpired ? kept.first.map { attribute.editObservedAtMs[$0] } : attribute.originalObservedAtMs
-    return .replaceAttribute(GhostBaseMessageAttribute(
-        originalText: replacementOriginal,
-        editHistoryTexts: kept.map { attribute.editHistoryTexts[$0] },
-        editHistoryDates: kept.map { attribute.editHistoryDates[$0] },
-        isDeleted: attribute.isDeleted, deletedAt: attribute.deletedAt,
-        originalEntities: replacementEntities,
-        editHistoryEntities: kept.map { attribute.editHistoryEntities[$0] },
-        editHistorySnapshots: kept.map { attribute.editHistorySnapshots[$0] },
-        historyGeneration: attribute.historyGeneration, deletedObservedAtMs: attribute.deletedObservedAtMs,
-        originalObservedAtMs: replacementObservation, editObservedAtMs: kept.map { attribute.editObservedAtMs[$0] }
-    ))
-}
-
-private func jerkgramExpireNativeHistoryPage(transaction: Transaction, after: ValueBoxKey?,
-                                    configuration: JerkgramRetentionConfiguration, nowMs: Int64) -> ValueBoxKey? {
-    let keys = transaction.itemCacheKeys(collectionId: jerkgramNativeHistoryIndexCollection, after: after, limit: 64)
-    for key in keys {
-        guard key.length == 16 else { continue }
-        let id = MessageId(peerId: PeerId(key.getInt64(0)), namespace: key.getInt32(8), id: key.getInt32(12))
-        guard let message = transaction.getMessage(id),
-              let attribute = message.attributes.first(where: { $0 is GhostBaseMessageAttribute }) as? GhostBaseMessageAttribute else {
-            jerkgramRemoveNativeHistoryIndex(transaction: transaction, id: id)
-            continue
-        }
-        let duration = configuration.effectivePolicy(chatPeerId: id.peerId.toInt64()).1.historyDuration
-        switch jerkgramNativeHistoryExpiry(attribute, duration: duration, nowMs: nowMs, currentText: message.text,
-            currentEntities: message.textEntitiesAttribute?.entities ?? []) {
-        case .unchanged: break
-        case .removeRetainedRow:
-            jerkgramRemoveNativeHistoryIndex(transaction: transaction, id: id)
-            transaction.deleteMessages([id], forEachMedia: nil)
-        case let .replaceAttribute(replacement):
-            if replacement == nil { jerkgramRemoveNativeHistoryIndex(transaction: transaction, id: id) }
-            transaction.updateMessage(id, update: { current in
-                var kept = current.attributes.filter { !($0 is GhostBaseMessageAttribute) }
-                if let replacement { kept.append(replacement) }
-                return .update(StoreMessage(id: current.id, customStableId: nil,
-                    globallyUniqueId: current.globallyUniqueId, groupingKey: current.groupingKey,
-                    threadId: current.threadId, timestamp: current.timestamp, flags: StoreMessageFlags(current.flags),
-                    tags: current.tags, globalTags: current.globalTags, localTags: current.localTags,
-                    forwardInfo: current.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: current.author?.id,
-                    text: current.text, attributes: kept, media: current.media))
-            })
-        }
-    }
-    return keys.count == 64 ? keys.last : nil
-}
-
-private func jerkgramNativeHistoryRetentionPass(account: Account) -> Signal<Never, NoError> {
-    let peer = account.peerId
-    let accountId = peer.toInt64()
-    guard account.jerkgramArchiveAccessAllowed(),
-          let policy = JerkgramRetentionRuntime.maintenancePolicy(accountPeerId: accountId),
-          let lease = JerkgramLocalStorageOperations.begin(accountPeerId: accountId) else { return .complete() }
-    let queue = Queue.concurrentDefaultQueue()
-    let now = Int64(Date().timeIntervalSince1970 * 1000)
-    func sweep(after: ValueBoxKey?) -> Signal<Never, NoError> {
-        return account.postbox.transaction { transaction -> ValueBoxKey? in
-            guard account.jerkgramArchiveAccessAllowed(),
-                  JerkgramRetentionRuntime.isCurrentHistoryMaintenancePolicy(policy),
-                  let state = transaction.getState() as? AuthorizedAccountState,
-                  state.peerId == peer, state.isTestingEnvironment == account.testingEnvironment,
-                  jerkgramNativeHistoryClearState(transaction: transaction)?.pending != true else { return nil }
-            return jerkgramExpireNativeHistoryPage(transaction: transaction, after: after,
-                configuration: policy.configuration, nowMs: now)
-        }
-        |> mapToSignal { next -> Signal<Never, NoError> in
-            guard let next else { return .complete() }
-            return sweep(after: next) |> delay(0.05, queue: queue)
-        }
-    }
-    return sweep(after: nil)
-    |> afterCompleted { JerkgramLocalStorageOperations.end(accountPeerId: accountId, lease: lease) }
-    |> afterDisposed { JerkgramLocalStorageOperations.end(accountPeerId: accountId, lease: lease) }
-}
-
-func managedJerkgramNativeHistoryRetention(account: Account) -> Signal<Never, NoError> {
-    let poll = Signal<Never, NoError> { [weak account] subscriber in
-        guard let account else { subscriber.putCompletion(); return EmptyDisposable }
-        return jerkgramNativeHistoryRetentionPass(account: account).start(completed: subscriber.putCompletion)
-    }
-    return ((Signal<Never, NoError>.complete() |> suspendAwareDelay(2.0, queue: Queue.concurrentDefaultQueue()))
-            |> then(poll |> then(.complete() |> suspendAwareDelay(6 * 60 * 60, granularity: 15 * 60, queue: Queue.concurrentDefaultQueue())))) |> restart
-}
-
-public func jerkgramRequestNativeHistoryRetention(account: Account) {
-    Queue.concurrentDefaultQueue().after(1.0) { [weak account] in
-        if let account { let _ = jerkgramNativeHistoryRetentionPass(account: account).startStandalone() }
+/// Bot accounts have no user dialog pagination to make a newly delivered
+/// conversation visible. Leave all existing folder, pin and date choices alone.
+func jerkgramIncludeStoredBotDialogs(_ messages: [StoreMessage], transaction: Transaction) {
+    var seen = Set<PeerId>()
+    for message in messages {
+        guard case let .Id(id) = message.id, id.namespace == Namespaces.Message.Cloud,
+              !seen.contains(id.peerId), transaction.messageExists(id: id) else { continue }
+        seen.insert(id.peerId)
+        guard case .notIncluded = transaction.getPeerChatListInclusion(id.peerId),
+              let peer = transaction.getPeer(id.peerId),
+              !shouldExcludePeerFromChatList(transaction: transaction, peerId: id.peerId, peer: peer) else { continue }
+        transaction.updatePeerChatListInclusion(id.peerId,
+            inclusion: .ifHasMessagesOrOneOf(groupId: .root, pinningIndex: nil, minTimestamp: nil))
     }
 }

@@ -62,6 +62,27 @@ private func patternScaleValueAt(fraction: CGFloat, t: CGFloat, reverse: Bool) -
 }
 
 public final class PeerInfoCoverComponent: Component {
+    /// The profile can supply its own full-screen background. Keep the
+    /// peer's native pattern and avatar transitions above that background.
+    public enum Background: Equatable {
+        case standard
+        case profileMaterial(avatar: Bool)
+
+        var fillAlpha: CGFloat {
+            return self == .standard ? 1.0 : 0.0
+        }
+
+        func avatarAlpha(transitionFraction: CGFloat) -> CGFloat {
+            let remaining = 1.0 - transitionFraction
+            switch self {
+            case .standard:
+                return remaining
+            case let .profileMaterial(avatar):
+                return remaining * (avatar ? 0.08 : 0.16)
+            }
+        }
+    }
+
     public enum Subject: Equatable {
         case peer(EnginePeer)
         case managedBot(EnginePeer)
@@ -137,6 +158,7 @@ public final class PeerInfoCoverComponent: Component {
     public let avatarTransitionFraction: CGFloat
     public let patternTransitionFraction: CGFloat
     public let patternIconScale: CGFloat
+    public let background: Background
     
     public init(
         context: AccountContext,
@@ -152,7 +174,8 @@ public final class PeerInfoCoverComponent: Component {
         gradientCenter: CGPoint = CGPoint(x: 0.5, y: 0.5),
         avatarTransitionFraction: CGFloat,
         patternTransitionFraction: CGFloat,
-        patternIconScale: CGFloat = 1.0
+        patternIconScale: CGFloat = 1.0,
+        background: Background = .standard
     ) {
         self.context = context
         self.subject = subject
@@ -168,6 +191,7 @@ public final class PeerInfoCoverComponent: Component {
         self.avatarTransitionFraction = avatarTransitionFraction
         self.patternTransitionFraction = patternTransitionFraction
         self.patternIconScale = patternIconScale
+        self.background = background
     }
     
     public static func ==(lhs: PeerInfoCoverComponent, rhs: PeerInfoCoverComponent) -> Bool {
@@ -210,7 +234,7 @@ public final class PeerInfoCoverComponent: Component {
         if lhs.patternTransitionFraction != rhs.patternTransitionFraction {
             return false
         }
-        if lhs.patternIconScale != rhs.patternIconScale {
+        if lhs.patternIconScale != rhs.patternIconScale || lhs.background != rhs.background {
             return false
         }
         return true
@@ -424,35 +448,15 @@ public final class PeerInfoCoverComponent: Component {
             }
         }
         
-        // Hide only Telegram's stock color fill. Native Premium pattern
-        // layers remain at their original opacity.
-        public func setGhostBaseBackgroundFillAlpha(
-            _ alpha: CGFloat
-        ) {
-            self.backgroundView.alpha = alpha
-            self.backgroundGradientLayer.opacity = Float(alpha)
-        }
-
-        public func setGhostBaseDecorationAlpha(_ alpha: CGFloat) {
-            let alpha = max(0.0, min(1.0, alpha))
-            let patternFraction =
-                self.component?.patternTransitionFraction ?? 1.0
-            let avatarGradientFraction =
-                1.0 -
-                (self.component?.avatarTransitionFraction ?? 0.0)
-
-            // Premium pattern is native profile identity, not a heavy fill.
-            self.avatarBackgroundPatternContentsLayer.opacity = 1.0
-            self.backgroundPatternContainer.alpha = patternFraction
-
-            self.avatarBackgroundGradientLayer.opacity =
-                Float(avatarGradientFraction * alpha)
-        }
-
         func update(component: PeerInfoCoverComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
             let previousComponent = self.component
             self.component = component
             self.currentSize = availableSize
+            if (previousComponent?.background ?? .standard) != component.background {
+                let fill = component.background.fillAlpha
+                self.backgroundView.alpha = fill
+                self.backgroundGradientLayer.opacity = Float(fill)
+            }
                         
             if previousComponent?.subject?.fileId != component.subject?.fileId {
                 if let fileId = component.subject?.fileId, fileId != 0 {
@@ -606,7 +610,7 @@ public final class PeerInfoCoverComponent: Component {
                 self.avatarBackgroundGradientLayer.isHidden = component.subject?.colors(context: component.context, isDark: component.isDark) == nil
             }
             transition.setFrame(layer: self.avatarBackgroundGradientLayer, frame: CGSize(width: 300.0, height: 300.0).centered(around: component.avatarCenter))
-            transition.setAlpha(layer: self.avatarBackgroundGradientLayer, alpha: 1.0 - component.avatarTransitionFraction)
+            transition.setAlpha(layer: self.avatarBackgroundGradientLayer, alpha: component.background.avatarAlpha(transitionFraction: component.avatarTransitionFraction))
             
             let backgroundPatternContainerFrame = CGRect(origin: CGPoint(x: 0.0, y: availableSize.height), size: CGSize(width: availableSize.width, height: 0.0))
             transition.containedViewLayoutTransition.updateFrameAdditive(view: self.backgroundPatternContainer, frame: backgroundPatternContainerFrame)

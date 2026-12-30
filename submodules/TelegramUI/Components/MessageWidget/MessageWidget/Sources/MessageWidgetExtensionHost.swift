@@ -126,7 +126,10 @@ private actor WidgetExtensionConnector {
     private let launches: WidgetExtensionCounter
     private var current: WidgetExtensionConnection?
     private var launching: Task<WidgetExtensionConnection, Error>?
-    private var identity: AppExtensionIdentity?
+    // Objective-C class discovery can realize Swift actor metadata on hosts
+    // older than this feature. Keep the weak-linked Apple type out of the
+    // instance layout; it is only unboxed inside the available discovery path.
+    private var identity: Any?
     /// Discovery found no extension: the bundle cannot gain one, so every later request fails at once.
     private var missing = false
 
@@ -185,7 +188,7 @@ private actor WidgetExtensionConnector {
 
     /// The extension bound to the app's point; the monitor may take a moment to list it.
     private func findIdentity() async throws -> AppExtensionIdentity {
-        if let identity = self.identity {
+        if let identity = self.identity as? AppExtensionIdentity {
             return identity
         }
         do {
@@ -209,8 +212,11 @@ private actor WidgetExtensionConnector {
 /// One launched extension process and its session.
 @available(iOS 26.0, *)
 private final class WidgetExtensionConnection: @unchecked Sendable {
-    private let process: AppExtensionProcess
-    private let session: XPCSession
+    // Captured by closures constructed exclusively on the supported OS.
+    // Do not put weak-linked ExtensionFoundation/XPC types into eager class
+    // metadata: older hosts can realize a class even without instantiating it.
+    private let sendRequest: (WidgetExtensionRequest) async throws -> WidgetExtensionReply
+    private let closeSession: () -> Void
     private let interruption: WidgetExtensionFlag
     private let closed = WidgetExtensionFlag()
 
@@ -227,8 +233,22 @@ private final class WidgetExtensionConnection: @unchecked Sendable {
         do {
             let session = try process.makeXPCSession()
             try session.activate()
-            self.process = process
-            self.session = session
+            self.sendRequest = { request in
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<WidgetExtensionReply, Error>) in
+                    let once = WidgetExtensionResumeOnce(continuation)
+                    do {
+                        try session.send(request, replyHandler: { (result: Result<WidgetExtensionReply, any Error>) in
+                            once.resume(with: result)
+                        })
+                    } catch {
+                        once.resume(with: .failure(error))
+                    }
+                }
+            }
+            self.closeSession = {
+                session.cancel(reason: "widget runtime connection closed")
+                process.invalidate()
+            }
         } catch {
             process.invalidate()
             throw error
@@ -237,16 +257,7 @@ private final class WidgetExtensionConnection: @unchecked Sendable {
 
     /// The reply, or the session's failure; the caller's deadline bounds the wait.
     func send(_ request: WidgetExtensionRequest) async throws -> WidgetExtensionReply {
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<WidgetExtensionReply, Error>) in
-            let once = WidgetExtensionResumeOnce(continuation)
-            do {
-                try self.session.send(request, replyHandler: { (result: Result<WidgetExtensionReply, any Error>) in
-                    once.resume(with: result)
-                })
-            } catch {
-                once.resume(with: .failure(error))
-            }
-        }
+        return try await self.sendRequest(request)
     }
 
     /// Ends the session and lets the process go; only the first call does anything.
@@ -254,8 +265,7 @@ private final class WidgetExtensionConnection: @unchecked Sendable {
         guard self.closed.setIfUnset() else {
             return
         }
-        self.session.cancel(reason: "widget runtime connection closed")
-        self.process.invalidate()
+        self.closeSession()
     }
 }
 

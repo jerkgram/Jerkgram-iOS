@@ -95,8 +95,9 @@ func roundVideoCaptureFormat(
         } else {
             supportsMultiCam = false
         }
+        let profile = RoundVideoCaptureProfile(width: dimensions.width, height: dimensions.height, position: device.position)
         return RoundVideoCaptureFormatCandidate(
-            profile: RoundVideoCaptureProfile(width: dimensions.width, height: dimensions.height, position: device.position),
+            profile: profile,
             isNV12: subtype == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || subtype == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             frameRateRanges: format.videoSupportedFrameRateRanges.map { $0.minFrameRate ... $0.maxFrameRate },
             supportsMultiCam: supportsMultiCam,

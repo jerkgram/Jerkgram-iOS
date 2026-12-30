@@ -118,7 +118,10 @@ public extension CloudChatClearHistoryType {
     }
 }
 
-public final class CloudChatClearHistoryOperation: PostboxCoding {
+public class CloudChatClearHistoryOperation: PostboxCoding {
+    var retainedIds: [Int32]? { nil }
+    var retainedOwner: Int64? { nil }
+    var retainedDialogRequest: String? { nil }
     public let peerId: PeerId
     public let topMessageId: MessageId
     public let threadId: Int64?
@@ -135,7 +138,7 @@ public final class CloudChatClearHistoryOperation: PostboxCoding {
         self.type = type
     }
     
-    public init(decoder: PostboxDecoder) {
+    required public init(decoder: PostboxDecoder) {
         self.peerId = PeerId(decoder.decodeInt64ForKey("p", orElse: 0))
         self.topMessageId = MessageId(peerId: PeerId(decoder.decodeInt64ForKey("m.p", orElse: 0)), namespace: decoder.decodeInt32ForKey("m.n", orElse: 0), id: decoder.decodeInt32ForKey("m.i", orElse: 0))
         self.threadId = decoder.decodeOptionalInt64ForKey("threadId")
@@ -165,5 +168,45 @@ public final class CloudChatClearHistoryOperation: PostboxCoding {
             encoder.encodeNil(forKey: "maxTimestamp")
         }
         encoder.encodeInt32(self.type.rawValue, forKey: "type")
+    }
+}
+
+// A previous app must never decode a retained-history ticket as an ordinary
+// clear. Postbox uses the concrete type for its root object discriminator.
+final class JerkgramRetainedHistoryOperation: CloudChatClearHistoryOperation {
+    private let approved: [Int32]
+    private let owner: Int64?
+    override var retainedIds: [Int32]? { approved }
+    override var retainedOwner: Int64? { owner }
+    private let dialogRequest: String?
+    override var retainedDialogRequest: String? { dialogRequest }
+
+    init(peerId: PeerId, topMessageId: MessageId, ids: [Int32], owner: Int64, dialogRequest: String? = nil) {
+        self.dialogRequest = dialogRequest
+        self.approved = ids
+        self.owner = owner
+        super.init(peerId: peerId, topMessageId: topMessageId, threadId: nil,
+            minTimestamp: nil, maxTimestamp: nil, type: .forEveryone)
+    }
+
+    required init(decoder: PostboxDecoder) {
+        self.dialogRequest = decoder.decodeOptionalStringForKey("jgDialog")
+        self.owner = decoder.decodeOptionalInt64ForKey("jgOwner")
+        let ids = decoder.decodeInt32ArrayForKey("jgRows")
+        if let count = decoder.decodeOptionalInt32ForKey("jgCount"), count > 0, Int(count) == ids.count {
+            self.approved = ids
+        } else {
+            // Keep the guard active even for a missing or malformed list.
+            self.approved = []
+        }
+        super.init(decoder: decoder)
+    }
+
+    override func encode(_ encoder: PostboxEncoder) {
+        super.encode(encoder)
+        encoder.encodeInt32Array(approved, forKey: "jgRows")
+        encoder.encodeInt32(Int32(clamping: approved.count), forKey: "jgCount")
+        if let owner { encoder.encodeInt64(owner, forKey: "jgOwner") }
+        if let dialogRequest { encoder.encodeString(dialogRequest, forKey: "jgDialog") }
     }
 }

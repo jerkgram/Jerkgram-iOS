@@ -22,7 +22,7 @@ final class VoiceChatVolumeContextItem: ContextMenuCustomItem {
     }
 }
 
-private let textFont = Font.regular(17.0)
+private var textFont: UIFont { Font.regular(17.0) }
 
 private final class VoiceChatVolumeContextItemNode: ASDisplayNode, ContextMenuCustomNode {
     private var presentationData: PresentationData

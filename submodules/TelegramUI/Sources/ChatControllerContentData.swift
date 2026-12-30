@@ -23,15 +23,18 @@ extension ChatControllerImpl {
             let subject: ChatControllerSubject?
             let selectionState: ChatInterfaceSelectionState?
             let reportReason: ChatPresentationInterfaceState.ReportReasonData?
+            let strings: PresentationStrings
             
             init(
                 subject: ChatControllerSubject?,
                 selectionState: ChatInterfaceSelectionState?,
-                reportReason: ChatPresentationInterfaceState.ReportReasonData?
+                reportReason: ChatPresentationInterfaceState.ReportReasonData?,
+                strings: PresentationStrings
             ) {
                 self.subject = subject
                 self.selectionState = selectionState
                 self.reportReason = reportReason
+                self.strings = strings
             }
             
             static func ==(lhs: Configuration, rhs: Configuration) -> Bool {
@@ -41,10 +44,44 @@ extension ChatControllerImpl {
                 if lhs.selectionState != rhs.selectionState {
                     return false
                 }
-                if lhs.reportReason != rhs.reportReason {
+                if lhs.reportReason != rhs.reportReason || lhs.strings !== rhs.strings {
                     return false
                 }
                 return true
+            }
+
+            func selectionTitle() -> ChatTitleContent? {
+                if case .messageOptions = self.subject {
+                    return nil
+                }
+                guard let count = self.selectionState?.selectedIds.count else {
+                    return nil
+                }
+                let strings = self.strings
+                guard count > 0 else {
+                    if let reportReason = self.reportReason {
+                        return .custom(title: [.init(id: AnyHashable(1), content: .text(reportReason.title))], subtitle: strings.Conversation_SelectMessages, isEnabled: false)
+                    }
+                    return .custom(title: [.init(id: AnyHashable(2), content: .text(strings.Conversation_SelectMessages))], subtitle: nil, isEnabled: false)
+                }
+
+                // Preserve Telegram's localized order and stable animated number, even
+                // when a custom language pack is missing its {} placeholder.
+                let format = strings.Conversation_SelectedMessagesFormat(Int32(clamping: count))
+                let number = ChatTitleContent.TitleTextItem(id: AnyHashable("selection_1"), content: .number(count, minDigits: 1))
+                var items: [ChatTitleContent.TitleTextItem] = []
+                if let range = format.range(of: "{}") {
+                    if range.lowerBound != format.startIndex {
+                        items.append(.init(id: AnyHashable("selection_0"), content: .text(String(format[..<range.lowerBound]))))
+                    }
+                    items.append(number)
+                    if range.upperBound != format.endIndex {
+                        items.append(.init(id: AnyHashable("selection_2"), content: .text(String(format[range.upperBound...]))))
+                    }
+                } else {
+                    items.append(number)
+                }
+                return .custom(title: items, subtitle: nil, isEnabled: false)
             }
         }
         
@@ -88,7 +125,11 @@ extension ChatControllerImpl {
             var threadInfo: EngineMessageHistoryThread.Info?
             var infoAvatar: InfoAvatar?
             var navigationUserInfo: PeerInfoNavigationSourceTag?
-            var chatTitleContent: ChatTitleContent?
+            var conversationTitle: ChatTitleContent?
+            var selectionTitle: ChatTitleContent?
+            var chatTitleContent: ChatTitleContent? {
+                return self.selectionTitle ?? self.conversationTitle
+            }
             var storyStats: PeerStoryStats?
             var renderedPeer: RenderedPeer?
             var hasScheduledMessages: Bool = false
@@ -554,6 +595,7 @@ extension ChatControllerImpl {
                         isScheduledMessages = true
                     }
                     
+                    strongSelf.state.selectionTitle = configuration.selectionTitle()
                     if case let .messageOptions(_, _, info) = configuration.subject {
                         if case .reply = info {
                             let titleContent: ChatTitleContent
@@ -563,42 +605,20 @@ extension ChatControllerImpl {
                                 titleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.Chat_TitleReply))], subtitle: subtitleText, isEnabled: false)
                             }
                             
-                            strongSelf.state.chatTitleContent = titleContent
+                            strongSelf.state.conversationTitle = titleContent
                         } else if case .link = info {
-                            strongSelf.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.Chat_TitleLinkOptions))], subtitle: subtitleText, isEnabled: false)
+                            strongSelf.state.conversationTitle = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.Chat_TitleLinkOptions))], subtitle: subtitleText, isEnabled: false)
                         } else if displayedCount == 1 {
-                            strongSelf.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.Conversation_ForwardOptions_ForwardTitleSingle))], subtitle: subtitleText, isEnabled: false)
+                            strongSelf.state.conversationTitle = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.Conversation_ForwardOptions_ForwardTitleSingle))], subtitle: subtitleText, isEnabled: false)
                         } else {
-                            strongSelf.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.Conversation_ForwardOptions_ForwardTitle(Int32(displayedCount ?? 1))))], subtitle: subtitleText, isEnabled: false)
+                            strongSelf.state.conversationTitle = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.Conversation_ForwardOptions_ForwardTitle(Int32(displayedCount ?? 1))))], subtitle: subtitleText, isEnabled: false)
                         }
-                    } else if let selectionState = configuration.selectionState {
-                        if selectionState.selectedIds.count > 0 {
-                            let rawText = strings.Conversation_SelectedMessagesFormat(Int32(selectionState.selectedIds.count))
-                            var items: [ChatTitleContent.TitleTextItem] = []
-                            if let range = rawText.range(of: "{}") {
-                                if range.lowerBound != rawText.startIndex {
-                                    items.append(ChatTitleContent.TitleTextItem(id: AnyHashable("selection_0"), content: .text(String(rawText[rawText.startIndex ..< range.lowerBound]))))
-                                }
-                                items.append(ChatTitleContent.TitleTextItem(id: AnyHashable("selection_1"), content: .number(selectionState.selectedIds.count, minDigits: 1)))
-                                if range.upperBound != rawText.endIndex {
-                                    items.append(ChatTitleContent.TitleTextItem(id: AnyHashable("selection_2"), content: .text(String(rawText[range.upperBound ..< rawText.endIndex]))))
-                                }
-                            }
-                            
-                            strongSelf.state.chatTitleContent = .custom(title: items, subtitle: nil, isEnabled: false)
-                        } else {
-                            if let reportReason = configuration.reportReason {
-                                strongSelf.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(1), content: .text(reportReason.title))], subtitle: strings.Conversation_SelectMessages, isEnabled: false)
-                            } else {
-                                strongSelf.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(2), content: .text(strings.Conversation_SelectMessages))], subtitle: nil, isEnabled: false)
-                            }
-                        }
-                    } else if let peer = peerViewMainPeer(peerView) {
+                    } else if strongSelf.state.selectionTitle == nil, let peer = peerViewMainPeer(peerView) {
                         if case .pinnedMessages = configuration.subject {
-                            strongSelf.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.Chat_TitlePinnedMessages(Int32(displayedCount ?? 1))))], subtitle: nil, isEnabled: false)
+                            strongSelf.state.conversationTitle = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.Chat_TitlePinnedMessages(Int32(displayedCount ?? 1))))], subtitle: nil, isEnabled: false)
                         } else if let channel = peer as? TelegramChannel, channel.isMonoForum {
                             if let linkedMonoforumId = channel.linkedMonoforumId, let mainPeer = peerView.peers[linkedMonoforumId] {
-                                strongSelf.state.chatTitleContent = .peer(peerView: ChatTitleContent.PeerData(
+                                strongSelf.state.conversationTitle = .peer(peerView: ChatTitleContent.PeerData(
                                     peerId: mainPeer.id,
                                     peer: mainPeer,
                                     isContact: false,
@@ -608,7 +628,7 @@ extension ChatControllerImpl {
                                     cachedData: nil
                                 ), customTitle: nil, customSubtitle: strings.Chat_Monoforum_Subtitle, onlineMemberCount: (nil, nil), isScheduledMessages: false, isMuted: nil, customMessageCount: nil, hidePeerStatus: false, isEnabled: true)
                             } else {
-                                strongSelf.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(channel.debugDisplayTitle))], subtitle: nil, isEnabled: true)
+                                strongSelf.state.conversationTitle = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(channel.debugDisplayTitle))], subtitle: nil, isEnabled: true)
                             }
                         } else {
                             var customSubtitle: String?
@@ -618,7 +638,7 @@ extension ChatControllerImpl {
                             
                             // A suspicious peer's emoji status is not shown, as their links are not.
                             let hidePeerStatus = (peerView.cachedData as? CachedUserData)?.isSuspiciousPeer ?? false
-                            strongSelf.state.chatTitleContent = .peer(peerView: ChatTitleContent.PeerData(peerView: peerView), customTitle: nil, customSubtitle: customSubtitle, onlineMemberCount: onlineMemberCount, isScheduledMessages: isScheduledMessages, isMuted: nil, customMessageCount: nil, hidePeerStatus: hidePeerStatus, isEnabled: hasPeerInfo)
+                            strongSelf.state.conversationTitle = .peer(peerView: ChatTitleContent.PeerData(peerView: peerView), customTitle: nil, customSubtitle: customSubtitle, onlineMemberCount: onlineMemberCount, isScheduledMessages: isScheduledMessages, isMuted: nil, customMessageCount: nil, hidePeerStatus: hidePeerStatus, isEnabled: hasPeerInfo)
                             
                             let imageOverride: AvatarNodeImageOverride?
                             if context.account.peerId == peer.id {
@@ -946,7 +966,7 @@ extension ChatControllerImpl {
                     
                     var isNotAccessible: Bool = false
                     if let cachedChannelData = peerView.cachedData as? CachedChannelData {
-                        isNotAccessible = cachedChannelData.isNotAccessible && !jerkgramIsRetainedExcludedChat(peerView.peers[peerView.peerId])
+                        isNotAccessible = cachedChannelData.isNotAccessible
                     }
                     
                     if firstTime && isNotAccessible {
@@ -1228,6 +1248,23 @@ extension ChatControllerImpl {
                 }
             } else if case let .replyThread(messagePromise) = self.chatLocationInfoData, let peerId = peerId {
                 self.isPeerInfoReady.set(true)
+
+                // A topic's normal title comes from the thread stream, not the
+                // peer title stream. Keep receiving live names and totals while
+                // selecting without rebuilding the thread on every tap.
+                self.titleDisposable = (configuration
+                |> deliverOnMainQueue).startStrict(next: { [weak self] configuration in
+                    guard let self else {
+                        return
+                    }
+                    let title = configuration.selectionTitle()
+                    guard self.state.selectionTitle != title else {
+                        return
+                    }
+                    let previousState = self.state
+                    self.state.selectionTitle = title
+                    self.onUpdated?(previousState)
+                })
                 
                 let replyThreadType: ChatTitleContent.ReplyThreadType
                 var replyThreadId: Int64?
@@ -1565,7 +1602,7 @@ extension ChatControllerImpl {
                             customMessageCount = savedMessagesPeer?.messageCount ?? 0
                         }
                         
-                        strongSelf.state.chatTitleContent = .peer(peerView: mappedPeerData, customTitle: nil, customSubtitle: customSubtitle, onlineMemberCount: (nil, nil), isScheduledMessages: false, isMuted: false, customMessageCount: customMessageCount, hidePeerStatus: false, isEnabled: true)
+                        strongSelf.state.conversationTitle = .peer(peerView: mappedPeerData, customTitle: nil, customSubtitle: customSubtitle, onlineMemberCount: (nil, nil), isScheduledMessages: false, isMuted: false, customMessageCount: customMessageCount, hidePeerStatus: false, isEnabled: true)
                         
                         strongSelf.state.peerView = peerView
                         
@@ -1659,7 +1696,7 @@ extension ChatControllerImpl {
                                 }
                             }
                             
-                            strongSelf.state.chatTitleContent = .peer(peerView: ChatTitleContent.PeerData(peerView: peerView), customTitle: threadInfo.title, customSubtitle: customSubtitle, onlineMemberCount: onlineMemberCount, isScheduledMessages: false, isMuted: peerIsMuted, customMessageCount: messageAndTopic.messageCount == 0 ? nil : messageAndTopic.messageCount, hidePeerStatus: true, isEnabled: true)
+                            strongSelf.state.conversationTitle = .peer(peerView: ChatTitleContent.PeerData(peerView: peerView), customTitle: threadInfo.title, customSubtitle: customSubtitle, onlineMemberCount: onlineMemberCount, isScheduledMessages: false, isMuted: peerIsMuted, customMessageCount: messageAndTopic.messageCount == 0 ? nil : messageAndTopic.messageCount, hidePeerStatus: true, isEnabled: true)
                             
                             let avatarContent: EmojiStatusComponent.Content
                             if chatLocation.threadId == 1 {
@@ -1678,10 +1715,10 @@ extension ChatControllerImpl {
                             }
                             strongSelf.state.infoAvatar = .emojiStatus(content: avatarContent, contextActionIsEnabled: infoContextActionIsEnabled)
                         } else if chatLocation.threadId == EngineMessage.newTopicThreadId {
-                            strongSelf.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strongSelf.presentationData.strings.Chat_MessageHeaderBotNewThread))], subtitle: nil, isEnabled: false)
+                            strongSelf.state.conversationTitle = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strongSelf.presentationData.strings.Chat_MessageHeaderBotNewThread))], subtitle: nil, isEnabled: false)
                             strongSelf.state.infoAvatar = nil
                         } else {
-                            strongSelf.state.chatTitleContent = .replyThread(type: replyThreadType, count: count)
+                            strongSelf.state.conversationTitle = .replyThread(type: replyThreadType, count: count)
                         }
                         
                         var wasGroupChannel: Bool?
@@ -1744,7 +1781,7 @@ extension ChatControllerImpl {
                         
                         var isNotAccessible: Bool = false
                         if let cachedChannelData = peerView.cachedData as? CachedChannelData {
-                            isNotAccessible = cachedChannelData.isNotAccessible && !jerkgramIsRetainedExcludedChat(peerView.peers[peerView.peerId])
+                            isNotAccessible = cachedChannelData.isNotAccessible
                         }
                         
                         if firstTime && isNotAccessible {
@@ -1873,11 +1910,11 @@ extension ChatControllerImpl {
                     case let .quickReplyMessageInput(shortcut, shortcutType):
                         switch shortcutType {
                         case .generic:
-                            self.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text("\(shortcut)"))], subtitle: nil, isEnabled: false)
+                            self.state.conversationTitle = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text("\(shortcut)"))], subtitle: nil, isEnabled: false)
                         case .greeting:
-                            self.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.QuickReply_TitleGreetingMessage))], subtitle: nil, isEnabled: false)
+                            self.state.conversationTitle = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.QuickReply_TitleGreetingMessage))], subtitle: nil, isEnabled: false)
                         case .away:
-                            self.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.QuickReply_TitleAwayMessage))], subtitle: nil, isEnabled: false)
+                            self.state.conversationTitle = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.QuickReply_TitleAwayMessage))], subtitle: nil, isEnabled: false)
                         }
                     case let .businessLinkSetup(link):
                         let linkUrl: String
@@ -1887,12 +1924,12 @@ extension ChatControllerImpl {
                             linkUrl = link.url
                         }
                         
-                        self.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(link.title ?? strings.Business_Links_EditLinkTitle))], subtitle: linkUrl, isEnabled: false)
+                        self.state.conversationTitle = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(link.title ?? strings.Business_Links_EditLinkTitle))], subtitle: linkUrl, isEnabled: false)
                     case .welcomeMessages:
-                        self.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.WelcomeMessages_Title))], subtitle: nil, isEnabled: false)
+                        self.state.conversationTitle = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(strings.WelcomeMessages_Title))], subtitle: nil, isEnabled: false)
                     }
                 } else {
-                    self.state.chatTitleContent = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(" "))], subtitle: nil, isEnabled: false)
+                    self.state.conversationTitle = .custom(title: [ChatTitleContent.TitleTextItem(id: AnyHashable(0), content: .text(" "))], subtitle: nil, isEnabled: false)
                 }
                 
                 self.peerDisposable = (peerView

@@ -37,6 +37,9 @@ public class ItemListSwitchItem: ListViewItem, ItemListItem {
     public let sectionId: ItemListSectionId
     let style: ItemListStyle
     let updated: (Bool) -> Void
+    /// Optional synchronous readback for switches whose writes can be refused.
+    /// Async and ordinary native rows continue to be driven by their normal model updates.
+    public var confirmedValue: (() -> Bool)?
     let activatedWhileDisabled: () -> Void
     let action: (() -> Void)?
     let inlineDisclosureExpanded: Bool
@@ -117,6 +120,9 @@ public class ItemListSwitchItem: ListViewItem, ItemListItem {
     public func selected(listView: ListView){
         listView.clearHighlightAnimated(true)
         if self.enabled {
+            // A second event from the same layout can arrive after the write
+            // and before the list has installed its replacement item.
+            if let confirmedValue = self.confirmedValue, confirmedValue() != self.value { return }
             self.action?()
         }
     }
@@ -183,6 +189,15 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
         return self.item?.tag
     }
 
+    var switchIsOn: Bool { self.switchNode.isOn }
+
+    // VoiceOver reads the node. Apply through it so the node and UISwitch agree.
+    func applySwitchValue(_ value: Bool, animated: Bool) {
+        if self.switchIsOn != value || (self.switchNode.view as? UISwitch)?.isOn != value {
+            self.switchNode.setOn(value, animated: animated)
+        }
+    }
+
     public var contextSourceView: UIView {
         return self.textNode?.view ?? self.switchNode.view
     }
@@ -242,11 +257,11 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
                 item.activatedWhileDisabled()
                 return true
             }
-            let value = !strongSelf.switchNode.isOn
+            let value = !strongSelf.switchIsOn
             if item.enableInteractiveChanges {
                 strongSelf.switchNode.setOn(value, animated: true)
             }
-            item.updated(value)
+            strongSelf.submit(value, for: item)
             return true
         }
     }
@@ -610,9 +625,7 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
                         
                         transition.updateFrame(node: strongSelf.switchNode, frame: CGRect(origin: CGPoint(x: params.width - params.rightInset - switchSize.width - (15.0 + (item.inlineDisclosureAction == nil ? 0.0 : 44.0)), y: floor((contentSize.height - switchSize.height) / 2.0)), size: switchSize))
                         strongSelf.switchGestureNode.frame = strongSelf.switchNode.frame
-                        if switchView.isOn != item.value {
-                            switchView.setOn(item.value, animated: animated)
-                        }
+                        strongSelf.applySwitchValue(item.value, animated: animated)
                         switchView.isUserInteractionEnabled = item.enableInteractiveChanges
                     }
                     strongSelf.switchGestureNode.isHidden = item.enableInteractiveChanges && item.enabled
@@ -730,20 +743,7 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
     }
     
     override public func accessibilityActivate() -> Bool {
-        guard let item = self.item else {
-            return false
-        }
-        if !item.enabled {
-            return false
-        }
-        if let switchNode = self.switchNode as? IconSwitchNode {
-            switchNode.isOn = !switchNode.isOn
-            item.updated(switchNode.isOn)
-        } else if let switchNode = self.switchNode as? SwitchNode {
-            switchNode.isOn = !switchNode.isOn
-            item.updated(switchNode.isOn)
-        }
-        return true
+        return self.activateArea.accessibilityActivate()
     }
     
     override public func setHighlighted(_ highlighted: Bool, at point: CGPoint, animated: Bool) {
@@ -807,10 +807,27 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
         self.item?.inlineDisclosureAction?()
     }
 
+    private func submit(_ value: Bool, for item: ItemListSwitchItem) {
+        guard let confirmedValue = item.confirmedValue else {
+            item.updated(value)
+            return
+        }
+        self.submitConfirmed(value, read: confirmedValue, update: item.updated, isCurrent: { self.item === item })
+    }
+
+    func submitConfirmed(_ desired: Bool, read: () -> Bool, update: (Bool) -> Void, isCurrent: () -> Bool) {
+        // A row activation, gesture and a control event can describe the same
+        // change. Only submit it once and never roll back a replacement item.
+        if read() != desired {
+            update(desired)
+        }
+        guard isCurrent() else { return }
+        self.applySwitchValue(read(), animated: true)
+    }
+
     @objc private func switchValueChanged(_ switchView: UISwitch) {
         if let item = self.item {
-            let value = switchView.isOn
-            item.updated(value)
+            self.submit(switchView.isOn, for: item)
         }
     }
     
@@ -818,7 +835,7 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
         if let item = self.item, let switchView = self.switchNode.view as? UISwitch, case .ended = recognizer.state {
             if item.enabled && !item.displayLocked {
                 let value = switchView.isOn
-                item.updated(!value)
+                self.submit(!value, for: item)
             } else {
                 item.activatedWhileDisabled()
             }

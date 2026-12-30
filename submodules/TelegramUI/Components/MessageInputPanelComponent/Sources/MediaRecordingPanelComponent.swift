@@ -105,7 +105,7 @@ public final class MediaRecordingPanelComponent: Component {
             self.cancelIconView = UIImageView()
             self.vibrancyCancelIconView = UIImageView()
             
-            self.timerFont = Font.with(size: 15.0, design: .camera, traits: .monospacedNumbers)
+            self.timerFont = Font.cameraLabel(size: 15.0, traits: .monospacedNumbers)
             
             self.vibrancyContainer = UIView()
             

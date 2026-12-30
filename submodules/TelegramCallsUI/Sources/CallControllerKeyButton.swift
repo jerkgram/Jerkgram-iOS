@@ -4,7 +4,7 @@ import Display
 import AsyncDisplayKit
 import CallsEmoji
 
-private let labelFont = Font.regular(22.0)
+private var labelFont: UIFont { Font.regular(22.0) }
 private let animationNodesCount = 3
 
 private class EmojiSlotNode: ASDisplayNode {

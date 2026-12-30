@@ -109,6 +109,19 @@ public final class ChatMessageAccessibilityData {
         
         var customActions: [ChatMessageAccessibilityCustomAction] = []
         
+        let options = item.context.account.jerkgramOptions
+        guard item.message.isVisibleInJerkgramHistory(showDeleted: options.current.contains(.showDeleted)) else {
+            self.label = nil
+            self.value = nil
+            self.hint = nil
+            self.traits = []
+            self.customActions = nil
+            self.singleUrl = nil
+            self.singleUrlConcealed = false
+            self.links = []
+            return
+        }
+
         let isIncoming = item.message.effectivelyIncoming(item.context.account.peerId)
         var announceIncomingAuthors = false
         if let peer = item.message.peers[item.message.id.peerId] {
@@ -575,6 +588,7 @@ public final class ChatMessageAccessibilityData {
                     links = []
                 }
             } else if let attribute = attribute as? ReplyMessageAttribute, let replyMessage = item.message.associatedMessages[attribute.messageId] {
+                guard replyMessage.isVisibleInJerkgramHistory(showDeleted: options.current.contains(.showDeleted)) else { continue }
                 var replyLabel: String
                 if replyMessage.flags.contains(.Incoming) {
                     if let author = replyMessage.author {

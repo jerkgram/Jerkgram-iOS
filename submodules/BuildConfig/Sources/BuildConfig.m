@@ -1,9 +1,13 @@
 #import <BuildConfig/BuildConfig.h>
-#import "JerkgramNativeKeyFile.h"
 
 #include <errno.h>
+#include <dirent.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static NSString *telegramApplicationSecretKey = @"telegramApplicationSecretKey_v3";
@@ -133,7 +137,13 @@ API_AVAILABLE(ios(10))
     self = [super init];
     if (self != nil) {
         _apiId = APP_CONFIG_API_ID;
+#if defined(JERKGRAM_ALPHA_PACKAGED_CONFIGURATION) && JERKGRAM_ALPHA_PACKAGED_CONFIGURATION
+        id packagedHash = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"JerkgramTelegramAPIHash"];
+        _apiHash = [packagedHash isKindOfClass:[NSString class]] && [packagedHash length] == 32
+            ? packagedHash : @(APP_CONFIG_API_HASH);
+#else
         _apiHash = @(APP_CONFIG_API_HASH);
+#endif
         
         _dataDict = [[NSMutableDictionary alloc] init];
         
@@ -366,29 +376,199 @@ API_AVAILABLE(ios(10))
     return result;
 }
 
-static bool fillNativeKeyRandom(uint8_t *bytes, size_t count) {
-    // Preserve the pre-existing native random generation fallback.
-    if (SecRandomCopyBytes(kSecRandomDefault, count, bytes) != errSecSuccess) {
-        arc4random_buf(bytes, count);
+static bool readExistingDeviceParameters(const char *path, void *bytes) {
+    if (path == NULL || path[0] != '/' || bytes == NULL) {
+        return false;
     }
-    return true;
+    const int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    int directory = open(path, flags | O_DIRECTORY);
+    if (directory < 0) {
+        return false;
+    }
+    struct stat root = {0}, lock = {0}, file = {0}, current = {0};
+    bool result = false;
+    int lockFd = openat(directory, ".tempkey.lock", flags);
+    // Older, already migrated installations may not have a lock yet.
+    // Read only if it stays absent or we can hold a shared lock.
+    if (lockFd < 0 ? errno != ENOENT :
+        (fstat(lockFd, &lock) != 0 || !S_ISREG(lock.st_mode) || lock.st_nlink != 1 || flock(lockFd, LOCK_SH | LOCK_NB) != 0)) {
+        close(directory);
+        if (lockFd >= 0) {
+            close(lockFd);
+        }
+        return false;
+    }
+    int fd = openat(directory, ".tempkey", flags);
+    if (fd >= 0 && fstat(directory, &root) == 0 && fstat(fd, &file) == 0 &&
+        S_ISREG(file.st_mode) && file.st_nlink == 1 && file.st_size == 48) {
+        ssize_t count;
+        do {
+            count = read(fd, bytes, 48);
+        } while (count < 0 && errno == EINTR);
+        int status = fstatat(directory, ".tempkey.lock", &current, AT_SYMLINK_NOFOLLOW);
+        bool stableLock = lockFd < 0 ? status < 0 && errno == ENOENT :
+            status == 0 && current.st_dev == lock.st_dev && current.st_ino == lock.st_ino && current.st_nlink == 1;
+        if (count == 48 && stableLock &&
+            fstatat(directory, ".tempkey", &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+            current.st_dev == file.st_dev && current.st_ino == file.st_ino && current.st_nlink == 1 && current.st_size == 48 &&
+            lstat(path, &current) == 0 &&
+            current.st_dev == root.st_dev && current.st_ino == root.st_ino) {
+            result = true;
+        }
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (lockFd >= 0) {
+        close(lockFd);
+    }
+    close(directory);
+    return result;
+}
+
++ (DeviceSpecificEncryptionParameters * _Nullable)existingDeviceSpecificEncryptionParameters:(NSString * _Nonnull)rootPath {
+    // All extensions leave creation and the legacy 32-byte migration to
+    // native initialization. A locked store must not look like a fresh one.
+    NSMutableData *data = [NSMutableData dataWithLength:48];
+    if (!readExistingDeviceParameters(rootPath.fileSystemRepresentation, data.mutableBytes)) {
+        return nil;
+    }
+    return [[DeviceSpecificEncryptionParameters alloc] initWithKey:[data subdataWithRange:NSMakeRange(0, 32)]
+                                                             salt:[data subdataWithRange:NSMakeRange(32, 16)]];
+}
+
+/* Build201/202 wrote categorical diagnostic receipts into the native root
+ * before key creation. Recognize only that exact legacy non-database owner;
+ * unknown names, directories, links, oversized data and unreadable entries
+ * still fail closed. Do not remove or modify any legacy receipt. */
+static bool legacyDiagnosticsOnly(int rootFD) {
+    static const char *roles[] = {
+        "app.json", "broadcast.json", "notificationContent.json",
+        "notificationService.json", "share.json", "widget.json", "siri.json"
+    };
+    int fd = openat(rootFD, "jerkgram-extension-diagnostics", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return false; }
+    bool result = false;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { result = errno == 0; break; }
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        bool known = false;
+        for (size_t i = 0; i < sizeof(roles) / sizeof(roles[0]); i++) {
+            if (!strcmp(name, roles[i])) { known = true; break; }
+        }
+        struct stat state;
+        if (!known || fstatat(fd, name, &state, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(state.st_mode) || state.st_nlink != 1 ||
+            state.st_size < 0 || state.st_size > 8192) break;
+    }
+    closedir(dir);
+    return result;
+}
+
+// A missing key is only a first launch when no account storage exists.
+// This slow path is also used for the native 32-byte legacy migration.
+static bool mayInitializeDeviceParameters(int directory) {
+    int fd = dup(directory);
+    if (fd < 0) return false;
+    DIR *entries = fdopendir(fd);
+    if (entries == NULL) {
+        close(fd);
+        return false;
+    }
+    bool fresh = false;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(entries);
+        if (entry == NULL) {
+            fresh = errno == 0;
+            break;
+        }
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, ".tempkey.lock") ||
+            !strcmp(name, "logs") || !strcmp(name, "temp")) continue;
+        if (!strcmp(name, "jerkgram-extension-diagnostics") && legacyDiagnosticsOnly(directory)) continue;
+        // An unknown owner, a previous key or a database is not a clean install.
+        break;
+    }
+    closedir(entries);
+    return fresh;
+}
+
+// Never proceed unlocked, even on a busy first launch. Recheck identity
+// under the same cross-process lock used by previous versions.
+static bool prepareDeviceParameters(const char *path, const char *stage, unsigned char *bytes) {
+    if (path == NULL || path[0] != '/' || bytes == NULL || stage == NULL || strchr(stage, '/') != NULL) return false;
+    const int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    int directory = open(path, O_RDONLY | O_DIRECTORY | flags);
+    if (directory < 0) return false;
+    int lockFd = openat(directory, ".tempkey.lock", O_CREAT | O_RDWR | flags, 0600);
+    struct stat lock = {0}, root = {0}, file = {0}, current = {0}, staged = {0};
+    int input = -1, output = -1;
+    bool success = false, installed = false;
+    if (lockFd < 0 || fstat(directory, &root) != 0 || fstat(lockFd, &lock) != 0 ||
+        !S_ISREG(lock.st_mode) || lock.st_nlink != 1 || flock(lockFd, LOCK_EX | LOCK_NB) != 0) goto done;
+    input = openat(directory, ".tempkey", O_RDONLY | flags);
+    if (input >= 0) {
+        if (fstat(input, &file) != 0 || !S_ISREG(file.st_mode) || file.st_nlink != 1 ||
+            (file.st_size != 32 && file.st_size != 48) || read(input, bytes, (size_t)file.st_size) != file.st_size) goto done;
+    } else if (errno != ENOENT || !mayInitializeDeviceParameters(directory)) {
+        goto done;
+    }
+    if (file.st_size != 48) {
+        size_t count = (size_t)(48 - file.st_size);
+#if defined(__APPLE__)
+        if (SecRandomCopyBytes(kSecRandomDefault, count, bytes + file.st_size) != errSecSuccess)
+#endif
+        {
+            arc4random_buf(bytes + file.st_size, count);
+        }
+        output = openat(directory, stage, O_WRONLY | O_CREAT | O_EXCL | flags, 0600);
+        if (output < 0 || fstat(output, &staged) != 0 || write(output, bytes, 48) != 48 || fsync(output) != 0 ||
+            fstatat(directory, stage, &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+            current.st_dev != staged.st_dev || current.st_ino != staged.st_ino || current.st_nlink != 1 || current.st_size != 48 ||
+            lstat(path, &current) != 0 || current.st_dev != root.st_dev || current.st_ino != root.st_ino ||
+            fstatat(directory, ".tempkey.lock", &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+            current.st_dev != lock.st_dev || current.st_ino != lock.st_ino || current.st_nlink != 1) goto done;
+        if (input >= 0) {
+            if (fstatat(directory, ".tempkey", &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+                current.st_dev != file.st_dev || current.st_ino != file.st_ino || current.st_size != 32 || current.st_nlink != 1) goto done;
+        } else if (fstatat(directory, ".tempkey", &current, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) {
+            goto done;
+        }
+        if (renameat(directory, stage, directory, ".tempkey") != 0) goto done;
+        installed = true;
+    }
+    success = true;
+done:
+    if (output >= 0) {
+        if (!installed && fstatat(directory, stage, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+            current.st_dev == staged.st_dev && current.st_ino == staged.st_ino) {
+            unlinkat(directory, stage, 0);
+        }
+        close(output);
+    }
+    if (input >= 0) close(input);
+    if (lockFd >= 0) close(lockFd);
+    close(directory);
+    unsigned char verified[48];
+    return success && readExistingDeviceParameters(path, verified) && memcmp(verified, bytes, 48) == 0;
 }
 
 + (DeviceSpecificEncryptionParameters * _Nullable)deviceSpecificEncryptionParameters:(NSString * _Nonnull)rootPath baseAppBundleId:(NSString * _Nonnull)baseAppBundleId {
-    (void)baseAppBundleId;
-    NSError *error = nil;
-    if (![[NSFileManager defaultManager] createDirectoryAtPath:rootPath withIntermediateDirectories:YES attributes:nil error:&error]) {
+    DeviceSpecificEncryptionParameters *existing = [self existingDeviceSpecificEncryptionParameters:rootPath];
+    if (existing != nil) return existing;
+    NSMutableData *data = [NSMutableData dataWithLength:48];
+    NSString *name = [@".creating-key-" stringByAppendingString:NSUUID.UUID.UUIDString];
+    if (!prepareDeviceParameters(rootPath.fileSystemRepresentation, name.fileSystemRepresentation, data.mutableBytes)) {
         return nil;
     }
-    uint8_t bytes[48];
-    if (!JerkgramLoadNativeKeyFile(rootPath.fileSystemRepresentation, bytes, fillNativeKeyRandom)) {
-        // Never rotate or overwrite an inaccessible native owner.
-        NSLog(@"Native database key unavailable; existing storage preserved");
-        return nil;
-    }
-    NSData *key = [NSData dataWithBytes:bytes length:32];
-    NSData *salt = [NSData dataWithBytes:bytes + 32 length:16];
-    return [[DeviceSpecificEncryptionParameters alloc] initWithKey:key salt:salt];
+    return [[DeviceSpecificEncryptionParameters alloc] initWithKey:[data subdataWithRange:NSMakeRange(0, 32)]
+                                                             salt:[data subdataWithRange:NSMakeRange(32, 16)]];
 }
 
 + (dispatch_queue_t)encryptionQueue {
@@ -473,167 +653,6 @@ static bool fillNativeKeyRandom(uint8_t *bytes, size_t count) {
         NSData *result = [privateKey decrypt:secret cancelled:&cancelled];
         completion(result, cancelled);
     });
-}
-
-@end
-
-
-static NSString *JerkgramDiagnosticsDirectory(NSString *sharedContainerPath) {
-    // Diagnostics can run before the native database key exists. Keep their
-    // independent owner outside telegram-data so logging cannot provision it.
-    return [sharedContainerPath stringByAppendingPathComponent:@"jerkgram-extension-diagnostics"];
-}
-
-static NSString *JerkgramResolvedDiagnosticsGroup(void) {
-    NSMutableArray<NSURL *> *profileURLs = [[NSMutableArray alloc] init];
-    NSURL *bundleURL = NSBundle.mainBundle.bundleURL;
-    [profileURLs addObject:[bundleURL URLByAppendingPathComponent:@"embedded.mobileprovision"]];
-    NSURL *containingApp = bundleURL.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent;
-    if ([containingApp.pathExtension isEqualToString:@"app"]) {
-        [profileURLs addObject:[containingApp URLByAppendingPathComponent:@"embedded.mobileprovision"]];
-    }
-    for (NSURL *profileURL in profileURLs) {
-        NSData *data = [NSData dataWithContentsOfURL:profileURL];
-        if (data == nil) {
-            continue;
-        }
-        NSString *text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
-        NSRange start = [text rangeOfString:@"<plist"];
-        NSRange end = [text rangeOfString:@"</plist>" options:NSBackwardsSearch];
-        if (start.location == NSNotFound || end.location == NSNotFound || start.location >= end.location) {
-            continue;
-        }
-        NSRange range = NSMakeRange(start.location, NSMaxRange(end) - start.location);
-        NSData *plistData = [[text substringWithRange:range] dataUsingEncoding:NSUTF8StringEncoding];
-        id root = [NSPropertyListSerialization propertyListWithData:plistData options:0 format:nil error:nil];
-        id entitlements = [root isKindOfClass:NSDictionary.class] ? root[@"Entitlements"] : nil;
-        id rawGroups = [entitlements isKindOfClass:NSDictionary.class] ? entitlements[@"com.apple.security.application-groups"] : nil;
-        if (![rawGroups isKindOfClass:NSArray.class]) continue;
-        NSMutableArray<NSString *> *groups = [[NSMutableArray alloc] init];
-        for (id value in rawGroups) {
-            if ([value isKindOfClass:NSString.class] && [value length] > 0) [groups addObject:value];
-        }
-        NSString *fallback = [@"group." stringByAppendingString:NSBundle.mainBundle.bundleIdentifier ?: @""];
-        if ([groups containsObject:fallback]) {
-            return fallback;
-        }
-        NSArray<NSString *> *roleOne = [groups filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSString *value, NSDictionary *_) {
-            return [value hasSuffix:@".1"];
-        }]];
-        if (roleOne.count == 1) {
-            return roleOne.firstObject;
-        }
-        if (groups.count == 1) {
-            return groups.firstObject;
-        }
-    }
-    return [@"group." stringByAppendingString:NSBundle.mainBundle.bundleIdentifier ?: @""];
-}
-
-static NSString *JerkgramKnownDiagnosticString(id value, NSArray<NSString *> *allowed) {
-    return [value isKindOfClass:NSString.class] && [allowed containsObject:value] ? value : @"unknown";
-}
-
-static NSDictionary *JerkgramCategoricalExtensionRecord(NSDictionary *record) {
-    NSString *process = JerkgramKnownDiagnosticString(record[@"process"], @[@"app", @"broadcast", @"notificationContent", @"notificationService", @"share", @"widget", @"siri"]);
-    NSString *stage = JerkgramKnownDiagnosticString(record[@"stage"], @[@"account", @"broadcastCoordination", @"container", @"encryption", @"profile", @"root"]);
-    NSString *detail = JerkgramKnownDiagnosticString(record[@"detail"], @[@"account metadata owner initialized", @"account-backed implementation initialization", @"containerURL resolved", @"coordination selector ready", @"encryption parameters ready", @"selected app-group identifier", @"telegram-data root ready"]);
-    NSString *classification = JerkgramKnownDiagnosticString(record[@"containerClass"], @[@"missing", @"shared", @"processLocal", @"other"]);
-    if ([classification isEqualToString:@"unknown"] && [record[@"sharedContainerPath"] isKindOfClass:NSString.class]) {
-        classification = [BuildConfig jerkgramExtensionContainerClassificationForPath:record[@"sharedContainerPath"]];
-    }
-    id group = record[@"groupPresent"];
-    BOOL groupPresent = [group isKindOfClass:NSNumber.class] ? [group boolValue] :
-        ([record[@"appGroupIdentifier"] isKindOfClass:NSString.class] && [record[@"appGroupIdentifier"] length] != 0);
-    return @{@"schemaVersion": @2, @"process": process, @"stage": stage, @"groupPresent": @(groupPresent),
-        @"containerClass": classification, @"detail": detail};
-}
-
-@implementation BuildConfig (JerkgramExtensionDiagnostics)
-
-+ (void)jerkgramRecordExtensionDiagnosticWithProcess:(NSString *)process
-    stage:(NSString *)stage
-    appGroupIdentifier:(NSString *)appGroupIdentifier
-    sharedContainerPath:(NSString *)sharedContainerPath
-    detail:(NSString *)detail {
-    NSDictionary *record = JerkgramCategoricalExtensionRecord(@{
-        @"process": process ?: @"unknown", @"stage": stage ?: @"unknown",
-        @"groupPresent": @(appGroupIdentifier.length != 0),
-        @"containerClass": [self jerkgramExtensionContainerClassificationForPath:sharedContainerPath],
-        @"detail": detail ?: @"unknown"
-    });
-    NSLog(@"[JerkgramExtension] %@ %@ container=%@", record[@"process"], record[@"stage"], record[@"containerClass"]);
-    if (sharedContainerPath.length == 0) return;
-    // Owned bounded diagnostics only. The group/path is required to locate
-    // the local owner, never copied to a diagnostic value or external report.
-    NSString *directory = JerkgramDiagnosticsDirectory(sharedContainerPath);
-    NSFileManager *manager = NSFileManager.defaultManager;
-    [manager createDirectoryAtPath:directory withIntermediateDirectories:YES
-        attributes:@{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication} error:nil];
-    NSURL *directoryURL = [NSURL fileURLWithPath:directory isDirectory:YES];
-    [directoryURL setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
-    NSData *json = [NSJSONSerialization dataWithJSONObject:record options:NSJSONWritingSortedKeys error:nil];
-    NSString *name = [record[@"process"] stringByAppendingPathExtension:@"json"];
-    NSURL *fileURL = [directoryURL URLByAppendingPathComponent:name];
-    [json writeToURL:fileURL options:(NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication) error:nil];
-    [fileURL setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
-}
-
-+ (NSString *)jerkgramExtensionDiagnosticsReport {
-    NSString *group = JerkgramResolvedDiagnosticsGroup();
-    NSURL *container = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:group];
-    if (container == nil) return @"{\"schemaVersion\":2,\"error\":\"shared-container-unavailable\"}";
-    NSURL *directory = [NSURL fileURLWithPath:JerkgramDiagnosticsDirectory(container.path) isDirectory:YES];
-    NSURL *legacyDirectory = [container URLByAppendingPathComponent:@"telegram-data/jerkgram-extension-diagnostics" isDirectory:YES];
-    NSMutableArray *records = [[NSMutableArray alloc] init];
-    // Read only the known finite per-role files. Sanitize older schema-1
-    // records rather than exposing historic group/path/detail values.
-    for (NSString *role in @[@"app", @"broadcast", @"notificationContent", @"notificationService", @"share", @"widget", @"siri"]) {
-        // Prefer a current receipt. Fall back to the old location per role
-        // without moving, deleting, or modifying legacy files.
-        for (NSURL *owner in @[directory, legacyDirectory]) {
-            NSDictionary *ownerValues = [owner resourceValuesForKeys:@[NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey] error:nil];
-            if (![ownerValues[NSURLIsDirectoryKey] boolValue] || [ownerValues[NSURLIsSymbolicLinkKey] boolValue]) continue;
-            NSURL *url = [owner URLByAppendingPathComponent:[role stringByAppendingPathExtension:@"json"]];
-            NSDictionary *values = [url resourceValuesForKeys:@[NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey, NSURLFileSizeKey] error:nil];
-            if (![values[NSURLIsRegularFileKey] boolValue] || [values[NSURLIsSymbolicLinkKey] boolValue] || [values[NSURLFileSizeKey] unsignedLongLongValue] > 8192) continue;
-            NSData *data = [NSData dataWithContentsOfURL:url];
-            if (data.length == 0 || data.length > 8192) continue;
-            id raw = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            if ([raw isKindOfClass:NSDictionary.class]) {
-                [records addObject:JerkgramCategoricalExtensionRecord(raw)];
-                break;
-            }
-        }
-    }
-    NSDictionary *report = @{@"schemaVersion": @2, @"containerClass": [self jerkgramExtensionContainerClassificationForPath:container.path], @"records": records};
-    NSData *json = [NSJSONSerialization dataWithJSONObject:report options:(NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys) error:nil];
-    return [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] ?: @"{}";
-}
-
-
-+ (NSString *)jerkgramExtensionContainerClassificationForPath:(NSString *)path {
-    if (path.length == 0) {
-        return @"missing";
-    }
-    if ([path containsString:@"/Containers/Shared/AppGroup/"]) {
-        return @"shared";
-    }
-    if ([path hasSuffix:@"/Documents/AppGroup"] || [path containsString:@"/Documents/AppGroup/"]) {
-        return @"processLocal";
-    }
-    return @"other";
-}
-
-+ (NSString *)jerkgramExtensionBoundarySummaryWithProcess:(NSString *)process
-    stage:(NSString *)stage
-    path:(NSString *)path {
-    NSString *classification = [self jerkgramExtensionContainerClassificationForPath:path];
-    NSString *safeProcess = process.length == 0 ? @"extension" : process;
-    NSString *safeStage = stage.length == 0 ? @"unknown" : stage;
-    return [NSString stringWithFormat:
-        @"Jerkgram %@: %@ failed (container=%@). Open the main app once, then retry. If this remains processLocal, the signer isolated the App Group.",
-        safeProcess, safeStage, classification];
 }
 
 @end

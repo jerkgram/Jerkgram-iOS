@@ -385,7 +385,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         }
 
         if canDisplayTranslation, let translateToLanguage = item.associatedData.translateToLanguage {
-            if let translation = item.message.attributes.first(where: { ($0 as? TranslationMessageAttribute)?.toLang == translateToLanguage }) as? TranslationMessageAttribute, let instantPage = translation.instantPage {
+            if let translation = item.message.attributes.first(where: { ($0 as? TranslationMessageAttribute)?.toLang == translateToLanguage }) as? TranslationMessageAttribute, translation.isValidForMessage(item.message, options: item.context.account.jerkgramOptions), let instantPage = translation.instantPage {
                 return ResolvedRichDataContent(
                     instantPage: instantPage,
                     originalAttribute: attribute,
@@ -430,7 +430,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
     /// bubble is on screen.
     private static func isCaptureProtected(item: ChatMessageBubbleContentItem) -> Bool {
         return (item.associatedData.isCopyProtectionEnabled || item.message.isCopyProtected())
-            && !(JerkgramProtectedContentPolicy.allowsCapture && JerkgramProtectedContentPolicy.isOrdinaryMessage(item.message))
+            && !(JerkgramProtectedContentPolicy.allowsCapture(options: item.context.account.jerkgramOptions) && JerkgramProtectedContentPolicy.isOrdinaryMessage(item.message))
     }
 
     /// Builds (or reuses) the V2View. Same-message stableVersion bumps (streamed AI chunks) reuse
@@ -717,7 +717,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                 let showMoreExpanded = (showMoreExpandedState?.messageId == item.message.id) ? (showMoreExpandedState?.value ?? false) : false
                 let page = (showMoreExpanded ? attribute.fullInstantPage : nil) ?? attribute.instantPage
                 if let lastBlock = page.blocks.last, richDataBlockEndsWithVisualMedia(lastBlock) {
-                    let reactions = jerkgramVisibleMessageReactions(accountPeerId: item.context.account.peerId, message: item.message)
+                    let reactions = mergedMessageReactions(attributes: item.message.attributes, isTags: item.message.areReactionsTags(accountPeerId: item.context.account.peerId))
                     let hasReactions = !(reactions?.reactions.isEmpty ?? true)
                     let inline = shouldDisplayInlineDateReactions(message: EngineMessage(item.message), isPremium: item.associatedData.isPremium, forceInline: item.associatedData.forceInlineReactions)
                     wantsReactionsOutside = hasReactions && !inline
@@ -2595,7 +2595,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         }
 
         let enableCopy = (!messageItem.associatedData.isCopyProtectionEnabled && !messageItem.message.isCopyProtected()) || messageItem.message.id.peerId.isVerificationCodes
-            || JerkgramProtectedContentPolicy.allows(.chatCopy, for: messageItem.message)
+            || JerkgramProtectedContentPolicy.allows(.chatCopy, for: messageItem.message, options: messageItem.context.account.jerkgramOptions)
         textSelectionNode.enableCopy = enableCopy
 
         var enableOtherActions = true

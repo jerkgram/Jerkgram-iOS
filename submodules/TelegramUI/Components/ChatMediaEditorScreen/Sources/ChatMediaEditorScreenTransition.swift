@@ -63,6 +63,7 @@ public struct ChatMediaEditorGalleryConfiguration {
     public var covers: ChatMediaEditorCoverAdapter?
     public var editCover: ((CGSize, @escaping (UIImage) -> Void, @escaping () -> Void) -> Void)?
     public var hasLivePhotoButton: Bool
+    var roundVideo: ChatMediaEditorRoundVideoRoute?
     public var livePhotos: ChatMediaEditorLivePhotoAdapter?
     public var sendWhenOnlineAvailable: Signal<Bool, NoError>
     public var sendInProgress: Signal<Bool, NoError>

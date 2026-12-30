@@ -155,7 +155,6 @@ func fetchAndUpdateSupplementalCachedPeerData(peerId rawPeerId: PeerId, accountP
 }
 
 func _internal_fetchAndUpdateCachedPeerData(accountPeerId: PeerId, peerId rawPeerId: PeerId, sourceMessageId: EngineMessage.Id? = nil, network: Network, postbox: Postbox) -> Signal<Bool, NoError> {
-    let legacyToken = jerkgramLegacyProfileHistoryToken(postbox: postbox, accountPeerId: accountPeerId)
     return postbox.combinedView(keys: [.basicPeer(rawPeerId)])
     |> mapToSignal { views -> Signal<Bool, NoError> in
         if accountPeerId == rawPeerId {
@@ -290,11 +289,7 @@ func _internal_fetchAndUpdateCachedPeerData(accountPeerId: PeerId, peerId rawPee
                             switch fullUser {
                             case let .userFull(userFullData):
                                 let userFullNotifySettings = userFullData.notifySettings
-                                // MARK: Jerkgram PROFILE_OBSERVER_FULL_USER_V1
-                                updatePeers(transaction: transaction, accountPeerId: accountPeerId, peers: parsedPeers, jerkgramObserverExcludingPeerId: peerId, jerkgramHistoryAdmission: .admitted(legacyToken))
-                                if let observedUser = transaction.getPeer(peerId) as? TelegramUser {
-                                    jerkgramProfileObserverFullUser(transaction: transaction, accountPeerId: accountPeerId, user: observedUser, about: userFullData.about, legacyToken: legacyToken)
-                                }
+                                updatePeers(transaction: transaction, accountPeerId: accountPeerId, peers: parsedPeers)
                                 transaction.updateCurrentPeerNotificationSettings([peerId: TelegramPeerNotificationSettings(apiSettings: userFullNotifySettings)])
                             }
                             transaction.updatePeerCachedData(peerIds: [peerId], update: { peerId, current in
@@ -986,12 +981,10 @@ func _internal_fetchAndUpdateCachedPeerData(accountPeerId: PeerId, peerId rawPee
                                         
                                             if let minAvailableMessageId = minAvailableMessageId, minAvailableMessageIdUpdated {
                                                 var resourceIds: [MediaResourceId] = []
-                                                transaction.deleteMessagesInRange(peerId: peerId, namespace: minAvailableMessageId.namespace, minId: 1, maxId: minAvailableMessageId.id, forEachMedia: { media in
+                                                jerkgramDeleteSynchronizedRange(transaction: transaction, peerId: peerId, namespace: minAvailableMessageId.namespace, minId: 1, maxId: minAvailableMessageId.id, forEachMedia: { media in
                                                     addMessageMediaResourceIdsToRemove(media: media, resourceIds: &resourceIds)
                                                 })
-                                                if !resourceIds.isEmpty {
-                                                    let _ = postbox.mediaBox.removeCachedResources(Array(Set(resourceIds))).start()
-                                                }
+                                                jerkgramRemoveSynchronizedMediaAfterCommit(transaction: transaction, mediaBox: postbox.mediaBox, resources: Set(resourceIds), force: false)
                                             }
                                         case let .communityFull(communityFullData):
                                             let (about, chatPhoto, apiLinkedPeers, adminsCount, kickedCount, pendingRequests) = (communityFullData.about, communityFullData.chatPhoto, communityFullData.linkedPeers, communityFullData.adminsCount, communityFullData.kickedCount, communityFullData.peerLinkRequestsPending)

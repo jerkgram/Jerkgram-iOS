@@ -309,6 +309,10 @@ private class ReplyThreadHistoryContextImpl {
             guard let strongSelf = self else {
                 return
             }
+            guard let inputPeer else {
+                return
+            }
+
             var revalidate = false
 
             var unreadCountValue = strongSelf.unreadCountValue
@@ -341,7 +345,6 @@ private class ReplyThreadHistoryContextImpl {
                 }
             }
 
-            guard let inputPeer else { return }
             // The read itself is queued above and pushed by `managedThreadReadPushes` (R-6).
             if subPeerId == nil && revalidate {
                 do {

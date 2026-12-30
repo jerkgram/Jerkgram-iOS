@@ -4753,7 +4753,7 @@ func layoutTextItem(
                             pendingButtons.append(PendingV2ButtonAttachment(xOffset: xOffset, range: range, attachment: attachment, baselineOffset: baselineOffset))
                         } else if let emoji = attributes[ChatTextInputAttributes.customEmoji] as? ChatTextInputTextCustomEmojiAttribute {
                             let xOffset = v2LeadingOffsetForRange(line, range: range)
-                            let font = (attributes[NSAttributedString.Key.font] as? UIFont) ?? UIFont.systemFont(ofSize: 17.0)
+                            let font = (attributes[NSAttributedString.Key.font] as? UIFont) ?? Font.jerkgram(ofSize: 17.0)
                             // Size the inline emoji to the font's line height (A + D = the true
                             // line-box height) plus a 4pt bump at the 17pt body font (scaled
                             // proportionally) so it reads a touch larger than the bare line box.

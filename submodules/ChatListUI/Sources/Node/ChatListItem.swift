@@ -257,6 +257,33 @@ public enum ChatListItemContent {
     case loading
     case peer(PeerData)
     case groupReference(GroupReferenceData)
+
+    func visibleContent(options: JerkgramOptions) -> ChatListItemContent {
+        switch self {
+        case .loading:
+            return self
+        case var .peer(data):
+            lazy var showDeleted = options.current.contains(.showDeleted)
+            guard let firstHidden = data.messages.firstIndex(where: {
+                !$0._asMessage().isVisibleInJerkgramHistory(showDeleted: showDeleted)
+            }) else { return self }
+            var visible = Array(data.messages.prefix(firstHidden))
+            for message in data.messages.dropFirst(firstHidden + 1) {
+                if message._asMessage().isVisibleInJerkgramHistory(showDeleted: showDeleted) {
+                    visible.append(message)
+                }
+            }
+            data.messages = visible
+            return .peer(data)
+        case var .groupReference(data):
+            guard let message = data.message,
+                  !message._asMessage().isVisibleInJerkgramHistory(showDeleted: options.current.contains(.showDeleted)) else {
+                return self
+            }
+            data.message = nil
+            return .groupReference(data)
+        }
+    }
     
     public var chatLocation: ChatLocation? {
         switch self {
@@ -540,6 +567,15 @@ public class ChatListItem: ListViewItem {
         return false
     }
     public let index: EngineChatList.Item.Index
+    var revealId: ChatListNodeState.ItemId? {
+        switch self.index {
+        case let .chatList(index):
+            return .init(peerId: index.messageIndex.id.peerId, threadId: nil)
+        case let .forum(_, _, threadId, _, _):
+            guard case let .forum(peerId) = self.chatListLocation else { return nil }
+            return .init(peerId: peerId, threadId: threadId)
+        }
+    }
     public let content: ChatListItemContent
     let editing: Bool
     let hasActiveRevealControls: Bool
@@ -613,7 +649,7 @@ public class ChatListItem: ListViewItem {
         self.filterData = filterData
         self.context = context
         self.index = index
-        self.content = content
+        self.content = content.visibleContent(options: context.account.jerkgramOptions)
         self.editing = editing
         self.hasActiveRevealControls = hasActiveRevealControls
         self.selected = selected
@@ -719,6 +755,11 @@ public class ChatListItem: ListViewItem {
         case let .peer(peerData) where peerData.isSideListAllThreadsItem:
             self.interaction.openSideListAllThreads?()
         case let .peer(peerData):
+            // A topic stays selectable when its preview is empty or hidden.
+            var threadId: Int64?
+            if case let .forum(_, _, threadIdValue, _, _) = self.index {
+                threadId = threadIdValue
+            }
             if let message = peerData.messages.last, let peer = peerData.peer.peer {
                 if case .community = peer {
                     self.interaction.peerSelected(peer, nil, nil, peerData.promoInfo, false)
@@ -726,10 +767,6 @@ public class ChatListItem: ListViewItem {
                 }
                 let communitySelectedPeer = communitySourcePeer(peerData: peerData, message: message)
                 let selectedPeer = communitySelectedPeer ?? peer
-                var threadId: Int64?
-                if case let .forum(_, _, threadIdValue, _, _) = self.index {
-                    threadId = threadIdValue
-                }
                 if communitySelectedPeer != nil {
                     threadId = message.threadId
                 }
@@ -741,9 +778,7 @@ public class ChatListItem: ListViewItem {
                 }
                 self.interaction.messageSelected(selectedPeer, threadId, message, peerData.promoInfo)
             } else if let peer = peerData.peer.peer {
-                self.interaction.peerSelected(peer, nil, nil, peerData.promoInfo, false)
-            } else if let peer = peerData.peer.peers[peerData.peer.peerId] {
-                self.interaction.peerSelected(peer, nil, nil, peerData.promoInfo, false)
+                self.interaction.peerSelected(peer, nil, threadId, peerData.promoInfo, false)
             }
         case let .groupReference(groupReferenceData):
             self.interaction.groupSelected(groupReferenceData.groupId)
@@ -1585,6 +1620,35 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
     public private(set) var item: ChatListItem?
     
     private let backgroundNode: ASDisplayNode
+    private var pinnedPlate: (color: UIColor, base: UIColor)?
+    private var plateObserver: NSObjectProtocol?
+
+    override public func didEnterHierarchy() {
+        super.didEnterHierarchy()
+        self.refreshPinnedPlate()
+    }
+
+    // Express the existing theme colour as a translucent tint over the list
+    // background. Choose enough opacity that every RGB channel stays in gamut.
+    private func plateColor(_ color: UIColor, over base: UIColor) -> UIColor {
+        guard self.isNodeLoaded, JerkgramAmbientPlane.containsRow(self.view) else { return color }
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        var x: CGFloat = 0, y: CGFloat = 0, z: CGFloat = 0
+        guard color.getRed(&r, green: &g, blue: &b, alpha: &a), a == 1,
+              base.getRed(&x, green: &y, blue: &z, alpha: &a), a == 1 else { return color }
+        func requiredAlpha(_ target: CGFloat, _ under: CGFloat) -> CGFloat {
+            if target == under { return 0 }
+            return target < under ? (under - target) / under : (target - under) / (1 - under)
+        }
+        let alpha = max(0.15, requiredAlpha(r, x), requiredAlpha(g, y), requiredAlpha(b, z))
+        return UIColor(red: x + (r - x) / alpha, green: y + (g - y) / alpha,
+                       blue: z + (b - z) / alpha, alpha: alpha)
+    }
+
+    private func refreshPinnedPlate() {
+        guard let plate = self.pinnedPlate else { return }
+        self.backgroundNode.backgroundColor = self.plateColor(plate.color, over: plate.base)
+    }
     private let highlightedBackgroundNode: ASDisplayNode
     
     let contextContainer: ContextControllerSourceNode
@@ -2088,6 +2152,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
     }
 
     deinit {
+        if let plateObserver { NotificationCenter.default.removeObserver(plateObserver) }
         self.cachedDataDisposable.dispose()
     }
     
@@ -5970,10 +6035,26 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                         highlightedBackgroundColor = theme.itemHighlightedBackgroundColor
                     }
                     
-                    if animated {
-                        transition.updateBackgroundColor(node: strongSelf.backgroundNode, color: backgroundColor)
+                    var fill = backgroundColor
+                    if !item.selected && isPinned && item.appearsPinned && backgroundColor == theme.pinnedItemBackgroundColor {
+                        strongSelf.pinnedPlate = (backgroundColor, theme.backgroundColor)
+                        if strongSelf.plateObserver == nil {
+                            strongSelf.plateObserver = NotificationCenter.default.addObserver(forName: JerkgramAmbientPlane.listChanged, object: nil, queue: .main) { [weak strongSelf] _ in
+                                strongSelf?.refreshPinnedPlate()
+                            }
+                        }
+                        fill = strongSelf.plateColor(backgroundColor, over: theme.backgroundColor)
                     } else {
-                        strongSelf.backgroundNode.backgroundColor = backgroundColor
+                        strongSelf.pinnedPlate = nil
+                        if let observer = strongSelf.plateObserver {
+                            NotificationCenter.default.removeObserver(observer)
+                            strongSelf.plateObserver = nil
+                        }
+                    }
+                    if animated {
+                        transition.updateBackgroundColor(node: strongSelf.backgroundNode, color: fill)
+                    } else {
+                        strongSelf.backgroundNode.backgroundColor = fill
                     }
                     
                     if let inlineNavigationLocation = item.interaction.inlineNavigationLocation {
@@ -6009,7 +6090,10 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                         strongSelf.setRevealOptions((left: peerLeftRevealOptions, right: peerRevealOptions), enableAnimations: item.context.sharedContext.energyUsageSettings.fullTranslucency)
                     }
                     if !strongSelf.customAnimationInProgress {
-                        strongSelf.setRevealOptionsOpened(item.hasActiveRevealControls, animated: true)
+                        // The list may have built this layout before another
+                        // swipe or a folder switch. Only the live owner opens.
+                        let revealed = item.interaction.isRevealed(item.revealId, fallback: item.hasActiveRevealControls)
+                        strongSelf.setRevealOptionsOpened(!item.editing && revealed, animated: true)
                     }
                     
                     strongSelf.accessibilityIsPinned = item.isPinned && promoInfo == nil
@@ -6227,24 +6311,21 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
     }
     
     override public func revealOptionsInteractivelyOpened() {
-        if let item = self.item {
-            switch item.index {
-            case let .chatList(index):
-                item.interaction.setPeerIdWithRevealedOptions(index.messageIndex.id.peerId, nil)
-            case .forum:
-                break
+        if let item = self.item, let id = item.revealId {
+            if let previous = item.interaction.revealedNode, previous !== self, previous.item?.interaction === item.interaction {
+                previous.setRevealOptionsOpened(false, animated: true)
             }
+            item.interaction.revealedNode = self
+            item.interaction.setPeerIdWithRevealedOptions(id, nil)
         }
     }
     
     override public func revealOptionsInteractivelyClosed() {
-        if let item = self.item {
-            switch item.index {
-            case let .chatList(index):
-                item.interaction.setPeerIdWithRevealedOptions(nil, index.messageIndex.id.peerId)
-            case .forum:
-                break
+        if let item = self.item, let id = item.revealId {
+            if item.interaction.revealedNode === self {
+                item.interaction.revealedNode = nil
             }
+            item.interaction.setPeerIdWithRevealedOptions(nil, id)
         }
     }
     

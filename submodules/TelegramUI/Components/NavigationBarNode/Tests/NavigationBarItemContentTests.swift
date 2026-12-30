@@ -101,6 +101,21 @@ final class NavigationBarItemContentTests: XCTestCase {
         XCTAssertEqual(self.content(item).rightButtons.map(\.content), [.text(title: "Done", isBold: true)])
     }
 
+    func test_imageItem_retainsIdentifierAndHintWhenTheOverflowMenuChanges() {
+        let button = UIBarButtonItem(image: UIImage(), style: .plain, target: nil, action: nil)
+        button.accessibilityIdentifier = "Auth.PhoneEntry.GhostModeButton"
+        button.accessibilityLabel = "Ghost Mode: OFF"
+        button.accessibilityHint = "Enable before login"
+        button.requiresOwnSection = true
+        let mapped = navigationBarButton(for: button)
+        XCTAssertEqual(mapped.overflow?.title, button.accessibilityLabel)
+        XCTAssertEqual(mapped.withOverflow(nil).accessibilityHint, button.accessibilityHint)
+        XCTAssertEqual(mapped.withOverflow(nil).accessibilityIdentifier, button.accessibilityIdentifier)
+        XCTAssertTrue(mapped.requiresOwnSection)
+        button.accessibilityHint = nil
+        XCTAssertNotEqual(mapped, navigationBarButton(for: button))
+    }
+
     func test_rightItems_keepTheirOnScreenOrder() {
         let first = UIBarButtonItem(title: "A", style: .plain, target: nil, action: nil)
         let second = UIBarButtonItem(title: "B", style: .plain, target: nil, action: nil)

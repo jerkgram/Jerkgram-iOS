@@ -176,7 +176,7 @@ public final class ReplyAccessoryPanelNode: AccessoryPanelNode {
                     }
                 } else {
                     let textColor = isMedia ? strongSelf.theme.chat.inputPanel.secondaryTextColor : strongSelf.theme.chat.inputPanel.primaryTextColor
-                    let mutablePreviewText = styleInstantPagePreview(previewText, font: textFont, italicFont: Font.italic(textFont.pointSize), textColor: textColor)
+                    let mutablePreviewText = styleInstantPagePreview(previewText, font: textFont, italicFont: Font.italic(15.0), textColor: textColor)
                     messageText = renderInstantPagePreviewIcons(mutablePreviewText, font: textFont, textColor: textColor)
                 }
                 

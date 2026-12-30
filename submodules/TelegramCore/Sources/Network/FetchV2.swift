@@ -508,14 +508,11 @@ private final class FetchImpl {
             
             self.jerkgramBoostIsStory = isStory
             self.fastDownloads = network.engineKind == .rust
-            self.jerkgramBoost = JerkgramDownloadBoostPolicy.parameters(mode: JerkgramDownloadBoostSettings.mode(accountPeerId: accountPeerId.toInt64()), size: size, isStory: isStory, fastDownloads: self.fastDownloads, encrypted: encryptionKey != nil)
+            self.jerkgramBoost = JerkgramDownloadBoostPolicy.parameters(mode: network.downloadMode(for: accountPeerId), size: size, isStory: isStory, fastDownloads: self.fastDownloads, encrypted: encryptionKey != nil)
             self.defaultPartSize = self.jerkgramBoost.partSize
             self.cdnPartSize = 128 * 1024
             self.masterPendingParts = self.jerkgramBoost.maxPendingParts
             self.cdnPendingParts = self.fastDownloads ? fastDownloadCdnPendingParts : 6
-            if self.jerkgramBoost.mode != .off && JerkgramDownloadBoostSettings.takeDebugLogSlot() {
-                Logger.shared.log("JerkgramDownloadBoost", "mode=" + self.jerkgramBoost.mode.rawValue + " path=DC rust=" + String(self.fastDownloads) + " part=" + String(self.defaultPartSize) + " pending=" + String(self.masterPendingParts) + " initialWindow=" + String(self.jerkgramBoost.initialWindow))
-            }
             
             // The resource id tells concurrent downloads apart; an Api value prints only its constructor name.
             self.loggingIdentifier = resource.id.stringRepresentation
@@ -540,7 +537,7 @@ private final class FetchImpl {
         }
         
         private func update() {
-            let effectiveBoost = JerkgramDownloadBoostPolicy.parameters(mode: JerkgramDownloadBoostSettings.mode(accountPeerId: self.accountPeerId.toInt64()), size: self.size, isStory: self.jerkgramBoostIsStory, fastDownloads: self.fastDownloads, encrypted: self.encryptionKey != nil)
+            let effectiveBoost = JerkgramDownloadBoostPolicy.parameters(mode: self.network.downloadMode(for: self.accountPeerId), size: self.size, isStory: self.jerkgramBoostIsStory, fastDownloads: self.fastDownloads, encrypted: self.encryptionKey != nil)
             if effectiveBoost.mode != self.jerkgramBoost.mode {
                 self.jerkgramBoost = effectiveBoost
                 self.defaultPartSize = effectiveBoost.partSize
@@ -1088,9 +1085,6 @@ private final class FetchImpl {
                             )
                         }
                     case let .cdnRedirect(cdnData):
-                        if self.jerkgramBoost.mode != .off && JerkgramDownloadBoostSettings.takeDebugLogSlot() {
-                            Logger.shared.log("JerkgramDownloadBoost", "mode=" + self.jerkgramBoost.mode.rawValue + " path=CDN stock part=" + String(self.cdnPartSize) + " pending=" + String(self.cdnPendingParts))
-                        }
                         self.cdnReuploadCounts.removeAll()
                         self.cdnReuploadGenerations.removeAll()
                         let cdnState = FetchImpl.FetchingState(

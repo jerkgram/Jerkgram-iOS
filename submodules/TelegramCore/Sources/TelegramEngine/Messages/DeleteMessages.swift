@@ -39,10 +39,7 @@ func _internal_deleteEphemeralReplacements(transaction: Transaction, anchorIds: 
     }
 }
 
-public func _internal_deleteMessages(transaction: Transaction, mediaBox: MediaBox, ids: [MessageId], deleteMedia: Bool = true, localSavedTagsAlreadyRemoved: Bool = false, manualAddMessageThreadStatsDifference: ((MessageThreadKey, Int, Int) -> Void)? = nil) {
-    if !localSavedTagsAlreadyRemoved {
-        _internal_removeLocalSavedTagsMessages(transaction: transaction, ids: ids)
-    }
+public func _internal_deleteMessages(transaction: Transaction, mediaBox: MediaBox, ids: [MessageId], deleteMedia: Bool = true, manualAddMessageThreadStatsDifference: ((MessageThreadKey, Int, Int) -> Void)? = nil) {
     var resourceIds: [MediaResourceId] = []
     if deleteMedia {
         for id in ids {
@@ -284,8 +281,21 @@ func _internal_deleteReaction(account: Account, messageId: MessageId, authorId: 
     }
 }
 
+// Chat removal (including a batch), interactive clearing and the outbox
+// converge here. Only actual local removals in this transaction authorize
+// pruning. Run before an interactive clear can reuse the top id as a marker.
+private func pruneClearedSavedMessageLinks(transaction: Transaction, peerId: PeerId, namespaces: MessageIdNamespaces) {
+    guard peerId.namespace == Namespaces.Peer.CloudUser, namespaces.contains(Namespaces.Message.Cloud),
+          let state = transaction.getState() as? AuthorizedAccountState,
+          !state.isTestingEnvironment, state.peerId == peerId else { return }
+    do {
+        try transaction.pruneClearedPersonalTagLinks(owner: state.peerId)
+    } catch {
+        Logger.shared.log("Postbox", "Invalid personal tag index after history clear")
+    }
+}
+
 func _internal_clearHistory(transaction: Transaction, mediaBox: MediaBox, peerId: PeerId, threadId: Int64?, namespaces: MessageIdNamespaces) {
-    _internal_removeLocalSavedTagsRange(transaction: transaction, peerId: peerId, namespaces: namespaces, scope: LocalSavedTagsDeletionScope(threadId: threadId))
     if peerId.namespace == Namespaces.Peer.SecretChat {
         var resourceIds: [MediaResourceId] = []
         transaction.withAllMessages(peerId: peerId, { message in
@@ -298,10 +308,10 @@ func _internal_clearHistory(transaction: Transaction, mediaBox: MediaBox, peerId
     }
     transaction.clearHistory(peerId, threadId: threadId, minTimestamp: nil, maxTimestamp: nil, namespaces: namespaces, forEachMedia: { _ in
     })
+    pruneClearedSavedMessageLinks(transaction: transaction, peerId: peerId, namespaces: namespaces)
 }
 
 func _internal_clearHistoryInRange(transaction: Transaction, mediaBox: MediaBox, peerId: PeerId, threadId: Int64?, minTimestamp: Int32, maxTimestamp: Int32, namespaces: MessageIdNamespaces) {
-    _internal_removeLocalSavedTagsRange(transaction: transaction, peerId: peerId, namespaces: namespaces, scope: LocalSavedTagsDeletionScope(threadId: threadId, minTimestamp: minTimestamp, maxTimestamp: maxTimestamp))
     if peerId.namespace == Namespaces.Peer.SecretChat {
         var resourceIds: [MediaResourceId] = []
         transaction.withAllMessages(peerId: peerId, { message in
@@ -316,6 +326,7 @@ func _internal_clearHistoryInRange(transaction: Transaction, mediaBox: MediaBox,
     }
     transaction.clearHistory(peerId, threadId: threadId, minTimestamp: minTimestamp, maxTimestamp: maxTimestamp, namespaces: namespaces, forEachMedia: { _ in
     })
+    pruneClearedSavedMessageLinks(transaction: transaction, peerId: peerId, namespaces: namespaces)
 }
 
 public enum ClearCallHistoryError {

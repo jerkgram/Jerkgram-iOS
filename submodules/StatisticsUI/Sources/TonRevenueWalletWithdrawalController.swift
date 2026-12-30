@@ -22,7 +22,7 @@ public enum TonRevenueWalletWithdrawalResult {
     case unavailable
 }
 
-private let pathFont = Font.regular(15.0)
+private var pathFont: UIFont { Font.regular(15.0) }
 
 private func pathIcon(_ name: String, color: UIColor?) -> UIImage? {
     guard let image = color.flatMap({ generateTintedImage(image: UIImage(bundleImageName: name), color: $0) }) ?? UIImage(bundleImageName: name) else {

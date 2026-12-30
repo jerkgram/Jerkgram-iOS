@@ -398,7 +398,7 @@ final class ChatAdPanelNode: ASDisplayNode {
             
             if let translateToLanguage = translateToLanguage, !text.isEmpty {
                 for attribute in message.attributes {
-                    if let attribute = attribute as? TranslationMessageAttribute, !attribute.text.isEmpty, attribute.toLang == translateToLanguage {
+                    if let attribute = attribute as? TranslationMessageAttribute, !attribute.text.isEmpty, attribute.toLang == translateToLanguage, attribute.isValidForMessage(message._asMessage(), options: context.account.jerkgramOptions) {
                         text = attribute.text
                         messageEntities = attribute.entities
                         break

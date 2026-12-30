@@ -91,23 +91,19 @@ private enum JerkgramGramEditorEntry: ItemListNodeEntry {
 }
 
 private func jerkgramIsValidGramDraft(_ text: String) -> Bool {
-    let value = text.replacingOccurrences(of: ",", with: ".")
-    guard value.count <= 20, value.filter({ $0 == "." }).count <= 1 else { return false }
-    return value.allSatisfy { ("0"..."9").contains(String($0)) || $0 == "." || $0 == " " || $0 == "\u{00a0}" }
+    return JerkgramEditorAmount.accepts(text, gram: true)
 }
 
 private func jerkgramSanitizeGramDraft(_ text: String) -> String {
-    return text.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\u{00a0}", with: "").replacingOccurrences(of: ",", with: ".")
+    return JerkgramLocalGramBalance.sanitize(text)
 }
 
 private func jerkgramSavedGramAmount(_ text: String) -> String? {
-    return JerkgramLocalGramBalance.savedAmount(text)
+    return JerkgramEditorAmount.saved(text, gram: true)
 }
 
 private func jerkgramGramPreset(_ current: String, delta: Int64) -> String {
-    let whole = current.split(separator: ".", maxSplits: 1).first.flatMap { Int64($0) } ?? 0
-    let (next, overflow) = whole.addingReportingOverflow(delta)
-    return String(overflow ? 9_223_372_036 : min(9_223_372_036, max(0, next)))
+    return JerkgramEditorAmount.adding(delta, to: current, gram: true)
 }
 
 private final class JerkgramGramAutosave {
@@ -163,7 +159,7 @@ private func jerkgramCommitGramDraft(accountPeerId: Int64, state: JerkgramGramDr
 }
 
 public func jerkgramGramEditorController(context: AccountContext) -> ViewController {
-    let accountPeerId = context.account.peerId.toInt64()
+    let accountPeerId = context.account.jerkgramPreferenceId
     let initial = JerkgramGramDraftState(
         enabled: JerkgramLocalGramBalance.enabled(accountPeerId: accountPeerId),
         amount: JerkgramLocalGramBalance.amount(accountPeerId: accountPeerId)
@@ -237,7 +233,7 @@ public func jerkgramGramEditorController(context: AccountContext) -> ViewControl
         )
     }
     controller = ItemListController(context: context, state: signal)
-    controller?.jerkgramPreparesInheritedSettingsSurface = true
+    controller?.preparesInitialSettingsTheme = true
     controller?.willDisappear = { _ in autosave.flush() }
     return controller!
 }

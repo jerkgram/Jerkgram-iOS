@@ -21,7 +21,7 @@ import ComponentDisplayAdapters
 import AppBundle
 import ActivityIndicator
 
-private let searchBarFont = Font.regular(17.0)
+private var searchBarFont: UIFont { Font.regular(17.0) }
 
 final class SearchNavigationContentNode: NavigationBarContentNode, ItemListControllerSearchNavigationContentNode {
     private struct Params: Equatable {

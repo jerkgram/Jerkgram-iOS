@@ -103,8 +103,8 @@ final class ProxySettingsServerItem: ListViewItem, ItemListItem, ItemListRevealO
     }
 }
 
-private let titleFont = Font.regular(17.0)
-private let statusFont = Font.regular(14.0)
+private var titleFont: UIFont { Font.regular(17.0) }
+private var statusFont: UIFont { Font.regular(14.0) }
 
 private final class ProxySettingsServerItemNode: ItemListRevealOptionsItemNode {
     private let backgroundNode: ASDisplayNode

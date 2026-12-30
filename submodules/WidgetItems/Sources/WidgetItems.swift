@@ -355,18 +355,14 @@ public struct WidgetPresentationData: Codable, Equatable {
         self.chatSavedMessages = chatSavedMessages
     }
     
-    public static func getForExtension() -> WidgetPresentationData {
-        let appBundleIdentifier = Bundle.main.bundleIdentifier!
-        guard let lastDotRange = appBundleIdentifier.range(of: ".", options: [.backwards]) else {
+    public static func getForExtension(resolveGroup: (String) -> String) -> WidgetPresentationData {
+        guard let appBundleIdentifier = Bundle.main.bundleIdentifier,
+              let lastDotRange = appBundleIdentifier.range(of: ".", options: [.backwards]) else {
             return WidgetPresentationData.default
         }
-        _ = lastDotRange
-        let baseAppBundleId = "ph.telegra.Telegraph"
-        _ = baseAppBundleId
+        let baseAppBundleId = String(appBundleIdentifier[..<lastDotRange.lowerBound])
         
-        let appGroupName = "group.ph.telegra.Telegraph"
-        
-        _ = appGroupName
+        let appGroupName = resolveGroup("group.\(baseAppBundleId)")
         let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
         
         guard let appGroupUrl = maybeAppGroupUrl else {
@@ -374,6 +370,11 @@ public struct WidgetPresentationData: Codable, Equatable {
         }
         
         let rootPath = rootPathForBasePath(appGroupUrl.path)
+        // This light-weight reader does not open TelegramCore's store.
+        // Match its refusal to follow a substituted data directory.
+        guard (try? FileManager.default.attributesOfItem(atPath: rootPath)[.type] as? FileAttributeType) == .typeDirectory else {
+            return WidgetPresentationData.default
+        }
         
         if let data = try? Data(contentsOf: URL(fileURLWithPath: widgetPresentationDataPath(rootPath: rootPath))), let value = try? JSONDecoder().decode(WidgetPresentationData.self, from: data) {
             return value

@@ -10,8 +10,8 @@ import MultilineTextComponent
 import GlassBackgroundComponent
 import ActivityIndicatorComponent
 
-private let titleFont = Font.medium(17.0)
-private let boldTitleFont = Font.semibold(17.0)
+private var titleFont: UIFont { Font.medium(17.0) }
+private var boldTitleFont: UIFont { Font.semibold(17.0) }
 
 final class AlertActionComponent: Component {
     typealias EnvironmentType = AlertComponentEnvironment

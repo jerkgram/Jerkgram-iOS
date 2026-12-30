@@ -245,6 +245,16 @@ static UIImage *TGCameraControllerTurnedOverImage(UIImage *image)
     return self;
 }
 
+- (bool)prefersBuiltInMicrophone
+{
+    return _camera.captureSession.prefersBuiltInMicrophone;
+}
+
+- (void)setPrefersBuiltInMicrophone:(bool)enabled
+{
+    _camera.captureSession.prefersBuiltInMicrophone = enabled;
+}
+
 - (void)dealloc
 {
     _camera.beganModeChange = nil;

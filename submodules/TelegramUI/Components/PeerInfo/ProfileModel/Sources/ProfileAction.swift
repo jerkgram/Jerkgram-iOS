@@ -50,6 +50,7 @@ public enum ProfileAction: Equatable {
     case setCustomPhoto
     case resetCustomPhoto
     case clearHistory(forEveryone: Bool)
+    case retainAndRevokeHistory
     case block
     /// A bot's (slice 4a): Share Bot, its privacy policy, its `/settings`, `/help` or `/privacy` command.
     case shareBot

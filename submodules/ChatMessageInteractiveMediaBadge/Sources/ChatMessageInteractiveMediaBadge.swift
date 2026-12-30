@@ -8,8 +8,8 @@ import RadialStatusNode
 import AppBundle
 import StaticGlassBackground
 
-private let font = Font.with(size: 11.0, design: .regular, weight: .regular, traits: [.monospacedNumbers])
-private let boldFont = Font.with(size: 11.0, design: .regular, weight: .semibold, traits: [.monospacedNumbers])
+private var font: UIFont { Font.with(size: 11.0, design: .regular, weight: .regular, traits: [.monospacedNumbers]) }
+private var boldFont: UIFont { Font.with(size: 11.0, design: .regular, weight: .semibold, traits: [.monospacedNumbers]) }
 
 public enum ChatMessageInteractiveMediaDownloadState: Equatable {
     case remote

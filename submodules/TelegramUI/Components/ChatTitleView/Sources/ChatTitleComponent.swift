@@ -153,6 +153,7 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
     private let title = ComponentView<Empty>()
     
     private var contentData: ContentData?
+    private var isSelectionTitle = false
     private var activities: ChatTitleComponent.Activities?
     private var networkState: AccountNetworkState?
     
@@ -227,6 +228,7 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
         dateTimeFormat: PresentationDateTimeFormat,
         nameDisplayOrder: PresentationPersonNameOrder,
         content: ChatTitleContent,
+        isSelectionTitle: Bool = false,
         labelsWithoutGlass: Bool = false,
         leadingIcon: ChatTitleLeadingIcon? = nil,
         transition: ComponentTransition,
@@ -245,14 +247,30 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
             labelsWithoutGlass: labelsWithoutGlass,
             leadingIcon: leadingIcon
         )
-        let isUpdated = self.contentData != contentData
+        let isUpdated = self.contentData != contentData || self.isSelectionTitle != isSelectionTitle
         self.contentData = contentData
+        if self.isSelectionTitle != isSelectionTitle {
+            self.setSelectionMode(isSelectionTitle)
+        }
         self.update(transition: transition)
         self.ignoreParentTransitionRequests = false
         
         return isUpdated
     }
     
+    // The glass highlight does not control taps on its content. Cancel any
+    // gesture in progress when the chat title turns into a selection count.
+    private func setSelectionMode(_ active: Bool) {
+        self.isSelectionTitle = active
+        (self.title.view as? ChatTitleComponent.View)?.titleGesture.isEnabled = !active
+        self.isAccessibilityElement = active
+        self.accessibilityTraits = active ? [.header, .staticText] : []
+        if !active {
+            self.accessibilityLabel = nil
+            self.accessibilityValue = nil
+        }
+    }
+
     public func updateActivities(activities: ChatTitleComponent.Activities?, transition: ComponentTransition) {
         if self.activities != activities {
             self.activities = activities
@@ -313,7 +331,7 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
             )
             if let titleView = self.title.view {
                 if titleView.superview == nil {
-                    // The title view names itself (its label is the title); the title text keeps its earlier, unlisted state.
+                    (titleView as? ChatTitleComponent.View)?.titleGesture.isEnabled = !self.isSelectionTitle
                     titleView.isAccessibilityElement = false
                     self.title.parentState = self.parentTitleState
                     self.parentTitleState._updated = { [weak self] transition, _ in
@@ -323,6 +341,12 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
                         self.requestUpdate?(transition.containedViewLayoutTransition)
                     }
                     self.addSubview(titleView)
+                }
+                // NavigationBarNode exposes the outer view. Reuse the rendered
+                // number and localized order, even while the network is offline.
+                if self.isSelectionTitle, case let .custom(_, subtitle, _) = contentData.content {
+                    self.accessibilityLabel = titleView.accessibilityLabel
+                    self.accessibilityValue = subtitle
                 }
                 (titleView as? ChatTitleComponent.View)?.isGlassPillDetached = self.isGlassPillDetached
                 transition.setFrame(view: titleView, frame: CGRect(origin: CGPoint(), size: titleSize))
@@ -456,6 +480,7 @@ public final class ChatTitleComponent: Component {
         
         private var backgroundView: GlassBackgroundView?
         private let contentContainer: UIView
+        fileprivate lazy var titleGesture = TapLongTapOrDoubleTapGestureRecognizer(target: self, action: #selector(self.onTapGesture(_:)))
         /// While a navigation transition draws the pill, the pill is hidden and what it shows is lent to the transition
         /// (`lendGlassPillContent`); it is taken back when the pill is attached again.
         var isGlassPillDetached: Bool = false {
@@ -615,7 +640,7 @@ public final class ChatTitleComponent: Component {
                 self.state?.updated(transition: .spring(duration: 0.4))
             })
             
-            let recognizer = TapLongTapOrDoubleTapGestureRecognizer(target: self, action: #selector(self.onTapGesture(_:)))
+            let recognizer = self.titleGesture
             recognizer.tapActionAtPoint = { _ in
                 return .waitForSingleTap
             }
@@ -656,6 +681,7 @@ public final class ChatTitleComponent: Component {
         }
         
         @objc private func onTapGesture(_ recognizer: TapLongTapOrDoubleTapGestureRecognizer) {
+            guard recognizer.isEnabled else { return }
             if let (gesture, _) = recognizer.lastRecognizedGestureAndLocation {
                 switch gesture {
                 case .tap:

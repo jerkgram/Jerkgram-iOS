@@ -436,7 +436,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                                 messageEntities = summary.entities
                                 isTranslating = false
                                 isSummaryApplied = true
-                            } else if let attribute = item.message.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute, !attribute.text.isEmpty, attribute.toLang == translateToLanguage, attribute.isValidForMessage(item.message, accountPeerId: item.context.account.peerId.toInt64()) {
+                            } else if let attribute = item.message.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute, !attribute.text.isEmpty, attribute.toLang == translateToLanguage, attribute.isValidForMessage(item.message, options: item.context.account.jerkgramOptions) {
                                 rawText = attribute.text
                                 messageEntities = attribute.entities
                                 if !isSummarized {
@@ -661,10 +661,10 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                     customTruncationToken = { baseFont, isQuote in
                         let truncationToken = NSMutableAttributedString()
                         if isQuote {
-                            truncationToken.append(NSAttributedString(string: "\u{2026}", font: Font.regular(baseFont.pointSize), textColor: messageTheme.primaryTextColor))
+                            truncationToken.append(NSAttributedString(string: "\u{2026}", font: baseFont, textColor: messageTheme.primaryTextColor))
                         } else {
-                            truncationToken.append(NSAttributedString(string: "\u{2026} ", font: Font.regular(baseFont.pointSize), textColor: messageTheme.primaryTextColor))
-                            truncationToken.append(NSAttributedString(string: truncationTokenText, font: Font.regular(baseFont.pointSize), textColor: messageTheme.accentTextColor))
+                            truncationToken.append(NSAttributedString(string: "\u{2026} ", font: baseFont, textColor: messageTheme.primaryTextColor))
+                            truncationToken.append(NSAttributedString(string: truncationTokenText, font: baseFont, textColor: messageTheme.accentTextColor))
                         }
                         return truncationToken
                     }
@@ -1324,7 +1324,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
             return
         }
         let preservesOtherLoading = showTextAsPlaceholder || item.controllerInteraction.summarizedMessageIds.contains(item.message.id)
-        let isTranslating = isTranslating && (preservesOtherLoading || !jerkgramLocalTranslationUnavailable(item.message, toLang: item.associatedData.translateToLanguage, accountPeerId: item.context.account.peerId.toInt64()))
+        let isTranslating = isTranslating && (preservesOtherLoading || !jerkgramLocalTranslationUnavailable(item.message, toLang: item.associatedData.translateToLanguage, options: item.context.account.jerkgramOptions))
         var rects = self.textNode.textNode.rangeRects(in: NSRange(location: 0, length: self.textNode.textNode.cachedLayout?.attributedString?.length ?? 0))?.rects ?? []
         if isTranslating, !rects.isEmpty {
             if showTextAsPlaceholder {
@@ -1727,7 +1727,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                 }
                 
                 let enableCopy = (!item.associatedData.isCopyProtectionEnabled && !item.message.isCopyProtected()) || item.message.id.peerId.isVerificationCodes
-                    || JerkgramProtectedContentPolicy.allows(.chatCopy, for: item.message)
+                    || JerkgramProtectedContentPolicy.allows(.chatCopy, for: item.message, options: item.context.account.jerkgramOptions)
                 textSelectionNode.enableCopy = enableCopy
                 
                 var enableQuote = !item.message.text.isEmpty

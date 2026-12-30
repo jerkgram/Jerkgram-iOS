@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 import SwiftSignalKit
 import AVFoundation
 import MobileCoreServices
@@ -17,6 +18,7 @@ import DeviceProximity
 import MediaResources
 import PhotoResources
 import PeerMessagesMediaPlaylist
+import JerkgramTide
 
 enum SharedMediaPlayerGroup: Int {
     case music = 0
@@ -217,12 +219,9 @@ public final class MediaManagerImpl: NSObject, MediaManager {
     private let sharedPlayerByGroup: [SharedMediaPlayerGroup: SharedMediaPlayer] = [:]
     private var currentOverlayVideoNode: OverlayMediaItemNode?
     
-    private let globalControlsStatus = Promise<MediaPlayerStatus?>(nil)
-    
     private let globalControlsDisposable = MetaDisposable()
     private let globalControlsArtworkDisposable = MetaDisposable()
-    private let globalControlsArtwork = Promise<(Account, SharedMediaPlaybackAlbumArt)?>(nil)
-    private let globalControlsStatusDisposable = MetaDisposable()
+    private let globalControlsArtwork = Promise<(Account, SharedMediaPlaybackAlbumArt, Int)?>(nil)
     private let globalAudioSessionForegroundDisposable = MetaDisposable()
 
     private var musicListenTracker: MusicListenTracker?
@@ -256,20 +255,52 @@ public final class MediaManagerImpl: NSObject, MediaManager {
             return lhs?.0 === rhs?.0 && lhs?.1 == rhs?.1 && lhs?.2 == rhs?.2
         }))
         
+        // Metadata and the transport snapshot have one writer on the main queue.
+        // Never send a partial dictionary when artwork arrives after a pause or seek.
         var baseNowPlayingInfo: [String: Any]?
-        
+        var previousCover: UIImage?
+        func artworkItem(_ image: UIImage) -> MPMediaItemArtwork {
+            if #available(iOSApplicationExtension 10.0, iOS 10.0, *) {
+                return MPMediaItemArtwork(boundsSize: image.size, requestHandler: { _ in image })
+            } else {
+                return MPMediaItemArtwork(image: image)
+            }
+        }
+        func publishNowPlaying(_ status: MediaPlayerStatus) {
+            guard var info = baseNowPlayingInfo else { return }
+            let duration = status.duration.isFinite ? max(0, status.duration) : 0
+            let rate: Double
+            if case .playing = status.status, status.baseRate.isFinite, status.baseRate > 0 {
+                rate = status.baseRate
+            } else {
+                rate = 0
+            }
+            var elapsed = status.timestamp.isFinite ? max(0, status.timestamp) : 0
+            if rate > 0, status.generationTimestamp.isFinite, status.generationTimestamp > 0 {
+                let position = elapsed + max(0, CACurrentMediaTime() - status.generationTimestamp) * rate
+                if position.isFinite { elapsed = position }
+            }
+            info[MPMediaItemPropertyPlaybackDuration] = duration as NSNumber
+            info[MPNowPlayingInfoPropertyPlaybackRate] = rate as NSNumber
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = (duration > 0 ? min(duration, elapsed) : elapsed) as NSNumber
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        }
+
         var previousState: SharedMediaPlayerItemPlaybackState?
         var previousDisplayData: SharedMediaPlaybackDisplayData?
+        var previousAccount: ObjectIdentifier?
+        var previousStrings: PresentationStrings?
+        var previousDetails = -1
+        var artworkToken = 0
         let globalControlsArtwork = self.globalControlsArtwork
-        let globalControlsStatus = self.globalControlsStatus
         
         var currentGlobalControlsOptions = GlobalControlOptions()
         
-        self.globalControlsDisposable.set((combineLatest(self.globalMediaPlayerState, self.presentationData)
-        |> deliverOnMainQueue).startStrict(next: { stateAndType, presentationData in
+        self.globalControlsDisposable.set((combineLatest(self.globalMediaPlayerState, self.presentationData, TidePlayingDetails.changes)
+        |> deliverOnMainQueue).startStrict(next: { stateAndType, presentationData, details in
             var updatedGlobalControlOptions = GlobalControlOptions()
             if let (_, stateOrLoading, type) = stateAndType, case let .state(state) = stateOrLoading {
-                if type == .music {
+                if type == .music || (type == .file && state.item.playbackData?.type == .music) {
                     updatedGlobalControlOptions.insert(.previous)
                     updatedGlobalControlOptions.insert(.next)
                     updatedGlobalControlOptions.insert(.seek)
@@ -282,11 +313,21 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                 }
             }
             
-            if let (account, stateOrLoading, type) = stateAndType, type == .music, case let .state(state) = stateOrLoading, let displayData = state.item.displayData {
-                if previousDisplayData != displayData {
+            if let (account, stateOrLoading, type) = stateAndType, case let .state(state) = stateOrLoading,
+               type == .music || (type == .file && state.item.playbackData?.type == .music), let displayData = state.item.displayData {
+                let sameTrack = previousAccount == ObjectIdentifier(account) && previousState?.playerIndex == state.playerIndex
+                    && previousState?.playlistId.isEqual(to: state.playlistId) == true
+                    && previousState?.item.id.isEqual(to: state.item.id) == true && previousDisplayData == displayData
+                let updateLabels = !sameTrack || previousDetails != details || previousStrings !== presentationData.strings
+                let updateStatus = previousState?.status != state.status
+                previousState = state
+                if updateLabels {
                     previousDisplayData = displayData
-                    
-                    var nowPlayingInfo: [String: Any] = [:]
+                    previousDetails = details
+                    previousStrings = presentationData.strings
+                    previousAccount = ObjectIdentifier(account)
+                    let verified = TidePlayingDetails.labels(account: account, state: state)
+                    var nowPlayingInfo: [String: Any] = (sameTrack ? baseNowPlayingInfo : nil) ?? [:]
                     
                     var artwork: SharedMediaPlaybackAlbumArt?
                     
@@ -294,8 +335,8 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                         case let .music(title, performer, artworkValue, _, _):
                             artwork = artworkValue
                             
-                            let titleText: String = title ?? presentationData.strings.MediaPlayer_UnknownTrack
-                            let subtitleText: String = performer ?? presentationData.strings.MediaPlayer_UnknownArtist
+                            let titleText = verified?.title ?? title ?? presentationData.strings.MediaPlayer_UnknownTrack
+                            let subtitleText = verified?.artist ?? performer ?? presentationData.strings.MediaPlayer_UnknownArtist
                             
                             nowPlayingInfo[MPMediaItemPropertyTitle] = titleText
                             nowPlayingInfo[MPMediaItemPropertyArtist] = subtitleText
@@ -309,21 +350,31 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                             nowPlayingInfo[MPMediaItemPropertyTitle] = titleText
                     }
                     
-                    globalControlsArtwork.set(.single(artwork.flatMap({ (account, $0) })))
-                    
+                    let updateCover = !sameTrack || previousCover !== verified?.cover
+                    if updateCover {
+                        artworkToken &+= 1
+                        previousCover = verified?.cover
+                        nowPlayingInfo[MPMediaItemPropertyArtwork] = previousCover.map(artworkItem)
+                    }
                     baseNowPlayingInfo = nowPlayingInfo
-                    
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+                    if updateCover {
+                        if previousCover == nil, let artwork {
+                            globalControlsArtwork.set(.single((account, artwork, artworkToken)))
+                        } else {
+                            globalControlsArtwork.set(.single(nil))
+                        }
+                    }
                 }
-                
-                if previousState != state {
-                    previousState = state
-                    globalControlsStatus.set(.single(state.status))
+                if updateLabels || updateStatus {
+                    publishNowPlaying(state.status)
                 }
             } else {
+                if previousState != nil { artworkToken &+= 1 }
+                previousAccount = nil
+                previousStrings = nil
                 previousState = nil
                 previousDisplayData = nil
-                globalControlsStatus.set(.single(nil))
+                previousCover = nil
                 globalControlsArtwork.set(.single(nil))
                 
                 if baseNowPlayingInfo != nil {
@@ -364,55 +415,24 @@ public final class MediaManagerImpl: NSObject, MediaManager {
             }
         }))
         
+        let albumQueue = Queue(name: "Jerkgram.NowPlaying.Artwork")
         self.globalControlsArtworkDisposable.set((self.globalControlsArtwork.get()
-        |> distinctUntilChanged(isEqual: { $0?.0 === $1?.0 && $0?.1 == $1?.1 })
-        |> mapToSignal { value -> Signal<UIImage?, NoError> in
-            if let (account, value) = value {
-                return playerAlbumArt(engine: TelegramEngine(account: account), fileReference: value.fullSizeResource.file, albumArt: value, thumbnail: false)
-                |> map { generator -> UIImage? in
-                    let arguments = TransformImageArguments(corners: ImageCorners(), imageSize: CGSize(width: 640, height: 640), boundingSize: CGSize(width: 640, height: 640), intrinsicInsets: .zero)
-                    return generator(arguments)?.generateImage()
-                }
-            } else {
-                return .single(nil)
+        |> mapToSignal { value -> Signal<(Int, UIImage?), NoError> in
+            guard let (account, album, token) = value else { return .complete() }
+            return playerAlbumArt(engine: TelegramEngine(account: account), fileReference: album.fullSizeResource.file, albumArt: album, thumbnail: false)
+            |> deliverOn(albumQueue)
+            |> map { generator -> (Int, UIImage?) in
+                let size = CGSize(width: 320, height: 320)
+                let arguments = TransformImageArguments(corners: ImageCorners(), imageSize: size, boundingSize: size, intrinsicInsets: .zero)
+                return (token, generator(arguments)?.generateImage())
             }
-        } |> deliverOnMainQueue).startStrict(next: { image in
-            if var nowPlayingInfo = baseNowPlayingInfo {
-                if let image = image {
-                    if #available(iOSApplicationExtension 10.0, iOS 10.0, *) {
-                        nowPlayingInfo[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size, requestHandler: { size in
-                            return image
-                        })
-                    } else {
-                        nowPlayingInfo[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(image: image)
-                    }
-                } else {
-                    nowPlayingInfo.removeValue(forKey: MPMediaItemPropertyArtwork)
-                }
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
-                baseNowPlayingInfo = nowPlayingInfo
-            }
+            |> deliverOnMainQueue
+        }).startStrict(next: { token, image in
+            guard token == artworkToken, let status = previousState?.status, baseNowPlayingInfo != nil else { return }
+            baseNowPlayingInfo?[MPMediaItemPropertyArtwork] = image.map(artworkItem)
+            publishNowPlaying(status)
         }))
-        
-        self.globalControlsStatusDisposable.set((self.globalControlsStatus.get()
-        |> deliverOnMainQueue).startStrict(next: { next in
-            if let next = next {
-                if var nowPlayingInfo = baseNowPlayingInfo {
-                    nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = next.duration as NSNumber
-                    switch next.status {
-                        case .playing:
-                            nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = 1.0 as NSNumber
-                        case .buffering, .paused:
-                            nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = 0.0 as NSNumber
-                    }
-                    nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = next.timestamp as NSNumber
-                    
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
-                }
-            }
-        }))
-        
-       
+
         let shouldKeepAudioSession: Signal<Bool, NoError> = combineLatest(queue: Queue.mainQueue(), self.globalMediaPlayerState, inForeground)
         |> map { stateAndType, inForeground -> Bool in
             var isPlaying = false
@@ -489,7 +509,6 @@ public final class MediaManagerImpl: NSObject, MediaManager {
     deinit {
         self.globalControlsDisposable.dispose()
         self.globalControlsArtworkDisposable.dispose()
-        self.globalControlsStatusDisposable.dispose()
         self.setPlaylistByTypeDisposables.dispose()
         self.mediaPlaybackStateDisposable.dispose()
         self.musicListenTrackingDisposable.dispose()
@@ -501,6 +520,7 @@ public final class MediaManagerImpl: NSObject, MediaManager {
         resumeData: AudioRecorderResumeData?,
         beginWithTone: Bool,
         pauseMusicOnRecording: Bool,
+        prefersBuiltInMicrophone: Bool,
         applicationBindings: TelegramApplicationBindings,
         beganWithTone: @escaping (Bool) -> Void
     ) -> Signal<ManagedAudioRecorder?, NoError> {
@@ -510,7 +530,8 @@ public final class MediaManagerImpl: NSObject, MediaManager {
             self.queue.async { [applicationBindings] in
                 let audioRecorder = ManagedAudioRecorderImpl(mediaManager: self, resumeData: resumeData, pushIdleTimerExtension: { [weak applicationBindings] in
                     return applicationBindings?.pushIdleTimerExtension() ?? EmptyDisposable
-                }, beginWithTone: beginWithTone, pauseMusicOnRecording: pauseMusicOnRecording, beganWithTone: beganWithTone)
+                }, beginWithTone: beginWithTone, pauseMusicOnRecording: pauseMusicOnRecording,
+                   prefersBuiltInMicrophone: prefersBuiltInMicrophone, beganWithTone: beganWithTone)
                 subscriber.putNext(audioRecorder)
                 
                 disposable.set(ActionDisposable {
@@ -623,6 +644,12 @@ public final class MediaManagerImpl: NSObject, MediaManager {
         }), forKey: type)
     }
     
+    public func isCurrentMusicItem(account: Account, type: MediaManagerPlayerType, state: SharedMediaPlayerItemPlaybackState) -> Bool {
+        assert(Queue.mainQueue().isCurrent())
+        guard self.voiceMediaPlayer == nil, let player = self.musicMediaPlayer, player.engine.account === account, player.type == type else { return false }
+        return player.matchesMusicItem(state)
+    }
+
     public func playlistControl(_ control: SharedMediaPlayerControlAction, type: MediaManagerPlayerType?) {
         assert(Queue.mainQueue().isCurrent())
         let selectedType: MediaManagerPlayerType

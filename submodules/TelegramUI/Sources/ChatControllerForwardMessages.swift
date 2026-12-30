@@ -1,5 +1,4 @@
 import Foundation
-import Postbox
 import TelegramPresentationData
 import AccountContext
 import TelegramCore
@@ -23,6 +22,9 @@ extension ChatControllerImpl {
         |> deliverOnMainQueue).startStandalone(next: { [weak self] messages in
             let sortedMessages = messages.values.compactMap { $0?._asMessage() }.sorted { lhs, rhs in
                 return lhs.id < rhs.id
+            }
+            if options?.hideNames == true && (sortedMessages.isEmpty || sortedMessages.count != messageIds.count) {
+                return
             }
             self?.forwardMessages(messages: sortedMessages, options: options, resetCurrent: resetCurrent)
         })
@@ -144,7 +146,7 @@ extension ChatControllerImpl {
                         
                         var result: [EnqueueMessage] = []
                         if messageText.string.count > 0 {
-                            let inputText = convertMarkdownToAttributes(messageText)
+                            let inputText = convertMarkdownToAttributes(messageText, enabled: strongSelf.context.account.jerkgramOptions.parsesMarkdown)
                             for text in breakChatInputText(trimChatInputText(inputText)) {
                                 if text.length != 0 {
                                     var attributes: [EngineMessage.Attribute] = []
@@ -158,16 +160,7 @@ extension ChatControllerImpl {
                         }
                         
                         var attributes: [EngineMessage.Attribute] = []
-                        attributes.append(
-                            ForwardOptionsMessageAttribute(
-                                hideNames:
-                                    forwardOptions?.hideNames == true
-                                    || options?.hideNames == true,
-                                hideCaptions:
-                                    forwardOptions?.hideCaptions == true
-                                    || options?.hideCaptions == true
-                            )
-                        )
+                        attributes.append(ChatInterfaceForwardOptionsState.forwardAttribute(requested: options, recipient: forwardOptions))
                         
                         result.append(contentsOf: messages.map { message -> EnqueueMessage in
                             return .forward(source: message.id, threadId: nil, grouping: .auto, attributes: attributes, correlationId: nil)
@@ -218,24 +211,9 @@ extension ChatControllerImpl {
                                         }
                                     }
                                     
-                                    let ghostBaseSH1ScheduledSendEnabled = ((JerkgramHotSettings.object(forKey: "jerkgram.GhostMode.ScheduledSend") as? Bool) ?? false)
-                                    if ghostBaseSH1ScheduledSendEnabled && !shouldDivert {
-                                        let ghostBaseSH1ScheduleTime = Int32(Date().timeIntervalSince1970) + 12
-                                        peerMessages = peerMessages.map { message -> EnqueueMessage in
-                                            return message.withUpdatedAttributes { attributes in
-                                                var attributes = attributes
-                                                if !attributes.contains(where: { $0 is OutgoingScheduleInfoMessageAttribute }) {
-                                                    attributes.append(OutgoingScheduleInfoMessageAttribute(scheduleTime: ghostBaseSH1ScheduleTime, repeatPeriod: nil))
-                                                }
-                                                return attributes
-                                            }
-                                        }
-                                        UserDefaults.standard.set(UserDefaults.standard.integer(forKey: "jerkgram.SH1.ShareScheduledIntercept.Count") + 1, forKey: "jerkgram.SH1.ShareScheduledIntercept.Count")
-                                        UserDefaults.standard.set("\(peer.id)", forKey: "jerkgram.SH1.LastSharePeerId")
-                                        UserDefaults.standard.set(peerMessages.count, forKey: "jerkgram.SH1.LastShareMessageCount")
-                                        UserDefaults.standard.set(Int(ghostBaseSH1ScheduleTime), forKey: "jerkgram.SH1.LastShareScheduleTime")
+                                    if !shouldDivert {
+                                        peerMessages = strongSelf.context.account.applyingScheduledSend(peerMessages, to: peer.id)
                                     }
-                                    
                                     if let maybeAmount = sendPaidMessageStars[peer.id], let amount = maybeAmount {
                                         peerMessages = peerMessages.map { message -> EnqueueMessage in
                                             return message.withUpdatedAttributes { attributes in
@@ -306,9 +284,10 @@ extension ChatControllerImpl {
                                     }
                                 }
                                 
+                                let tagOffer = savedMessages && messages.count > 0 ? ChatSavedTagOffer(strongSelf) : nil
                                 let reactionItems: Signal<[ReactionItem], NoError>
-                                if savedMessages && messages.count > 0 {
-                                    reactionItems = tagMessageReactions(context: strongSelf.context, subPeerId: nil)
+                                if let tagOffer {
+                                    reactionItems = tagMessageReactions(context: strongSelf.context, subPeerId: nil, local: tagOffer != .premium)
                                 } else {
                                     reactionItems = .single([])
                                 }
@@ -333,7 +312,7 @@ extension ChatControllerImpl {
                                             })
                                         }
                                         return false
-                                    }, additionalView: (savedMessages && messages.count > 0) ? chatShareToSavedMessagesAdditionalView(strongSelf, reactionItems: reactionItems, correlationIds: correlationIds) : nil), in: .current)
+                                    }, additionalView: (savedMessages && messages.count > 0) ? chatShareToSavedMessagesAdditionalView(strongSelf, offer: tagOffer, reactionItems: reactionItems, correlationIds: correlationIds) : nil), in: .current)
                                 })
                                 
                                 if displayConvertingTooltip {
@@ -405,8 +384,9 @@ extension ChatControllerImpl {
                     }
                 }
                 
+                let draftOptions = ChatInterfaceForwardOptionsState(hideNames: !hasNotOwnMessages || options?.hideNames == true, hideCaptions: options?.hideCaptions == true, unhideNamesOnCaptionChange: false)
                 if case .peer(peerId) = strongSelf.chatLocation, strongSelf.parentController == nil, !isPinnedMessages {
-                    strongSelf.updateChatPresentationInterfaceState(animated: false, interactive: true, { $0.updatedInterfaceState({ $0.withUpdatedForwardMessageIds(messages.map { $0.id }).withUpdatedForwardOptionsState(ChatInterfaceForwardOptionsState(hideNames: !hasNotOwnMessages || (options?.hideNames ?? false) , hideCaptions: options?.hideCaptions ?? false, unhideNamesOnCaptionChange: false)).withoutSelectionState() }).updatedSearch(nil) })
+                    strongSelf.updateChatPresentationInterfaceState(animated: false, interactive: true, { $0.updatedInterfaceState({ $0.withUpdatedForwardMessageIds(messages.map { $0.id }).withUpdatedForwardOptionsState(draftOptions).withoutSelectionState() }).updatedSearch(nil) })
                     strongSelf.updateItemNodesSearchTextHighlightStates()
                     strongSelf.searchResultsController = nil
                     strongController.dismiss()
@@ -415,9 +395,10 @@ extension ChatControllerImpl {
                         strongSelf.chatDisplayNode.hapticFeedback.success()
                     }
                     
+                    let tagOffer = messages.count > 0 ? ChatSavedTagOffer(strongSelf) : nil
                     let reactionItems: Signal<[ReactionItem], NoError>
-                    if messages.count > 0 {
-                        reactionItems = tagMessageReactions(context: strongSelf.context, subPeerId: nil)
+                    if let tagOffer {
+                        reactionItems = tagMessageReactions(context: strongSelf.context, subPeerId: nil, local: tagOffer != .premium)
                     } else {
                         reactionItems = .single([])
                     }
@@ -426,18 +407,7 @@ extension ChatControllerImpl {
                     let mappedMessages = messages.map { message -> EnqueueMessage in
                         let correlationId = Int64.random(in: Int64.min ... Int64.max)
                         correlationIds.append(correlationId)
-                        return .forward(
-                            source: message.id,
-                            threadId: nil,
-                            grouping: .auto,
-                            attributes: [
-                                ForwardOptionsMessageAttribute(
-                                    hideNames: options?.hideNames == true,
-                                    hideCaptions: options?.hideCaptions == true
-                                )
-                            ],
-                            correlationId: correlationId
-                        )
+                        return .forward(source: message.id, threadId: nil, grouping: .auto, attributes: [ChatInterfaceForwardOptionsState.forwardAttribute(requested: options)], correlationId: correlationId)
                     }
                     
                     let _ = (reactionItems
@@ -460,7 +430,7 @@ extension ChatControllerImpl {
                                 return true
                             }
                             return false
-                        }, additionalView: messages.count > 0 ? chatShareToSavedMessagesAdditionalView(strongSelf, reactionItems: reactionItems, correlationIds: correlationIds) : nil), in: .current)
+                        }, additionalView: messages.count > 0 ? chatShareToSavedMessagesAdditionalView(strongSelf, offer: tagOffer, reactionItems: reactionItems, correlationIds: correlationIds) : nil), in: .current)
                     })
                     
                     let _ = (enqueueMessages(account: strongSelf.context.account, peerId: peerId, messages: mappedMessages)
@@ -499,30 +469,7 @@ extension ChatControllerImpl {
                                         isChatPinnedMessages = true
                                     }
                                     if !isChatPinnedMessages {
-                                        maybeChat.updateChatPresentationInterfaceState(
-                                            animated: false,
-                                            interactive: true,
-                                            {
-                                                $0.updatedInterfaceState {
-                                                    $0.withUpdatedForwardMessageIds(
-                                                        messages.map { $0.id }
-                                                    )
-                                                    .withUpdatedForwardOptionsState(
-                                                        ChatInterfaceForwardOptionsState(
-                                                            hideNames:
-                                                                !hasNotOwnMessages
-                                                                || (options?.hideNames ?? false),
-                                                            hideCaptions:
-                                                                options?.hideCaptions
-                                                                ?? false,
-                                                            unhideNamesOnCaptionChange:
-                                                                false
-                                                        )
-                                                    )
-                                                    .withoutSelectionState()
-                                                }
-                                            }
-                                        )
+                                        maybeChat.updateChatPresentationInterfaceState(animated: false, interactive: true, { $0.updatedInterfaceState({ $0.withUpdatedForwardMessageIds(messages.map { $0.id }).withUpdatedForwardOptionsState(draftOptions).withoutSelectionState() }) })
                                         strongSelf.dismiss()
                                         strongController.dismiss()
                                         return
@@ -533,7 +480,7 @@ extension ChatControllerImpl {
                     }
 
                     let _ = (ChatInterfaceState.update(engine: strongSelf.context.engine, peerId: peerId, threadId: threadId, { currentState in
-                        return currentState.withUpdatedForwardMessageIds(messages.map { $0.id }).withUpdatedForwardOptionsState(ChatInterfaceForwardOptionsState(hideNames: !hasNotOwnMessages || (options?.hideNames ?? false) , hideCaptions: false, unhideNamesOnCaptionChange: false))
+                        return currentState.withUpdatedForwardMessageIds(messages.map { $0.id }).withUpdatedForwardOptionsState(draftOptions)
                     })
                     |> deliverOnMainQueue).startStandalone(completed: {
                         if let strongSelf = self {

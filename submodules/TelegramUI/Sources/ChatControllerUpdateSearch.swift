@@ -11,16 +11,20 @@ extension ChatControllerImpl {
             return nil
         }
         
+        var clearedFilter: ChatPresentationInterfaceState?
         if interfaceState.historyFilter?.localSavedTagId != nil {
-            if interfaceState.search != nil {
-                return interfaceState.updatedHistoryFilter(nil).updatedDisplayHistoryFilterAsList(false)
+            if let search = interfaceState.search, !search.query.isEmpty || search.domain != .everything {
+                clearedFilter = interfaceState.updatedHistoryFilter(nil).updatedDisplayHistoryFilterAsList(false)
+            } else {
+                self.searchState = nil
+                self.searching.set(false)
+                self.searchResultsCount.set(0)
+                self.searchDisposable?.set(nil)
+                return nil
             }
-            self.searchState = nil
-            self.searching.set(false)
-            self.searchResultsCount.set(0)
-            self.searchDisposable?.set(nil)
-            return nil
         }
+        // Compute and start the native request in this event, even for one paste.
+        let interfaceState = clearedFilter ?? interfaceState
         let limit: Int32 = 100
         
         var derivedSearchState: ChatSearchState?
@@ -194,6 +198,6 @@ extension ChatControllerImpl {
             }
         }
         self.updateItemNodesSearchTextHighlightStates()
-        return nil
+        return clearedFilter
     }
 }

@@ -78,8 +78,14 @@ public func peerMessageAllowedReactions(context: AccountContext, message: Engine
     }
 }
 
-public func tagMessageReactions(context: AccountContext, subPeerId: EnginePeer.Id?) -> Signal<[ReactionItem], NoError> {
-    let topTags: Signal<([MessageReaction.Reaction], [Int64: TelegramMediaFile]), NoError> = context.engine.data.get(TelegramEngine.EngineData.Item.Messages.SavedMessageTagStats(peerId: context.account.peerId, threadId: subPeerId?.toInt64()))
+public func tagMessageReactions(context: AccountContext, subPeerId: EnginePeer.Id?, local: Bool = false, updates: Bool = false) -> Signal<[ReactionItem], NoError> {
+    let stats: Signal<[MessageReaction.Reaction: Int], NoError>
+    if local {
+        stats = LocalSavedTagsService(account: context.account).pickerTagStats(updates: updates)
+    } else {
+        stats = context.engine.data.get(TelegramEngine.EngineData.Item.Messages.SavedMessageTagStats(peerId: context.account.peerId, threadId: subPeerId?.toInt64()))
+    }
+    let topTags: Signal<([MessageReaction.Reaction], [Int64: TelegramMediaFile]), NoError> = stats
     |> mapToSignal { tagStats -> Signal<([MessageReaction.Reaction], [Int64: TelegramMediaFile]), NoError> in
         let reactions = tagStats.sorted(by: { lhs, rhs in
             if lhs.value != rhs.value {
@@ -88,27 +94,42 @@ public func tagMessageReactions(context: AccountContext, subPeerId: EnginePeer.I
             return lhs.key < rhs.key
         }).filter({ $0.value > 0 }).map(\.key)
         
-        var customFileIds: [Int64] = []
-        for reaction in reactions {
-            if case let .custom(fileId) = reaction {
-                if !customFileIds.contains(fileId) {
-                    customFileIds.append(fileId)
-                }
-            }
+        // The source is keyed by reaction, so each custom id is already unique.
+        let customFileIds = reactions.compactMap { reaction -> Int64? in
+            if case let .custom(fileId) = reaction { return fileId }
+            return nil
         }
         
-        return context.engine.stickers.resolveInlineStickersLocal(fileIds: customFileIds)
+        // The initial menu/forward toast must not wait for a remote emoji.
+        // Only a mounted picker requests missing documents. Its disposal
+        // cancels the subscription, including any pending resolution.
+        let cached = context.engine.stickers.resolveInlineStickersLocal(fileIds: customFileIds)
+        let files: Signal<[Int64: TelegramMediaFile], NoError>
+        if local && updates && !customFileIds.isEmpty {
+            files = cached
+            |> mapToSignal { known -> Signal<[Int64: TelegramMediaFile], NoError> in
+                let missing = customFileIds.filter { known[$0] == nil }
+                guard !missing.isEmpty else { return .single(known) }
+                let resolved = context.engine.stickers.resolveInlineStickers(fileIds: missing)
+                |> filter { !$0.isEmpty }
+                |> map { known.merging($0, uniquingKeysWith: { current, _ in current }) }
+                return .single(known) |> then(resolved)
+            }
+        } else {
+            files = cached
+        }
+        return files
         |> map { files -> ([MessageReaction.Reaction], [Int64: TelegramMediaFile]) in
             return (reactions, files)
         }
     }
     
-    return combineLatest(
-        context.engine.stickers.availableReactions(),
+    let available = local && updates ? context.engine.stickers.availableReactionUpdates() : context.engine.stickers.availableReactions()
+    let catalogue = combineLatest(
+        available,
         context.engine.data.subscribe(TelegramEngine.EngineData.Item.OrderedLists.ListItems(collectionId: Namespaces.OrderedItemList.CloudDefaultTagReactions)),
         topTags
     )
-    |> take(1)
     |> map { availableReactions, defaultTagReactionItems, topTags -> [ReactionItem] in
         var result: [ReactionItem] = []
         var existingIds = Set<MessageReaction.Reaction>()
@@ -218,6 +239,7 @@ public func tagMessageReactions(context: AccountContext, subPeerId: EnginePeer.I
                         isCustom: true
                     ))
                 case .stars:
+                    if local { continue }
                     if let reaction = availableReactions?.reactions.first(where: { $0.value == .stars }) {
                         guard let centerAnimation = reaction.centerAnimation else {
                             continue
@@ -248,8 +270,33 @@ public func tagMessageReactions(context: AccountContext, subPeerId: EnginePeer.I
             }
         }
         
+        // On a fresh account the default-tag list may not have arrived yet.
+        // Use the account's own enabled reactions until it does. Never pad
+        // or reorder Telegram's defaults once it has supplied a catalogue.
+        if local && defaultTagReactionItems.isEmpty, let availableReactions {
+            for reaction in availableReactions.reactions {
+                if result.count >= 7 { break }
+                guard case .builtin = reaction.value, reaction.isEnabled,
+                      let center = reaction.centerAnimation, let around = reaction.aroundAnimation,
+                      existingIds.insert(reaction.value).inserted else { continue }
+                result.append(ReactionItem(
+                    reaction: ReactionItem.Reaction(rawValue: reaction.value),
+                    appearAnimation: reaction.appearAnimation,
+                    stillAnimation: reaction.selectAnimation,
+                    listAnimation: center,
+                    largeListAnimation: reaction.activateAnimation,
+                    applicationAnimation: around,
+                    largeApplicationAnimation: reaction.effectAnimation,
+                    isCustom: false
+                ))
+            }
+        }
         return result
     }
+    if local && updates {
+        return catalogue
+    }
+    return catalogue |> take(1)
 }
 
 public func topMessageReactions(context: AccountContext, message: EngineRawMessage, subPeerId: EnginePeer.Id?, ignoreDefault: Bool = false) -> Signal<[ReactionItem], NoError> {

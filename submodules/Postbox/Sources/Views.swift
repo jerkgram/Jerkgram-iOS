@@ -83,6 +83,10 @@ public enum PostboxViewKey: Hashable {
     case basicPeer(PeerId)
     case allChatListHoles(PeerGroupId)
     case historyTagInfo(peerId: PeerId, tag: MessageTags)
+    case mediaAccess(messages: Set<MessageId>, cached: Set<PeerId>)
+    case peerDataValidation(PeerDataValidation)
+    case historyScan(through: MessageId)
+    case historyInvalidation(peerIds: Set<PeerId>, cachedPeerIds: Set<PeerId> = [])
     case topChatMessage(peerIds: [PeerId])
     case contacts(accountPeerId: PeerId?, includePresences: Bool)
     case deletedMessages(peerId: PeerId)
@@ -190,6 +194,17 @@ public enum PostboxViewKey: Hashable {
             hasher.combine(peerId)
         case let .allChatListHoles(groupId):
             hasher.combine(groupId)
+        case let .mediaAccess(messages, cached):
+            hasher.combine(messages)
+            hasher.combine(cached)
+        case let .peerDataValidation(request):
+            hasher.combine(ObjectIdentifier(request))
+        case let .historyScan(through):
+            hasher.combine(through)
+        case let .historyInvalidation(ids, cachedPeerIds):
+            hasher.combine(24)
+            hasher.combine(ids)
+            hasher.combine(cachedPeerIds)
         case let .historyTagInfo(peerId, tag):
             hasher.combine(peerId)
             hasher.combine(tag)
@@ -445,6 +460,20 @@ public enum PostboxViewKey: Hashable {
             } else {
                 return false
             }
+        case let .mediaAccess(messages, cached):
+            if case let .mediaAccess(otherMessages, otherCached) = rhs {
+                return messages == otherMessages && cached == otherCached
+            }
+            return false
+        case let .peerDataValidation(request):
+            if case let .peerDataValidation(other) = rhs { return request === other }
+            return false
+        case let .historyScan(through):
+            if case .historyScan(through) = rhs { return true }
+            return false
+        case let .historyInvalidation(ids, cachedPeerIds):
+            if case .historyInvalidation(ids, cachedPeerIds) = rhs { return true }
+            return false
         case let .historyTagInfo(peerId, tag):
             if case .historyTagInfo(peerId, tag) = rhs {
                 return true
@@ -667,6 +696,14 @@ func postboxViewForKey(postbox: PostboxImpl, key: PostboxViewKey) -> MutablePost
         return MutableAllChatListHolesView(postbox: postbox, groupId: groupId)
     case let .historyTagInfo(peerId, tag):
         return MutableHistoryTagInfoView(postbox: postbox, peerId: peerId, tag: tag)
+    case let .mediaAccess(messages, cached):
+        return MutableMediaAccessView(postbox: postbox, messages: messages, cached: cached)
+    case let .peerDataValidation(request):
+        return MutablePeerDataValidationView(postbox: postbox, request: request)
+    case let .historyScan(through):
+        return MutableHistoryScanView(through: through)
+    case let .historyInvalidation(ids, cachedPeerIds):
+        return MutableHistoryInvalidationView(ids, cachedPeerIds: cachedPeerIds)
     case let .topChatMessage(peerIds):
         return MutableTopChatMessageView(postbox: postbox, peerIds: Set(peerIds))
     case let .contacts(accountPeerId, includePresences):
@@ -733,4 +770,174 @@ func postboxViewForKey(postbox: PostboxImpl, key: PostboxViewKey) -> MutablePost
     case .allTypingDrafts:
         return MutableAllTypingDraftsView(postbox: postbox)
     }
+}
+
+/// One scoped aggregate for a single operation. Only IDs and current
+/// failures are retained. Evaluation is synchronous on the database queue.
+public final class PeerDataValidation {
+    fileprivate let peers: Set<PeerId>
+    fileprivate let cached: Set<PeerId>
+    fileprivate let peer: (Peer?) -> Bool
+    fileprivate let data: (CachedPeerData?) -> Bool
+
+    public init(peers: Set<PeerId>, cached: Set<PeerId>,
+                peer: @escaping (Peer?) -> Bool, data: @escaping (CachedPeerData?) -> Bool) {
+        self.peers = peers
+        self.cached = cached
+        self.peer = peer
+        self.data = data
+    }
+}
+
+public final class PeerDataValidationView: PostboxView {
+    public let allowed: Bool
+    fileprivate init(_ allowed: Bool) { self.allowed = allowed }
+}
+
+protocol MutableExternalAccessView: MutablePostboxView {}
+
+final class MutablePeerDataValidationView: MutableExternalAccessView {
+    private let request: PeerDataValidation
+    private var rejectedPeers = Set<PeerId>()
+    private var rejectedData = Set<PeerId>()
+    private var allowed: Bool { self.rejectedPeers.isEmpty && self.rejectedData.isEmpty }
+
+    init(postbox: PostboxImpl, request: PeerDataValidation) {
+        self.request = request
+        _ = self.refreshDueToExternalTransaction(postbox: postbox)
+    }
+
+    func replay(postbox: PostboxImpl, transaction: PostboxTransaction) -> Bool {
+        let before = self.allowed
+        for (id, value) in transaction.currentUpdatedPeers where self.request.peers.contains(id) {
+            if self.request.peer(value) { self.rejectedPeers.remove(id) } else { self.rejectedPeers.insert(id) }
+        }
+        for (id, value) in transaction.currentUpdatedCachedPeerData where self.request.cached.contains(id) {
+            if self.request.data(value.updated) { self.rejectedData.remove(id) } else { self.rejectedData.insert(id) }
+        }
+        return self.allowed != before
+    }
+
+    func refreshDueToExternalTransaction(postbox: PostboxImpl) -> Bool {
+        let before = self.allowed
+        self.rejectedPeers = self.request.peers.filter { !self.request.peer(postbox.peerTable.get($0)) }
+        self.rejectedData = self.request.cached.filter { !self.request.data(postbox.cachedPeerDataTable.get($0)) }
+        return self.allowed != before
+    }
+
+    func immutableView() -> PostboxView { PeerDataValidationView(self.allowed) }
+}
+
+/// A live media decision must see the document and peer permissions in
+/// the same database revision, including changes made by extensions.
+/// Ordinary message views keep their existing refresh cost.
+public final class MediaAccessView: PostboxView {
+    public let snapshot: CombinedView
+    fileprivate init(_ snapshot: CombinedView) { self.snapshot = snapshot }
+}
+
+final class MutableMediaAccessView: MutableExternalAccessView {
+    private var contents: CombinedMutableView
+
+    init(postbox: PostboxImpl, messages: Set<MessageId>, cached: Set<PeerId>) {
+        var views: [PostboxViewKey: MutablePostboxView] = [:]
+        func add(_ key: PostboxViewKey) { views[key] = postboxViewForKey(postbox: postbox, key: key) }
+        if !messages.isEmpty {
+            add(.messages(messages))
+            for peer in Set(messages.map(\.peerId)) { add(.basicPeer(peer)) }
+        }
+        for peer in cached { add(.cachedPeerData(peerId: peer)) }
+        self.contents = CombinedMutableView(views: views)
+    }
+
+    func replay(postbox: PostboxImpl, transaction: PostboxTransaction) -> Bool {
+        return self.contents.replay(postbox: postbox, transaction: transaction).updated
+    }
+
+    func refreshDueToExternalTransaction(postbox: PostboxImpl) -> Bool {
+        // The standard component views do not reload on an external write.
+        // Recreate only this live page (or the single profile music peer).
+        var views: [PostboxViewKey: MutablePostboxView] = [:]
+        for key in self.contents.views.keys { views[key] = postboxViewForKey(postbox: postbox, key: key) }
+        self.contents = CombinedMutableView(views: views)
+        return true
+    }
+
+    func immutableView() -> PostboxView { MediaAccessView(self.contents.immutableView()) }
+}
+
+/// A short-lived read of a fixed id range. New arrivals beyond the
+/// snapshot and read/hole bookkeeping do not change the result. Edits
+/// remove the old row before inserting its replacement. The bound includes
+/// retained local messages newer than the cloud snapshot.
+final class MutableHistoryScanView: MutableExternalAccessView {
+    private let through: MessageId
+
+    init(through: MessageId) { self.through = through }
+
+    func replay(postbox: PostboxImpl, transaction: PostboxTransaction) -> Bool {
+        guard let operations = transaction.currentOperationsByPeerId[self.through.peerId] else { return false }
+        let namespace = self.through.namespace
+        return operations.contains { operation in
+            switch operation {
+            case let .InsertMessage(message):
+                return message.id.namespace == namespace && message.id.id <= self.through.id
+            case let .Remove(records):
+                return records.contains { $0.0.id.namespace == namespace && $0.0.id.id <= self.through.id }
+            case let .UpdateEmbeddedMedia(index, _), let .UpdateTimestamp(index, _):
+                return index.id.namespace == namespace && index.id.id <= self.through.id
+            case .UpdateReadState, .UpdateGroupInfos:
+                return false
+            }
+        }
+    }
+
+    // Other connections supply no per-peer change set.
+    func refreshDueToExternalTransaction(postbox: PostboxImpl) -> Bool { return true }
+
+    func immutableView() -> PostboxView { HistoryInvalidationView([self.through.peerId]) }
+}
+
+/// Ephemeral invalidation for local, bounded history summaries. Retain no
+/// messages, register no holes for fetching, and do nothing without a view.
+public final class HistoryInvalidationView: PostboxView {
+    /// Histories to reread. Author-only invalidations leave the samples intact.
+    public let changed: Set<PeerId>
+    fileprivate init(_ changed: Set<PeerId>) { self.changed = changed }
+}
+
+final class MutableHistoryInvalidationView: MutablePostboxView {
+    let ids: Set<PeerId>
+    let cachedPeerIds: Set<PeerId>
+    var changed: Set<PeerId>
+
+    init(_ ids: Set<PeerId>, cachedPeerIds: Set<PeerId> = []) {
+        self.ids = ids
+        self.cachedPeerIds = cachedPeerIds
+        self.changed = ids
+    }
+
+    func replay(postbox: PostboxImpl, transaction: PostboxTransaction) -> Bool {
+        return self.update(messages: transaction.currentOperationsByPeerId, holes: transaction.currentPeerHoleOperations)
+            || self.observesCachedData(transaction.currentUpdatedCachedPeerData.keys)
+    }
+
+    func observesCachedData<Ids: Sequence>(_ ids: Ids) -> Bool where Ids.Element == PeerId {
+        return !self.cachedPeerIds.isEmpty && !self.cachedPeerIds.isDisjoint(with: ids)
+    }
+
+    func update(messages: [PeerId: [MessageHistoryOperation]], holes: [MessageHistoryIndexHoleOperationKey: [MessageHistoryIndexHoleOperation]]) -> Bool {
+        self.changed.removeAll(keepingCapacity: true)
+        guard !self.ids.isEmpty else { return false }
+        for id in messages.keys where self.ids.contains(id) { self.changed.insert(id) }
+        for key in holes.keys where self.ids.contains(key.peerId) { self.changed.insert(key.peerId) }
+        return !self.changed.isEmpty
+    }
+
+    func refreshDueToExternalTransaction(postbox: PostboxImpl) -> Bool {
+        self.changed = self.ids
+        return !self.ids.isEmpty || !self.cachedPeerIds.isEmpty
+    }
+
+    func immutableView() -> PostboxView { HistoryInvalidationView(self.changed) }
 }

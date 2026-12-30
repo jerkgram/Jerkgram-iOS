@@ -1,5 +1,4 @@
 import Foundation
-import AVFoundation
 import UIKit
 import Display
 import AsyncDisplayKit
@@ -33,24 +32,6 @@ import ChatSendMessageActionUI
 import ChatControllerInteraction
 import LottieComponent
 import GlassBackgroundComponent
-
-private func storeUneditedVideoMessage(
-    path: String,
-    hasAdjustments: Bool,
-    liveUploadId: Int64?,
-    store: (Int64, Data) -> Bool
-) -> Int64? {
-    guard !hasAdjustments,
-          let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
-          !data.isEmpty else {
-        return nil
-    }
-    let id = liveUploadId ?? Int64.random(in: Int64.min ... Int64.max)
-    guard store(id, data) else {
-        return nil
-    }
-    return id
-}
 
 struct CameraState: Equatable {
     enum Recording: Equatable {
@@ -272,6 +253,7 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
         
         private var recordingSegmentDuration: Double = 0.0
         private var recordingSegmentId = 0
+        private var finishingSegment = false
         private var recordingStartWatchdog: VideoMessageRecordingStartWatchdog?
         private var recordingStartWatchdogTimer: SwiftSignalKit.Timer?
                 
@@ -400,11 +382,15 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
                     self.animateBrightnessChange()
                 }
             } else {
-                if let initialBrightness = self.initialBrightness {
-                    self.initialBrightness = nil
-                    self.brightnessArguments = (CACurrentMediaTime(), 0.2, mainWindowScreen.brightness, initialBrightness)
-                    self.animateBrightnessChange()
-                }
+                self.restoreScreenBrightness()
+            }
+        }
+
+        private func restoreScreenBrightness() {
+            if let initialBrightness = self.initialBrightness {
+                self.initialBrightness = nil
+                self.brightnessArguments = (CACurrentMediaTime(), 0.2, mainWindowScreen.brightness, initialBrightness)
+                self.animateBrightnessChange()
             }
         }
         
@@ -490,15 +476,11 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
                                 controller.onStop()
                             }
                         }
-                    }, error: { [weak self] error in
-                        let route = AVAudioSession.sharedInstance().currentRoute
-                        let audioInput = route.inputs.map { $0.portType.rawValue }.joined(separator: ",")
-                        let audioOutput = route.outputs.map { $0.portType.rawValue }.joined(separator: ",")
-                        Logger.shared.log("VideoMessageCamera", "recording start failed: \(error), input types: \(audioInput), output types: \(audioOutput)")
+                    }, error: { [weak self] _ in
                         self?.stopRecordingStartWatchdog()
+                        self?.restoreScreenBrightness()
                         if let self, let controller = self.getController() {
-                            controller.isAwaitingFirstRecordedFrame = false
-                            controller.completion(nil, nil, nil, nil)
+                            controller.recordingSegmentFailed(whileRecording: true)
                         }
                     }))
                 }
@@ -514,14 +496,11 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
         }
         
         func stopVideoRecording() {
-            guard let controller = self.getController(), let camera = controller.camera else {
+            guard !self.finishingSegment, let controller = self.getController(), let camera = controller.camera else {
                 return
             }
-            let currentTimestamp = CACurrentMediaTime()
-            if let lastActionTimestamp = controller.lastActionTimestamp, currentTimestamp - lastActionTimestamp < 0.5 {
-                return
-            }
-            controller.lastActionTimestamp = currentTimestamp
+            // The chat is already waiting for this pause. Only starting another segment is debounced.
+            controller.lastActionTimestamp = CACurrentMediaTime()
             
             self.stopRecordingStartWatchdog()
             if controller.isAwaitingFirstRecordedFrame {
@@ -534,27 +513,43 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
                 controller.updateCameraState({ $0.updatedRecording(.none) }, transition: .spring(duration: 0.4))
                 controller.node.restoreRecordedSegments()
             } else {
+                self.finishingSegment = true
+                var receivedResult = false
                 self.resultDisposable.set((camera.stopRecording()
+                |> take(1)
+                |> deliverOn(videoMessageRecordingQueue)
+                |> map { result -> VideoMessageCameraScreen.CaptureResult? in
+                    guard case let .finished(main, _, _, _, _) = result,
+                          let metadata = VideoMessageRecordingMetadata(path: main.path) else {
+                        return nil
+                    }
+                    return .video(VideoMessageCameraScreen.CaptureResult.Video(
+                        videoPath: main.path,
+                        dimensions: PixelDimensions(width: metadata.side, height: metadata.side),
+                        duration: metadata.duration,
+                        fileSize: metadata.fileSize,
+                        thumbnail: main.thumbnail
+                    ))
+                }
                 |> deliverOnMainQueue).startStrict(next: { [weak self] result in
-                    if let self, let controller = self.getController(), case let .finished(mainResult, _, duration, _, _) = result {
-                        self.completion.invoke(
-                            .video(VideoMessageCameraScreen.CaptureResult.Video(
-                                videoPath: mainResult.path,
-                                dimensions: PixelDimensions(mainResult.dimensions),
-                                duration: duration,
-                                thumbnail: mainResult.thumbnail
-                            ))
-                        )
-                        controller.updateCameraState({ $0.updatedRecording(.none) }, transition: .spring(duration: 0.4))
+                    receivedResult = true
+                    guard let self, let controller = self.getController(), !controller.completedSend else { return }
+                    self.finishingSegment = false
+                    guard let result else {
+                        controller.recordingSegmentFailed(whileRecording: false)
+                        return
+                    }
+                    self.completion.invoke(result)
+                    controller.updateCameraState({ $0.updatedRecording(.none) }, transition: .spring(duration: 0.4))
+                }, completed: { [weak self] in
+                    if !receivedResult, let self {
+                        self.finishingSegment = false
+                        self.getController()?.recordingSegmentFailed(whileRecording: false)
                     }
                 }))
             }
             
-            if let initialBrightness = self.initialBrightness {
-                self.initialBrightness = nil
-                self.brightnessArguments = (CACurrentMediaTime(), 0.2, mainWindowScreen.brightness, initialBrightness)
-                self.animateBrightnessChange()
-            }
+            self.restoreScreenBrightness()
         }
         
         func lockVideoRecording() {
@@ -566,11 +561,8 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
         
         func cancelVideoRecording() {
             self.stopRecordingStartWatchdog()
-            if let initialBrightness = self.initialBrightness {
-                self.initialBrightness = nil
-                self.brightnessArguments = (CACurrentMediaTime(), 0.2, mainWindowScreen.brightness, initialBrightness)
-                self.animateBrightnessChange()
-            }
+            self.resultDisposable.set(nil)
+            self.restoreScreenBrightness()
         }
         
         /// The recorders write nothing until the microphone delivers, so a silent microphone left the camera
@@ -998,6 +990,7 @@ public class VideoMessageCameraScreen: ViewController {
             public let videoPath: String
             public let dimensions: PixelDimensions
             public let duration: Double
+            let fileSize: Int64
             public let thumbnail: UIImage
         }
         
@@ -1120,7 +1113,8 @@ public class VideoMessageCameraScreen: ViewController {
             self.previewContainerView.addSubview(self.previewContainerContentView)
                         
             let isDualCameraEnabled = cameraImpl.isDualCameraSupported(forRoundVideo: true)
-            let isFrontPosition = "".isEmpty
+            let isFrontPosition = !controller.roundVideoRearCamera ||
+                AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) == nil
             
             self.mainPreviewView = cameraImpl.makeCameraSimplePreviewView(frame: .zero, main: true, roundVideo: true)
             self.additionalPreviewView = cameraImpl.makeCameraSimplePreviewView(frame: .zero, main: false, roundVideo: true)
@@ -1163,6 +1157,7 @@ public class VideoMessageCameraScreen: ViewController {
 
             self.previewContainerContentView.addSubview(self.mainPreviewView)
             if isDualCameraEnabled {
+                self.additionalPreviewView.alpha = isFrontPosition ? 1.0 : 0.0
                 self.previewContainerContentView.addSubview(self.additionalPreviewView)
             }
             self.previewContainerContentView.addSubview(self.progressView)
@@ -1175,17 +1170,16 @@ public class VideoMessageCameraScreen: ViewController {
                 }
             }
             if isDualCameraEnabled {
-                self.mainPreviewView.removePlaceholder(delay: 0.0)
+                let inactive = isFrontPosition ? self.mainPreviewView : self.additionalPreviewView
+                inactive.removePlaceholder(delay: 0.0)
             }
-            self.withReadyCamera(isFirstTime: true, { [weak self] in
+            let initialPreview = self.activePreview
+            self.withReadyCamera(isFirstTime: true, { [weak self, weak initialPreview] in
                 guard let self else {
                     return
                 }
-                if !isDualCameraEnabled {
-                    self.mainPreviewView.removePlaceholder(delay: 0.0)
-                }
                 self.loadingView.alpha = 0.0
-                self.additionalPreviewView.removePlaceholder(delay: 0.0)
+                initialPreview?.removePlaceholder(delay: 0.0)
             })
                         
             self.idleTimerExtensionDisposable.set(self.context.sharedContext.applicationBindings.pushIdleTimerExtension())
@@ -1197,10 +1191,14 @@ public class VideoMessageCameraScreen: ViewController {
             self.backgroundView.removeFromSuperview()
         }
         
+        private var activePreview: CameraSimplePreviewView {
+            return self.cameraState.isDualCameraEnabled && self.cameraState.position == .front ? self.additionalPreviewView : self.mainPreviewView
+        }
+
         func withReadyCamera(isFirstTime: Bool = false, _ f: @escaping () -> Void) {
             let previewReady: Signal<Bool, NoError>
             if #available(iOS 13.0, *) {
-                previewReady = self.cameraState.isDualCameraEnabled ? self.additionalPreviewView.isPreviewing : self.mainPreviewView.isPreviewing |> delay(0.3, queue: Queue.mainQueue())
+                previewReady = self.cameraState.isDualCameraEnabled ? self.activePreview.isPreviewing : self.mainPreviewView.isPreviewing |> delay(0.3, queue: Queue.mainQueue())
             } else {
                 previewReady = .single(true) |> delay(0.35, queue: Queue.mainQueue())
             }
@@ -1218,10 +1216,13 @@ public class VideoMessageCameraScreen: ViewController {
                 return
             }
             let liveUploadInterface = LegacyLiveUploadInterface(context: self.context)
-            Queue.mainQueue().after(1.5, {
+            self.liveUploadInterface = liveUploadInterface
+            self.currentLiveUploadPath = filePath
+            Queue.mainQueue().after(1.5, { [weak self, weak liveUploadInterface] in
+                guard let self, let liveUploadInterface, self.liveUploadInterface === liveUploadInterface,
+                      self.controller?.completedSend == false, self.results.isEmpty else { return }
                 liveUploadInterface.setup(withFileURL: URL(fileURLWithPath: filePath))
             })
-            self.liveUploadInterface = liveUploadInterface
         }
         
         override func didLoad() {
@@ -1261,9 +1262,10 @@ public class VideoMessageCameraScreen: ViewController {
                 guard let self else {
                     return
                 }
+                let didChangeCamera = self.cameraState.position != position
                 self.cameraState = self.cameraState.updatedPosition(position).updatedFlashMode(flashMode)
                 
-                if !self.cameraState.isDualCameraEnabled {
+                if didChangeCamera && !self.cameraState.isDualCameraEnabled {
                     self.animatePositionChange()
                 }
                 
@@ -1406,7 +1408,7 @@ public class VideoMessageCameraScreen: ViewController {
                         self?.previewSnapshotView = nil
                     })
                 }
-                let _ = (self.mainPreviewView.isPreviewing
+                let _ = (self.activePreview.isPreviewing
                 |> filter { $0 }
                 |> take(1)).startStandalone(next: { _ in
                     action()
@@ -1418,19 +1420,20 @@ public class VideoMessageCameraScreen: ViewController {
         }
         
         fileprivate var results: [VideoMessageCameraScreen.CaptureResult] = []
-        fileprivate var resultsPipe = ValuePipe<VideoMessageCameraScreen.CaptureResult>()
+        fileprivate let resultsPipe = ValuePipe<[VideoMessageCameraScreen.CaptureResult]>()
         
         func addCaptureResult(_ result: VideoMessageCameraScreen.CaptureResult) {
             guard let controller = self.controller else {
                 return
             }
             
-            if self.results.isEmpty {
-                if let liveUploadData = self.liveUploadInterface?.fileUpdated(true) as? LegacyLiveUploadInterfaceResult {
-                    self.currentLiveUploadData = liveUploadData
-                }
+            if self.results.isEmpty, case let .video(video) = result, video.videoPath == self.currentLiveUploadPath {
+                self.currentLiveUploadData = self.liveUploadInterface?.fileUpdated(true) as? LegacyLiveUploadInterfaceResult
             } else {
                 self.currentLiveUploadData = nil
+            }
+            if self.currentLiveUploadData == nil {
+                self.liveUploadInterface = nil
             }
             
             let _ = ApplicationSpecificNotice.incrementVideoMessagesPauseSuggestion(accountManager: self.context.sharedContext.accountManager, count: 3).startStandalone()
@@ -1438,7 +1441,8 @@ public class VideoMessageCameraScreen: ViewController {
             self.pauseCameraCapture()
             
             self.results.append(result)
-            self.resultsPipe.putNext(result)
+            controller.waitingForNextResult = false
+            self.resultsPipe.putNext(self.results)
             
             self.transitioningToPreview = false
             
@@ -1464,6 +1468,7 @@ public class VideoMessageCameraScreen: ViewController {
             }
             
             self.pauseCameraCapture()
+            self.resultsPipe.putNext(self.results)
             if !controller.isSendingImmediately {
                 let composition = composition(with: self.results)
                 controller.updatePreviewState({ _ in
@@ -1889,13 +1894,29 @@ public class VideoMessageCameraScreen: ViewController {
     private let context: AccountContext
     private let updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)?
     private let inputPanelFrame: (CGRect, Bool)
+    private let roundVideoRearCamera: Bool
     fileprivate var allowLiveUpload: Bool
     fileprivate var viewOnceAvailable: Bool
     
-    fileprivate let completion: (EnqueueMessage?, Bool?, Int32?, Int32?) -> Void
+    private let completionImpl: (EnqueueMessage?, Bool?, Int32?, Int32?) -> Void
+    private var preparation = DisposableSet()
+    fileprivate var completedSend = false
+
+    fileprivate func completion(_ message: EnqueueMessage?, _ silent: Bool?, _ schedule: Int32?, _ repeatPeriod: Int32?) {
+        guard !self.completedSend else { return }
+        self.completedSend = true
+        self.preparation.dispose()
+        self.completionImpl(message, silent, schedule, repeatPeriod)
+    }
+
+    private func cancelPreparation() {
+        self.completedSend = true
+        self.preparation.dispose()
+    }
     
     private var audioSessionDisposable: Disposable?
     private var audioSessionType: ManagedAudioSessionType?
+    private let prefersBuiltInMicrophone: Bool
     
     private let hapticFeedback = HapticFeedback()
     
@@ -1952,23 +1973,13 @@ public class VideoMessageCameraScreen: ViewController {
     }
     
     private var currentResults: Signal<[VideoMessageCameraScreen.CaptureResult], NoError> {
-        var results: Signal<[VideoMessageCameraScreen.CaptureResult], NoError> = .single(self.node.results)
         if self.waitingForNextResult {
-            results = results
-            |> mapToSignal { initial in
-                return self.node.resultsPipe.signal()
-                |> take(1)
-                |> map { next in
-                    var updatedResults = initial
-                    updatedResults.append(next)
-                    return updatedResults
-                }
-            }
+            self.waitingForNextResult = false
+            return self.node.resultsPipe.signal() |> take(1)
         }
-        self.waitingForNextResult = false
-        return results
+        return .single(self.node.results)
     }
-        
+
     public func takenRecordedData() -> Signal<RecordedVideoData?, NoError> {
         let previewState = self.node.previewStatePromise.get()
         let count = 13
@@ -2050,11 +2061,14 @@ public class VideoMessageCameraScreen: ViewController {
     ) {
         self.context = context
         self.updatedPresentationData = updatedPresentationData
+        let options = context.account.jerkgramOptions.current
+        self.prefersBuiltInMicrophone = options.contains(.deviceMicRoundVideo)
+        self.roundVideoRearCamera = options.contains(.roundVideoRearCamera)
         self.allowLiveUpload = allowLiveUpload
         self.viewOnceAvailable = viewOnceAvailable
         self.inputPanelFrame = inputPanelFrame
         self.chatNode = chatNode
-        self.completion = completion
+        self.completionImpl = completion
         
         self.recordingStatus = RecordingStatus(micLevel: self.micLevelValue.get(), duration: self.durationValue.get())
 
@@ -2073,6 +2087,7 @@ public class VideoMessageCameraScreen: ViewController {
     }
     
     deinit {
+        self.preparation.dispose()
         self.audioSessionDisposable?.dispose()
     }
 
@@ -2086,7 +2101,7 @@ public class VideoMessageCameraScreen: ViewController {
     fileprivate var lastActionTimestamp: Double?
     fileprivate var isSendingImmediately = false
     public func sendVideoRecording(silentPosting: Bool? = nil, scheduleTime: Int32? = nil, repeatPeriod: Int32? = nil, messageEffect: ChatSendMessageEffect? = nil) {
-        guard !self.didSend else {
+        guard !self.didSend, !self.completedSend else {
             return
         }
         
@@ -2107,8 +2122,7 @@ public class VideoMessageCameraScreen: ViewController {
                 if skipAction {
                     return
                 }
-                let ghostBaseRuntimeScheduledSend = ((JerkgramHotSettings.object(forKey: "jerkgram.GhostMode.ScheduledSend") as? Bool) ?? false) && scheduleTime == nil
-                self.isSendingImmediately = !ghostBaseRuntimeScheduledSend
+                self.isSendingImmediately = scheduleTime != nil || !self.context.account.suppressesActivity(.scheduledSend)
                 self.waitingForNextResult = true
                 self.node.stopRecording.invoke(Void())
             } else {
@@ -2117,16 +2131,19 @@ public class VideoMessageCameraScreen: ViewController {
             }
         }
         
-        guard !skipAction else {
+        guard !skipAction, !self.completedSend else {
             return
         }
-        
+
         self.didSend = true
-        
-        let _ = (self.currentResults
+        let isViewOnceEnabled = self.cameraState.isViewOnceEnabled
+
+        self.preparation.add((self.currentResults
         |> take(1)
-        |> deliverOnMainQueue).startStandalone(next: { [weak self] results in
-            guard let self, let firstResult = results.first, case let .video(video) = firstResult else {
+        |> deliverOnMainQueue).startStrict(next: { [weak self] results in
+            guard let self, !self.completedSend else { return }
+            guard let firstResult = results.first, case let .video(video) = firstResult else {
+                self.completion(nil, nil, nil, nil)
                 return
             }
 
@@ -2134,8 +2151,10 @@ public class VideoMessageCameraScreen: ViewController {
             var duration: Double = 0.0
             
             var hasAdjustments = results.count > 1
+            var commonSide = min(video.dimensions.width, video.dimensions.height)
             for result in results {
                 if case let .video(video) = result {
+                    commonSide = min(commonSide, video.dimensions.width, video.dimensions.height)
                     videoPaths.append(video.videoPath)
                     duration += video.duration
                 }
@@ -2158,8 +2177,11 @@ public class VideoMessageCameraScreen: ViewController {
                 finalDuration = duration
             }
             
-            let dimensions = video.dimensions
-            
+            // The camera can fall back after a pause due to pressure. Never
+            // enlarge the smaller segment when concatenating such a recording.
+            let dimensions = PixelDimensions(width: commonSide, height: commonSide)
+            let trimRange = self.node.previewState?.trimRange
+
             let thumbnailImage: Signal<UIImage, NoError>
             if startTime > 0.0 {
                 thumbnailImage = Signal { subscriber in
@@ -2185,146 +2207,131 @@ public class VideoMessageCameraScreen: ViewController {
                 thumbnailImage = .single(video.thumbnail)
             }
             
-            let _ = (thumbnailImage
-            |> deliverOnMainQueue).startStandalone(next: { [weak self] thumbnailImage in
-                guard let self else {
-                    return
-                }
-                let values = MediaEditorValues(
-                    peerId: self.context.account.peerId,
-                    originalDimensions: dimensions,
-                    cropOffset: .zero,
-                    cropRect: CGRect(origin: .zero, size: dimensions.cgSize),
-                    cropScale: 1.0,
-                    cropRotation: 0.0,
-                    cropMirroring: false,
-                    cropOrientation: nil,
-                    cropPerspective: .zero,
-                    gradientColors: nil,
-                    videoTrimRange: self.node.previewState?.trimRange,
-                    videoBounce: false,
-                    videoIsMuted: false,
-                    videoIsFullHd: false,
-                    videoIsMirrored: false,
-                    videoVolume: nil,
-                    additionalVideoPath: nil,
-                    additionalVideoIsDual: false,
-                    additionalVideoMirroringChanges: [],
-                    additionalVideoPosition: nil,
-                    additionalVideoScale: nil,
-                    additionalVideoRotation: nil,
-                    additionalVideoPositionChanges: [],
-                    additionalVideoTrimRange: nil,
-                    additionalVideoOffset: nil,
-                    additionalVideoVolume: nil,
-                    collage: [],
-                    nightTheme: false,
-                    drawing: nil,
-                    maskDrawing: nil,
-                    entities: [],
-                    toolValues: [:],
-                    audioTrack: nil,
-                    audioTrackTrimRange: nil,
-                    audioTrackOffset: nil,
-                    audioTrackVolume: nil,
-                    audioTrackSamples: nil,
-                    collageTrackSamples: nil,
-                    coverImageTimestamp: nil,
-                    coverDimensions: nil,
-                    qualityPreset: .videoMessage
-                )
-                
-                var resourceAdjustments: VideoMediaResourceAdjustments? = nil
-                if let valuesData = try? JSONEncoder().encode(values) {
-                    let data = EngineMemoryBuffer(data: valuesData)
-                    let digest = EngineMemoryBuffer(data: data.md5Digest())
-                    resourceAdjustments = VideoMediaResourceAdjustments(data: data, digest: digest, isStory: false)
-                }
-     
-                let resource: TelegramMediaResource
-                let liveUploadData: LegacyLiveUploadInterfaceResult?
-                if let current = self.node.currentLiveUploadData {
-                    liveUploadData = current
-                } else {
-                    liveUploadData = self.node.liveUploadInterface?.fileUpdated(true) as? LegacyLiveUploadInterfaceResult
-                }
-                let outputDimensions: PixelDimensions
-                let storedFileId = storeUneditedVideoMessage(
-                    path: video.videoPath,
-                    hasAdjustments: hasAdjustments,
-                    liveUploadId: liveUploadData?.id,
-                    store: { id, data in
-                        let resourceId = EngineMediaResource.Id(LocalFileMediaResource(fileId: id).id)
-                        self.context.engine.resources.storeResourceData(id: resourceId, data: data, synchronous: true)
-                        guard let path = self.context.engine.resources.completedResourcePath(id: resourceId),
-                              let attributes = try? FileManager.default.attributesOfItem(atPath: path),
-                              let size = attributes[.size] as? NSNumber else {
-                            return false
+            self.preparation.add((thumbnailImage
+            |> take(1)
+            |> deliverOnMainQueue).startStrict(next: { [weak self] thumbnailImage in
+                guard let self, !self.completedSend else { return }
+                let finish: (LocalFileMediaResource?) -> Void = { [weak self] stored in
+                    guard let self, !self.completedSend else { return }
+                    let resource: TelegramMediaResource
+                    let outputDimensions: PixelDimensions
+                    if let stored {
+                        resource = stored
+                        outputDimensions = video.dimensions
+                    } else {
+                        let values = MediaEditorValues.recordedRound(peerId: self.context.account.peerId, dimensions: dimensions, trimRange: trimRange)
+
+                        guard let valuesData = try? JSONEncoder().encode(values) else {
+                            self.completion(nil, nil, nil, nil)
+                            return
                         }
-                        return size.int64Value == Int64(data.count)
+                        let data = EngineMemoryBuffer(data: valuesData)
+                        let digest = EngineMemoryBuffer(data: data.md5Digest())
+                        let resourceAdjustments = VideoMediaResourceAdjustments(data: data, digest: digest, isStory: false)
+                        resource = LocalFileVideoMediaResource(randomId: Int64.random(in: Int64.min ... Int64.max), paths: videoPaths, adjustments: resourceAdjustments)
+                        let exportConfiguration = recommendedVideoExportConfiguration(values: values, duration: duration, frameRate: 30.0)
+                        outputDimensions = PixelDimensions(
+                            width: Int32(exportConfiguration.videoSettings[AVVideoWidthKey] as? Int ?? Int(video.dimensions.width)),
+                            height: Int32(exportConfiguration.videoSettings[AVVideoHeightKey] as? Int ?? Int(video.dimensions.height))
+                        )
                     }
-                )
-                if let storedFileId {
-                    resource = LocalFileMediaResource(fileId: storedFileId)
-                    outputDimensions = video.dimensions
-                } else {
-                    resource = LocalFileVideoMediaResource(randomId: Int64.random(in: Int64.min ... Int64.max), paths: videoPaths, adjustments: resourceAdjustments)
-                    let exportConfiguration = recommendedVideoExportConfiguration(values: values, duration: duration, frameRate: 30.0)
-                    outputDimensions = PixelDimensions(
-                        width: Int32(exportConfiguration.videoSettings[AVVideoWidthKey] as? Int ?? Int(video.dimensions.width)),
-                        height: Int32(exportConfiguration.videoSettings[AVVideoHeightKey] as? Int ?? Int(video.dimensions.height))
-                    )
-                }
-                
-                var previewRepresentations: [TelegramMediaImageRepresentation] = []
-                            
-                let thumbnailResource = LocalFileMediaResource(fileId: Int64.random(in: Int64.min ... Int64.max))
-                let thumbnailSize = video.dimensions.cgSize.aspectFitted(CGSize(width: 320.0, height: 320.0))
-                if let thumbnailData = scaleImageToPixelSize(image: thumbnailImage, size: thumbnailSize)?.jpegData(compressionQuality: 0.4) {
-                    self.context.engine.resources.storeResourceData(id: EngineMediaResource.Id(thumbnailResource.id), data: thumbnailData)
-                    previewRepresentations.append(TelegramMediaImageRepresentation(dimensions: PixelDimensions(thumbnailSize), resource: thumbnailResource, progressiveSizes: [], immediateThumbnailData: nil, hasVideo: false, isPersonal: false))
-                }
-                
-                let tempFile = EngineTempBox.shared.tempFile(fileName: "file")
-                defer {
-                    EngineTempBox.shared.dispose(tempFile)
-                }
-                if let data = compressImageToJPEG(thumbnailImage, quality: 0.7, tempFilePath: tempFile.path) {
-                    context.engine.resources.storeCachedRepresentation(resource: EngineMediaResource(resource), representation: CachedVideoFirstFrameRepresentation(), data: data)
+
+                    var previewRepresentations: [TelegramMediaImageRepresentation] = []
+
+                    let thumbnailResource = LocalFileMediaResource(fileId: Int64.random(in: Int64.min ... Int64.max))
+                    let thumbnailSize = video.dimensions.cgSize.aspectFitted(CGSize(width: 320.0, height: 320.0))
+                    if let thumbnailData = scaleImageToPixelSize(image: thumbnailImage, size: thumbnailSize)?.jpegData(compressionQuality: 0.4) {
+                        self.context.engine.resources.storeResourceData(id: EngineMediaResource.Id(thumbnailResource.id), data: thumbnailData)
+                        previewRepresentations.append(TelegramMediaImageRepresentation(dimensions: PixelDimensions(thumbnailSize), resource: thumbnailResource, progressiveSizes: [], immediateThumbnailData: nil, hasVideo: false, isPersonal: false))
+                    }
+
+                    let tempFile = EngineTempBox.shared.tempFile(fileName: "file")
+                    defer {
+                        EngineTempBox.shared.dispose(tempFile)
+                    }
+                    if let data = compressImageToJPEG(thumbnailImage, quality: 0.7, tempFilePath: tempFile.path) {
+                        self.context.engine.resources.storeCachedRepresentation(resource: EngineMediaResource(resource), representation: CachedVideoFirstFrameRepresentation(), data: data)
+                    }
+
+                    let media = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: Int64.random(in: Int64.min ... Int64.max)), partialReference: nil, resource: resource, previewRepresentations: previewRepresentations, videoThumbnails: [], immediateThumbnailData: nil, mimeType: "video/mp4", size: nil, attributes: [.FileName(fileName: "video.mp4"), .Video(duration: finalDuration, size: outputDimensions, flags: [.instantRoundVideo], preloadSize: nil, coverTime: nil, videoCodec: nil)], alternativeRepresentations: [])
+
+                    var attributes: [EngineMessage.Attribute] = []
+                    if isViewOnceEnabled {
+                        attributes.append(AutoremoveTimeoutMessageAttribute(timeout: viewOnceTimeout, countdownBeginTime: nil))
+                    }
+                    if let messageEffect {
+                        attributes.append(EffectMessageAttribute(id: messageEffect.id))
+                    }
+
+                    self.completion(.message(
+                        text: "",
+                        attributes: attributes,
+                        inlineStickers: [:],
+                        mediaReference: .standalone(media: media),
+                        threadId: nil,
+                        replyToMessageId: nil,
+                        replyToStoryId: nil,
+                        localGroupingKey: nil,
+                        correlationId: nil,
+                        bubbleUpEmojiOrStickersets: []
+                    ), silentPosting, scheduleTime, repeatPeriod)
                 }
 
-                let media = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: Int64.random(in: Int64.min ... Int64.max)), partialReference: nil, resource: resource, previewRepresentations: previewRepresentations, videoThumbnails: [], immediateThumbnailData: nil, mimeType: "video/mp4", size: nil, attributes: [.FileName(fileName: "video.mp4"), .Video(duration: finalDuration, size: outputDimensions, flags: [.instantRoundVideo], preloadSize: nil, coverTime: nil, videoCodec: nil)], alternativeRepresentations: [])
-                
-                var attributes: [EngineMessage.Attribute] = []
-                if self.cameraState.isViewOnceEnabled {
-                    attributes.append(AutoremoveTimeoutMessageAttribute(timeout: viewOnceTimeout, countdownBeginTime: nil))
+                if hasAdjustments {
+                    finish(nil)
+                    return
                 }
-                if let messageEffect {
-                    attributes.append(EffectMessageAttribute(id: messageEffect.id))
-                }
-        
-                self.completion(.message(
-                    text: "",
-                    attributes: attributes,
-                    inlineStickers: [:],
-                    mediaReference: .standalone(media: media),
-                    threadId: nil,
-                    replyToMessageId: nil,
-                    replyToStoryId: nil,
-                    localGroupingKey: nil,
-                    correlationId: nil,
-                    bubbleUpEmojiOrStickersets: []
-                ), silentPosting, scheduleTime, repeatPeriod)
-            })
-        })
+                let liveUpload = self.node.currentLiveUploadData
+                let file = LocalFileMediaResource(fileId: liveUpload?.id ?? Int64.random(in: Int64.min ... Int64.max))
+                self.preparation.add(self.context.engine.resources.storeRecordedVideo(
+                    id: EngineMediaResource.Id(file.id), path: video.videoPath, expectedBytes: video.fileSize, maxBytes: CameraRoundVideoProfile.maxBytes
+                ) { [weak self] result in
+                    switch result {
+                    case .stored:
+                        finish(file)
+                    case .requiresConversion:
+                        finish(nil)
+                    case .failed:
+                        self?.completion(nil, nil, nil, nil)
+                    }
+                })
+            }))
+        }))
     }
-    
+
     fileprivate var waitingForNextResult = false
     /// From a press until its segment's recorder has written something.
     fileprivate var isAwaitingFirstRecordedFrame = false
+
+    fileprivate func recordingSegmentFailed(whileRecording: Bool) {
+        guard !self.completedSend else { return }
+        self.isAwaitingFirstRecordedFrame = false
+        guard !self.node.results.isEmpty else {
+            self.completion(nil, nil, nil, nil)
+            return
+        }
+        // A send may already be waiting for this segment. Detach it before publishing
+        // the earlier segments so the user can review them without sending a partial clip.
+        let notifyChat = self.didSend || whileRecording
+        if self.didSend {
+            self.preparation.dispose()
+            self.preparation = DisposableSet()
+            self.didSend = false
+            self.isSendingImmediately = false
+        }
+        self.updateCameraState({ $0.updatedRecording(.none) }, transition: .spring(duration: 0.4))
+        self.node.restoreRecordedSegments()
+        if notifyChat {
+            self.onStop()
+        }
+    }
+
     public func stopVideoRecording() -> Bool {
-        guard !self.didSend else {
+        guard !self.didSend, !self.completedSend else {
             return false
+        }
+        if case .none = self.cameraState.recording, !self.node.results.isEmpty {
+            return true
         }
         
         if self.isAwaitingFirstRecordedFrame && self.node.results.isEmpty {
@@ -2364,6 +2371,7 @@ public class VideoMessageCameraScreen: ViewController {
     }
     
     public func discardVideo() {
+        self.cancelPreparation()
         self.node.cancelRecording.invoke(Void())
         
         self.requestDismiss(animated: true)
@@ -2397,7 +2405,8 @@ public class VideoMessageCameraScreen: ViewController {
         }
         self.audioSessionType = audioSessionType
       
-        self.audioSessionDisposable = self.context.sharedContext.mediaManager.audioSession.push(audioSessionType: audioSessionType, activate: { [weak self] _ in
+        self.audioSessionDisposable = self.context.sharedContext.mediaManager.audioSession.push(audioSessionType: audioSessionType,
+            prefersBuiltInMicrophone: self.prefersBuiltInMicrophone, activate: { [weak self] _ in
             Logger.shared.log("VideoMessageCamera", "audio session activated")
             if let self {
                 Queue.mainQueue().after(0.05) {

@@ -8,6 +8,7 @@ import AccountContext
 import ComponentFlow
 import CoreList
 import ProfileModel
+import PeerInfoScreen
 import ProfileMotion
 
 /// The header's per-frame pass (slice 2a, plan 3) and what it drives: the pattern, the gifts on orbits, the content
@@ -67,6 +68,21 @@ extension ProfilePageCore {
         // Written at every vertex (a key recorded at some only is dropped, and the header would fly with the content).
         self.applyHeaderCarry(carries ? -input.scroll : 0.0, writer: writer)
         self.photoView.apply(pose, expand: expand, scroll: input.scroll, writer: writer)
+        writer.event {
+            if let island = self.musicIslandView {
+                // Use the live scroll event, not the model frame at the end of a baked animation.
+                let top = island.frame.minY + pose.contentShift - pageScroll
+                island.setInViewport(!self.isEditing && top < self.pageScroller.bounds.height && top + island.bounds.height > 0)
+            }
+            if let trio = self.winterTrio {
+                let scale = self.headerView.storyRingScale
+                let center = CGPoint(x: collapse.avatarCenter.x, y: collapse.avatarCenter.y + (carries ? 0 : input.scroll))
+                trio.update(center: center, diameter: collapse.avatarRadius * 2,
+                    visibility: collapse.avatarRadius >= 0.01 ? 1 : 0,
+                    expansion: max(0, pose.photoGrowth), transitioning: pose.isShown, ring: scale < 1,
+                    available: self.peer != nil && !self.isEditing && !isSearching && !self.isSelecting && !self.headerView.hidesAvatarForStories)
+            }
+        }
         self.applyHeaderPattern(input: input, collapse: collapse, expand: expand, pageScroll: pageScroll, contentShift: pose.contentShift, isSearching: isSearching, writer: writer)
         self.applyGiftOrbits(input: input, collapse: collapse, expand: expand, pageScroll: pageScroll, contentShift: pose.contentShift, isSearching: isSearching, writer: writer)
         self.applyContentShift(pose.contentShift, writer: writer)

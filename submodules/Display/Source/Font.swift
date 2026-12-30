@@ -159,7 +159,54 @@ public struct Font {
 
     private static let cache = Cache()
     
+    private static func numberFeatures(_ traits: Traits) -> [[String: Any]] {
+        var featureSettings: [[String: Any]] = []
+        if traits.contains(.monospacedNumbers) {
+            featureSettings.append([
+                UIFontDescriptor.FeatureKey.type.rawValue: kNumberSpacingType,
+                UIFontDescriptor.FeatureKey.selector.rawValue: kMonospacedNumbersSelector
+            ])
+        }
+        if traits.contains(.alternateDollarSign) {
+            featureSettings.append([
+                kCTFontOpenTypeFeatureTag as String: "cv09",
+                kCTFontOpenTypeFeatureValue as String: 1
+            ])
+        }
+        return featureSettings
+    }
+
+    // Copy the resolved face (including in-memory fonts and variable axes). Looking it up by
+    // PostScript name here would lose unregistered imports. Unsupported features are optional.
+    static func jerkgramNumberFeatures(_ font: UIFont, tabular: Bool, alternateDollar: Bool) -> UIFont {
+        var traits: Traits = []
+        if tabular { traits.insert(.monospacedNumbers) }
+        if alternateDollar { traits.insert(.alternateDollarSign) }
+        let attributes = UIFontDescriptor(fontAttributes: [.featureSettings: numberFeatures(traits)])
+        let copy = CTFontCreateCopyWithAttributes(font as CTFont, font.pointSize, nil, attributes as CTFontDescriptor) as UIFont
+        return copy.fontName == font.fontName ? copy : font
+    }
+
+    public static func jerkgramDigits(ofSize size: CGFloat, weight: UIFont.Weight) -> UIFont {
+        return jerkgramReplacement(size, weight: weight, tabular: true)
+            ?? UIFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+    }
+
+    /// Camera controls share an original fallback with artwork. Only interface labels opt in.
+    public static func cameraLabel(size: CGFloat, weight: Weight = .regular, traits: Traits = []) -> UIFont {
+        return jerkgramReplacement(size, weight: weight.weight, italic: traits.contains(.italic),
+            tabular: traits.contains(.monospacedNumbers), alternateDollar: traits.contains(.alternateDollarSign))
+            ?? self.with(size: size, design: .camera, weight: weight, traits: traits)
+    }
+
     public static func with(size: CGFloat, design: Design = .regular, weight: Weight = .regular, width: Width = .standard, traits: Traits = []) -> UIFont {
+        // A tabular counter or rounded UI label still belongs to the selected interface family.
+        // Leave fixed-width code, explicit editorial serif and camera faces alone.
+        if (design == .regular || design == .round), width == .standard,
+           let replacement = jerkgramReplacement(size, weight: weight.weight, italic: traits.contains(.italic),
+                tabular: traits.contains(.monospacedNumbers), alternateDollar: traits.contains(.alternateDollarSign)) {
+            return replacement
+        }
         let key = "\(size)_\(design.key)_\(weight.key)_\(width.key)_\(traits.rawValue)"
         
         if let cachedFont = self.cache.get(key) {
@@ -178,19 +225,7 @@ public struct Font {
                 symbolicTraits.insert(.traitItalic)
             }
             var updatedDescriptor: UIFontDescriptor? = descriptor.withSymbolicTraits(symbolicTraits)
-            var featureSettings: [[String: Any]] = []
-            if traits.contains(.monospacedNumbers) {
-                featureSettings.append([
-                    UIFontDescriptor.FeatureKey.type.rawValue: kNumberSpacingType,
-                    UIFontDescriptor.FeatureKey.selector.rawValue: kMonospacedNumbersSelector
-                ])
-            }
-            if traits.contains(.alternateDollarSign) {
-                featureSettings.append([
-                    kCTFontOpenTypeFeatureTag as String: "cv09",
-                    kCTFontOpenTypeFeatureValue as String: 1
-                ])
-            }
+            let featureSettings = numberFeatures(traits)
             if !featureSettings.isEmpty {
                 updatedDescriptor = updatedDescriptor?.addingAttributes([
                     UIFontDescriptor.AttributeName.featureSettings: featureSettings
@@ -289,18 +324,22 @@ public struct Font {
     }
     
     public static func regular(_ size: CGFloat) -> UIFont {
+        if let font = jerkgramReplacement(size, weight: .regular) { return font }
         return UIFont.systemFont(ofSize: size)
     }
     
     public static func medium(_ size: CGFloat) -> UIFont {
+        if let font = jerkgramReplacement(size, weight: .medium) { return font }
         return UIFont.systemFont(ofSize: size, weight: UIFont.Weight.medium)
     }
     
     public static func semibold(_ size: CGFloat) -> UIFont {
+        if let font = jerkgramReplacement(size, weight: .semibold) { return font }
         return UIFont.systemFont(ofSize: size, weight: UIFont.Weight.semibold)
     }
     
     public static func bold(_ size: CGFloat) -> UIFont {
+        if let font = jerkgramReplacement(size, weight: .bold) { return font }
         if #available(iOS 8.2, *) {
             return UIFont.boldSystemFont(ofSize: size)
         } else {
@@ -313,10 +352,12 @@ public struct Font {
     }
     
     public static func light(_ size: CGFloat) -> UIFont {
+        if let font = jerkgramReplacement(size, weight: .light) { return font }
         return UIFont.systemFont(ofSize: size, weight: UIFont.Weight.light)
     }
     
     public static func semiboldItalic(_ size: CGFloat) -> UIFont {
+        if let font = jerkgramReplacement(size, weight: .bold, italic: true) { return font }
         if let descriptor = UIFont.systemFont(ofSize: size).fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic]) {
             return UIFont(descriptor: descriptor, size: size)
         } else {
@@ -325,6 +366,7 @@ public struct Font {
     }
     
     public static func mediumItalic(_ size: CGFloat) -> UIFont {
+        if let font = jerkgramReplacement(size, weight: .medium, italic: true) { return font }
         if let descriptor = UIFont.systemFont(ofSize: size, weight: .medium).fontDescriptor.withSymbolicTraits([.traitItalic]) {
             return UIFont(descriptor: descriptor, size: size)
         } else {
@@ -349,6 +391,7 @@ public struct Font {
     }
     
     public static func italic(_ size: CGFloat) -> UIFont {
+        if let font = jerkgramReplacement(size, weight: .regular, italic: true) { return font }
         return UIFont.italicSystemFont(ofSize: size)
     }
 }

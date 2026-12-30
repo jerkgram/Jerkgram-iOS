@@ -9,7 +9,8 @@ import AvatarNode
 public extension StoryContainerScreen {
     static func openArchivedStories(context: AccountContext, parentController: ViewController, avatarNode: AvatarNode, sharedProgressDisposable: MetaDisposable?) {
         let storyContent = StoryContentContextImpl(context: context, isHidden: true, focusedPeerId: nil, singlePeer: false)
-        let signal = storyContent.state
+        let opening = StoryViewerOpening(context: context, content: storyContent)
+        let signal = opening.state
         |> take(1)
         |> mapToSignal { state -> Signal<Void, NoError> in
             if let slice = state.slice {
@@ -24,6 +25,7 @@ public extension StoryContainerScreen {
         }
         |> deliverOnMainQueue
         |> map { [weak parentController, weak avatarNode] _ -> Void in
+            if let current = storyContent.stateValue?.slice, !opening.mayDisplay(current) { return }
             var transitionIn: StoryContainerScreen.TransitionIn?
             if let avatarNode {
                 transitionIn = StoryContainerScreen.TransitionIn(
@@ -36,8 +38,7 @@ public extension StoryContainerScreen {
             }
             
             let storyContainerScreen = StoryContainerScreen(
-                context: context,
-                content: storyContent,
+                opening: opening,
                 transitionIn: transitionIn,
                 transitionOut: { peerId, _ in
                     if let avatarNode {
@@ -174,7 +175,8 @@ public extension StoryContainerScreen {
         completion: @escaping (StoryContainerScreen) -> Void = { _ in }
     ) {
         let storyContent = StoryContentContextImpl(context: context, isHidden: isHidden, focusedPeerId: peerId, focusedStoryId: focusOnId, singlePeer: singlePeer, fixedOrder: initialOrder)
-        let signal = storyContent.state
+        let opening = StoryViewerOpening(context: context, content: storyContent)
+        let signal = opening.state
         |> take(1)
         |> mapToSignal { state -> Signal<StoryContentContextState, NoError> in
             if let slice = state.slice {
@@ -200,11 +202,11 @@ public extension StoryContainerScreen {
                 return
             }
             
+            if let current = storyContent.stateValue?.slice, !opening.mayDisplay(current) { return }
             let transitionIn: StoryContainerScreen.TransitionIn? = transitionIn()
             
             let storyContainerScreen = StoryContainerScreen(
-                context: context,
-                content: storyContent,
+                opening: opening,
                 transitionIn: transitionIn,
                 transitionOut: { peerId, _ in
                     return transitionOut(peerId)

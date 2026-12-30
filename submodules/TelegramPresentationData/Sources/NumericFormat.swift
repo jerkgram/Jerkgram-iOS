@@ -24,7 +24,7 @@ public func compactNumericCountString(_ count: Int, decimalSeparator: String = "
 
 public func presentationStringsFormattedNumber(_ count: Int32, _ groupingSeparator: String = "") -> String {
     let string = "\(count)"
-    if groupingSeparator.isEmpty || abs(count) < 1000 {
+    if groupingSeparator.isEmpty || count == .min || count.magnitude < 1000 {
         return string
     } else {
         if count < 0 {
@@ -45,7 +45,7 @@ public func presentationStringsFormattedNumber(_ count: Int32, _ groupingSeparat
 
 public func presentationStringsFormattedNumber(_ count: Int64, _ groupingSeparator: String = "") -> String {
     let string = "\(count)"
-    if groupingSeparator.isEmpty || abs(count) < 1000 {
+    if groupingSeparator.isEmpty || count == .min || count.magnitude < 1000 {
         return string
     } else {
         if count < 0 {

@@ -22,6 +22,9 @@ public final class LottieComponent: Component {
         /// Nil preserves the existing display-space rendering for other content.
         open var renderingColorSpace: CGColorSpace? { nil }
 
+        // Opt in for authored clips. Other clients retain their original tick policy.
+        open var usesAuthoredTiming: Bool { false }
+
         open var frameRange: Range<Double> {
             preconditionFailure()
         }
@@ -391,6 +394,26 @@ public final class LottieComponent: Component {
             }
             
             let timestamp = CACurrentMediaTime()
+            if self.component?.content.usesAuthoredTiming == true {
+                // A tick can span multiple source frames (Low Power Mode), or less than one.
+                // Keep the final pose for its own frame interval before completing.
+                let elapsed = max(0, timestamp - currentFrameStartTime)
+                let offset = Int(elapsed / secondsPerFrame)
+                let index = min(animationFrameRange.upperBound - 1, animationFrameRange.lowerBound + offset)
+                if self.currentFrame != index {
+                    self.currentFrame = index
+                    self.updateImage()
+                }
+                if offset >= animationFrameRange.count {
+                    self.displayLink?.invalidate()
+                    self.displayLink = nil
+                    self.isPlaying = false
+                    let completion = self.playOnceCompletion
+                    self.playOnceCompletion = nil
+                    completion?()
+                }
+                return
+            }
             if currentFrameStartTime + timestamp >= secondsPerFrame * 0.9 {
                 var advanceFrameCount = 1
                 if animationInstance.frameRate == 360 {

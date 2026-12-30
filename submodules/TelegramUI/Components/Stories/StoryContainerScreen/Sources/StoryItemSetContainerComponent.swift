@@ -100,6 +100,7 @@ public final class StoryItemSetContainerComponent: Component {
     public let storyItemSharedState: StoryContentItem.SharedState
     public let availableReactions: StoryAvailableReactions?
     public let slice: StoryContentContextState.FocusedSlice
+    public let confirmsAuthors: Bool
     public let theme: PresentationTheme
     public let strings: PresentationStrings
     public let containerInsets: UIEdgeInsets
@@ -151,6 +152,7 @@ public final class StoryItemSetContainerComponent: Component {
         storyItemSharedState: StoryContentItem.SharedState,
         availableReactions: StoryAvailableReactions?,
         slice: StoryContentContextState.FocusedSlice,
+        confirmsAuthors: Bool = false,
         theme: PresentationTheme,
         strings: PresentationStrings,
         containerInsets: UIEdgeInsets,
@@ -194,6 +196,7 @@ public final class StoryItemSetContainerComponent: Component {
         self.storyItemSharedState = storyItemSharedState
         self.availableReactions = availableReactions
         self.slice = slice
+        self.confirmsAuthors = confirmsAuthors
         self.theme = theme
         self.strings = strings
         self.containerInsets = containerInsets
@@ -240,7 +243,7 @@ public final class StoryItemSetContainerComponent: Component {
         if lhs.availableReactions !== rhs.availableReactions {
             return false
         }
-        if lhs.slice != rhs.slice {
+        if lhs.slice != rhs.slice || lhs.confirmsAuthors != rhs.confirmsAuthors {
             return false
         }
         if lhs.theme !== rhs.theme {
@@ -1692,6 +1695,9 @@ public final class StoryItemSetContainerComponent: Component {
                 
                 for index in 0 ..< component.slice.allItems.count {
                     let item = component.slice.allItems[index]
+                    if component.confirmsAuthors && item.id.peerId != component.slice.item.id.peerId {
+                        continue
+                    }
                     
                     var offsetFraction: CGFloat = -effectiveScrollingOffsetX / itemLayout.fullItemScrollDistance
                     if let viewListPanState = self.viewListPanState {
@@ -5829,7 +5835,8 @@ public final class StoryItemSetContainerComponent: Component {
             
             let context = component.context
             let storyContent = RepostStoriesContentContextImpl(context: context, originalPeerId: component.slice.effectivePeer.id, originalStory: component.slice.item.storyItem, focusedStoryId: storyId, viewListContext: viewListContext, readGlobally: false)
-            let _ = (storyContent.state
+            let opening = StoryViewerOpening(context: context, content: storyContent)
+            let _ = (opening.state
             |> take(1)
             |> deliverOnMainQueue).startStandalone(next: { [weak controller, weak viewListView, weak sourceView] _ in
                 guard let controller, let sourceView else {
@@ -5843,8 +5850,7 @@ public final class StoryItemSetContainerComponent: Component {
                 )
             
                 let storyContainerScreen = StoryContainerScreen(
-                    context: context,
-                    content: storyContent,
+                    opening: opening,
                     transitionIn: transitionIn,
                     transitionOut: { [weak sourceView, weak viewListView] peerId, storyIdValue in
                         var destinationView: UIView?
@@ -7553,10 +7559,10 @@ public final class StoryItemSetContainerComponent: Component {
                             }
                             self.beginPictureInPicture()
                         })))
-                    } else if !component.slice.item.storyItem.isForwardingDisabled || ((UserDefaults.standard.object(forKey: "jerkgram.Stories.Save") as? Bool) ?? false) {
+                    } else if !component.slice.item.storyItem.isForwardingDisabled {
                         let saveText: String = component.strings.Story_Context_SaveToGallery
                         items.append(.action(ContextMenuActionItem(text: saveText, icon: { theme in
-                            return generateTintedImage(image: UIImage(bundleImageName: (accountUser.isPremium || ((UserDefaults.standard.object(forKey: "jerkgram.Stories.Save") as? Bool) ?? false)) ? "Chat/Context Menu/Download" : "Chat/Context Menu/DownloadLocked"), color: theme.contextMenu.primaryColor)
+                            return generateTintedImage(image: UIImage(bundleImageName: accountUser.isPremium ? "Chat/Context Menu/Download" : "Chat/Context Menu/DownloadLocked"), color: theme.contextMenu.primaryColor)
                         }, action: { [weak self] _, a in
                             a(.default)
                             
@@ -7564,7 +7570,7 @@ public final class StoryItemSetContainerComponent: Component {
                                 return
                             }
                             
-                            if accountUser.isPremium || ((UserDefaults.standard.object(forKey: "jerkgram.Stories.Save") as? Bool) ?? false) {
+                            if accountUser.isPremium {
                                 self.requestSave()
                             } else {
                                 self.presentSaveUpgradeScreen()

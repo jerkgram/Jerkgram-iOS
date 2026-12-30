@@ -802,7 +802,11 @@ func historyFillStore(transaction: Transaction, postbox: Postbox, source: FetchM
         var reopenedIds: [MessageId] = []
         if let confirmation = confirmation, let reconciliation = reconciliation {
             applyStoredMessageConfirmation(transaction: transaction, accountPeerId: accountPeerId, mediaBox: postbox.mediaBox, confirmation: confirmation, versions: reconciliation.versions)
-            reopenedIds = transaction.filterStoredMessageIds(confirmation.missing).filter { closedRange.contains($0.id) }.sorted()
+            // A retained copy is intentionally absent from the server. It
+            // neither reopened a gap nor needs confirmation on each fill.
+            reopenedIds = transaction.filterStoredMessageIds(confirmation.missing).filter {
+                closedRange.contains($0.id) && !jerkgramKeepsSynchronizedHistory(transaction, $0)
+            }.sorted()
         }
 
         // The holes kept below a newer message stored while the fill was in flight: the close skips them.
@@ -1502,8 +1506,7 @@ func fetchMessageHistoryHole(accountPeerId: PeerId, source: FetchMessageHistoryH
     |> mapToSignal { _ -> Signal<FetchMessageHistoryHoleResult?, NoError> in
         // The newest id the space proves before the request goes out (`historyFillHolesKeptBelowNewerStore`): read before
         // any attempt is sent, so a message stored (or an anchor raised) after it counts as in flight.
-        return postbox.transaction { transaction -> (Peer?, Int64, Peer?, MessageId.Id?, Bool) in
-            let isBot = jerkgramIsBotAccount(accountPeerId: accountPeerId, peer: transaction.getPeer(accountPeerId))
+        return postbox.transaction { transaction -> (Peer?, Int64, Peer?, MessageId.Id?) in
             switch peerInput {
             case let .direct(peerId, threadId):
                 let peer = transaction.getPeer(peerId)
@@ -1512,13 +1515,12 @@ func fetchMessageHistoryHole(accountPeerId: PeerId, source: FetchMessageHistoryH
                     subPeerId = peerInput.requestSubPeerId(accountPeerId: accountPeerId, peer: peer)
                 }
                 let newestAtSend = historyFillSpaceProvenTop(transaction: transaction, peerId: peerId, threadId: threadId, namespace: namespace, space: space)
-                return (peer, 0, subPeerId.flatMap(transaction.getPeer), newestAtSend, isBot)
+                return (peer, 0, subPeerId.flatMap(transaction.getPeer), newestAtSend)
             case let .threadFromChannel(channelMessageId):
-                return (transaction.getPeer(channelMessageId.peerId), 0, nil, nil, isBot)
+                return (transaction.getPeer(channelMessageId.peerId), 0, nil, nil)
             }
         }
-        |> mapToSignal { (peer, hash, subPeer, newestAtSend, isBot) -> Signal<FetchMessageHistoryHoleResult?, NoError> in
-            if isBot { return .single(nil) }
+        |> mapToSignal { (peer, hash, subPeer, newestAtSend) -> Signal<FetchMessageHistoryHoleResult?, NoError> in
             guard let peer = peer else {
                 return .single(FetchMessageHistoryHoleResult(removedIndices: IndexSet(), strictRemovedIndices: IndexSet(), actualPeerId: nil, actualThreadId: nil, ids: []))
             }

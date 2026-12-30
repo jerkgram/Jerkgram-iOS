@@ -255,7 +255,8 @@ int zipClose2_64(zipFile file, const char *global_comment, uint16_t version_made
 
     if (compat->stream != NULL)
     {
-        mz_stream_close(compat->stream);
+        if (mz_stream_close(compat->stream) != MZ_OK && err == MZ_OK)
+            err = MZ_CLOSE_ERROR;
         mz_stream_delete(&compat->stream);
     }
 
@@ -392,7 +393,8 @@ int unzClose(unzFile file)
 
     if (compat->stream != NULL)
     {
-        mz_stream_close(compat->stream);
+        if (mz_stream_close(compat->stream) != MZ_OK && err == MZ_OK)
+            err = MZ_CLOSE_ERROR;
         mz_stream_delete(&compat->stream);
     }
 

@@ -95,8 +95,11 @@ public final class PasscodeEnvironment: @unchecked Sendable {
             throw PasscodeError.unavailable
         }
         #if !os(macOS)
-        guard !group.hasPrefix("group."),
-              group.hasSuffix("." + configuration.appGroupIdentifier.dropFirst("group.".count)) else {
+        // The private biometric access group is bound to the signed host,
+        // even when a personal profile maps the shared group to a role.
+        guard let host = Bundle.main.bundleIdentifier, !host.isEmpty,
+              !group.hasPrefix("group."), let separator = group.firstIndex(of: "."),
+              separator != group.startIndex, group[group.index(after: separator)...] == host else {
             throw PasscodeError.unavailable
         }
         #endif
@@ -134,6 +137,9 @@ final class PasscodeKeychain: PasscodeStorage {
         #if os(macOS)
         return PasscodeKeychainScope.service(service, environment: self.environment)
         #else
+        if let scope = self.environment.keychainScope {
+            return "org.telegram.scoped." + scope + "/" + service
+        }
         return service
         #endif
     }

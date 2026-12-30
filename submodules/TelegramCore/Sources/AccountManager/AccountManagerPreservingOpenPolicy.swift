@@ -47,16 +47,19 @@ enum AccountManagerPreservingOpenPolicy {
 
     /// Don't let SQLite create a replacement primary file if abandoned
     /// sidecars are the only surviving part of the original database.
-    static func validateDatabaseOwners(metadataDirectory: URL) throws {
+    static func validateDatabaseOwners(metadataDirectory: URL, requireExisting: Bool) throws {
         for directory in ["guard_db", "db"] {
             let ownerDirectory = metadataDirectory.appendingPathComponent(directory, isDirectory: true)
-            guard try self.itemExists(ownerDirectory, expectedType: .typeDirectory) else { continue }
+            guard try self.itemExists(ownerDirectory, expectedType: .typeDirectory) else {
+                if requireExisting { throw CocoaError(.fileReadNoSuchFile) }
+                continue
+            }
             let path = ownerDirectory.appendingPathComponent("db_sqlite")
             let primary = try self.itemExists(path, expectedType: .typeRegular)
             let wal = try self.itemExists(URL(fileURLWithPath: path.path + "-wal"), expectedType: .typeRegular)
             let shm = try self.itemExists(URL(fileURLWithPath: path.path + "-shm"), expectedType: .typeRegular)
             let journal = try self.itemExists(URL(fileURLWithPath: path.path + "-journal"), expectedType: .typeRegular)
-            guard primary || (!wal && !shm && !journal) else {
+            guard primary || (!requireExisting && !wal && !shm && !journal) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
         }

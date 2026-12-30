@@ -14,7 +14,6 @@ final class PeerInfoHeaderMultiLineTextFieldNode: ASDisplayNode, PeerInfoHeaderT
     private let clearIconNode: ASImageNode
     private let clearButtonNode: HighlightableButtonNode
     private let topSeparator: ASDisplayNode
-    private let maskNode: ASImageNode
     
     private let requestUpdateHeight: () -> Void
     
@@ -54,8 +53,6 @@ final class PeerInfoHeaderMultiLineTextFieldNode: ASDisplayNode, PeerInfoHeaderT
         self.clearButtonNode.isHidden = true
         self.clearButtonNode.isAccessibilityElement = false
         
-        self.maskNode = ASImageNode()
-        self.maskNode.isUserInteractionEnabled = false
         
         super.init()
         
@@ -65,7 +62,6 @@ final class PeerInfoHeaderMultiLineTextFieldNode: ASDisplayNode, PeerInfoHeaderT
         self.addSubnode(self.clearIconNode)
         self.addSubnode(self.clearButtonNode)
         self.addSubnode(self.topSeparator)
-        self.addSubnode(self.maskNode)
     
         self.clearButtonNode.addTarget(self, action: #selector(self.clearButtonPressed), forControlEvents: .touchUpInside)
         self.clearButtonNode.highligthedChanged = { [weak self] highlighted in
@@ -97,7 +93,7 @@ final class PeerInfoHeaderMultiLineTextFieldNode: ASDisplayNode, PeerInfoHeaderT
         self.updateClearButtonVisibility()
     }
     
-    func update(width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, isSettings: Bool, hasPrevious: Bool, hasNext: Bool, placeholder: String, isEnabled: Bool, presentationData: PresentationData, updateText: String?) -> CGFloat {
+    func update(width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, isSettings: Bool, glassEnabled: Bool, hasPrevious: Bool, hasNext: Bool, placeholder: String, isEnabled: Bool, presentationData: PresentationData, updateText: String?) -> CGFloat {
         self.currentParams = (width, leftInset, rightInset)
         
         self.fontSize = presentationData.listsFontSize
@@ -170,9 +166,7 @@ final class PeerInfoHeaderMultiLineTextFieldNode: ASDisplayNode, PeerInfoHeaderT
         let hasTopCorners = hasCorners && !hasPrevious
         let hasBottomCorners = hasCorners && !hasNext
         
-        // JG169 field corners begin
         // Clip the card itself: a theme-colored corner image paints black over the profile backdrop.
-        self.maskNode.image = nil
         self.backgroundNode.cornerRadius = hasCorners ? 26.0 : 0.0
         self.backgroundNode.clipsToBounds = hasCorners
         var fieldCorners: CACornerMask = []
@@ -183,8 +177,6 @@ final class PeerInfoHeaderMultiLineTextFieldNode: ASDisplayNode, PeerInfoHeaderT
             fieldCorners.formUnion([.layerMinXMaxYCorner, .layerMaxXMaxYCorner])
         }
         self.backgroundNode.layer.maskedCorners = fieldCorners
-        // JG169 field corners end
-        self.maskNode.frame = CGRect(origin: CGPoint(x: leftInset, y: 0.0), size: CGSize(width: width - leftInset - rightInset, height: height))
         
         return height
     }

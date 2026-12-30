@@ -126,14 +126,22 @@ final class ProfileMenusTests: XCTestCase {
         ])
     }
 
-    func test_moreMenu_clearHistory_userOffersBoth() {
+    func test_moreMenu_clearHistory_userOffersThree() {
         XCTAssertEqual(profileClearHistoryMenu(isSecretChat: false), [
             self.item(.back, nil),
             .separator,
             self.item(.clearConfirmationTitle, nil),
             self.item(.deleteForEveryone, .clearHistory(forEveryone: true), destructive: true),
-            self.item(.deleteForMe, .clearHistory(forEveryone: false), destructive: true)
+            self.item(.deleteForMe, .clearHistory(forEveryone: false), destructive: true),
+            self.item(.deleteForOtherOnly, .retainAndRevokeHistory, destructive: true)
         ])
+        for restricted in [
+            profileClearHistoryMenu(isSecretChat: true),
+            profileClearHistoryMenu(isSecretChat: false, isBot: true),
+            profileClearHistoryMenu(isSecretChat: false, isDeleted: true)
+        ] {
+            XCTAssertFalse(self.kinds(restricted).contains(.deleteForOtherOnly))
+        }
     }
 
     func test_moreMenu_neverOffersCallOrSearch() {

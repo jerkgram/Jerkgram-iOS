@@ -263,8 +263,8 @@ final class ProfileMemberHandler: ProfileActionHandler {
             return
         }
         let storyContent = StoryContentContextImpl(context: context, isHidden: false, focusedPeerId: memberId, singlePeer: true)
-        let _ = (storyContent.state
-        |> filter { $0.slice != nil }
+        let opening = StoryViewerOpening(context: context, content: storyContent)
+        let _ = (opening.stateWithItem
         |> take(1)
         |> deliverOnMainQueue).startStandalone(next: { [weak environment = self.environment, weak sourceView] _ in
             guard let environment else {
@@ -281,8 +281,7 @@ final class ProfileMemberHandler: ProfileActionHandler {
                 sourceView.isHidden = true
             }
             let storyContainerScreen = StoryContainerScreen(
-                context: context,
-                content: storyContent,
+                opening: opening,
                 transitionIn: transitionIn,
                 transitionOut: { _, _ in
                     guard let sourceView else {

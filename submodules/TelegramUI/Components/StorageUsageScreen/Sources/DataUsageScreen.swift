@@ -110,13 +110,8 @@ final class DataUsageScreenComponent: Component {
         }
     }
     
-    struct CategoryData: Equatable {
-        var incoming: Int64
-        var outgoing: Int64
-    }
-    
     struct Stats: Equatable {
-        var categories: [Category: CategoryData] = [:]
+        var categories: [Category: StorageTrafficBytes] = [:]
         
         init() {
         }
@@ -126,51 +121,51 @@ final class DataUsageScreenComponent: Component {
                 switch category {
                 case .photos:
                     if isWifi {
-                        self.categories[category] = CategoryData(incoming: stats.image.wifi.incoming, outgoing: stats.image.wifi.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.image.wifi.incoming, outgoing: stats.image.wifi.outgoing)
                     } else {
-                        self.categories[category] = CategoryData(incoming: stats.image.cellular.incoming, outgoing: stats.image.cellular.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.image.cellular.incoming, outgoing: stats.image.cellular.outgoing)
                     }
                 case .videos:
                     if isWifi {
-                        self.categories[category] = CategoryData(incoming: stats.video.wifi.incoming, outgoing: stats.video.wifi.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.video.wifi.incoming, outgoing: stats.video.wifi.outgoing)
                     } else {
-                        self.categories[category] = CategoryData(incoming: stats.video.cellular.incoming, outgoing: stats.video.cellular.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.video.cellular.incoming, outgoing: stats.video.cellular.outgoing)
                     }
                 case .files:
                     if isWifi {
-                        self.categories[category] = CategoryData(incoming: stats.file.wifi.incoming, outgoing: stats.file.wifi.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.file.wifi.incoming, outgoing: stats.file.wifi.outgoing)
                     } else {
-                        self.categories[category] = CategoryData(incoming: stats.file.cellular.incoming, outgoing: stats.file.cellular.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.file.cellular.incoming, outgoing: stats.file.cellular.outgoing)
                     }
                 case .music:
                     if isWifi {
-                        self.categories[category] = CategoryData(incoming: stats.audio.wifi.incoming, outgoing: stats.audio.wifi.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.audio.wifi.incoming, outgoing: stats.audio.wifi.outgoing)
                     } else {
-                        self.categories[category] = CategoryData(incoming: stats.audio.cellular.incoming, outgoing: stats.audio.cellular.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.audio.cellular.incoming, outgoing: stats.audio.cellular.outgoing)
                     }
                 case .messages:
                     if isWifi {
-                        self.categories[category] = CategoryData(incoming: stats.generic.wifi.incoming, outgoing: stats.generic.wifi.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.generic.wifi.incoming, outgoing: stats.generic.wifi.outgoing)
                     } else {
-                        self.categories[category] = CategoryData(incoming: stats.generic.cellular.incoming, outgoing: stats.generic.cellular.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.generic.cellular.incoming, outgoing: stats.generic.cellular.outgoing)
                     }
                 case .stickers:
                     if isWifi {
-                        self.categories[category] = CategoryData(incoming: stats.sticker.wifi.incoming, outgoing: stats.sticker.wifi.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.sticker.wifi.incoming, outgoing: stats.sticker.wifi.outgoing)
                     } else {
-                        self.categories[category] = CategoryData(incoming: stats.sticker.cellular.incoming, outgoing: stats.sticker.cellular.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.sticker.cellular.incoming, outgoing: stats.sticker.cellular.outgoing)
                     }
                 case .voiceMessages:
                     if isWifi {
-                        self.categories[category] = CategoryData(incoming: stats.voiceMessage.wifi.incoming, outgoing: stats.voiceMessage.wifi.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.voiceMessage.wifi.incoming, outgoing: stats.voiceMessage.wifi.outgoing)
                     } else {
-                        self.categories[category] = CategoryData(incoming: stats.voiceMessage.cellular.incoming, outgoing: stats.voiceMessage.cellular.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.voiceMessage.cellular.incoming, outgoing: stats.voiceMessage.cellular.outgoing)
                     }
                 case .calls:
                     if isWifi {
-                        self.categories[category] = CategoryData(incoming: stats.call.wifi.incoming, outgoing: stats.call.wifi.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.call.wifi.incoming, outgoing: stats.call.wifi.outgoing)
                     } else {
-                        self.categories[category] = CategoryData(incoming: stats.call.cellular.incoming, outgoing: stats.call.cellular.outgoing)
+                        self.categories[category] = StorageTrafficBytes(incoming: stats.call.cellular.incoming, outgoing: stats.call.cellular.outgoing)
                     }
                 case .totalIn, .totalOut:
                     break
@@ -361,6 +356,7 @@ final class DataUsageScreenComponent: Component {
         
         private var component: DataUsageScreenComponent?
         private weak var state: EmptyComponentState?
+        private var screenVisible = false
         private var navigationMetrics: (navigationHeight: CGFloat, statusBarHeight: CGFloat)?
         private var controller: (() -> ViewController?)?
         
@@ -456,12 +452,14 @@ final class DataUsageScreenComponent: Component {
                 let offsetFraction = abs(headerOffset - minOffset) / 60.0
                 headerContentsAlpha = min(1.0, max(0.0, offsetFraction))
                 
+                (self.pieChartView.view as? PieChartComponent.View)?.setChartVisible(self.screenVisible && headerContentsAlpha > 0.0)
                 transition.setAlpha(view: self.headerContentContainer, alpha: headerContentsAlpha)
             }
         }
         
         func update(component: DataUsageScreenComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<ViewControllerComponentContainer.Environment>, transition: ComponentTransition) -> CGSize {
             let environment = environment[ViewControllerComponentContainer.Environment.self].value
+            self.screenVisible = environment.isVisible
             if self.component == nil {
                 if let controller = environment.controller() as? DataUsageScreen, let focusOnItemTag = controller.focusOnItemTag {
                     switch focusOnItemTag {
@@ -564,20 +562,14 @@ final class DataUsageScreenComponent: Component {
             var listCategories: [DataCategoriesComponent.CategoryData] = []
             
             var totalSize: Int64 = 0
-            var totalIn: Int64 = 0
-            var totalOut: Int64 = 0
+            var totals = StorageTrafficBytes()
             if let allStats = self.allStats {
                 var stats: Stats
                 switch self.selectedStats {
                 case .all:
                     stats = allStats.wifi
                     for (category, value) in allStats.cellular.categories {
-                        if stats.categories[category] == nil {
-                            stats.categories[category] = value
-                        } else {
-                            stats.categories[category]?.incoming += value.incoming
-                            stats.categories[category]?.incoming += value.outgoing
-                        }
+                        stats.categories[category, default: StorageTrafficBytes()].add(value)
                     }
                 case .wifi:
                     stats = allStats.wifi
@@ -585,21 +577,14 @@ final class DataUsageScreenComponent: Component {
                     stats = allStats.cellular
                 }
                 
-                for (_, value) in stats.categories {
-                    totalSize += value.incoming + value.outgoing
-                    totalIn += value.incoming
-                    totalOut += value.outgoing
+                for value in stats.categories.values {
+                    totals.add(value)
                 }
-                
+                totalSize = totals.total
+
                 for category in allCategories {
-                    var categoryIn: Int64 = 0
-                    var categoryOut: Int64 = 0
-                    if let categoryData = stats.categories[category] {
-                        categoryIn = categoryData.incoming
-                        categoryOut = categoryData.outgoing
-                    }
-                    let categorySize: Int64 = categoryIn + categoryOut
-                    
+                    let categoryData = stats.categories[category, default: StorageTrafficBytes()]
+                    let categorySize = categoryData.total
                     let categoryFraction: Double
                     if categorySize == 0 || totalSize == 0 {
                         categoryFraction = 0.0
@@ -613,9 +598,9 @@ final class DataUsageScreenComponent: Component {
                         title: category.title(strings: environment.strings),
                         size: categorySize,
                         sizeFraction: categoryFraction,
-                        incoming: categoryIn,
-                        outgoing: categoryOut,
-                        isSeparable: category.isSeparable && (categoryIn + categoryOut != 0),
+                        incoming: categoryData.incoming,
+                        outgoing: categoryData.outgoing,
+                        isSeparable: category.isSeparable && categorySize != 0,
                         isExpanded: self.expandedCategories.contains(category)
                     ))
                 }
@@ -631,7 +616,7 @@ final class DataUsageScreenComponent: Component {
             var chartItems: [PieChartComponent.ChartData.Item] = []
             for listCategory in listCategories {
                 let categoryChartFraction: CGFloat = listCategory.sizeFraction
-                chartItems.append(PieChartComponent.ChartData.Item(id: AnyHashable(listCategory.key), displayValue: listCategory.sizeFraction, displaySize: listCategory.size, value: categoryChartFraction, color: listCategory.color, particle: nil, title: listCategory.key.title(strings: environment.strings), mergeable: false, mergeFactor: 1.0))
+                chartItems.append(PieChartComponent.ChartData.Item(id: AnyHashable(listCategory.key), displayValue: listCategory.sizeFraction, displaySize: listCategory.size, value: categoryChartFraction, color: listCategory.color, particle: nil, title: listCategory.key.title(strings: environment.strings), mergeable: false, mergeFactor: 1.0, decimalSeparator: environment.dateTimeFormat.decimalSeparator))
             }
             
             var emptyValue: CGFloat = 0.0
@@ -644,7 +629,7 @@ final class DataUsageScreenComponent: Component {
             if totalSize == 0 {
                 chartItems.removeAll()
             } else {
-                chartItems.append(PieChartComponent.ChartData.Item(id: "empty", displayValue: 0.0, displaySize: 0, value: emptyValue, color: UIColor(rgb: 0xC4C4C6), particle: nil, title: "", mergeable: false, mergeFactor: 1.0))
+                chartItems.append(PieChartComponent.ChartData.Item(id: "empty", displayValue: 0.0, displaySize: 0, value: emptyValue, color: UIColor(rgb: 0xC4C4C6), particle: nil, title: "", mergeable: false, mergeFactor: 1.0, decimalSeparator: environment.dateTimeFormat.decimalSeparator))
             }
             
             let totalCategories: [DataCategoriesComponent.CategoryData] = [
@@ -652,7 +637,7 @@ final class DataUsageScreenComponent: Component {
                     key: .totalOut,
                     color: Category.totalOut.color,
                     title: Category.totalOut.title(strings: environment.strings),
-                    size: totalOut,
+                    size: totals.outgoing,
                     sizeFraction: 0.0,
                     incoming: 0,
                     outgoing: 0,
@@ -663,7 +648,7 @@ final class DataUsageScreenComponent: Component {
                     key: .totalIn,
                     color: Category.totalIn.color,
                     title: Category.totalIn.title(strings: environment.strings),
-                    size: totalIn,
+                    size: totals.incoming,
                     sizeFraction: 0.0,
                     incoming: 0,
                     outgoing: 0,
@@ -723,7 +708,7 @@ final class DataUsageScreenComponent: Component {
                     self.doneSupLabel = doneSupLabel
                 }
                 
-                let doneLabelSize = doneLabel.update(transition: doneLabelTransition, component: AnyComponent(Text(text: "0", font: UIFont.systemFont(ofSize: 50.0, weight: UIFont.Weight(0.25)), color: checkColor)), environment: {}, containerSize: CGSize(width: 100.0, height: 100.0))
+                let doneLabelSize = doneLabel.update(transition: doneLabelTransition, component: AnyComponent(Text(text: "0", font: Font.jerkgram(ofSize: 50.0, weight: UIFont.Weight(0.25)), color: checkColor)), environment: {}, containerSize: CGSize(width: 100.0, height: 100.0))
                 let doneLabelFrame = CGRect(origin: CGPoint(x: pieChartFrame.minX + floor((pieChartFrame.width - doneLabelSize.width) * 0.5), y: pieChartFrame.minY + 16.0), size: doneLabelSize)
                 if let doneLabelView = doneLabel.view {
                     var animateIn = false
@@ -847,14 +832,14 @@ final class DataUsageScreenComponent: Component {
                     transition.setFrame(view: chartTotalLabelView, frame: totalLabelFrame)
                 }
             } else {
-                let sizeText = dataSizeString(Int(totalSize), forceDecimal: true, formatting: DataSizeStringFormatting(strings: environment.strings, decimalSeparator: "."))
+                let sizeText = dataSizeString(Int(totalSize), forceDecimal: true, formatting: DataSizeStringFormatting(strings: environment.strings, decimalSeparator: environment.dateTimeFormat.decimalSeparator))
                 
                 var animatedTextItems: [AnimatedTextComponent.Item] = []
                 var remainingSizeText = sizeText
-                if let index = remainingSizeText.firstIndex(of: ".") {
-                    animatedTextItems.append(AnimatedTextComponent.Item(id: "n-full", content: .text(String(remainingSizeText[remainingSizeText.startIndex ..< index]))))
-                    animatedTextItems.append(AnimatedTextComponent.Item(id: "dot", content: .text(".")))
-                    remainingSizeText = String(remainingSizeText[remainingSizeText.index(after: index)...])
+                if let separator = remainingSizeText.range(of: environment.dateTimeFormat.decimalSeparator) {
+                    animatedTextItems.append(AnimatedTextComponent.Item(id: "n-full", content: .text(String(remainingSizeText[..<separator.lowerBound]))))
+                    animatedTextItems.append(AnimatedTextComponent.Item(id: "dot", content: .text(environment.dateTimeFormat.decimalSeparator)))
+                    remainingSizeText = String(remainingSizeText[separator.upperBound...])
                 }
                 if let index = remainingSizeText.firstIndex(of: " ") {
                     animatedTextItems.append(AnimatedTextComponent.Item(id: "n-fract", content: .text(String(remainingSizeText[remainingSizeText.startIndex ..< index]))))
@@ -933,6 +918,7 @@ final class DataUsageScreenComponent: Component {
                 component: AnyComponent(DataCategoriesComponent(
                     theme: environment.theme,
                     strings: environment.strings,
+                    decimalSeparator: environment.dateTimeFormat.decimalSeparator,
                     categories: listCategories,
                     toggleCategoryExpanded: { [weak self] key in
                         guard let self else {
@@ -1022,6 +1008,7 @@ final class DataUsageScreenComponent: Component {
                 component: AnyComponent(DataCategoriesComponent(
                     theme: environment.theme,
                     strings: environment.strings,
+                    decimalSeparator: environment.dateTimeFormat.decimalSeparator,
                     categories: totalCategories,
                     toggleCategoryExpanded: nil
                 )),

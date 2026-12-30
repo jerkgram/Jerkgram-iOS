@@ -14,13 +14,25 @@ final class Application: UIApplication {
 
 @objc(AppDelegate)
 final class AppDelegate: UIResponder, UIApplicationDelegate {
+    func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: "Default", sessionRole: session.role)
+        config.delegateClass = SceneDelegate.self
+        return config
+    }
+}
+
+// KeyboardNavigationTests observes the active scene's key window and its
+// keyboardLayoutGuide. Bind the window to its scene before installing the root.
+@objc(SceneDelegate)
+final class SceneDelegate: NSObject, UIWindowSceneDelegate {
     var window: UIWindow?
 
-    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        let window = UIWindow(frame: UIScreen.main.bounds)
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let scene = scene as? UIWindowScene else { return }
+        let window = UIWindow(windowScene: scene)
         window.rootViewController = UIViewController()
-        window.makeKeyAndVisible()
         self.window = window
-        return true
+        window.makeKeyAndVisible()
     }
 }

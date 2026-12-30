@@ -202,7 +202,7 @@ public final class ChatMediaEditorScreen: ViewController, ChatMediaGalleryContro
         }
 
         private func blurChromeForTool(isHiding: Bool) {
-            let views: [UIView] = self.blurFadedChromeViews + [self.muteButton, self.coverButton, self.livePhotoButton].compactMap { $0 }
+            let views: [UIView] = self.blurFadedChromeViews + [self.muteButton, self.roundVideoButton, self.coverButton, self.livePhotoButton].compactMap { $0 }
             for view in views where view.window != nil {
                 ComponentTransition.animateTransientBlur(layer: view.layer, fromRadius: isHiding ? 0.0 : mediaEditorBottomControlsHandoffBlurRadius, toRadius: isHiding ? mediaEditorBottomControlsHandoffBlurRadius : 0.0, duration: 0.2)
             }
@@ -247,6 +247,11 @@ public final class ChatMediaEditorScreen: ViewController, ChatMediaGalleryContro
         weak var timerTooltipController: TooltipScreen?
         weak var muteTooltipController: TooltipScreen?
         var muteButton: UIButton?
+        var roundVideoButton: UIButton?
+        private(set) var roundDraft: MediaPickerRoundVideoDraft?
+        var scrubberSeekRevision: UInt64 = 0
+        private weak var roundEditor: TGModernGalleryController?
+        private var resumeAfterRoundFailure: (() -> Void)?
         var coverModel: ChatMediaEditorCoverModel?
         var coverButton: ChatMediaEditorCoverButton?
         var coverEditView: ChatMediaEditorCoverEditView?
@@ -558,6 +563,10 @@ public final class ChatMediaEditorScreen: ViewController, ChatMediaGalleryContro
                 return
             }
             self.isInvalidated = true
+            self.scrubberSeekRevision &+= 1
+            self.roundDraft = nil
+            self.resumeAfterRoundFailure = nil
+            self.roundEditor?.dismissWhenReady(animated: false)
             self.coveredContent.invalidate()
             self.dismissTimerTooltip()
             self.dismissMuteTooltip()
@@ -959,8 +968,83 @@ public final class ChatMediaEditorScreen: ViewController, ChatMediaGalleryContro
             )
         }
 
+        private func presentRoundVideoMessage(_ text: String) {
+            let strings = self.context.sharedContext.currentPresentationData.with { $0 }.strings
+            let alert = textAlertController(context: self.context, forceTheme: defaultDarkColorPresentationTheme, title: nil, text: text,
+                actions: [TextAlertAction(type: .defaultAction, title: strings.Common_OK, action: {})])
+            self.controller?.present(alert, in: .window(.root))
+        }
+
+        @objc func roundVideoButtonPressed() {
+            guard let controller = self.controller, let route = controller.gallery?.roundVideo, let layout = self.validLayout,
+                  self.roundDraft == nil, !self.isScrubberTracking, self.isMuteButtonVisible, self.isRoundVideoCandidate, self.isVideoScrubberShown, !self.isCurrentVideoMuted,
+                  !self.isInvalidated, !self.isEditingCaption, !self.isInterfaceHiddenBySwipe, (layout.inputHeight ?? 0) <= 0,
+                  self.view.window != nil, !self.isGallerySendInProgress,
+                  chatMediaEditorCanOpenTool(isToolActive: self.activeTool != nil, isSending: self.isSending, isDismissing: controller.isDismissing, isPagerMoving: self.isPagerMoving) else {
+                return
+            }
+            let uniqueId = self.pageModel.currentItem.uniqueId
+            let strings = self.context.sharedContext.currentPresentationData.with { $0 }.strings
+            // The legacy encoder understands a trim, but not a V2 drawing,
+            // crop transform or filter. Never substitute an unedited original.
+            if self.hasCropChanges || self.hasToolsChanges || self.hasPaintChanges || self.mediaEditor.values.audioTrack != nil {
+                self.presentRoundVideoMessage(strings.jerkgram.languageCode == "ru"
+                    ? "Чтобы отправить видео кружком, сначала отмените правки видео. Обрезку по времени можно оставить."
+                    : "Undo your video edits before sending a video message. You can keep the time trim.")
+                return
+            }
+            let editor = self.mediaEditor
+            let position = editor.currentPosition.seconds
+            let selectedIds = controller.selection?.selectedIds() ?? []
+            guard position.isFinite, let item = route.resolver.item(for: uniqueId) as? TGMediaAsset,
+                  let draft = MediaPickerRoundVideoDraft(item: item, owner: route.editingContext, uniqueId: uniqueId, selectedIds: selectedIds, position: position, trim: editor.values.videoTrimRange) else {
+                self.presentRoundVideoMessage(strings.Story_Editor_MediaUnavailable)
+                return
+            }
+            let wasPlaying = editor.isPlaying
+            // A cancelled AVPlayer seek still calls its completion. It must
+            // not restart the lower player now or after restoring a pause.
+            self.scrubberSeekRevision &+= 1
+            self.roundDraft = draft
+            self.dismissTimerTooltip()
+            self.dismissMuteTooltip()
+            editor.stop()
+            let resume = { [weak self, weak editor] in
+                guard let self, let editor, self.mediaEditor === editor, self.canResumePlayback else { return }
+                editor.seek(position, andPlay: wasPlaying)
+            }
+            let sendCount = selectedIds.count + (selectedIds.contains(uniqueId) ? 0 : 1)
+            let recipient = sendCount > 1 ? strings.Attachment_SelectedMedia(Int32(sendCount)) + (controller.recipientName.map { " • " + $0 } ?? "") : controller.recipientName
+            self.roundEditor = draft.present(context: self.context, recipient: recipient, layout: layout,
+                present: { [weak controller] child, arguments in
+                    controller?.present(child, in: .window(.root), with: arguments, blockInteraction: true)
+                }, dismissed: { [weak self, weak controller, weak editor] sendRequested in
+                    guard let self, self.roundDraft === draft else { return }
+                    self.scrubberSeekRevision &+= 1
+                    self.roundDraft = nil
+                    self.roundEditor = nil
+                    guard let controller, self.mediaEditor === editor, self.pageModel.currentItem.uniqueId == uniqueId,
+                          self.canResumePlayback, !self.isGallerySendInProgress else { return }
+                    guard sendRequested else {
+                        resume()
+                        return
+                    }
+                    guard route.send(draft, { [weak controller] in controller?.dismissAfterGallerySend() }) else {
+                        resume()
+                        self.presentRoundVideoMessage(strings.Story_Editor_MediaUnavailable)
+                        return
+                    }
+                    if self.isGallerySendInProgress {
+                        self.resumeAfterRoundFailure = resume
+                        self.updateIsGallerySending(true)
+                    } else {
+                        resume()
+                    }
+                })
+        }
+
         func send(silentPosting: Bool, scheduleTime: Int32) {
-            guard let controller = self.controller, !self.isSending, !controller.isDismissing, !self.isInvalidated else {
+            guard let controller = self.controller, self.roundDraft == nil, !self.isSending, !controller.isDismissing, !self.isInvalidated else {
                 return
             }
             guard self.endCaptionEditing() else {
@@ -1013,6 +1097,9 @@ public final class ChatMediaEditorScreen: ViewController, ChatMediaGalleryContro
             self.isGallerySendInProgress = inProgress
             if !inProgress {
                 self.updateIsGallerySending(false)
+                let resume = self.resumeAfterRoundFailure
+                self.resumeAfterRoundFailure = nil
+                resume?()
             }
         }
 

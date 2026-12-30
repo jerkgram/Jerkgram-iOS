@@ -52,6 +52,8 @@ private final class PeerWalletOverlayComponent: Component {
         var peer: EnginePeer
         private(set) var card: WalletCard?
         var balance: Int64? { self.card?.balance }
+        private(set) var localGram: JerkgramLocalGramBalance.OwnerBalance?
+        private(set) var isCurrentCard = false
         var address: String? { self.card?.address }
         var stickers: [WalletContext.CardSticker] = []
         var stickerMedia: [String: WalletGiftStickerMedia] = [:]
@@ -67,6 +69,15 @@ private final class PeerWalletOverlayComponent: Component {
             super.init()
             self.updateCard(card, context: context)
 
+            if peer.id == context.account.peerId {
+                self.disposables.add((JerkgramLocalGramBalance.ownerBalance(accountPeerId: context.account.jerkgramPreferenceId)
+                |> deliverOnMainQueue).startStrict(next: { [weak self] value in
+                    guard let self, self.localGram != value else { return }
+                    self.localGram = value
+                    self.isCurrentCard = value != nil && PeerWalletScreen.isCurrentCard(context: context, card: self.card)
+                    self.updated(transition: .immediate)
+                }))
+            }
             self.disposables.add((context.engine.data.subscribe(
                 TelegramEngine.EngineData.Item.Peer.Peer(id: peer.id),
                 TelegramEngine.EngineData.Item.Peer.CachedData(id: peer.id)
@@ -86,7 +97,9 @@ private final class PeerWalletOverlayComponent: Component {
                 |> deliverOnMainQueue).startStrict(next: { [weak self] state in
                     guard let self else { return }
                     let hasOwnWallet = state.walletAddress != nil
-                    if self.fiatCurrency != state.fiat.selectedCurrency || self.fiatRate != state.fiat.selectedRate || self.hasOwnWallet != hasOwnWallet {
+                    let isCurrentCard = self.localGram != nil && PeerWalletScreen.isCurrentCard(context: context, card: self.card)
+                    if self.fiatCurrency != state.fiat.selectedCurrency || self.fiatRate != state.fiat.selectedRate || self.hasOwnWallet != hasOwnWallet || self.isCurrentCard != isCurrentCard {
+                        self.isCurrentCard = isCurrentCard
                         self.fiatCurrency = state.fiat.selectedCurrency
                         self.fiatRate = state.fiat.selectedRate
                         self.hasOwnWallet = hasOwnWallet
@@ -100,6 +113,7 @@ private final class PeerWalletOverlayComponent: Component {
             guard self.card != card else { return }
             let previous = self.card
             self.card = card
+            self.isCurrentCard = self.localGram != nil && PeerWalletScreen.isCurrentCard(context: context, card: card)
             self.stickers = (card?.stickers ?? []).compactMap {
                 WalletContext.CardSticker(serverSticker: $0, backgroundNftAddress: card?.backgroundNft?.address)
             }
@@ -549,8 +563,12 @@ private final class PeerWalletOverlayComponent: Component {
             let buttonTop = availableSize.height - buttonBottomInset - 52.0
             var cardTopLimit = max(environment.safeInsets.top, environment.statusBarHeight) + 16.0
             self.noticeContainer.frame = CGRect(origin: .zero, size: availableSize)
+            let isOwnWallet = component.peer.id == component.context.account.peerId
+            let localGram = state.localGram?.value(accountPeerId: component.context.account.jerkgramPreferenceId, isOwnPeer: isOwnWallet && state.peer.id == component.peer.id && state.isCurrentCard)
             let noticeString: String?
-            if component.peer.id == component.context.account.peerId {
+            if localGram != nil {
+                noticeString = environment.strings.jerkgram.gramEditorHint
+            } else if isOwnWallet {
                 noticeString = environment.strings.Wallet_PublicBalanceNotice
             } else if let balance = state.balance {
                 let amount = formatTonAmountText(balance, dateTimeFormat: environment.dateTimeFormat, formatString: environment.strings.Currency_Grams)
@@ -594,7 +612,8 @@ private final class PeerWalletOverlayComponent: Component {
                 transition: transition,
                 component: AnyComponent(WalletCardComponent(
                     theme: environment.theme,
-                    balance: state.balance,
+                    balance: localGram ?? state.balance,
+                    exactBalance: localGram != nil,
                     fiatCurrency: state.fiatCurrency,
                     fiatRate: state.fiatRate,
                     dateTimeFormat: environment.dateTimeFormat,
@@ -659,7 +678,6 @@ private final class PeerWalletOverlayComponent: Component {
                 cardView.giftStyleUpdated = nil
             }
 
-            let isOwnWallet = component.peer.id == component.context.account.peerId
             let showsWalletInfo = !isOwnWallet && !state.hasOwnWallet
             let buttonSize = self.sendButton.update(
                 transition: transition,
@@ -677,9 +695,12 @@ private final class PeerWalletOverlayComponent: Component {
                         color: buttonForegroundColor
                     ))),
                     isEnabled: isOwnWallet || showsWalletInfo || (component.context.walletContext != nil && state.card != nil),
-                    action: {
+                    action: { [weak state] in
                         guard let controller = controller() as? PeerWalletScreen else { return }
-                        if showsWalletInfo {
+                        if isOwnWallet, let state, let amount = state.localGram?.value(accountPeerId: component.context.account.jerkgramPreferenceId, isOwnPeer: state.peer.id == component.peer.id),
+                           let notice = PeerWalletScreen.localBalanceNotice(context: component.context, updatedPresentationData: nil, peer: component.peer, card: state.card, localBalance: amount) {
+                            controller.present(notice, in: .window(.root))
+                        } else if showsWalletInfo {
                             controller.push(component.context.sharedContext.makeWalletInfoScreen(context: component.context, mode: .wallet, completion: nil))
                         } else {
                             component.sendMoney(controller)
@@ -714,6 +735,24 @@ private final class PeerWalletOverlayComponent: Component {
 }
 
 public final class PeerWalletScreen: ViewControllerComponentContainer {
+    fileprivate static func isCurrentCard(context: AccountContext, card: WalletCard?) -> Bool {
+        guard let card, let state = context.walletContext?.stateValue, case .wallet = state.phase,
+              WalletConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 }).isAvailable else { return false }
+        return WalletContext.isSelfTransfer(recipient: card.address, walletAddress: state.walletAddress)
+    }
+
+    /// A locally visible pill never creates a wallet, opens a payment flow or
+    /// repurposes an old card. With no active card the tap explains the label.
+    public static func localBalanceNotice(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)?, peer: EnginePeer, card: WalletCard?, localBalance: Int64?) -> ViewController? {
+        guard peer.id == context.account.peerId, let localBalance, !self.isCurrentCard(context: context, card: card) else { return nil }
+        let presentation = updatedPresentationData?.initial ?? context.sharedContext.currentPresentationData.with { $0 }
+        let amount = formatTonAmountText(localBalance, dateTimeFormat: presentation.dateTimeFormat, maxDecimalPositions: nil)
+        let strings = presentation.strings
+        return textAlertController(context: context, updatedPresentationData: updatedPresentationData, title: strings.jerkgram.localGramBalance, text: amount + " GRAM\n\n" + strings.jerkgram.gramEditorHint, actions: [
+            TextAlertAction(type: .defaultAction, title: strings.Common_OK, action: {})
+        ])
+    }
+
     private var isFinishing = false
     private var didAnimateIn = false
     private var transitionSource: PeerWalletTransitionSource?

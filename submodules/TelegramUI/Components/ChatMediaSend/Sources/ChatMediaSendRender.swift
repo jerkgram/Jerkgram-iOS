@@ -554,9 +554,12 @@ private func chatMediaSendRenderedMessages(items: [ChatMediaSendItem], global: C
 
 public func chatMediaSendMessages(context: AccountContext, items: [ChatMediaSendItem], global: ChatMediaSendGlobalOptions, renderer: ChatMediaSendRendering) -> Signal<ChatMediaSendEvent, NoError> {
     let resources = context.engine.resources
+    let parseMarkdown = context.account.jerkgramOptions.parsesMarkdown
     return chatMediaSendMessages(items: items, global: global, renderer: renderer, makeGroupingKey: {
         return Int64.random(in: Int64.min ... Int64.max)
     }, storeResourceData: { id, data in
         resources.storeResourceData(id: id, data: data)
+    }, buildMessages: { items, plan, forceHd, storeResourceData in
+        chatMediaSendBuildMessagesReportingSkipped(items: items, plan: plan, forceHd: forceHd, parseMarkdown: parseMarkdown, storeResourceData: storeResourceData)
     })
 }

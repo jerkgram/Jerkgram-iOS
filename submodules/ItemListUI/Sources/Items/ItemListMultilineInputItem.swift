@@ -346,12 +346,7 @@ public class ItemListMultilineInputItemNode: ListViewItemNode, ASEditableTextNod
                             strongSelf.bottomStripeNode.isHidden = hasCorners
                     }
                     
-                    if item.noInsets && item.backgroundColor != nil && (GhostBaseGlassStyle.isEnabled && GhostBaseGlassStyle.allowsTransparentSurfaces) {
-                        // The enclosing profile section owns clipping, including its footer boundary.
-                        strongSelf.maskNode.image = nil
-                    } else {
                     strongSelf.maskNode.image = hasCorners ? PresentationResourcesItemList.cornersImage(item.presentationData.theme, top: hasTopCorners, bottom: hasBottomCorners, glass: item.systemStyle == .glass) : nil
-                    }
                     
                     if !item.noInsets {
                         strongSelf.topStripeNode.frame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: layoutSize.width, height: separatorHeight))

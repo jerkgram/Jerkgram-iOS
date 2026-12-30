@@ -353,12 +353,13 @@ public final class PresentationCallImpl: PresentationCall {
         }
         
         let legacyAudioDeviceBehavior = SharedCallAudioContext.isLegacyBehaviorEnabled(appConfiguration: context.currentAppConfiguration.with({ $0 }))
+        let prefersBuiltInMicrophone = context.account.jerkgramOptions.current.contains(.deviceMicCalls)
         OngoingCallContext.AudioDevice.setLegacyBehaviorEnabled(legacyAudioDeviceBehavior)
         
         if let data = context.currentAppConfiguration.with({ $0 }).data, let _ = data["ios_killswitch_disable_call_device"] {
             self.sharedAudioContext = nil
         } else {
-            self.sharedAudioContext = SharedCallAudioContext.get(audioSession: audioSession, callKitIntegration: callKitIntegration, defaultToSpeaker: startWithVideo || initialState?.type == .video, legacyBehavior: legacyAudioDeviceBehavior)
+            self.sharedAudioContext = SharedCallAudioContext.get(audioSession: audioSession, callKitIntegration: callKitIntegration, defaultToSpeaker: startWithVideo || initialState?.type == .video, prefersBuiltInMicrophone: prefersBuiltInMicrophone, legacyBehavior: legacyAudioDeviceBehavior)
         }
         
         self.recordingDuringCallDisposable = (audioSession.isRecordingDuringCall()
@@ -377,7 +378,7 @@ public final class PresentationCallImpl: PresentationCall {
 
         if let _ = self.sharedAudioContext {
         } else {
-            self.audioSessionDisposable = audioSession.push(audioSessionType: .voiceCall, manualActivate: { [weak self] control in
+            self.audioSessionDisposable = audioSession.push(audioSessionType: .voiceCall, prefersBuiltInMicrophone: prefersBuiltInMicrophone, manualActivate: { [weak self] control in
                 Queue.mainQueue().async {
                     if let strongSelf = self {
                         if let sessionState = strongSelf.sessionState {

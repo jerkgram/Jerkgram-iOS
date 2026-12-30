@@ -636,6 +636,96 @@ public final class MediaBox {
         self.resourceStorageAccess.resume(id.stringRepresentation)
     }
 
+    public enum RecordedVideoStoreResult: Equatable {
+        case stored
+        case requiresConversion
+        case failed
+    }
+
+    private static let recordedVideoQueue = Queue(name: "MediaBox-RecordedVideo")
+
+    private static func sameRecordedVideoFile(_ a: String, _ b: String) -> Bool {
+        var lhs = stat()
+        var rhs = stat()
+        return lstat(a, &lhs) == 0 && lstat(b, &rhs) == 0 && lhs.st_dev == rhs.st_dev && lhs.st_ino == rhs.st_ino
+    }
+
+    /// The recorder may unlink its finished file as soon as its callback returns.
+    /// Pin the inode, then copy, validate and publish on a serial worker. Completion
+    /// and cancellation belong to the main queue. Disposal also releases UI captures.
+    public func storeRecordedVideo(_ id: MediaResourceId, fromTempPath: String, expectedBytes: Int64?, maxBytes: Int, completion: @escaping (RecordedVideoStoreResult) -> Void) -> Disposable {
+        let pending = Atomic<((RecordedVideoStoreResult) -> Void)?>(value: completion)
+        let lease = self.resourceStorageAccess.lease(id.stringRepresentation)
+        let suffix = ".round-" + UUID().uuidString
+        let source = fromTempPath + suffix
+        let retained = lease != nil && link(fromTempPath, source) == 0
+        Self.recordedVideoQueue.async {
+            let destination = self.storePathsForId(id).complete
+            let stage = destination + suffix
+            let result: RecordedVideoStoreResult = {
+                guard retained else { return .failed }
+                var info = stat()
+                guard pending.with({ $0 != nil }), self.resourceStorageAccess.isValid(lease),
+                      lstat(source, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                      info.st_size > 0, maxBytes > 0 else {
+                    return .failed
+                }
+                let size = Int64(info.st_size)
+                if let expectedBytes, expectedBytes != size { return .failed }
+                if size > Int64(maxBytes) {
+                    return .requiresConversion
+                }
+
+                var installed = false
+                self.resourceStorageAccess.perform(lease, recording: destination, and: stage) {
+                    guard pending.with({ $0 != nil }) else { return }
+                    if let cipher = self.encryption.writeCipher() {
+                        guard self.encryption.encryptFile(from: source, to: stage, cipher: cipher) else { return }
+                    } else {
+                        do {
+                            try FileManager.default.copyItem(atPath: source, toPath: stage)
+                        } catch {
+                            return
+                        }
+                    }
+                    // Encrypted files have a header. Only their decoded length is
+                    // comparable to the recorder's length. Never replace a live id.
+                    guard MediaBoxContent.contentSize(path: stage) == size,
+                          pending.with({ $0 != nil }), self.resourceStorageAccess.isValid(lease) else { return }
+                    installed = link(stage, destination) == 0
+                }
+                if !installed {
+                    unlink(stage)
+                    return .failed
+                }
+                return .stored
+            }()
+            if retained && result != .requiresConversion {
+                unlink(source)
+            }
+            Queue.mainQueue().async {
+                let callback = pending.swap(nil)
+                let accepted = callback != nil && self.resourceStorageAccess.isValid(lease)
+                    && (result != .stored || Self.sameRecordedVideoFile(stage, destination))
+                    && (result != .requiresConversion || Self.sameRecordedVideoFile(source, fromTempPath))
+                if result == .requiresConversion {
+                    Self.recordedVideoQueue.async { unlink(source) }
+                } else if result == .stored {
+                    // A cancellation can land after publication but before delivery.
+                    // Remove our inode only, never a later replacement for this id.
+                    Self.recordedVideoQueue.async {
+                        if !accepted && Self.sameRecordedVideoFile(stage, destination) {
+                            unlink(destination)
+                        }
+                        unlink(stage)
+                    }
+                }
+                callback?(accepted ? result : .failed)
+            }
+        }
+        return ActionDisposable { _ = pending.swap(nil) }
+    }
+
     public func storeResourceData(_ id: MediaResourceId, data: Data, synchronous: Bool = false) {
         let lease = self.resourceStorageAccess.lease(id.stringRepresentation)
         let begin = {

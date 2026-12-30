@@ -1,8 +1,27 @@
 import Foundation
-import TelegramCore
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+
+enum JerkgramUpdateMetadata {
+    static func allows(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https", let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil else { return false }
+        if let port = components.port, !(1 ... 65535).contains(port) { return false }
+        return true
+    }
+
+    static func releaseNotes(data: Data, current: Int) -> URL? {
+        guard data.count <= JerkgramUpdateMetadataBuffer.maximumBytes,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let version = json["version"] as? String, let build = Int(version), build > current,
+              let path = json["url"] as? String, let notes = URL(string: path), allows(notes) else {
+            return nil
+        }
+        return notes
+    }
+}
 
 /// The update response is metadata, never an installer. Bound it while it
 /// arrives rather than downloading/decoding an arbitrary-size file.
@@ -14,7 +33,7 @@ struct JerkgramUpdateMetadataBuffer {
 
     mutating func accept(status: Int, url: URL?, expectedBytes: Int64) -> Bool {
         guard !failed, !acceptedResponse, (200 ..< 300).contains(status), let url,
-              JerkgramHTTPSPolicy.allows(url), expectedBytes <= Int64(Self.maximumBytes) else {
+              JerkgramUpdateMetadata.allows(url), expectedBytes <= Int64(Self.maximumBytes) else {
             failed = true
             return false
         }
@@ -38,6 +57,7 @@ struct JerkgramUpdateMetadataBuffer {
 final class JerkgramUpdateMetadataDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let url: URL
     private let lock = NSLock()
+    private var started = false
     private var completion: ((Data?) -> Void)?
     private var buffer = JerkgramUpdateMetadataBuffer()
     private var session: URLSession?
@@ -49,8 +69,16 @@ final class JerkgramUpdateMetadataDownload: NSObject, URLSessionDataDelegate, @u
     }
 
     func start() {
+        lock.lock()
+        guard !started, completion != nil else { lock.unlock(); return }
+        started = true
+        lock.unlock()
         DispatchQueue.global(qos: .utility).async { [self] in
-            guard JerkgramHTTPSPolicy.allows(url) else { finish(nil); return }
+            lock.lock()
+            let active = completion != nil
+            lock.unlock()
+            guard active else { return }
+            guard JerkgramUpdateMetadata.allows(url) else { finish(nil); return }
             let configuration = URLSessionConfiguration.ephemeral
             configuration.httpCookieStorage = nil
             configuration.httpShouldSetCookies = false
@@ -64,13 +92,14 @@ final class JerkgramUpdateMetadataDownload: NSObject, URLSessionDataDelegate, @u
             #endif
             let queue = OperationQueue()
             queue.maxConcurrentOperationCount = 1
+            queue.qualityOfService = .utility
             let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
             var request = URLRequest(url: url)
             request.httpMethod = "GET"
             request.httpShouldHandleCookies = false
             let task = session.dataTask(with: request)
             lock.lock()
-            guard completion != nil else { lock.unlock(); session.invalidateAndCancel(); return }
+            guard completion != nil, self.session == nil else { lock.unlock(); session.invalidateAndCancel(); return }
             self.session = session
             task.resume()
             lock.unlock()
@@ -103,7 +132,7 @@ final class JerkgramUpdateMetadataDownload: NSObject, URLSessionDataDelegate, @u
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         // HTTPS CDN redirects are legitimate for public metadata. Cookies and
         // credential storage are disabled; no private payload is sent by GET.
-        guard let next = request.url, JerkgramHTTPSPolicy.allows(next), request.httpMethod == "GET" else {
+        guard let next = request.url, JerkgramUpdateMetadata.allows(next), request.httpMethod == "GET" else {
             completionHandler(nil)
             return
         }

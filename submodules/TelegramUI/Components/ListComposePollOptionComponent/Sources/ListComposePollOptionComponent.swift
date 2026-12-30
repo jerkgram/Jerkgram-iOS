@@ -1371,9 +1371,9 @@ public final class ListComposePollOptionComponent: Component {
     }
 }
 
-private let extensionFont = Font.with(size: 15.0, design: .round, weight: .bold)
-private let mediumExtensionFont = Font.with(size: 14.0, design: .round, weight: .bold)
-private let smallExtensionFont = Font.with(size: 12.0, design: .round, weight: .bold)
+private var extensionFont: UIFont { Font.with(size: 15.0, design: .round, weight: .bold) }
+private var mediumExtensionFont: UIFont { Font.with(size: 14.0, design: .round, weight: .bold) }
+private var smallExtensionFont: UIFont { Font.with(size: 12.0, design: .round, weight: .bold) }
 
 private let redColors: (UInt32, UInt32) = (0xff875f, 0xff5069)
 private let greenColors: (UInt32, UInt32) = (0x99de6f, 0x5fb84f)

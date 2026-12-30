@@ -1,6 +1,5 @@
 import Foundation
 import UIKit
-import UIKitRuntimeUtils
 import AsyncDisplayKit
 import Display
 import SwiftSignalKit
@@ -145,7 +144,6 @@ public final class PeerInfoMediaGridPaneNode: ASDisplayNode, PeerInfoVisualMedia
         }
 
         super.init()
-        setLayerDisableScreenshots(self.layer, captureProtected)
 
         cellProvider = { [weak self] in
             return self
@@ -259,7 +257,7 @@ public final class PeerInfoMediaGridPaneNode: ASDisplayNode, PeerInfoVisualMedia
             spoilerImage = UIImage(cgImage: thumbnail.image)
         }
         let isSelected = self.chatControllerInteraction.selectionState.flatMap { $0.selectedIds.contains(message.id) }
-        return MediaGridPaneCellState(duration: duration, isLivePhoto: isLivePhoto, hasSpoiler: hasSpoiler, spoilerImage: spoilerImage, isSelected: isSelected, isHidden: isHidden, captureProtected: peerInfoMediaRequiresCaptureProtection(rawMessage))
+        return MediaGridPaneCellState(duration: duration, isLivePhoto: isLivePhoto, hasSpoiler: hasSpoiler, spoilerImage: spoilerImage, isSelected: isSelected, isHidden: isHidden)
     }
 
     func shimmerDidChange(_ cell: MediaGridPaneCellLayer, isActive: Bool) {

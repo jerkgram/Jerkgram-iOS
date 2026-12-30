@@ -4,10 +4,19 @@ import SwiftSignalKit
 internal import TelegramApi
 import MtProtoKit
 
-func _internal_removePeerChat(account: Account, peerId: PeerId, reportChatSpam: Bool, deleteGloballyIfPossible: Bool = false) -> Signal<Void, NoError> {
-    return account.postbox.transaction { transaction -> Void in
-        _internal_removePeerChat(account: account, transaction: transaction, mediaBox: account.postbox.mediaBox, peerId: peerId, reportChatSpam: reportChatSpam, deleteGloballyIfPossible: deleteGloballyIfPossible)
+func _internal_removePeerChat(postbox: Postbox, accountPeerId: PeerId, peerId: PeerId, reportChatSpam: Bool, deleteGloballyIfPossible: Bool = false) -> Signal<Void, NoError> {
+    return postbox.transaction { transaction -> Void in
+        _internal_removePeerChat(accountPeerId: accountPeerId, transaction: transaction, mediaBox: postbox.mediaBox, peerId: peerId, reportChatSpam: reportChatSpam, deleteGloballyIfPossible: deleteGloballyIfPossible)
     }
+}
+
+func _internal_removePeerChats(postbox: Postbox, accountPeerId: PeerId, peerIds: [PeerId], deleteGloballyIfPossible: Bool = false) -> Signal<Never, NoError> {
+    return postbox.transaction { transaction -> Void in
+        for peerId in peerIds {
+            _internal_removePeerChat(accountPeerId: accountPeerId, transaction: transaction, mediaBox: postbox.mediaBox, peerId: peerId, reportChatSpam: false, deleteGloballyIfPossible: peerId.namespace == Namespaces.Peer.SecretChat || deleteGloballyIfPossible)
+        }
+    }
+    |> ignoreValues
 }
 
 func _internal_terminateSecretChat(transaction: Transaction, peerId: PeerId, requestRemoteHistoryRemoval: Bool) {
@@ -24,7 +33,7 @@ func _internal_terminateSecretChat(transaction: Transaction, peerId: PeerId, req
     }
 }
 
-func _internal_removePeerChat(account: Account, transaction: Transaction, mediaBox: MediaBox, peerId: PeerId, reportChatSpam: Bool, deleteGloballyIfPossible: Bool) {
+private func _internal_removePeerChat(accountPeerId: PeerId, transaction: Transaction, mediaBox: MediaBox, peerId: PeerId, reportChatSpam: Bool, deleteGloballyIfPossible: Bool) {
     if let peer = transaction.getPeer(peerId), jerkgramIsRetainedExcludedChat(peer) {
         jerkgramClearRetainedExcludedChat(transaction: transaction, peer: peer)
         transaction.setPeerChatInterfaceState(peerId, state: nil)
@@ -87,7 +96,7 @@ func _internal_removePeerChat(account: Account, transaction: Transaction, mediaB
     if peerId.namespace == Namespaces.Peer.CloudChannel {
         // Leaving takes the channel out of News (Remove from News leaves a light join). Stored now: the leave is only
         // queued here, and its updates may not carry the channel at all.
-        _internal_storeLocalInNews(transaction: transaction, accountPeerId: account.peerId, channelId: peerId, isInNews: false)
+        _internal_storeLocalInNews(transaction: transaction, accountPeerId: accountPeerId, channelId: peerId, isInNews: false)
         transaction.clearItemCacheCollection(collectionId: Namespaces.CachedItemCollection.cachedGroupCallDisplayAsPeers)
     }
 }

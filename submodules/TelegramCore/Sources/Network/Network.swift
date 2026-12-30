@@ -763,7 +763,7 @@ func initializedNetwork(accountId: AccountRecordId, arguments: NetworkInitializa
                 telemetry = nil
                 if !supplementary && !isAppExtension {
                     Queue.concurrentBackgroundQueue().async {
-                        try? FileManager.default.removeItem(atPath: telemetryDirectory)
+                        NetworkTelemetry.removeInactiveStorage(directory: telemetryDirectory)
                     }
                 }
             }
@@ -949,6 +949,15 @@ private final class NetworkSpeedLimitedEventState {
 }
 
 public final class Network: NSObject {
+    // Network can outlive Account during teardown. Never look up the frontmost user.
+    let accountOptions = Atomic<(PeerId, JerkgramOptions)?>(value: nil)
+
+    func downloadMode(for id: PeerId) -> JerkgramDownloadBoostMode {
+        guard let (owner, settings) = self.accountOptions.with({ $0 }), owner == id,
+              settings.current.contains(.localPremium) else { return .off }
+        return settings.downloadMode
+    }
+
     public let encryptionProvider: EncryptionProvider
     
     private let queue: Queue
@@ -961,7 +970,6 @@ public final class Network: NSObject {
     private let rustEngineDisabled: Atomic<Bool>
     private let rustEngineWaitsForWebProxy: Atomic<Bool>
     let mainSession: NetworkEngineSession
-    let botBridgeRegistration = BotBridgeScopeRegistration()
     let requestService: NetworkEngineRequestService
     /// Every request this network sends passes through it; closed once the account is gone (`closeForRemovedAccount`).
     let requestGate = NetworkRequestGate()
@@ -1043,6 +1051,7 @@ public final class Network: NSObject {
     /// key instead of logging out.
     var permanentKeyUnknown: ((Int, Int64) -> Void)?
     var didReceiveSoftAuthResetError: (() -> Void)?
+    weak var jerkgramBotHistory: JerkgramBotHistory?
     
     override public var description: String {
         return "Network context: \(self.context)"
@@ -1129,7 +1138,7 @@ public final class Network: NSObject {
             Logger.shared.log("Network", "contextLoggedOut")
             self?.loggedOut?()
         }, contextPermanentKeyUnknown: { [weak self] datacenterId, authKeyId in
-            self?.botBridgeRegistration.lifecycle(.authKeyUnknown)
+            self?.jerkgramBotHistory?.cancel(.softReset)
             self?.permanentKeyUnknown?(datacenterId, authKeyId)
         })
         self.networkHelper = networkHelper
@@ -1463,12 +1472,10 @@ public final class Network: NSObject {
         }
     }
     
-    func requestWithAdditionalInfo<T>(_ data: (FunctionDescription, Buffer, DeserializeFunctionResponse<T>), info: NetworkRequestAdditionalInfo, tag: NetworkRequestDependencyTag? = nil, automaticFloodWait: Bool = true, onFloodWaitError: ((String) -> Void)? = nil, diagnosticContext: BotBridgeOperationContext? = nil) -> Signal<NetworkRequestResult<T>, MTRpcError> {
+    func requestWithAdditionalInfo<T>(_ data: (FunctionDescription, Buffer, DeserializeFunctionResponse<T>), info: NetworkRequestAdditionalInfo, tag: NetworkRequestDependencyTag? = nil, automaticFloodWait: Bool = true, onFloodWaitError: ((String) -> Void)? = nil) -> Signal<NetworkRequestResult<T>, MTRpcError> {
         let requestService = self.requestService
         let requestGate = self.requestGate
-        let botBridgeRegistration = self.botBridgeRegistration
-        return Signal { [requestService, requestGate, botBridgeRegistration] subscriber in
-            let observation = botBridgeRegistration.begin(method: data.0.name, context: diagnosticContext)
+        return Signal { [requestService, requestGate] subscriber in
             let request = NetworkEngineRequest(
                 payload: data.1.makeData(),
                 metadata: WrappedRequestMetadata(metadata: WrappedFunctionDescription(data.0), tag: tag),
@@ -1483,7 +1490,6 @@ public final class Network: NSObject {
                 shouldContinueAfterError: networkRequestErrorPolicy(automaticFloodWait: automaticFloodWait, onFloodWaitError: onFloodWaitError, failOnServerErrors: false),
                 dependsOn: networkRequestDependency(tag: tag),
                 acknowledged: {
-                    observation?.acknowledge()
                     if info.contains(.acknowledgement) {
                         subscriber.putNext(.acknowledged)
                     }
@@ -1497,39 +1503,29 @@ public final class Network: NSObject {
                     switch result {
                     case let .success(response):
                         if let result = (response.result as! BoxedMessage).body as? T {
-                            observation?.finish(.result)
                             subscriber.putNext(.result(result))
                             subscriber.putCompletion()
                         }
                         else {
-                            observation?.finish(.parseFailure, errorCode: 500)
                             subscriber.putError(MTRpcError(errorCode: 500, errorDescription: "TL_VERIFICATION_ERROR"))
                         }
                     case let .failure(failure):
-                        observation?.finish(.rpcFailure, errorCode: failure.error.errorCode)
                         subscriber.putError(failure.error)
                     }
                 }
             )
             
-            let disposable = requestGate.add(request, to: requestService)
-            guard let observation = observation else { return disposable }
-            return ActionDisposable {
-                observation.cancel()
-                disposable.dispose()
-            }
+            return requestGate.add(request, to: requestService)
         }
     }
     
     /// `started` is called once with the request's id, when the request is handed to the gate. `asLaunchLead`: the
     /// request is the launch lead if it is the first to ask (it takes `launchLeadAvailable` at its start).
-    func request<T>(_ data: (FunctionDescription, Buffer, DeserializeFunctionResponse<T>), tag: NetworkRequestDependencyTag? = nil, automaticFloodWait: Bool = true, failOnServerErrors: Bool = false, onFloodWaitError: ((String) -> Void)? = nil, asLaunchLead: Bool = false, started: ((NetworkRequestId) -> Void)? = nil, diagnosticContext: BotBridgeOperationContext? = nil) -> Signal<T, MTRpcError> {
+    func request<T>(_ data: (FunctionDescription, Buffer, DeserializeFunctionResponse<T>), tag: NetworkRequestDependencyTag? = nil, automaticFloodWait: Bool = true, failOnServerErrors: Bool = false, onFloodWaitError: ((String) -> Void)? = nil, asLaunchLead: Bool = false, started: ((NetworkRequestId) -> Void)? = nil) -> Signal<T, MTRpcError> {
         let requestService = self.requestService
         let requestGate = self.requestGate
-        let botBridgeRegistration = self.botBridgeRegistration
         let launchLeadAvailable = self.launchLeadAvailable
-        return Signal { [requestService, requestGate, botBridgeRegistration] subscriber in
-            let observation = botBridgeRegistration.begin(method: data.0.name, context: diagnosticContext)
+        return Signal { [requestService, requestGate] subscriber in
             let isLaunchLead = asLaunchLead && launchLeadAvailable.swap(false)
             let request = NetworkEngineRequest(
                 payload: data.1.makeData(),
@@ -1550,28 +1546,20 @@ public final class Network: NSObject {
                     switch result {
                     case let .success(response):
                         if let result = (response.result as! BoxedMessage).body as? T {
-                            observation?.finish(.result)
                             subscriber.putNext(result)
                             subscriber.putCompletion()
                         }
                         else {
-                            observation?.finish(.parseFailure, errorCode: 500)
                             subscriber.putError(MTRpcError(errorCode: 500, errorDescription: "TL_VERIFICATION_ERROR"))
                         }
                     case let .failure(failure):
-                        observation?.finish(.rpcFailure, errorCode: failure.error.errorCode)
                         subscriber.putError(failure.error)
                     }
                 }
             )
             
             started?(request.metadata.requestId)
-            let disposable = requestGate.add(request, to: requestService)
-            guard let observation = observation else { return disposable }
-            return ActionDisposable {
-                observation.cancel()
-                disposable.dispose()
-            }
+            return requestGate.add(request, to: requestService)
         }
     }
     

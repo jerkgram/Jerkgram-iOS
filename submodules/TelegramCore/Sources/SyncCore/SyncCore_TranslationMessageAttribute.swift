@@ -33,10 +33,10 @@ public class TranslationMessageAttribute: MessageAttribute, Equatable {
     private var jerkgramCachedValidity = false
 
     // One weak immutable-message cache avoids hashing on every bubble layout.
-    public func isValidForMessage(_ message: Message, accountPeerId: Int64? = nil) -> Bool {
+    public func isValidForMessage(_ message: Message, options: JerkgramOptions) -> Bool {
         guard let fingerprint = self.jerkgramSourceFingerprint else { return self.jerkgramPolicyVersion == 0 }
         // Policy must be checked on every read, before the immutable-message cache.
-        guard let accountPeerId, JerkgramTranslationSettings.enabled(accountPeerId: accountPeerId), self.jerkgramPolicyVersion == JerkgramTranslationSettings.policyVersion else { return false }
+        guard options.localFeature(.translation), self.jerkgramPolicyVersion == JerkgramTranslationSettings.policyVersion else { return false }
         self.jerkgramSourceLock.lock()
         if self.jerkgramCachedMessage === message {
             let value = self.jerkgramCachedValidity

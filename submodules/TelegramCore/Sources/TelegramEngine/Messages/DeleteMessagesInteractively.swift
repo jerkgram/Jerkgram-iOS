@@ -1,5 +1,4 @@
 import Foundation
-import JerkgramCore
 import Postbox
 import SwiftSignalKit
 internal import TelegramApi
@@ -8,6 +7,19 @@ import MtProtoKit
 private enum EphemeralDeleteMessageRequest {
     case message(peer: Api.InputPeer, receiverId: Api.InputUser, id: Int32)
     case welcomeMessage(peer: Api.InputPeer, id: Int32)
+}
+
+// Only actual deletions of the current account's Saved Messages can
+// invalidate personal links. Missing or corrupt metadata cannot veto them.
+func pruneDeletedSavedMessageLinks(transaction: Transaction, ids: [MessageId]) {
+    guard ids.contains(where: { $0.peerId.namespace == Namespaces.Peer.CloudUser && $0.namespace == Namespaces.Message.Cloud }),
+          let state = transaction.getState() as? AuthorizedAccountState, !state.isTestingEnvironment,
+          ids.contains(where: { $0.peerId == state.peerId }) else { return }
+    do {
+        try transaction.removeDeletedPersonalTagLinks(owner: state.peerId, ids: ids)
+    } catch {
+        Logger.shared.log("Postbox", "Invalid personal tag index during deletion")
+    }
 }
 
 func _internal_deleteMessagesInteractively(account: Account, messageIds: [MessageId], type: InteractiveMessagesDeletionType, deleteAllInGroup: Bool = false) -> Signal<Void, NoError> {
@@ -38,7 +50,7 @@ func _internal_deleteMessagesInteractively(account: Account, messageIds: [Messag
             }
         }
 
-        deleteMessagesInteractively(transaction: transaction, stateManager: account.stateManager, postbox: account.postbox, messageIds: messageIds, type: type, removeIfPossiblyDelivered: true, accountPeerId: account.peerId)
+        deleteMessagesInteractively(transaction: transaction, stateManager: account.stateManager, postbox: account.postbox, messageIds: messageIds, type: type, removeIfPossiblyDelivered: true, historyOptions: account.jerkgramOptions, requireLiveMessages: true)
         return ephemeralRequests
     }
     |> mapToSignal { ephemeralRequests -> Signal<Void, NoError> in
@@ -68,16 +80,7 @@ func _internal_deleteMessagesInteractively(account: Account, messageIds: [Messag
     }
 }
     
-func deleteMessagesInteractively(transaction: Transaction, stateManager: AccountStateManager?, postbox: Postbox, messageIds initialMessageIds: [MessageId], type: InteractiveMessagesDeletionType, deleteAllInGroup: Bool = false, removeIfPossiblyDelivered: Bool, accountPeerId: PeerId? = nil) {
-    let captureTicket = accountPeerId.flatMap { JerkgramCaptureRecorder.captureTicket(storageOwner: postbox, accountPeerId: $0.toInt64()) }
-    let supplementaryAuthorized: Bool = {
-        guard !postbox.jerkgramHistoryIsMainProcess, let accountPeerId,
-              let state = transaction.getState() as? AuthorizedAccountState,
-              state.peerId == accountPeerId, !state.isTestingEnvironment else { return false }
-        return true
-    }()
-    let historyGeneration = JerkgramCaptureRecorder.nativeHistoryGeneration(captureTicket)
-        ?? jerkgramNativeHistoryGeneration(transaction: transaction)
+func deleteMessagesInteractively(transaction: Transaction, stateManager: AccountStateManager?, postbox: Postbox, messageIds initialMessageIds: [MessageId], type: InteractiveMessagesDeletionType, deleteAllInGroup: Bool = false, removeIfPossiblyDelivered: Bool, historyOptions: JerkgramOptions? = nil, requireLiveMessages: Bool = false) {
     var messageIds: [MessageAndThreadId] = []
     if deleteAllInGroup {
         var tempIds: [MessageId] = initialMessageIds
@@ -128,6 +131,7 @@ func deleteMessagesInteractively(transaction: Transaction, stateManager: Account
     }
 
     var uniqueIds: [Int64: PeerId] = [:]
+    var localDeletions = Set<MessageId>()
 
     for (peerAndThreadId, peerMessageIds) in messagesIdsGroupedByPeerId(messageIds) {
         let peerId = peerAndThreadId.peerId
@@ -137,6 +141,10 @@ func deleteMessagesInteractively(transaction: Transaction, stateManager: Account
                 continue
             }
             if let message = transaction.getMessage(id) {
+                if jerkgramIsSavedHistoryDeletion(message) {
+                    localDeletions.insert(id)
+                    continue
+                }
                 for attribute in message.attributes {
                     if let attribute = attribute as? OutgoingMessageInfoAttribute {
                         uniqueIds[attribute.uniqueId] = peerId
@@ -147,6 +155,7 @@ func deleteMessagesInteractively(transaction: Transaction, stateManager: Account
         
         if peerId.namespace == Namespaces.Peer.CloudChannel || peerId.namespace == Namespaces.Peer.CloudGroup || peerId.namespace == Namespaces.Peer.CloudUser {
             let remoteMessageIds = peerMessageIds.filter { id in
+                if localDeletions.contains(id) { return false }
                 if id.namespace == Namespaces.Message.Local || id.namespace == Namespaces.Message.ScheduledLocal || id.namespace == Namespaces.Message.QuickReplyLocal || id.namespace == Namespaces.Message.EphemeralLocal || Namespaces.Message.allWelcomeMessages.contains(id.namespace) {
                     return false
                 }
@@ -181,69 +190,36 @@ func deleteMessagesInteractively(transaction: Transaction, stateManager: Account
             }
         }
     }
-    var ghostBasePhysicalDeleteMessageIds: [MessageAndThreadId] = []
-    for messageAndThreadId in messageIds {
-        let messageId = messageAndThreadId.messageId
-        if let accountPeerId = accountPeerId, let message = transaction.getMessage(messageId) {
-            let isGhostBaseDeleted = ((message.attributes.first(where: { $0 is GhostBaseMessageAttribute }) as? GhostBaseMessageAttribute)?.isDeleted) ?? false
-            let isOwnMessage = (message.author?.id == accountPeerId) || !message.flags.contains(.Incoming)
-            if isOwnMessage && !isGhostBaseDeleted,
-               (captureTicket != nil ? JerkgramCaptureRecorder.nativeHistoryIsCurrent(captureTicket) : supplementaryAuthorized),
-               JerkgramRetentionRuntime.shouldCapture(accountPeerId: accountPeerId.toInt64(),
-                   chatPeerId: messageId.peerId.toInt64(), isSecretChat: messageId.peerId.namespace == Namespaces.Peer.SecretChat,
-                   legacyToggleKey: "jerkgram.Messages.SaveDeleted") {
-                let ownerPeer = accountPeerId.toInt64()
-                let mediaBox = postbox.mediaBox
-                transaction.afterCommit {
-                    ghostBaseScheduleDeletedMediaPreservation(accountPeerId: ownerPeer, mediaBox: mediaBox,
-                        message: message, captureTicket: captureTicket, supplementaryAuthorized: supplementaryAuthorized)
+    // A server deletion can turn a selected live message into a saved copy
+    // during the undo window. Only a reviewed local deletion may remove it.
+    let deletedIds = messageIds.compactMap { requireLiveMessages && localDeletions.contains($0.messageId) ? nil : $0.messageId }
+    guard !deletedIds.isEmpty else { return }
+    stateManager?.messagesRemovedContext.addIsMessagesDeletedInteractively(ids: deletedIds.map { id -> DeletedMessageId in
+        if id.namespace == Namespaces.Message.Cloud && (id.peerId.namespace == Namespaces.Peer.CloudUser || id.peerId.namespace == Namespaces.Peer.CloudGroup) {
+            return .global(id.id)
+        }
+        return .messageId(id)
+    })
+    let retained = JerkgramMessageHistory(transaction: transaction, historyOptions: historyOptions, mediaBox: postbox.mediaBox)
+        .retainedMessageIds(deletedIds, interactive: true)
+    let removedIds = retained.isEmpty ? deletedIds : deletedIds.filter { !retained.contains($0) }
+    if !removedIds.isEmpty {
+        if let options = historyOptions, ownsHistory(transaction, options) {
+            for id in removedIds {
+                guard let message = transaction.getMessage(id) else { continue }
+                removeJerkgramHistoryIndex(message, settings: options, transaction: transaction)
+                if message.canDisplayJerkgramHistory,
+                   message.attributes.contains(where: { ($0 as? JerkgramMessageAttribute)?.isDeleted == true }) {
+                    removeJerkgramAttachment(transaction: transaction, mediaBox: postbox.mediaBox, options: options, message: message)
                 }
-                transaction.updateMessage(messageId, update: { currentMessage in
-                    var updatedAttributes = currentMessage.attributes
-                    if let existingIndex = updatedAttributes.firstIndex(where: { $0 is GhostBaseMessageAttribute }),
-                       let existingAttribute = updatedAttributes[existingIndex] as? GhostBaseMessageAttribute,
-                       historyGeneration == nil || existingAttribute.historyGeneration == historyGeneration {
-                        updatedAttributes[existingIndex] = existingAttribute.withUpdatedDeleted(isDeleted: true, deletedAt: currentMessage.timestamp,
-                            observedAtMs: Int64(Date().timeIntervalSince1970 * 1000))
-                    } else {
-                        updatedAttributes.removeAll(where: { $0 is GhostBaseMessageAttribute })
-                        updatedAttributes.append(GhostBaseMessageAttribute(
-                            originalText: currentMessage.text,
-                            editHistoryTexts: [],
-                            editHistoryDates: [],
-                            isDeleted: true,
-                            deletedAt: currentMessage.timestamp,
-                            originalEntities: currentMessage.textEntitiesAttribute?.entities ?? [],
-                            historyGeneration: historyGeneration,
-                            deletedObservedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
-                        ))
-                    }
-    
-                    jerkgramIndexNativeHistoryCandidate(transaction: transaction, id: currentMessage.id)
-                    let storeForwardInfo = currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init)
-                    return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: currentMessage.tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: updatedAttributes, media: currentMessage.media))
-                })
-                continue
             }
         }
-        ghostBasePhysicalDeleteMessageIds.append(messageAndThreadId)
+        _internal_deleteMessages(transaction: transaction, mediaBox: postbox.mediaBox, ids: removedIds)
+        stateManager?.notifyDeletedMessages(messageIds: removedIds)
     }
+    // Local history is not a live Saved Messages relation.
+    pruneDeletedSavedMessageLinks(transaction: transaction, ids: deletedIds)
 
-    if !ghostBasePhysicalDeleteMessageIds.isEmpty {
-        let ghostBasePhysicalIds = ghostBasePhysicalDeleteMessageIds.map(\.messageId)
-        ghostBaseRemoveDeletedMediaCacheEntries(
-            mediaBox: postbox.mediaBox,
-            messageIds: ghostBasePhysicalIds
-        )
-        _internal_deleteMessages(
-            transaction: transaction,
-            mediaBox: postbox.mediaBox,
-            ids: ghostBasePhysicalIds
-        )
-    }
-
-    stateManager?.notifyDeletedMessages(messageIds: ghostBasePhysicalDeleteMessageIds.map(\.messageId))
-    
     if !uniqueIds.isEmpty && removeIfPossiblyDelivered {
         stateManager?.removePossiblyDeliveredMessages(uniqueIds: uniqueIds)
     }

@@ -1,4 +1,5 @@
 import Foundation
+import SettingsUI
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -16,27 +17,15 @@ final class JerkgramAnalyticsV3Cancellation {
 // The core is confined to its owner's serial queue. Tests inject the real
 // clock/scheduling/storage/transport boundaries and execute this same code.
 final class JerkgramAnalyticsV3Core {
-    enum InstallationEvidence: String, Codable, Equatable { case fresh, provenExisting, unknown }
+    typealias InstallationEvidence = JerkgramInstallationProbe.Evidence
     struct Metadata {
         let appVersion: String
         let build: String
         let osVersion: String
         let osMajor: Int
-        let deviceRegion: String?
-        let deviceModel: String?
-        init(appVersion: String, build: String, osVersion: String, osMajor: Int,
-             deviceRegion: String? = nil, deviceModel: String? = nil) {
-            self.appVersion = appVersion; self.build = build; self.osVersion = osVersion
-            self.osMajor = osMajor
-            let region = deviceRegion?.uppercased()
-            self.deviceRegion = region.flatMap { value in
-                value.utf8.count == 2 && value.utf8.allSatisfy { (65...90).contains($0) } ? value : nil
-            }
-            self.deviceModel = deviceModel.flatMap { $0.utf8.count <= 64 && !$0.isEmpty ? $0 : nil }
-        }
         var valid: Bool {
             (1...99).contains(self.osMajor) && [self.appVersion, self.build, self.osVersion].allSatisfy {
-                !$0.isEmpty && $0.utf8.count <= 64
+                !$0.isEmpty && $0.utf8.count <= 64 && $0.utf8.allSatisfy { $0 == 46 || (48...57).contains($0) }
             }
         }
     }
@@ -97,8 +86,6 @@ final class JerkgramAnalyticsV3Core {
         let build: String
         let osVersion: String
         let osMajor: Int
-        let deviceRegion: String?
-        let deviceModel: String?
         let events: [WireEvent]
     }
     private struct Batch {
@@ -122,6 +109,7 @@ final class JerkgramAnalyticsV3Core {
     private var initialized = false
     private var enabled = false
     private var healthy = true
+    var hasCommittedInitialState: Bool { self.initialized && self.healthy && self.state != nil }
     // Explicit OFF can erase a readable malformed *telemetry* blob. An
     // unreadable/protected owner is still preserved and remains blocked.
     private var readableMalformedState = false
@@ -147,14 +135,23 @@ final class JerkgramAnalyticsV3Core {
         self.formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     }
 
-    func initialize(enabled: Bool, evidence: InstallationEvidence) {
+    // A previous v3 installation without an explicit switch used Winter's
+    // default. An empty/revoked receipt or an unreadable blob cannot grant it.
+    static func hasPriorReceipt(_ initial: LoadResult) -> Bool {
+        guard case let .data(data) = initial, data.count <= 256 * 1024,
+              let state = try? JSONDecoder().decode(State.self, from: data),
+              state.schema == 3, let id = state.installationId, Self.isV4(id) else { return false }
+        return true
+    }
+
+    func initialize(enabled: Bool, evidence: InstallationEvidence, initial: LoadResult? = nil) {
         guard !self.initialized else { self.setEnabled(enabled); return }
         self.initialized = true
         self.enabled = enabled
         let revoked = self.dependencies.loadRevocation()
         let markerSaved = enabled || self.dependencies.saveRevocation(true)
         var isNewState = false
-        switch self.dependencies.load() {
+        switch initial ?? self.dependencies.load() {
         case .unreadable:
             self.healthy = false
             return // no replacement identity or traffic on a storage read error
@@ -180,9 +177,14 @@ final class JerkgramAnalyticsV3Core {
             let allowed = Set(["install_registered", "app_opened", "session_started", "session_engaged"])
             var seenIds = Set<String>()
             decoded.events = decoded.events.suffix(500).filter { event in
-                Self.isV4(event.eventId) && allowed.contains(event.eventName) && event.timestamp.isFinite
-                    && self.formatter.date(from: event.occurredAt).map({ abs($0.timeIntervalSince1970 - event.timestamp) <= 0.01 }) == true
-                    && seenIds.insert(event.eventId.lowercased()).inserted
+                // A permissive date parser can accept a valid prefix followed
+                // by unrelated bytes. Only our exact UTC format may go out.
+                guard Self.isV4(event.eventId), allowed.contains(event.eventName), event.timestamp.isFinite,
+                      event.occurredAt.utf8.count == 24,
+                      let date = self.formatter.date(from: event.occurredAt),
+                      abs(date.timeIntervalSince1970 - event.timestamp) <= 0.01,
+                      self.formatter.string(from: date) == event.occurredAt else { return false }
+                return seenIds.insert(event.eventId.lowercased()).inserted
             }
             if let session = decoded.session,
                !session.foregroundSeconds.isFinite || session.foregroundSeconds < 0 || !session.lastSeenAt.isFinite {
@@ -217,7 +219,15 @@ final class JerkgramAnalyticsV3Core {
     }
 
     func setEnabled(_ enabled: Bool) {
-        guard self.initialized else { self.initialize(enabled: enabled, evidence: .unknown); return }
+        if !self.initialized {
+            self.initialize(enabled: enabled, evidence: .unknown)
+            if enabled && self.healthy && self.foreground {
+                self.ensureSession()
+                self.startForegroundClock()
+                if self.persist() { self.scheduleDelivery() }
+            }
+            return
+        }
         guard self.enabled != enabled else { return }
         self.epoch &+= 1
         self.cancelWork()
@@ -391,7 +401,7 @@ final class JerkgramAnalyticsV3Core {
     // Initialization and foreground entry also prune after app suspension.
     private func scheduleExpiry() {
         guard self.enabled, self.healthy, self.foreground,
-              let oldest = self.state?.events.map({ $0.timestamp }).min() else {
+              let oldest = self.state?.events.lazy.map({ $0.timestamp }).min() else {
             self.expiryTimer?.cancel(); self.expiryTimer = nil; self.expiryDeadline = nil
             return
         }
@@ -436,7 +446,6 @@ final class JerkgramAnalyticsV3Core {
         while !events.isEmpty {
             let envelope = Envelope(installationId: installationId, appVersion: self.metadata.appVersion,
                 build: self.metadata.build, osVersion: self.metadata.osVersion, osMajor: self.metadata.osMajor,
-                deviceRegion: self.metadata.deviceRegion, deviceModel: self.metadata.deviceModel,
                 events: events.map { WireEvent(eventId: $0.eventId, eventName: $0.eventName, occurredAt: $0.occurredAt) })
             if let body = try? self.encoder.encode(envelope), body.count <= 16 * 1024 {
                 return Batch(body: body, ids: Set(events.map { $0.eventId }), attempt: min(4, max(0, state.retryAttempt ?? 0)))
@@ -566,8 +575,9 @@ final class JerkgramAnalyticsV3FileStorage {
             guard Self.isMissingFile(error) else {
                 return .unreadable
             }
-            if let legacy = self.legacyDefaults?.data(forKey: "jerkgram.analytics.v3.state") {
-                return legacy.count <= 256 * 1024 ? .data(legacy) : .unreadable
+            if let object = self.legacyDefaults?.object(forKey: "jerkgram.analytics.v3.state") {
+                guard let legacy = object as? Data, legacy.count <= 256 * 1024 else { return .unreadable }
+                return .data(legacy)
             }
             return .absent
         }
@@ -602,44 +612,47 @@ final class JerkgramAnalyticsV3FileStorage {
     }
 }
 
-// The application bridge provides actual Jerkgram release/device metadata.
-// Production delivery requires an explicit reviewed source change after the
-// server is deployed. Mock tests inject their own transport into the core.
+// The serial owner restores the device choice before collecting anything.
+// Tests inject the storage directory, defaults and a task factory.
 final class JerkgramAnalyticsV3 {
     typealias Metadata = JerkgramAnalyticsV3Core.Metadata
     typealias InstallationEvidence = JerkgramAnalyticsV3Core.InstallationEvidence
-    static let productionTransportEnabled = true
-    static let shared = JerkgramAnalyticsV3()
-    private let queue = DispatchQueue(label: "org.jerkgram.analytics.v3", qos: .utility)
-    private let gate = JerkgramAnalyticsV3TransportGate()
+    private let queue: DispatchQueue
+    private let gate: JerkgramAnalyticsV3TransportGate
+    private let preference: JerkgramUsagePreference
+    private let defaults: UserDefaults
     private var core: JerkgramAnalyticsV3Core?
-    private init() {}
 
-    func configure(metadata: Metadata) {
+    init(preference: JerkgramUsagePreference, defaults: UserDefaults,
+         queue: DispatchQueue = DispatchQueue(label: "org.jerkgram.analytics.v3", qos: .utility),
+         taskFactory: JerkgramAnalyticsV3TransportGate.TaskFactory? = nil) {
+        self.queue = queue
+        self.preference = preference
+        self.defaults = defaults
+        self.gate = JerkgramAnalyticsV3TransportGate(preference: { preference.current && !preference.revoked },
+            taskFactory: taskFactory)
+    }
+
+    func start(metadata: Metadata, evidence: InstallationEvidence, directory: URL?, domainName: String?) {
+        precondition(Thread.isMainThread)
+        let consent = self.gate.beginConsentChange()
+        self.preference.bind(willDisable: { [weak self] in
+            _ = self?.gate.beginConsentChange()
+        }, changed: { [weak self] enabled in
+            self?.setEnabled(enabled)
+        })
         self.queue.async {
             guard self.core == nil else { return }
             let queue = self.queue, gate = self.gate
-            let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-                .appendingPathComponent("Jerkgram/Analytics", isDirectory: true)
-            let storage = directory.map { JerkgramAnalyticsV3FileStorage(directory: $0, legacyDefaults: .standard) }
+            let preference = self.preference
+            let storage = directory.map { JerkgramAnalyticsV3FileStorage(directory: $0, legacyDefaults: self.defaults) }
             let dependencies = JerkgramAnalyticsV3Core.Dependencies(
                 now: Date.init, uptime: { ProcessInfo.processInfo.systemUptime },
                 makeUUID: UUID.init, randomUnit: { Double.random(in: 0...1) },
                 load: { storage?.load() ?? .unreadable },
                 save: { data in storage?.save(data) ?? false },
-                loadRevocation: { UserDefaults.standard.bool(forKey: "jerkgram.analytics.v3.revoked") },
-                saveRevocation: { revoked in
-                    let defaults = UserDefaults.standard
-                    defaults.set(revoked, forKey: "jerkgram.analytics.v3.revoked")
-                    // Rare consent transition; flush on this utility queue.
-                    // Foundation cannot promise durability after total OS/storage failure.
-                    let saved = defaults.synchronize() && defaults.bool(forKey: "jerkgram.analytics.v3.revoked") == revoked
-                    if !saved && !revoked {
-                        defaults.set(true, forKey: "jerkgram.analytics.v3.revoked")
-                        _ = defaults.synchronize()
-                    }
-                    return saved
-                },
+                loadRevocation: { preference.revoked },
+                saveRevocation: { preference.persistRevocation($0) },
                 schedule: { delay, action in
                     // A canceled week-long retention timer must not leave a
                     // canceled DispatchWorkItem queued until the old deadline.
@@ -654,26 +667,33 @@ final class JerkgramAnalyticsV3 {
                 }, send: { data, completion in
                     gate.send(data: data) { response in queue.async { completion(response) } }
                 })
-            self.core = JerkgramAnalyticsV3Core(metadata: metadata, dependencies: dependencies,
-                deliveryEnabled: Self.productionTransportEnabled)
-        }
-    }
-    func initialize(enabled: Bool, evidence: InstallationEvidence) {
-        let consent = self.gate.beginConsentChange()
-        if !enabled { UserDefaults.standard.set(true, forKey: "jerkgram.analytics.v3.revoked") }
-        self.queue.async {
-            self.core?.initialize(enabled: enabled, evidence: evidence)
-            Self.clearLegacyTelemetryDefaults(.standard, domainName: Bundle.main.bundleIdentifier)
+            let core = JerkgramAnalyticsV3Core(metadata: metadata, dependencies: dependencies, deliveryEnabled: metadata.valid)
+            self.core = core
+            let initial = dependencies.load()
+            let pending = evidence != .unknown &&
+                JerkgramInstallationProbe.hasPendingDefaults(domain: domainName, defaults: self.defaults)
+            let fresh: Bool
+            if case .absent = initial { fresh = evidence == .fresh || pending } else { fresh = false }
+            let prior = !preference.current && JerkgramAnalyticsV3Core.hasPriorReceipt(initial)
+            let decision = preference.resolveInitialChoice(domainName: domainName, freshInstall: fresh, priorReceipt: prior)
+            DispatchQueue.main.async { preference.refresh() }
+            guard let (enabled, firstLaunch) = decision, !enabled || self.defaults.synchronize() else { return }
+            // The canonical bit may have reached disk just before the app was
+            // killed. A previously saved state, manual OFF or revocation always
+            // wins. Never register the same installation twice.
+            let resume = pending && fresh && enabled && !preference.revoked
+            core.initialize(enabled: enabled, evidence: firstLaunch || resume ? .fresh : .provenExisting, initial: initial)
+            if pending && core.hasCommittedInitialState {
+                JerkgramInstallationProbe.finishInitialDefaults(domain: domainName, defaults: self.defaults)
+            }
             self.gate.finishConsentChange(enabled: enabled, generation: consent)
         }
     }
-    func setEnabled(_ enabled: Bool) {
+    private func setEnabled(_ enabled: Bool) {
         // Gate and task cancellation are immediate, before the queued clear.
         let consent = self.gate.beginConsentChange()
-        // This scalar joins the same app-defaults transaction as the existing
-        // setting. The potentially blocking flush stays on the utility queue.
-        if !enabled { UserDefaults.standard.set(true, forKey: "jerkgram.analytics.v3.revoked") }
         self.queue.async {
+            guard !enabled || self.defaults.synchronize() else { return }
             self.core?.setEnabled(enabled)
             self.gate.finishConsentChange(enabled: enabled, generation: consent)
         }
@@ -685,39 +705,12 @@ final class JerkgramAnalyticsV3 {
             self.gate.finishForegroundChange(generation: generation)
         }
     }
-    func stopSendingImmediately() {
-        _ = self.gate.beginConsentChange()
-    }
     func didResignActive() { self.queue.async { self.core?.didResignActive() } }
     func didEnterBackground() {
         self.gate.closeForeground() // do not wait for queued disk writes
         self.queue.async { self.core?.didEnterBackground() }
     }
 
-    // The retired v1 owner wrote only standard UserDefaults. Clear precisely
-    // the eight legacy analytic state keys, including migration-source aliases;
-    // preference and revocation marker remain authoritative. Utility queue only.
-    static func clearLegacyTelemetryDefaults(_ defaults: UserDefaults, domainName: String?) {
-        let suffixes = Set(["telemetry.secret.v1", "telemetry.firstDate.v1",
-            "telemetry.installReceipt.v1", "telemetry.installReported.v1",
-            "telemetry.lastSuccess.v1", "telemetry.lastAttempt.v2",
-            "telemetry.opens.count", "telemetry.opens.day"])
-        let prefixes = ["jerkgram.", "ghostbase.", "gb."]
-        // Match migrated case variants in the standard persistent domain. Never
-        // remove unrelated settings or copy legacy telemetry into new state.
-        if let domain = domainName,
-           let keys = defaults.persistentDomain(forName: domain)?.keys {
-            for key in keys {
-                let lower = key.lowercased()
-                for prefix in prefixes where lower.hasPrefix(prefix) {
-                    if suffixes.contains(String(key.dropFirst(prefix.count))) { defaults.removeObject(forKey: key) }
-                }
-            }
-        }
-        for prefix in prefixes {
-            for suffix in suffixes { defaults.removeObject(forKey: prefix + suffix) }
-        }
-    }
 }
 
 // Never follow redirects: TLS to an intended recipient does not authorize a
@@ -739,13 +732,12 @@ final class JerkgramAnalyticsV3TransportGate {
     typealias TaskFactory = (Data, @escaping (JerkgramAnalyticsV3Core.Response) -> Void) -> Task
     private let lock = NSLock()
     private let preference: () -> Bool
-    private let deliveryEnabled: Bool
     private let taskFactory: TaskFactory?
     private var enabled = false
     private var wantsForeground = false
     private var foreground = false
     private var foregroundGeneration: UInt64 = 0
-    private var task: Task?
+    private var task: JerkgramAnalyticsV3Cancellation?
     private lazy var session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
@@ -761,21 +753,20 @@ final class JerkgramAnalyticsV3TransportGate {
         return URLSession(configuration: configuration, delegate: JerkgramAnalyticsV3RedirectPolicy(), delegateQueue: nil)
     }()
     private var generation: UInt64 = 0
-    init(preference: @escaping () -> Bool = {
-        let defaults = UserDefaults.standard
-        let key = "jerkgram.telemetry.anonymous.enabled"
-        return defaults.object(forKey: key) == nil || defaults.bool(forKey: key)
-    }, deliveryEnabled: Bool = JerkgramAnalyticsV3.productionTransportEnabled, taskFactory: TaskFactory? = nil) {
+    init(preference: @escaping () -> Bool, taskFactory: TaskFactory? = nil) {
         self.preference = preference
-        self.deliveryEnabled = deliveryEnabled
         self.taskFactory = taskFactory
     }
     func beginConsentChange() -> UInt64 {
-        self.lock.lock(); defer { self.lock.unlock() }
+        self.lock.lock()
         self.generation &+= 1
         self.enabled = false
-        self.task?.cancel(); self.task = nil
-        return self.generation
+        let token = self.generation
+        let previous = self.task
+        self.task = nil
+        self.lock.unlock()
+        previous?.cancel()
+        return token
     }
     func finishConsentChange(enabled: Bool, generation: UInt64) {
         self.lock.lock(); defer { self.lock.unlock() }
@@ -794,11 +785,14 @@ final class JerkgramAnalyticsV3TransportGate {
         if self.foregroundGeneration == generation && self.wantsForeground { self.foreground = true }
     }
     func closeForeground() {
-        self.lock.lock(); defer { self.lock.unlock() }
+        self.lock.lock()
         self.foregroundGeneration &+= 1
         self.wantsForeground = false
         self.foreground = false
-        self.task?.cancel(); self.task = nil
+        let previous = self.task
+        self.task = nil
+        self.lock.unlock()
+        previous?.cancel()
     }
     func send(data: Data, completion: @escaping (JerkgramAnalyticsV3Core.Response) -> Void) -> JerkgramAnalyticsV3Cancellation {
         self.lock.lock()
@@ -813,19 +807,29 @@ final class JerkgramAnalyticsV3TransportGate {
         // Creating URLSession and an unresumed task may be comparatively
         // expensive; do it on the utility queue outside the UI-facing lock.
         let task = self.taskFactory?(data, completion) ?? self.makeNetworkTask(data: data, completion: completion)
-        self.lock.lock(); defer { self.lock.unlock() }
+        self.lock.lock()
         guard self.canSendLocked(), self.generation == generation,
               self.foregroundGeneration == foregroundGeneration else {
+            self.lock.unlock()
             task.cancel()
             return JerkgramAnalyticsV3Cancellation {}
         }
-        self.task = task
+        let pending = JerkgramAnalyticsV3Cancellation { task.cancel() }
+        self.task = pending
         task.resume()
-        return JerkgramAnalyticsV3Cancellation { task.cancel() }
+        self.lock.unlock()
+        return JerkgramAnalyticsV3Cancellation { [weak self] in
+            if let self {
+                self.lock.lock()
+                if self.task === pending { self.task = nil }
+                self.lock.unlock()
+            }
+            pending.cancel()
+        }
     }
 
     private func canSendLocked() -> Bool {
-        self.enabled && self.foreground && self.preference() && self.deliveryEnabled
+        self.enabled && self.foreground && self.preference()
     }
 
     private func makeNetworkTask(data: Data, completion: @escaping (JerkgramAnalyticsV3Core.Response) -> Void) -> Task {

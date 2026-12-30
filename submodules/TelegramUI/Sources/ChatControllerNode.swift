@@ -7,6 +7,7 @@ import SwiftSignalKit
 import Display
 import SideColumnLayout
 import TelegramCore
+import SettingsUI
 import TelegramPresentationData
 import TelegramUIPreferences
 import TextFormat
@@ -1534,8 +1535,6 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
     }
     
     func containerLayoutUpdated(_ layout: ContainerViewLayout, navigationBarHeight: CGFloat, transition protoTransition: ContainedViewLayoutTransition, listViewTransaction: (ListViewUpdateSizeAndInsets, CGFloat, Bool, @escaping () -> Void) -> Void, updateExtraNavigationBarBackgroundHeight: (CGFloat, CGFloat, ContainedViewLayoutTransition) -> Void) {
-        let jgOperation = JerkgramPerformanceDiagnostics.shared.beginOperation(.keyboardLayout)
-        defer { JerkgramPerformanceDiagnostics.shared.endOperation(jgOperation) }
         let transition: ContainedViewLayoutTransition
         if let _ = self.scheduledAnimateInAsOverlayFromNode {
             transition = .immediate
@@ -1573,8 +1572,10 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
             }
         }
         
-        let ghostBaseAllowCapture = JerkgramProtectedContentPolicy.allowsCapture
-        let isSecret = self.chatLocation.peerId?.namespace == Namespaces.Peer.SecretChat || self.chatLocation.peerId?.isVerificationCodes == true || (!ghostBaseAllowCapture && self.chatPresentationInterfaceState.copyProtectionEnabled)
+        let isSecret = self.chatLocation.peerId?.namespace == Namespaces.Peer.SecretChat
+            || self.chatLocation.peerId?.isVerificationCodes == true
+            || self.chatPresentationInterfaceState.copyProtectionEnabled
+            && !JerkgramProtectedContentPolicy.allowsCapture(options: self.context.account.jerkgramOptions)
         if self.historyNodeContainer.isSecret != isSecret {
             #if DEBUG
             self.historyNodeContainer.isSecret = false
@@ -1700,6 +1701,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                     containerNode.addSubnode(self.backgroundNode)
                 }
                 containerNode.addSubnode(self.historyNodeContainer)
+                JerkgramAmbientPlane.invalidate()
                 self.contentContainerNode.isHidden = true
                 if let restrictedNode = self.restrictedNode {
                     containerNode.addSubnode(restrictedNode)
@@ -1740,8 +1742,10 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                 if self.ownsBackgroundNode {
                     self.contentContainerNode.contentNode.insertSubnode(self.backgroundNode, at: 0)
                     self.contentContainerNode.contentNode.insertSubnode(self.historyNodeContainer, aboveSubnode: self.backgroundNode)
+                    JerkgramAmbientPlane.invalidate()
                 } else {
                     self.contentContainerNode.contentNode.insertSubnode(self.historyNodeContainer, at: 0)
+                    JerkgramAmbientPlane.invalidate()
                 }
                 if let restrictedNode = self.restrictedNode {
                     self.contentContainerNode.contentNode.insertSubnode(restrictedNode, aboveSubnode: self.historyNodeContainer)
@@ -4344,7 +4348,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
             if let _ = self.chatPresentationInterfaceState.search, let interfaceInteraction = self.interfaceInteraction {
                 var activate = false
                 if self.searchNavigationNode == nil {
-                    if !self.chatPresentationInterfaceState.hasSearchTags && !self.chatPresentationInterfaceState.hasLocalSavedTags {
+                    if !self.chatPresentationInterfaceState.hasSearchTags && !(self.chatPresentationInterfaceState.supportsLocalSavedTags && self.context.account.jerkgramOptions.localFeature(.savedTags)) {
                         activate = true
                     }
                     self.searchNavigationNode = ChatSearchNavigationContentNode(context: self.context, theme: self.chatPresentationInterfaceState.theme, strings: self.chatPresentationInterfaceState.strings, chatLocation: self.chatPresentationInterfaceState.chatLocation, interaction: interfaceInteraction, presentationInterfaceState: self.chatPresentationInterfaceState)
@@ -4404,26 +4408,22 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                     self.scheduleLayoutTransitionRequest(layoutTransition)
                 }
                 
-                // Do not present or dismiss a keyboard on behalf of a chat that
-                // has relinquished its navigation/input ownership. In particular,
-                // simulateKeyboardDismiss targets the window, not this composer.
-                if self.controller?.hasCommittedInteractivePop == true {
-                    // Layout/state still reconcile; UIKit has already been asked
-                    // to release only this chat's responder by the navigation owner.
-                } else if self.chatPresentationInterfaceStateRequiresInputFocus(chatPresentationInterfaceState) {
-                    if let customTextView {
-                        customTextView.activateInput()
+                if self.textInputPanelNode?.allowsInputFocus != false {
+                    if self.chatPresentationInterfaceStateRequiresInputFocus(chatPresentationInterfaceState) {
+                        if let customTextView {
+                            customTextView.activateInput()
+                        } else {
+                            self.ensureInputViewFocused()
+                        }
                     } else {
-                        self.ensureInputViewFocused()
-                    }
-                } else {
-                    if let customTextView, customTextView.isFirstResponder {
-                        self.context.sharedContext.mainWindow?.simulateKeyboardDismiss(transition: .animated(duration: 0.5, curve: .spring))
-                    } else if let inputPanelNode = self.inputPanelNode as? ChatTextInputPanelNode {
-                        if inputPanelNode.isFocused {
-                            inputPanelNode.skipPresentationInterfaceStateUpdate = true
+                        if let customTextView, customTextView.isFirstResponder {
                             self.context.sharedContext.mainWindow?.simulateKeyboardDismiss(transition: .animated(duration: 0.5, curve: .spring))
-                            inputPanelNode.skipPresentationInterfaceStateUpdate = false
+                        } else if let inputPanelNode = self.inputPanelNode as? ChatTextInputPanelNode {
+                            if inputPanelNode.isFocused {
+                                inputPanelNode.skipPresentationInterfaceStateUpdate = true
+                                self.context.sharedContext.mainWindow?.simulateKeyboardDismiss(transition: .animated(duration: 0.5, curve: .spring))
+                                inputPanelNode.skipPresentationInterfaceStateUpdate = false
+                            }
                         }
                     }
                 }
@@ -4485,7 +4485,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
     }
     
     @discardableResult func ensureInputViewFocused() -> Bool {
-        guard self.controller?.hasCommittedInteractivePop != true else {
+        guard self.textInputPanelNode?.allowsInputFocus != false else {
             return false
         }
         if let inputPanelNode = self.inputPanelNode as? ChatTextInputPanelNode {
@@ -4493,13 +4493,6 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
             return true
         } else {
             return false
-        }
-    }
-
-    func setComposerInputOwnership(_ allowed: Bool) {
-        self.textInputPanelNode?.allowsInputFocus = allowed
-        if !allowed, let composer = self.textInputPanelNode, composer.isFocused {
-            composer.ensureUnfocused()
         }
     }
     
@@ -4543,12 +4536,15 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         }
         self.searchNavigationNode?.deactivate()
         
-        // A late chat callback must not resign the next screen's responder.
-        self.view.findFirstResponder()?.resignFirstResponder()
+        if let firstResponder = self.view.findFirstResponder() {
+            firstResponder.resignFirstResponder()
+        }
     }
     
     func dismissTextInput() {
-        self.view.findFirstResponder()?.resignFirstResponder()
+        if let firstResponder = self.view.findFirstResponder() {
+            firstResponder.resignFirstResponder()
+        }
     }
     
     func collapseInput() {
@@ -4909,8 +4905,6 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
     }
     
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        let jgOperation = JerkgramPerformanceDiagnostics.shared.beginOperation(.historyScroll)
-        defer { JerkgramPerformanceDiagnostics.shared.endOperation(jgOperation) }
         if let scrollContainerNode = self.scrollContainerNode, scrollView === scrollContainerNode.view {
             let dismissStatus = abs(scrollView.contentOffset.y) > 50.0
             if dismissStatus != self.scrollViewDismissStatus {
@@ -5429,11 +5423,29 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                 composedInputText = .rich(instantPage: instantPage(from: effectiveInputContent))
             }
             
+            // The sheet can outlive a topic change, an edit or a synchronized
+            // draft. Check only when consuming its result (including the send
+            // menu), never on keystrokes or incidental presentation changes.
+            let destination = self.chatLocation
+            let sender = effectivePresentationInterfaceState.currentSendAsPeerId
+            let initial = effectivePresentationInterfaceState.interfaceState
+            let matchesDraft: (ChatControllerNode, ChatInputContent) -> Bool = { node, content in
+                let current = node.chatPresentationInterfaceState
+                let state = current.interfaceState
+                guard node.chatLocation == destination, current.currentSendAsPeerId == sender,
+                      state.editMessage?.messageId == initial.editMessage?.messageId,
+                      state.replyMessageSubject == initial.replyMessageSubject,
+                      state.forwardMessageIds == initial.forwardMessageIds,
+                      state.forwardOptionsState == initial.forwardOptionsState,
+                      state.postSuggestionState == initial.postSuggestionState else { return false }
+                let input = node.textInputPanelNode?.inputTextState ?? state.effectiveInputState
+                return input.content == content
+            }
             if self.chatLocation.peerId?.namespace == Namespaces.Peer.SecretChat {
                 self.controller?.push(await TextProcessingScreen(
                     context: self.context,
                     mode: .translate(fromLanguage: nil, applyResult: { [weak self] text in
-                        guard let self, let controller = self.controller else { return }
+                        guard let self, let controller = self.controller, matchesDraft(self, effectiveInputContent) else { return }
                         controller.updateChatPresentationInterfaceState(animated: true, interactive: true, { state in
                             return state.updatedInterfaceState { interfaceState in
                                 return interfaceState.withUpdatedEffectiveInputState(chatTextInputState(fromComposedRichMessage: text))
@@ -5453,7 +5465,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                 mode: .edit(
                     saveRestoreStateId: self.chatLocation.peerId,
                     completion: { [weak self] text in
-                        guard let self, let controller = self.controller else {
+                        guard let self, let controller = self.controller, matchesDraft(self, effectiveInputContent) else {
                             return
                         }
                         let inputState = chatTextInputState(fromComposedRichMessage: text)
@@ -5467,7 +5479,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                         self.textInputPanelNode?.skipAlwaysAIRewrite(forText: inputState.content.plainText)
                     },
                     send: { [weak self] text in
-                        guard let self, let controller = self.controller else {
+                        guard let self, let controller = self.controller, matchesDraft(self, effectiveInputContent) else {
                             return
                         }
                         controller.updateChatPresentationInterfaceState(animated: true, interactive: true, { state in
@@ -5480,12 +5492,13 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                     sendContextActions: isEdit ? nil : self.chatLocation.peerId.flatMap { peerId in return TextProcessingScreen.SendContextActions(
                             peerId: peerId,
                             send: { [weak self] text, mode, parameters in
-                                guard let self, let controller = self.controller else {
+                                guard let self, let controller = self.controller, matchesDraft(self, effectiveInputContent) else {
                                     return
                                 }
+                                let result = chatTextInputState(fromComposedRichMessage: text)
                                 controller.updateChatPresentationInterfaceState(animated: true, interactive: true, { state in
                                     return state.updatedInterfaceState { interfaceState in
-                                        return interfaceState.withUpdatedEffectiveInputState(chatTextInputState(fromComposedRichMessage: text))
+                                        return interfaceState.withUpdatedEffectiveInputState(result)
                                     }
                                 })
                                 switch mode {
@@ -5495,7 +5508,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                                     controller.controllerInteraction?.sendCurrentMessage(true, parameters?.effect.flatMap(ChatSendMessageEffect.init))
                                 case .whenOnline:
                                     controller.chatDisplayNode.sendCurrentMessage(scheduleTime: scheduleWhenOnlineTimestamp, messageEffect: parameters?.effect.flatMap(ChatSendMessageEffect.init)) { [weak self] in
-                                        guard let self, let controller = self.controller else {
+                                        guard let self, let controller = self.controller, matchesDraft(self, result.content) else {
                                             return
                                         }
                                         controller.updateChatPresentationInterfaceState(animated: true, interactive: false, saveInterfaceState: controller.presentationInterfaceState.subject != .scheduledMessages, {
@@ -5506,7 +5519,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                                 }
                             },
                             schedule: { [weak self] text, params in
-                                guard let self, let controller = self.controller else {
+                                guard let self, let controller = self.controller, matchesDraft(self, effectiveInputContent) else {
                                     return
                                 }
                                 controller.updateChatPresentationInterfaceState(animated: true, interactive: true, { state in
@@ -5583,8 +5596,6 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
     }
 
     func sendCurrentMessage(silentPosting: Bool? = nil, scheduleTime: Int32? = nil, repeatPeriod: Int32? = nil, postpone: Bool = false, messageEffect: ChatSendMessageEffect? = nil, sendWithoutFormatting: Bool = false, completion: @escaping () -> Void = {}) {
-        let jgOperation = JerkgramPerformanceDiagnostics.shared.beginOperation(.sendCurrent)
-        defer { JerkgramPerformanceDiagnostics.shared.endOperation(jgOperation) }
         guard let textInputPanelNode = self.inputPanelNode as? ChatTextInputPanelNode else {
             return
         }
@@ -5608,9 +5619,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                 isScheduledMessages = true
             }
             
-            let ghostBaseRuntimeScheduledSend = ((JerkgramHotSettings.object(forKey: "jerkgram.GhostMode.ScheduledSend") as? Bool) ?? false) && scheduleTime == nil && !isScheduledMessages
-
-            if let _ = effectivePresentationInterfaceState.slowmodeState, !isScheduledMessages && scheduleTime == nil && !ghostBaseRuntimeScheduledSend {
+            if let _ = effectivePresentationInterfaceState.slowmodeState, !isScheduledMessages && scheduleTime == nil {
                 if let rect = self.frameForInputActionButton() {
                     self.interfaceInteraction?.displaySlowmodeTooltip(self.view, rect)
                 }
@@ -5868,12 +5877,21 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                     }
                     // Markdown conversion, trim, the 4096 split and each piece's entities:
                     // `chatComposerTextMessages` (TextFormat), shared with the composer harness's send-path oracle.
-                    let textMessages = chatComposerTextMessages(effectiveInputText: effectiveInputText, businessLinkSetup: isBusinessLinkSetup)
+                    let textMessages = chatComposerTextMessages(effectiveInputText: effectiveInputText, businessLinkSetup: isBusinessLinkSetup, parseMarkdown: self.context.account.jerkgramOptions.parsesMarkdown)
+                    // Style only newly composed text. The common enqueue transform
+                    // also handles commands, service actions and forwards.
+                    let sendStyle: JerkgramSendStyle
+                    if !textMessages.pieces.isEmpty, isNewMessage, !sendWithoutFormatting, !isSecretChat, self.chatLocation.peerId != nil, !isBusinessLinkSetup {
+                        sendStyle = .current(context: self.context)
+                    } else {
+                        sendStyle = .normal
+                    }
                     for (text, entities) in textMessages.pieces {
                         do {
                             var attributes: [MessageAttribute] = []
-                            if !entities.isEmpty {
-                                attributes.append(TextEntitiesMessageAttribute(entities: entities))
+                            let outgoingEntities = sendStyle == .normal ? entities : sendStyle.applying(to: text.string, entities: entities)
+                            if !outgoingEntities.isEmpty {
+                                attributes.append(TextEntitiesMessageAttribute(entities: outgoingEntities))
                             }
                             
                             if let urlPreview = self.chatPresentationInterfaceState.urlPreview {
@@ -5973,13 +5991,14 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                         }
                     }
                     
+                    let delayed = !isScheduledMessages && scheduleTime == nil && self.context.account.scheduledSendTime(to: self.chatLocation.peerId) != nil
                     var usedCorrelationId: Int64?
-                    if !messages.isEmpty, case .message = messages[messages.count - 1] {
+                    if !delayed, !messages.isEmpty, case .message = messages[messages.count - 1] {
                         let correlationId = Int64.random(in: 0 ..< Int64.max)
                         messages[messages.count - 1] = messages[messages.count - 1].withUpdatedCorrelationId(correlationId)
                         
                         var replyPanel: ChatInputAccessoryPanelView?
-                        if !ghostBaseRuntimeScheduledSend && self.shouldAnimateMessageTransition, let inputPanelNode = self.inputPanelNode as? ChatTextInputPanelNode, let textInput = inputPanelNode.makeSnapshotForTransition() {
+                        if self.shouldAnimateMessageTransition, let inputPanelNode = self.inputPanelNode as? ChatTextInputPanelNode, let textInput = inputPanelNode.makeSnapshotForTransition() {
                             replyPanel = inputPanelNode.accessoryPanelView
                             
                             usedCorrelationId = correlationId
@@ -5994,7 +6013,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                         }
                     }
                     
-                    self.setupSendActionOnViewUpdate({ [weak self] in
+                    let clearSentText = { [weak self] in
                         guard let self, let textInputPanelNode = self.inputPanelNode as? ChatTextInputPanelNode else {
                             return
                         }
@@ -6024,53 +6043,27 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                         if chatIsAgentChat(appConfiguration: self.context.currentAppConfiguration.with { $0 }, peerId: self.chatPresentationInterfaceState.renderedPeer?.peerId) {
                             self.dismissInput()
                         }
-                    }, usedCorrelationId)
+                    }
+                    if !delayed {
+                        self.setupSendActionOnViewUpdate(clearSentText, usedCorrelationId)
+                    }
                     completion()
 
                     let textInputPanelNode = self.inputPanelNode as? ChatTextInputPanelNode
-                    let isAccepted = JerkgramPerformanceDiagnostics.shared.measureOperation(.sendEnqueue) { self.sendMessages(messages, silentPosting, scheduleTime, repeatPeriod, messages.count > 1, postpone) }
+                    let isAccepted = self.sendMessages(messages, silentPosting, scheduleTime, repeatPeriod, messages.count > 1, postpone)
                     // Dictation tells a send that went (the field empties on the history's next update) from one the chat
                     // refused (the text stays) by this.
                     if isAccepted {
                         textInputPanelNode?.textMessageEnqueued()
+                        // Scheduled messages don't insert a bubble in this history.
+                        // A deferred callback could erase the user's next draft.
+                        if delayed { clearSentText() }
                     } else if textInputPanelNode?.textMessageRefused() == true {
                         // Dictation holds a voice behind this text: the field keeps it, with its reply and forward. The
                         // clear set up above would otherwise fire on the history's next update of any kind when the send
                         // has no correlation id (a forward last, Reduce Motion, scrolled up, commands shown).
                         self.historyNode.layoutActionOnViewTransition = nil
                         self.controller?.layoutActionOnViewTransitionAction = nil
-                    }
-                    if isAccepted {
-                    let ghostBaseScheduledSendEnabled = (JerkgramHotSettings.object(forKey: "jerkgram.GhostMode.ScheduledSend") as? Bool) ?? false
-
-                    if ghostBaseScheduledSendEnabled && scheduleTime == nil {
-                        self.collapseInput()
-
-                        self.ignoreUpdateHeight = true
-
-                        if let textInputPanelNode = self.inputPanelNode as? ChatTextInputPanelNode {
-                            textInputPanelNode.text = ""
-                        }
-
-                        self.requestUpdateChatInterfaceState(.immediate, overrideThreadId == nil, { state in
-                            var state = state
-
-                            state = state.withUpdatedReplyMessageSubject(nil)
-                            state = state.withUpdatedSendMessageEffect(nil)
-
-                            state = state.withUpdatedForwardMessageIds(nil)
-                            state = state.withUpdatedForwardOptionsState(nil)
-
-                            state = state.withUpdatedComposeDisableUrlPreviews([])
-                            state = state.withUpdatedComposeInputState(ChatTextInputState(inputText: NSAttributedString(string: "")))
-
-                            state = state.withUpdatedEffectiveInputState(ChatTextInputState(inputText: NSAttributedString(string: "")))
-
-                            return state
-                        })
-
-                        self.ignoreUpdateHeight = false
-                    }
                     }
                 }
                 
@@ -6590,5 +6583,11 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         if let backgroundView {
             self.wrappingNode.contentNode.view.insertSubview(backgroundView, belowSubview: self.inputPanelContainerNode.view)
         }
+    }
+}
+
+extension ChatControllerNode: JerkgramAmbientProviding {
+    var jerkgramAmbientPlane: JerkgramAmbientPlane? {
+        return .below(historyNodeContainer.view)
     }
 }

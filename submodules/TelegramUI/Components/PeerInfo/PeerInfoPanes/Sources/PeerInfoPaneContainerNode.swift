@@ -29,7 +29,7 @@ public final class PeerInfoPaneWrapper {
     public let key: PeerInfoPaneKey
     public let node: PeerInfoPaneNode
     public var isAnimatingOut: Bool = false
-    private var jerkgramVisualRevision: UInt64?
+    private var jerkgramAllowsBlur: Bool?
     private var jerkgramGlassEnabled: Bool?
     private var appliedParams: (CGSize, CGFloat, CGFloat, CGFloat, DeviceMetrics, CGFloat, Bool, CGFloat, CGFloat, PresentationData)?
     
@@ -38,14 +38,14 @@ public final class PeerInfoPaneWrapper {
         self.node = node
     }
 
-    public func updateJerkgramVisualState(glassEnabled: Bool, revision: UInt64) {
-        if self.jerkgramVisualRevision == revision && self.jerkgramGlassEnabled == glassEnabled {
+    public func updateJerkgramVisualState(glassEnabled: Bool, allowsBlur: Bool) {
+        if self.jerkgramAllowsBlur == allowsBlur && self.jerkgramGlassEnabled == glassEnabled {
             return
         }
-        self.jerkgramVisualRevision = revision
+        self.jerkgramAllowsBlur = allowsBlur
         self.jerkgramGlassEnabled = glassEnabled
         self.appliedParams = nil
-        self.node.updateJerkgramVisualState(glassEnabled: glassEnabled, revision: revision)
+        self.node.updateJerkgramVisualState(glassEnabled: glassEnabled, allowsBlur: allowsBlur)
     }
 
     public func removeFromContainer() {
@@ -444,7 +444,7 @@ private final class PeerInfoPendingPane {
         initialStoryFolderId: Int64?,
         initialGiftCollectionId: Int64?,
         switchToMediaTarget: PeerInfoSwitchToMediaTarget?,
-        ghostBaseGlassEnabled: Bool,
+        jerkgramGlassEnabled: Bool,
         usesNativeGiftAppearance: Bool,
         key: PeerInfoPaneKey,
         hasBecomeReady: @escaping (PeerInfoPaneKey) -> Void,
@@ -460,7 +460,7 @@ private final class PeerInfoPendingPane {
     ) {
         let (chatLocationPeerId, chatLocation, chatLocationContextHolder) = peerInfoSharedMediaChatLocation(peerId: peerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, sharedMediaFromForumTopic: sharedMediaFromForumTopic)
         
-        let captureProtected = peerInfoDisablesScreenshots(data: data, peerId: chatLocationPeerId, sharedMediaFromForumTopic: sharedMediaFromForumTopic)
+        var captureProtected = peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: sharedMediaFromForumTopic)
         let paneNode: PeerInfoPaneNode
         switch key {
         case .gifts:
@@ -478,7 +478,7 @@ private final class PeerInfoPendingPane {
             }
             // The gifts' owner, the peer `profileGiftsContext` is keyed by: on a secret chat's
             // profile that is the user, not the secret chat `peerId` names.
-            let giftPaneNode = PeerInfoGiftsPaneNode(context: context, peerId: data.peer?.id ?? peerId, chatControllerInteraction: chatControllerInteraction, profileGiftsCollections: data.profileGiftsCollectionsContext!, profileGifts: data.profileGiftsContext!, canManage: canManage, canGift: canGift, initialGiftCollectionId: initialGiftCollectionId, ghostBaseGlassEnabled: ghostBaseGlassEnabled)
+            let giftPaneNode = PeerInfoGiftsPaneNode(context: context, peerId: data.peer?.id ?? peerId, chatControllerInteraction: chatControllerInteraction, profileGiftsCollections: data.profileGiftsCollectionsContext!, profileGifts: data.profileGiftsContext!, canManage: canManage, canGift: canGift, initialGiftCollectionId: initialGiftCollectionId, jerkgramGlassEnabled: jerkgramGlassEnabled)
             giftPaneNode.jerkgramUsesNativePaneAppearance = usesNativeGiftAppearance
             giftPaneNode.openShareLink = openShareLink
             paneNode = giftPaneNode
@@ -509,12 +509,12 @@ private final class PeerInfoPendingPane {
                     }
                 }
                 
+                captureProtected = false
             default:
                 listContext = data.storyListContext
             }
             
-            let storyCaptureProtected = key != .botPreview && peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: sharedMediaFromForumTopic)
-            let visualPaneNode = PeerInfoStoryPaneNode(context: context, scope: scope, captureProtected: storyCaptureProtected, isProfileEmbedded: true, canManageStories: canManage, navigationController: chatControllerInteraction.navigationController, listContext: listContext, initialStoryFolderId: initialStoryFolderId)
+            let visualPaneNode = PeerInfoStoryPaneNode(context: context, scope: scope, captureProtected: captureProtected, isProfileEmbedded: true, canManageStories: canManage, navigationController: chatControllerInteraction.navigationController, listContext: listContext, initialStoryFolderId: initialStoryFolderId)
             paneNode = visualPaneNode
             visualPaneNode.openCurrentDate = {
                 openMediaCalendar()
@@ -536,7 +536,7 @@ private final class PeerInfoPendingPane {
             if context.usesSharedMediaGridV2 {
                 visualPaneNode = PeerInfoMediaGridPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .photoOrVideo, captureProtected: captureProtected, initialFocusMessageIndex: switchToMediaTarget?.kind == .photoVideo ? switchToMediaTarget?.messageIndex : nil)
             } else {
-                visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .photoOrVideo, captureProtected: captureProtected, initialFocusMessageIndex: switchToMediaTarget?.kind == .photoVideo ? switchToMediaTarget?.messageIndex : nil, ghostBaseGlassEnabled: ghostBaseGlassEnabled)
+                visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .photoOrVideo, captureProtected: captureProtected, initialFocusMessageIndex: switchToMediaTarget?.kind == .photoVideo ? switchToMediaTarget?.messageIndex : nil, jerkgramGlassEnabled: jerkgramGlassEnabled)
             }
             paneNode = visualPaneNode
             // VoiceOver: the legacy grid scrolls the profile to the focused tile; the MediaGrid pane has no such hook.
@@ -550,21 +550,21 @@ private final class PeerInfoPendingPane {
                 paneDidScroll()
             }
         case .files:
-            let visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .files, captureProtected: captureProtected, initialFocusMessageIndex: switchToMediaTarget?.kind == .photoVideo ? switchToMediaTarget?.messageIndex : nil, ghostBaseGlassEnabled: ghostBaseGlassEnabled)
+            let visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .files, captureProtected: captureProtected, initialFocusMessageIndex: switchToMediaTarget?.kind == .photoVideo ? switchToMediaTarget?.messageIndex : nil, jerkgramGlassEnabled: jerkgramGlassEnabled)
             paneNode = visualPaneNode
             visualPaneNode.ensureRectVisible = { sourceView, rect in
                 ensureRectVisible(sourceView, rect)
             }
         case .links:
-            paneNode = PeerInfoListPaneNode(context: context, updatedPresentationData: updatedPresentationData, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, tagMask: .webPage, ghostBaseGlassEnabled: ghostBaseGlassEnabled)
+            paneNode = PeerInfoListPaneNode(context: context, updatedPresentationData: updatedPresentationData, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, tagMask: .webPage, jerkgramGlassEnabled: jerkgramGlassEnabled)
         case .voice:
-            let visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .voiceAndVideoMessages, captureProtected: captureProtected, initialFocusMessageIndex: nil, ghostBaseGlassEnabled: ghostBaseGlassEnabled)
+            let visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .voiceAndVideoMessages, captureProtected: captureProtected, initialFocusMessageIndex: nil, jerkgramGlassEnabled: jerkgramGlassEnabled)
             paneNode = visualPaneNode
             visualPaneNode.ensureRectVisible = { sourceView, rect in
                 ensureRectVisible(sourceView, rect)
             }
         case .music:
-            let visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .music, captureProtected: captureProtected, initialFocusMessageIndex: nil, ghostBaseGlassEnabled: ghostBaseGlassEnabled)
+            let visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .music, captureProtected: captureProtected, initialFocusMessageIndex: nil, jerkgramGlassEnabled: jerkgramGlassEnabled)
             paneNode = visualPaneNode
             visualPaneNode.ensureRectVisible = { sourceView, rect in
                 ensureRectVisible(sourceView, rect)
@@ -574,10 +574,10 @@ private final class PeerInfoPendingPane {
             paneNode = visualPaneNode
         case .groupsInCommon:
             // The user the groups are shared with: on a secret chat's profile that is not the secret chat `peerId` names.
-            paneNode = PeerInfoGroupsInCommonPaneNode(context: context, peerId: data.peer?.id ?? peerId, chatControllerInteraction: chatControllerInteraction, openPeerContextAction: openPeerContextAction, groupsInCommonContext: data.groupsInCommon!, ghostBaseGlassEnabled: ghostBaseGlassEnabled)
+            paneNode = PeerInfoGroupsInCommonPaneNode(context: context, peerId: data.peer?.id ?? peerId, chatControllerInteraction: chatControllerInteraction, openPeerContextAction: openPeerContextAction, groupsInCommonContext: data.groupsInCommon!, jerkgramGlassEnabled: jerkgramGlassEnabled)
         case .members:
             if case let .longList(membersContext) = data.members {
-                paneNode = PeerInfoMembersPaneNode(context: context, peerId: peerId, membersContext: membersContext, ghostBaseGlassEnabled: ghostBaseGlassEnabled, addMemberAction: {
+                paneNode = PeerInfoMembersPaneNode(context: context, peerId: peerId, membersContext: membersContext, jerkgramGlassEnabled: jerkgramGlassEnabled, addMemberAction: {
                     openAddMemberAction()
                 }, action: { member, action in
                     requestPerformPeerMemberAction(member, action)
@@ -596,29 +596,6 @@ private final class PeerInfoPendingPane {
                 expandIfNeeded()
             }
             paneNode = chatPaneNode
-        case .ghostBaseProfileHistory,
-             .ghostBasePresence,
-             .ghostBaseGiftHistory,
-             .ghostBasePersonalChannel:
-            let kind: GhostBaseProfileReportPaneNode.Kind
-            switch key {
-            case .ghostBaseProfileHistory:
-                kind = .profileHistory
-            case .ghostBasePresence:
-                kind = .presence
-            case .ghostBaseGiftHistory:
-                kind = .giftHistory
-            case .ghostBasePersonalChannel:
-                kind = .personalChannel
-            default:
-                preconditionFailure()
-            }
-            paneNode = GhostBaseProfileReportPaneNode(
-                context: context,
-                peerId: peerId,
-                kind: kind,
-                personalChannel: data.personalChannel
-            )
         case .polls:
             let chatPaneNode = PeerInfoChatPaneNode(context: context, chatLocation: .peer(id: peerId), tag: .polls, externalWallpaper: chatExternalWallpaper, navigationController: chatControllerInteraction.navigationController)
             chatPaneNode.expandIfNeeded = {
@@ -643,10 +620,10 @@ private final class PeerInfoPendingPane {
 }
 
 public final class PeerInfoPaneContainerNode: ASDisplayNode, ASGestureRecognizerDelegate {
-    private var ghostBaseGlassEnabled: Bool
+    private var jerkgramGlassEnabled: Bool
     public var usesNativeGiftAppearance = false
 
-    private var jerkgramVisualRevision: UInt64 = 0
+    private var jerkgramAllowsBlur = false
     private let context: AccountContext
     private let peerId: EnginePeer.Id
     private let chatLocation: ChatLocation
@@ -814,22 +791,22 @@ public final class PeerInfoPaneContainerNode: ASDisplayNode, ASGestureRecognizer
     
     private let initialPaneKey: PeerInfoPaneKey?
     
-    public func updateJerkgramVisualState(glassEnabled: Bool, revision: UInt64) {
-        guard self.ghostBaseGlassEnabled != glassEnabled || self.jerkgramVisualRevision != revision else {
+    public func updateJerkgramVisualState(glassEnabled: Bool, allowsBlur: Bool) {
+        guard self.jerkgramGlassEnabled != glassEnabled || self.jerkgramAllowsBlur != allowsBlur else {
             return
         }
-        self.ghostBaseGlassEnabled = glassEnabled
-        self.jerkgramVisualRevision = revision
+        self.jerkgramGlassEnabled = glassEnabled
+        self.jerkgramAllowsBlur = allowsBlur
         for pane in self.currentPanes.values {
-            pane.updateJerkgramVisualState(glassEnabled: glassEnabled, revision: revision)
+            pane.updateJerkgramVisualState(glassEnabled: glassEnabled, allowsBlur: allowsBlur)
         }
         for pane in self.pendingPanes.values {
-            pane.pane.updateJerkgramVisualState(glassEnabled: glassEnabled, revision: revision)
+            pane.pane.updateJerkgramVisualState(glassEnabled: glassEnabled, allowsBlur: allowsBlur)
         }
     }
 
-    public init(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)?, peerId: EnginePeer.Id, chatLocation: ChatLocation, sharedMediaFromForumTopic: (EnginePeer.Id, Int64)?, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>, isMediaOnly: Bool, initialPaneKey: PeerInfoPaneKey?, initialStoryFolderId: Int64?, initialGiftCollectionId: Int64?, switchToMediaTarget: PeerInfoSwitchToMediaTarget?, ghostBaseGlassEnabled: Bool = false) {
-        self.ghostBaseGlassEnabled = ghostBaseGlassEnabled
+    public init(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)?, peerId: EnginePeer.Id, chatLocation: ChatLocation, sharedMediaFromForumTopic: (EnginePeer.Id, Int64)?, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>, isMediaOnly: Bool, initialPaneKey: PeerInfoPaneKey?, initialStoryFolderId: Int64?, initialGiftCollectionId: Int64?, switchToMediaTarget: PeerInfoSwitchToMediaTarget?, jerkgramGlassEnabled: Bool = false) {
+        self.jerkgramGlassEnabled = jerkgramGlassEnabled
         self.context = context
         self.updatedPresentationData = updatedPresentationData
         self.peerId = peerId
@@ -1164,7 +1141,7 @@ public final class PeerInfoPaneContainerNode: ASDisplayNode, ASGestureRecognizer
             }
         }
         
-        if self.ghostBaseGlassEnabled {
+        if self.jerkgramGlassEnabled {
             self.backgroundColor = .clear
         } else if self.drawsBackground {
             self.backgroundColor = backgroundColor
@@ -1256,7 +1233,7 @@ public final class PeerInfoPaneContainerNode: ASDisplayNode, ASGestureRecognizer
                     initialStoryFolderId: initialStoryFolderId,
                     initialGiftCollectionId: initialGiftCollectionId,
                     switchToMediaTarget: switchToMediaTarget,
-                    ghostBaseGlassEnabled: self.ghostBaseGlassEnabled,
+                    jerkgramGlassEnabled: self.jerkgramGlassEnabled,
                     usesNativeGiftAppearance: self.usesNativeGiftAppearance,
                     key: key,
                     hasBecomeReady: { [weak self] key in
@@ -1338,7 +1315,7 @@ public final class PeerInfoPaneContainerNode: ASDisplayNode, ASGestureRecognizer
                     }
                 }
                 pane.pane.node.frame = paneFrame
-                pane.pane.updateJerkgramVisualState(glassEnabled: self.ghostBaseGlassEnabled, revision: self.jerkgramVisualRevision)
+                pane.pane.updateJerkgramVisualState(glassEnabled: self.jerkgramGlassEnabled, allowsBlur: self.jerkgramAllowsBlur)
                 pane.pane.update(size: paneFrame.size, topInset: topInset + effectiveTabsHeight, sideInset: sideInset, bottomInset: bottomInset, deviceMetrics: deviceMetrics, visibleHeight: visibleHeight, isScrollingLockedAtTop: isScrollingLockedAtTop, expandProgress: expansionFraction, navigationHeight: navigationHeight, presentationData: self.paneLayoutPresentationData(key, presentationData), synchronous: true, transition: .immediate)
                 let paneNode = pane.pane.node
                 pane.pane.node.tabBarOffsetUpdated = { [weak self, weak paneNode] transition in
@@ -1355,7 +1332,7 @@ public final class PeerInfoPaneContainerNode: ASDisplayNode, ASGestureRecognizer
         
         for (key, pane) in self.pendingPanes {
             pane.pane.node.frame = paneFrame
-            pane.pane.updateJerkgramVisualState(glassEnabled: self.ghostBaseGlassEnabled, revision: self.jerkgramVisualRevision)
+            pane.pane.updateJerkgramVisualState(glassEnabled: self.jerkgramGlassEnabled, allowsBlur: self.jerkgramAllowsBlur)
             pane.pane.update(size: paneFrame.size, topInset: effectiveTabsHeight + topInset, sideInset: sideInset, bottomInset: bottomInset, deviceMetrics: deviceMetrics, visibleHeight: visibleHeight, isScrollingLockedAtTop: isScrollingLockedAtTop, expandProgress: expansionFraction, navigationHeight: navigationHeight, presentationData: self.paneLayoutPresentationData(key, presentationData), synchronous: self.currentPaneKey == nil, transition: .immediate)
             
             if pane.isReady {
@@ -1454,9 +1431,12 @@ public final class PeerInfoPaneContainerNode: ASDisplayNode, ASGestureRecognizer
                         paneCompletion()
                     })
                 }
-                pane.updateJerkgramVisualState(glassEnabled: self.ghostBaseGlassEnabled, revision: self.jerkgramVisualRevision)
+                pane.updateJerkgramVisualState(glassEnabled: self.jerkgramGlassEnabled, allowsBlur: self.jerkgramAllowsBlur)
                 pane.update(size: paneFrame.size, topInset: effectiveTabsHeight + topInset, sideInset: sideInset, bottomInset: bottomInset, deviceMetrics: deviceMetrics, visibleHeight: visibleHeight, isScrollingLockedAtTop: isScrollingLockedAtTop, expandProgress: expansionFraction, navigationHeight: navigationHeight, presentationData: self.paneLayoutPresentationData(key, presentationData), synchronous: paneWasAdded, transition: paneTransition)
             }
+            // Neighbours can already be mounted, with an identical cached
+            // layout. Always publish the selected pane after positioning it.
+            (pane.node as? PeerInfoListPaneNode)?.isCurrentMusicPane = key == self.currentPaneKey && availablePanes.contains(key)
         }
 
         var tabsOffset: CGFloat = 0.0
@@ -1548,14 +1528,6 @@ public final class PeerInfoPaneContainerNode: ASDisplayNode, ASGestureRecognizer
                             GiftsTabItemComponent(context: self.context, icons: icons, title: presentationData.strings.PeerInfo_PaneGifts, theme: presentationData.theme, tintsTitle: self.tintsTabTitles)
                         ))
                         canReorder = true
-                    case .ghostBaseProfileHistory:
-                        content = .title(HorizontalTabsComponent.Tab.Title(text: presentationData.strings.jerkgram.profileHistoryTab, entities: [], enableAnimations: false))
-                    case .ghostBasePresence:
-                        content = .title(HorizontalTabsComponent.Tab.Title(text: presentationData.strings.jerkgram.presenceHistoryTab, entities: [], enableAnimations: false))
-                    case .ghostBaseGiftHistory:
-                        content = .title(HorizontalTabsComponent.Tab.Title(text: presentationData.strings.jerkgram.giftHistoryTab, entities: [], enableAnimations: false))
-                    case .ghostBasePersonalChannel:
-                        content = .title(HorizontalTabsComponent.Tab.Title(text: presentationData.strings.jerkgram.personalChannelTab, entities: [], enableAnimations: false))
                     case .polls:
                         content = .title(HorizontalTabsComponent.Tab.Title(text: presentationData.strings.PeerInfo_PanePolls, entities: [], enableAnimations: false))
                     }
@@ -1652,7 +1624,7 @@ public final class PeerInfoPaneContainerNode: ASDisplayNode, ASGestureRecognizer
             pane.pane.node.accessibilityElementsHidden = true
             let paneTransition: ContainedViewLayoutTransition = .immediate
             paneTransition.updateFrame(node: pane.pane.node, frame: paneFrame)
-            pane.pane.updateJerkgramVisualState(glassEnabled: self.ghostBaseGlassEnabled, revision: self.jerkgramVisualRevision)
+            pane.pane.updateJerkgramVisualState(glassEnabled: self.jerkgramGlassEnabled, allowsBlur: self.jerkgramAllowsBlur)
             pane.pane.update(size: paneFrame.size, topInset: effectiveTabsHeight + topInset, sideInset: sideInset, bottomInset: bottomInset, deviceMetrics: deviceMetrics, visibleHeight: visibleHeight, isScrollingLockedAtTop: isScrollingLockedAtTop, expandProgress: expansionFraction, navigationHeight: navigationHeight, presentationData: self.paneLayoutPresentationData(key, presentationData), synchronous: true, transition: paneTransition)
         }
         

@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import AppBundle
 import Display
 import AsyncDisplayKit
 import SwiftSignalKit
@@ -17,6 +18,16 @@ import ListItemComponentAdaptor
 import ComponentDisplayAdapters
 import MultilineTextComponent
 
+// Same user silhouette and avatar generator as Telegram's chat filter editor.
+// Cache a single native-size image for the header and the three smaller tiles.
+public let winterNeutralAvatarImage: UIImage? = {
+    let colors = calculateAvatarColors(context: nil, explicitColorIndex: nil, peerId: nil,
+        nameColor: nil, icon: .none, theme: nil)
+    let icon = generateTintedImage(image: UIImage(bundleImageName: "Chat List/Filters/Contact"), color: .white)
+    return generateAvatarImage(size: CGSize(width: 104, height: 104), icon: icon, iconScale: 104.0 / 40.0,
+        color: .blue, customColors: colors)
+}()
+
 final class PeerNameColorProfilePreviewItem: ListViewItem, ItemListItem, ListItemComponentAdaptor.ItemGenerator {
     let context: AccountContext
     let theme: PresentationTheme
@@ -29,6 +40,7 @@ final class PeerNameColorProfilePreviewItem: ListViewItem, ItemListItem, ListIte
     let subtitleString: String?
     let files: [Int64: TelegramMediaFile]
     let nameDisplayOrder: PresentationPersonNameOrder
+    var avatarOverlay: ((UIView, CGRect, CGRect) -> Void)?
     let showBackground: Bool
     
     init(context: AccountContext, theme: PresentationTheme, componentTheme: PresentationTheme, strings: PresentationStrings, topInset: CGFloat, bottomInset: CGFloat, sectionId: ItemListSectionId, peer: EnginePeer?, subtitleString: String? = nil, files: [Int64: TelegramMediaFile], nameDisplayOrder: PresentationPersonNameOrder, showBackground: Bool) {
@@ -114,7 +126,21 @@ final class PeerNameColorProfilePreviewItem: ListViewItem, ItemListItem, ListIte
 
 final class PeerNameColorProfilePreviewItemNode: ListViewItemNode {
     private let background = ComponentView<Empty>()
+    private var previewViewport: CGRect {
+        guard case let .visible(fraction, rect) = visibility, fraction > 0 else { return .null }
+        // List visibility is relative to the row frame. Layout uses the node's bounds.
+        return rect.offsetBy(dx: bounds.minX, dy: bounds.minY)
+    }
+
+    override var visibility: ListViewItemNodeVisibility {
+        didSet {
+            if oldValue != visibility, let overlay = item?.avatarOverlay {
+                overlay(view, avatarNode.frame, previewViewport)
+            }
+        }
+    }
     private let avatarNode: AvatarNode
+    private var neutralAvatar: ASImageNode?
     private let title = ComponentView<Empty>()
     private let subtitle = ComponentView<Empty>()
     private var icon: ComponentView<Empty>?
@@ -125,6 +151,17 @@ final class PeerNameColorProfilePreviewItemNode: ListViewItemNode {
     private let maskNode: ASImageNode
     
     private var item: PeerNameColorProfilePreviewItem?
+    fileprivate var headerTheme: PresentationTheme? {
+        didSet {
+            if let headerTheme { self.updateSurface(theme: headerTheme) }
+        }
+    }
+
+    private func updateSurface(theme: PresentationTheme) {
+        self.backgroundNode.backgroundColor = theme.list.itemBlocksBackgroundColor
+        self.topStripeNode.backgroundColor = theme.list.itemBlocksSeparatorColor
+        self.bottomStripeNode.backgroundColor = theme.list.itemBlocksSeparatorColor
+    }
     
     init() {
         self.backgroundNode = ASDisplayNode()
@@ -151,7 +188,11 @@ final class PeerNameColorProfilePreviewItemNode: ListViewItemNode {
         return { [weak self] item, params, neighbors in
             let separatorHeight = UIScreenPixel
             
-            let contentSize = CGSize(width: params.width, height: 210.0 + item.topInset + item.bottomInset)
+            let neutral = item.avatarOverlay != nil && item.peer == nil
+            let avatarSize: CGFloat = 104.0
+            let avatarTop = item.topInset + 24.0
+            let height = neutral ? avatarTop * 2 + avatarSize : 210.0 + item.topInset + item.bottomInset
+            let contentSize = CGSize(width: params.width, height: height)
             var insets = itemListNeighborsGroupedInsets(neighbors, params)
             if params.width <= 320.0 {
                 insets.top = 0.0
@@ -168,11 +209,11 @@ final class PeerNameColorProfilePreviewItemNode: ListViewItemNode {
                     UIView.transition(with: self.view, duration: 0.2, options: UIView.AnimationOptions.transitionCrossDissolve, animations: {
                     })
                 }
+                if item.avatarOverlay == nil { self.item?.avatarOverlay?(self.view, self.avatarNode.frame, .null) }
                 self.item = item
+                self.isUserInteractionEnabled = item.avatarOverlay != nil
                     
-                self.backgroundNode.backgroundColor = item.theme.list.itemBlocksBackgroundColor
-                self.topStripeNode.backgroundColor = item.theme.list.itemBlocksSeparatorColor
-                self.bottomStripeNode.backgroundColor = item.theme.list.itemBlocksSeparatorColor
+                self.updateSurface(theme: self.headerTheme ?? item.theme)
 
                 if self.backgroundNode.supernode == nil {
                     self.addSubnode(self.backgroundNode)
@@ -247,8 +288,7 @@ final class PeerNameColorProfilePreviewItemNode: ListViewItemNode {
                 
                 let coverFrame = backgroundFrame.inset(by: UIEdgeInsets(top: 0.0, left: params.leftInset, bottom: 0.0, right: params.rightInset))
                 
-                let avatarSize: CGFloat = 104.0
-                let avatarFrame = CGRect(origin: CGPoint(x: floor((coverFrame.width - avatarSize) * 0.5), y: coverFrame.minY + item.topInset + 24.0), size: CGSize(width: avatarSize, height: avatarSize))
+                let avatarFrame = CGRect(origin: CGPoint(x: floor((coverFrame.width - avatarSize) * 0.5), y: coverFrame.minY + avatarTop), size: CGSize(width: avatarSize, height: avatarSize))
                 
                 let _ = self.background.update(
                     transition: .immediate,
@@ -286,14 +326,30 @@ final class PeerNameColorProfilePreviewItemNode: ListViewItemNode {
                     theme: item.theme,
                     peer: item.peer,
                     clipStyle: clipStyle,
-                    synchronousLoad: true,
+                    synchronousLoad: item.avatarOverlay == nil,
                     displayDimensions: avatarFrame.size
                 )
                 if self.avatarNode.supernode == nil {
                     self.addSubnode(self.avatarNode)
                 }
                 self.avatarNode.frame = avatarFrame.offsetBy(dx: coverFrame.minX, dy: 0.0)
+                self.avatarNode.isHidden = neutral
+                if neutral {
+                    if self.neutralAvatar == nil {
+                        let node = ASImageNode()
+                        node.displaysAsynchronously = false
+                        node.isUserInteractionEnabled = false
+                        node.image = winterNeutralAvatarImage
+                        self.addSubnode(node)
+                        self.neutralAvatar = node
+                    }
+                    self.neutralAvatar?.frame = self.avatarNode.frame
+                } else if let node = self.neutralAvatar {
+                    node.removeFromSupernode()
+                    self.neutralAvatar = nil
+                }
                 
+                item.avatarOverlay?(self.view, self.avatarNode.frame, self.previewViewport)
                 let premiumConfiguration = PremiumConfiguration.with(appConfiguration: item.context.currentAppConfiguration.with { $0 })
                 
                 enum CredibilityIcon {
@@ -400,6 +456,7 @@ final class PeerNameColorProfilePreviewItemNode: ListViewItemNode {
                 
                 let titleFrame = CGRect(origin: CGPoint(x: coverFrame.minX + floor((coverFrame.width - titleContentWidth) * 0.5), y: avatarFrame.maxY + 10.0), size: titleSize)
                 if let titleView = self.title.view {
+                    if item.avatarOverlay != nil { titleView.isHidden = neutral }
                     if titleView.superview == nil {
                         titleView.layer.anchorPoint = CGPoint(x: 0.0, y: 0.0)
                         self.view.addSubview(titleView)
@@ -431,6 +488,7 @@ final class PeerNameColorProfilePreviewItemNode: ListViewItemNode {
                     containerSize: iconSize
                 )
                 if let iconView = icon.view {
+                    if item.avatarOverlay != nil { iconView.isHidden = neutral }
                     if iconView.superview == nil {
                         self.view.addSubview(iconView)
                     }
@@ -457,6 +515,7 @@ final class PeerNameColorProfilePreviewItemNode: ListViewItemNode {
                 )
                 let subtitleFrame = CGRect(origin: CGPoint(x: coverFrame.minX + floor((coverFrame.width - subtitleSize.width) * 0.5), y: titleFrame.maxY + 3.0), size: subtitleSize)
                 if let subtitleView = self.subtitle.view {
+                    if item.avatarOverlay != nil { subtitleView.isHidden = neutral }
                     if subtitleView.superview == nil {
                         self.view.addSubview(subtitleView)
                     }
@@ -475,5 +534,100 @@ final class PeerNameColorProfilePreviewItemNode: ListViewItemNode {
     
     override func animateRemoved(_ currentTimestamp: Double, duration: Double) {
         self.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.15, removeOnCompletion: false)
+    }
+}
+
+public func winterProfilePreviewItem(context: AccountContext, data: PresentationData, section: ItemListSectionId,
+                                     peer: EnginePeer?, subtitle: String, overlay: @escaping (UIView, CGRect, CGRect) -> Void) -> ListViewItem {
+    let item = PeerNameColorProfilePreviewItem(context: context, theme: data.theme, componentTheme: data.theme,
+        strings: data.strings, topInset: 28, bottomInset: 15 + UIScreenPixel, sectionId: section, peer: peer,
+        subtitleString: subtitle, files: [:], nameDisplayOrder: data.nameDisplayOrder, showBackground: true)
+    item.avatarOverlay = overlay
+    return item
+}
+
+// The same standalone profile node that backs UserAppearanceScreen, hosted
+// above the scrolling list. Compact layouts retain the ordinary scrolling row.
+public final class WinterAppearanceHeader: ItemListControllerHeaderItem {
+    fileprivate let item: PeerNameColorProfilePreviewItem
+    fileprivate let navigationHeight: () -> CGFloat
+    private let selection: String?
+
+    public init(context: AccountContext, data: PresentationData, peer: EnginePeer?, subtitle: String,
+                selection: String?, navigationHeight: @escaping () -> CGFloat,
+                overlay: @escaping (UIView, CGRect, CGRect) -> Void) {
+        self.selection = selection
+        self.navigationHeight = navigationHeight
+        self.item = PeerNameColorProfilePreviewItem(context: context, theme: data.theme, componentTheme: data.theme,
+            strings: data.strings, topInset: 28, bottomInset: 15 + UIScreenPixel, sectionId: 0, peer: peer,
+            subtitleString: subtitle, files: [:], nameDisplayOrder: data.nameDisplayOrder, showBackground: true)
+        self.item.avatarOverlay = overlay
+    }
+
+    public func isEqual(to other: ItemListControllerHeaderItem) -> Bool {
+        guard let other = other as? WinterAppearanceHeader else { return false }
+        return self.item == other.item && self.item.subtitleString == other.item.subtitleString && self.selection == other.selection
+    }
+
+    public func node(current: ItemListControllerHeaderItemNode?) -> ItemListControllerHeaderItemNode {
+        if let node = current as? WinterAppearanceHeaderNode {
+            node.header = self
+            return node
+        }
+        return WinterAppearanceHeaderNode(header: self)
+    }
+}
+
+private final class WinterAppearanceHeaderNode: ItemListControllerHeaderItemNode, ItemListHeaderItemNode {
+    var header: WinterAppearanceHeader
+    private let preview = PeerNameColorProfilePreviewItemNode()
+    private var previousPeer: EnginePeer.Id?
+    private var top = true
+
+    func updateTheme(theme: PresentationTheme) {
+        preview.headerTheme = theme
+    }
+
+    init(header: WinterAppearanceHeader) {
+        self.header = header
+        super.init()
+        addSubnode(preview)
+        preview.layer.cornerCurve = .continuous
+        preview.layer.cornerRadius = 26
+        preview.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+    }
+
+    override func updateLayout(layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) -> CGFloat {
+        let margins = layout.listSideMargins(base: max(16, floor((layout.size.width - 674) / 2)))
+        let width = max(1, layout.size.width - margins.left - margins.right)
+        let params = ListViewItemLayoutParams(width: width, leftInset: 0, rightInset: 0, availableHeight: 10000, isStandalone: true)
+        let (result, apply) = preview.asyncLayout()(header.item, params, ItemListNeighbors(top: .none, bottom: .none))
+        let frame = CGRect(origin: CGPoint(x: margins.left, y: header.navigationHeight() + 12), size: result.contentSize)
+        let changed = !preview.bounds.isEmpty && previousPeer != header.item.peer?.id
+        let oldView = changed && !UIAccessibility.isReduceMotionEnabled ? preview.view.snapshotView(afterScreenUpdates: false) : nil
+        previousPeer = header.item.peer?.id
+        preview.contentSize = result.contentSize
+        preview.insets = result.insets
+        transition.updateFrame(node: preview, frame: frame)
+        preview.visibility = .visible(1, CGRect(origin: .zero, size: frame.size))
+        apply(.None)
+        if let oldView {
+            animateAppearanceSectionChange(container: preview.view, snapshot: oldView, height: layout.size.height)
+        }
+        // ItemList adds its own first block inset (24 pt).
+        return frame.height + 12 - (24 + UIScreenPixel)
+    }
+
+    override func updateContentOffset(_ contentOffset: CGFloat, transition: ContainedViewLayoutTransition) {
+        let atTop = contentOffset < 8
+        if atTop != top {
+            top = atTop
+            preview.layer.maskedCorners = top ? [.layerMinXMinYCorner, .layerMaxXMinYCorner] :
+                [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        }
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        return preview.frame.contains(point)
     }
 }

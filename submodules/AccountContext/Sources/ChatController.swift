@@ -83,6 +83,9 @@ public final class ChatMessageItemAssociatedData: Equatable {
     /// waiting for a double tap, so the host's tap fires.
     public let hostHandlesGestures: Bool
     public let isParticipant: Bool
+    // A history transaction freezes compact time precision for all its rows.
+    // Standalone items without that transaction retain the account fallback.
+    public let compactMessageSeconds: Bool?
     public let invitedOn: Int32?
     
     public init(
@@ -126,6 +129,7 @@ public final class ChatMessageItemAssociatedData: Equatable {
         accountCountry: String? = nil,
         isParticipant: Bool = false,
         invitedOn: Int32? = nil,
+        compactMessageSeconds: Bool? = nil,
         hidesBubbleBackground: Bool = false,
         hidesAuthorHeader: Bool = false,
         hidesShareButton: Bool = false,
@@ -177,6 +181,7 @@ public final class ChatMessageItemAssociatedData: Equatable {
         self.hostHandlesGestures = hostHandlesGestures
         self.isParticipant = isParticipant
         self.invitedOn = invitedOn
+        self.compactMessageSeconds = compactMessageSeconds
     }
     
     public static func == (lhs: ChatMessageItemAssociatedData, rhs: ChatMessageItemAssociatedData) -> Bool {
@@ -300,7 +305,7 @@ public final class ChatMessageItemAssociatedData: Equatable {
         if lhs.isParticipant != rhs.isParticipant {
             return false
         }
-        if lhs.invitedOn != rhs.invitedOn {
+        if lhs.compactMessageSeconds != rhs.compactMessageSeconds || lhs.invitedOn != rhs.invitedOn {
             return false
         }
         return true
@@ -1409,7 +1414,7 @@ public protocol ChatCustomContentsProtocol: AnyObject {
     var kind: ChatCustomContentsKind { get }
     var historyView: Signal<(EngineRawMessageHistoryView, EngineViewUpdateType), NoError> { get }
     var messageLimit: Int? { get }
-    var ghostBaseSuppressSearchJump: Bool { get }
+    var suppressesSourceJump: Bool { get }
     
     func enqueueMessages(messages: [EnqueueMessage])
     func deleteMessages(ids: [EngineMessage.Id])
@@ -1425,7 +1430,7 @@ public protocol ChatCustomContentsProtocol: AnyObject {
 }
 
 public extension ChatCustomContentsProtocol {
-    var ghostBaseSuppressSearchJump: Bool {
+    var suppressesSourceJump: Bool {
         return false
     }
 }

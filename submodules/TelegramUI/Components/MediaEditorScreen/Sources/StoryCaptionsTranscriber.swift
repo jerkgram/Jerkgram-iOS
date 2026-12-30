@@ -106,7 +106,7 @@ private final class StoryCaptionsJob {
     private var isBlocked = false
 
     private var generation = 0
-    private var transcription: ChatInputDictationMessageTranscription?
+    private var transcription: MessageTranscriber?
 
     init(context: AccountContext, asset: AVAsset, windowStart: Double, status: @escaping (StoryCaptionsStatus) -> Void) {
         self.context = context
@@ -208,8 +208,7 @@ private final class StoryCaptionsJob {
         self.generation += 1
         if let transcription = self.transcription {
             self.transcription = nil
-            transcription.transcriber.cancel()
-            transcription.cancelPreparation()
+            transcription.cancel()
         }
     }
 
@@ -225,7 +224,7 @@ private final class StoryCaptionsJob {
         })
         self.transcription = transcription
 
-        transcription.transcriber.transcribe(samples, callbackQueue: DispatchQueue.main, downloadProgress: { [weak self] value in
+        transcription.transcribe(samples, callbackQueue: DispatchQueue.main, downloadProgress: { [weak self] value in
             guard let self, !self.isDone, self.generation == generation else {
                 return
             }

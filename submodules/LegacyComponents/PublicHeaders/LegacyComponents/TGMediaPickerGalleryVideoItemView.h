@@ -4,6 +4,7 @@
 #import <AVFoundation/AVFoundation.h>
 
 @protocol TGMediaEditableItem;
+@class TGMediaEditingContext;
 @protocol TGPhotoDrawingEntitiesView;
 
 @interface TGMediaPickerGalleryVideoItemView : TGModernGalleryItemView <TGModernGalleryEditableItemView>
@@ -22,6 +23,17 @@
 - (void)playIfAvailable;
 
 - (void)setPlayButtonHidden:(bool)hidden animated:(bool)animated;
+- (bool)itemIsLivePhoto;
+- (void)jgToggleRound;
++ (bool)jgPrepareRoundDraft:(TGMediaEditingContext *)draft
+                    source:(TGMediaEditingContext *)source
+                      item:(id<TGMediaEditableItem>)item
+                      size:(CGSize)size
+                  duration:(NSTimeInterval)duration
+                  position:(NSTimeInterval)position
+                 trimStart:(NSTimeInterval)trimStart
+                   trimEnd:(NSTimeInterval)trimEnd NS_SWIFT_NAME(jgPrepareRoundDraft(_:source:item:size:duration:position:trimStart:trimEnd:));
+- (void)jgCommitRoundCrop;
 - (void)toggleSendAsGif:(bool)showTooltip;
 
 - (void)setScrubbingPanelApperanceLocked:(bool)locked;

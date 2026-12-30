@@ -8,7 +8,7 @@ import AccountContext
 import TelegramUIPreferences
 import TelegramCore
 
-public func chatListFilterItems(context: AccountContext, filters: Signal<[ChatListFilter], NoError>? = nil) -> Signal<(Int, [(ChatListFilter, Int, Bool)]), NoError> {
+public func chatListFilterItems(context: AccountContext) -> Signal<(Int, [(ChatListFilter, Int, Bool)]), NoError> {
     // A folder never names a secret chat. ChatListFilterPredicate resolves a secret chat's identity
     // to its associated cloud user, so including or excluding the user silently does the same to the
     // secret chat; and a folder can pin one, which ChatListFilterIncludePeers deliberately keeps out
@@ -17,7 +17,7 @@ public func chatListFilterItems(context: AccountContext, filters: Signal<[ChatLi
     //
     // The folder users' secret chats are observed (`associatedPeerIds`), so one created later is picked up in
     // the transaction that stores it. A secret chat a folder names keeps the user it was created with.
-    return (filters ?? context.engine.peers.updatedChatListFilters())
+    return context.engine.peers.updatedChatListFilters()
     |> distinctUntilChanged
     |> mapToSignal { filters -> Signal<([ChatListFilter], ChatListFilterBadgeSecretChats), NoError> in
         var folderUserIds = Set<EnginePeer.Id>()
@@ -355,13 +355,4 @@ func chatListFilterBadgeCorrection(data: ChatListFilterData, accountPeerId: Engi
         unmuted += (isShown && !chat.isMuted ? 1 : 0) - (isCountedByUnmutedTotals ? 1 : 0)
     }
     return (count, unmuted)
-}
-
-// Metadata and unread tuples are emitted from the same presentation snapshot.
-func jerkgramChatListFilterItems(context: AccountContext) -> Signal<(JerkgramChatListFilterSnapshot, (Int, [(ChatListFilter, Int, Bool)])), NoError> {
-    return context.engine.peers.updatedJerkgramChatListFilters()
-    |> mapToSignal { snapshot in
-        return chatListFilterItems(context: context, filters: .single(snapshot.filters))
-        |> map { (snapshot, $0) }
-    }
 }

@@ -224,7 +224,7 @@ final class ChatListV2HeaderHost {
     }
 
     private var currentAllowsAvatarsExpansion: Bool {
-        return chatListV2AllowsAvatarsExpansion(startedAtTop: self.allowsAvatarsExpansion, storiesUnlocked: self.headerView?.storiesUnlocked ?? false)
+        return self.storySubscriptions != nil && chatListV2AllowsAvatarsExpansion(startedAtTop: self.allowsAvatarsExpansion, storiesUnlocked: self.headerView?.storiesUnlocked ?? false)
     }
 
     /// The header's pass for the bake. Every apply after a recording, and every recorded vertex, forces the pass: the
@@ -256,7 +256,7 @@ final class ChatListV2HeaderHost {
         guard let headerView = self.headerView else {
             return
         }
-        let allowsAvatarsExpansion = chatListV2AllowsAvatarsExpansion(startedAtTop: self.allowsAvatarsExpansion, storiesUnlocked: headerView.storiesUnlocked)
+        let allowsAvatarsExpansion = self.currentAllowsAvatarsExpansion
         headerView.applyScroll(offset: chatListV2HeaderInput(offset), allowAvatarsExpansion: allowsAvatarsExpansion, forceUpdate: forceUpdate, transition: transition)
     }
 }

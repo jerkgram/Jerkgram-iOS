@@ -11,7 +11,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>JerkGram</string>
+	<string>${APP_NAME}</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -194,7 +194,7 @@
 				<string>BlueIcon@3x.png</string>
 			</array>
 			<key>UTTypeIdentifier</key>
-			<string>ph.telegra.Telegraph.theme</string>
+			<string>org.telegram.Telegram-iOS.theme</string>
 			<key>UTTypeTagSpecification</key>
 			<dict>
 				<key>public.filename-extension</key>

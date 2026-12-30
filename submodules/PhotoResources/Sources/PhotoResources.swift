@@ -2955,6 +2955,18 @@ public func chatWebFileImage(account: Account, file: TelegramMediaWebFile) -> Si
 
 private let precomposedSmallAlbumArt = Atomic<UIImage?>(value: nil)
 
+// Use the logical reader for both plaintext and encrypted MediaBox
+// representations. A preview or remote response is not a trusted file.
+private func albumCoverBytes(_ reader: MediaBoxFileReader?) -> Data? {
+    guard let reader, (1 ... Int64(16 * 1024 * 1024)).contains(reader.contentSize) else { return nil }
+    var data = Data(count: Int(reader.contentSize))
+    let read = data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) -> Int in
+        guard let start = bytes.baseAddress else { return 0 }
+        return reader.read(start, count: bytes.count, at: 0)
+    }
+    return read == data.count ? data : nil
+}
+
 public func albumArtThumbnailData(engine: TelegramEngine, thumbnail: ExternalMusicAlbumArtResource, attemptSynchronously: Bool = false) -> Signal<Data?, NoError> {
     return engine.resources.custom(
         id: thumbnail.id.stringRepresentation,
@@ -2965,7 +2977,7 @@ public func albumArtThumbnailData(engine: TelegramEngine, thumbnail: ExternalMus
     )
     |> mapToSignal { data in
         if data.isComplete {
-            let loadedData: Data? = try? Data(contentsOf: URL(fileURLWithPath: data.path), options: [])
+            let loadedData: Data? = albumCoverBytes(data.reader())
             return .single(loadedData)
         } else {
             return .single(nil)
@@ -2989,7 +3001,7 @@ private func albumArtFullSizeDatas(engine: TelegramEngine, file: FileMediaRefere
     |> take(1)
     |> mapToSignal { data in
         if data.isComplete {
-            let loadedData: Data? = try? Data(contentsOf: URL(fileURLWithPath: data.path), options: [])
+            let loadedData: Data? = albumCoverBytes(data.reader())
             return .single(Tuple(nil, loadedData, true))
         } else {
             return combineLatest(
@@ -3010,10 +3022,10 @@ private func albumArtFullSizeDatas(engine: TelegramEngine, file: FileMediaRefere
             )
             |> mapToSignal { thumbnail, fullSize in
                 if fullSize.isComplete {
-                    let loadedData: Data? = try? Data(contentsOf: URL(fileURLWithPath: fullSize.path), options: [])
+                    let loadedData: Data? = albumCoverBytes(fullSize.reader())
                     return .single(Tuple(nil, loadedData, true))
                 } else if thumbnail.isComplete {
-                    let loadedData: Data? = try? Data(contentsOf: URL(fileURLWithPath: thumbnail.path), options: [])
+                    let loadedData: Data? = albumCoverBytes(thumbnail.reader())
                     return .single(Tuple(loadedData, nil, false))
                 } else {
                     return .single(Tuple(nil, nil, false))
@@ -3022,7 +3034,7 @@ private func albumArtFullSizeDatas(engine: TelegramEngine, file: FileMediaRefere
         }
     }
     |> distinctUntilChanged(isEqual: { lhs, rhs in
-        if (lhs._0 == nil && lhs._1 == nil) && (rhs._0 == nil && rhs._1 == nil) {
+        if lhs._2 == rhs._2 && (lhs._0 == nil && lhs._1 == nil) && (rhs._0 == nil && rhs._1 == nil) {
             return true
         } else {
             return false
@@ -3078,7 +3090,7 @@ public func playerAlbumArt(engine: TelegramEngine, fileReference: FileMediaRefer
         |> then(
             postbox.mediaBox.cachedResourceRepresentation(fileReference.media.resource, representation: CachedAlbumArtworkRepresentation(size: size), complete: false, fetch: true)
             |> map { data -> Data? in
-                if data.complete, let fileData = try? Data(contentsOf: URL(fileURLWithPath: data.path), options: .mappedRead) {
+                if data.complete, let fileData = albumCoverBytes(data.reader()) {
                     return fileData
                 } else {
                     return nil
@@ -3098,7 +3110,7 @@ public func playerAlbumArt(engine: TelegramEngine, fileReference: FileMediaRefer
         return Signal<Data?, NoError> { subscriber in
             let fetchedDisposable = fetchedThumbnail.start()
             let thumbnailDisposable = postbox.mediaBox.resourceData(thumbnailResource, attemptSynchronously: attemptSynchronously).start(next: { next in
-                subscriber.putNext(next.size == 0 ? nil : try? Data(contentsOf: URL(fileURLWithPath: next.path), options: []))
+                subscriber.putNext(next.complete ? albumCoverBytes(next.reader()) : nil)
             }, error: subscriber.putError, completed: subscriber.putCompletion)
 
             return ActionDisposable {
@@ -3110,13 +3122,14 @@ public func playerAlbumArt(engine: TelegramEngine, fileReference: FileMediaRefer
 
     var immediateArtworkData: Signal<Tuple3<Data?, Data?, Bool>, NoError> = .single(Tuple(nil, nil, false))
 
-    if let fileReference = fileReference, thumbnail, smallestImageRepresentation(fileReference.media.previewRepresentations) != nil {
+    let canFetchAlbum = albumArt.map { !$0.thumbnailResource.title.isEmpty && !$0.thumbnailResource.performer.isEmpty } ?? false
+    if let fileReference, (thumbnail || !canFetchAlbum), smallestImageRepresentation(fileReference.media.previewRepresentations) != nil {
         let thumbnail = previewArtworkData(fileReference: fileReference)
         immediateArtworkData = thumbnail
         |> map { thumbnailData in
             return Tuple(thumbnailData, nil, false)
         }
-    } else if let albumArt = albumArt, !albumArt.thumbnailResource.title.isEmpty && !albumArt.thumbnailResource.performer.isEmpty {
+    } else if let albumArt, canFetchAlbum {
         if thumbnail {
             immediateArtworkData = albumArtThumbnailData(engine: engine, thumbnail: albumArt.thumbnailResource, attemptSynchronously: attemptSynchronously)
             |> map { thumbnailData in
@@ -3136,17 +3149,10 @@ public func playerAlbumArt(engine: TelegramEngine, fileReference: FileMediaRefer
             )
             |> map { remoteArtworkData, previewData in
                 let remoteFullSizeData = remoteArtworkData._1
-                let shouldUsePreviewFallback: Bool
-                if remoteArtworkData._2 {
-                    if let remoteFullSizeData = remoteFullSizeData {
-                        shouldUsePreviewFallback = remoteFullSizeData.isEmpty
-                    } else {
-                        shouldUsePreviewFallback = true
-                    }
-                } else {
-                    shouldUsePreviewFallback = false
-                }
-
+                // Prefer a usable local preview while the remote album is
+                // pending or absent, including a failed full-size read.
+                let shouldUsePreviewFallback = (remoteFullSizeData?.isEmpty ?? true)
+                    && (remoteArtworkData._0?.isEmpty ?? true) && previewData != nil
                 if shouldUsePreviewFallback {
                     return Tuple(previewData, nil, false)
                 } else {

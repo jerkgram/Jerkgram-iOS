@@ -410,38 +410,6 @@ private func peerInfoStatusWithHiddenCommunityPrefix(_ status: PeerInfoStatusDat
     return status
 }
 
-
-private func ghostBaseAppendingProfilePanes(
-    _ availablePanes: [PeerInfoPaneKey],
-    peer: EnginePeer?,
-    personalChannel: PeerInfoPersonalChannelData?,
-    isSettings: Bool
-) -> [PeerInfoPaneKey] {
-    if isSettings {
-        return availablePanes
-    }
-
-    guard let peer, case .user = peer else {
-        return availablePanes
-    }
-
-    var result = availablePanes
-    for key in [
-        PeerInfoPaneKey.ghostBaseProfileHistory,
-        PeerInfoPaneKey.ghostBasePresence,
-        PeerInfoPaneKey.ghostBaseGiftHistory
-    ] where !result.contains(key) {
-        result.append(key)
-    }
-
-    if personalChannel != nil,
-       !result.contains(.ghostBasePersonalChannel) {
-        result.append(.ghostBasePersonalChannel)
-    }
-
-    return result
-}
-
 public final class PeerInfoScreenData {
     public let peer: EnginePeer?
     public let chatPeer: EnginePeer?
@@ -474,9 +442,15 @@ public final class PeerInfoScreenData {
     public let hasBotPreviewItems: Bool
     public let isPremiumRequiredForStoryPosting: Bool
     public let personalChannel: PeerInfoPersonalChannelData?
-    public let starsState: StarsContext.State?
+    public let starsState: JerkgramLocalStarsBalance.Presentation?
     public let tonState: StarsContext.State?
     public let walletBalance: Int64?
+    private let localGram: JerkgramLocalGramBalance.OwnerBalance?
+
+    public func localGramBalance(for context: AccountContext) -> Int64? {
+        return self.localGram?.value(accountPeerId: context.account.jerkgramPreferenceId, isOwnPeer: self.peer?.id == context.account.peerId)
+    }
+
     public let starsRevenueStatsState: StarsRevenueStats?
     public let starsRevenueStatsContext: StarsRevenueStatsContext?
     public let revenueStatsState: StarsRevenueStats?
@@ -507,7 +481,7 @@ public final class PeerInfoScreenData {
         }
     }
     
-    public func withPresentationPeer(_ peer: EnginePeer?, chatPeer: EnginePeer?, savedMessagesPeer: EnginePeer?, isSettings: Bool) -> PeerInfoScreenData {
+    public func withPresentationPeer(_ peer: EnginePeer?, chatPeer: EnginePeer?, savedMessagesPeer: EnginePeer?) -> PeerInfoScreenData {
         let result = PeerInfoScreenData(
             peer: peer,
             chatPeer: chatPeer,
@@ -557,9 +531,9 @@ public final class PeerInfoScreenData {
             businessConnectedBot: self.businessConnectedBot,
             sharedMediaPeer: self.sharedMediaPeer,
             walletBalance: self.walletBalance,
+            localGram: self.localGram,
             agentSettingsContext: self.agentSettingsContext,
-            agentState: self.agentState,
-            isSettings: isSettings
+            agentState: self.agentState
         )
         result.forceIsContact = self.forceIsContact
         return result
@@ -598,7 +572,7 @@ public final class PeerInfoScreenData {
         hasBotPreviewItems: Bool,
         isPremiumRequiredForStoryPosting: Bool,
         personalChannel: PeerInfoPersonalChannelData?,
-        starsState: StarsContext.State?,
+        starsState: JerkgramLocalStarsBalance.Presentation?,
         tonState: StarsContext.State?,
         starsRevenueStatsState: StarsRevenueStats?,
         starsRevenueStatsContext: StarsRevenueStatsContext?,
@@ -614,9 +588,9 @@ public final class PeerInfoScreenData {
         businessConnectedBot: EnginePeer?,
         sharedMediaPeer: EnginePeer? = nil,
         walletBalance: Int64? = nil,
+        localGram: JerkgramLocalGramBalance.OwnerBalance? = nil,
         agentSettingsContext: AgentSettingsContext? = nil,
-        agentState: AgentSettingsContext.State? = nil,
-        isSettings: Bool = false
+        agentState: AgentSettingsContext.State? = nil
     ) {
         self.peer = peer
         self.chatPeer = chatPeer
@@ -628,12 +602,7 @@ public final class PeerInfoScreenData {
         self.threadNotificationSettings = threadNotificationSettings
         self.globalNotificationSettings = globalNotificationSettings
         self._isContact = isContact
-        self.availablePanes = ghostBaseAppendingProfilePanes(
-            availablePanes,
-            peer: peer,
-            personalChannel: personalChannel,
-            isSettings: isSettings
-        )
+        self.availablePanes = availablePanes
         self.groupsInCommon = groupsInCommon
         self.linkedDiscussionPeer = linkedDiscussionPeer
         self.linkedMonoforumPeer = linkedMonoforumPeer
@@ -658,6 +627,7 @@ public final class PeerInfoScreenData {
         self.starsState = starsState
         self.tonState = tonState
         self.walletBalance = walletBalance
+        self.localGram = localGram
         self.starsRevenueStatsState = starsRevenueStatsState
         self.starsRevenueStatsContext = starsRevenueStatsContext
         self.revenueStatsState = revenueStatsState
@@ -1049,9 +1019,12 @@ public func peerInfoScreenSettingsData(context: AccountContext, peerId: EnginePe
         }
     }
 
-    let starsState: Signal<StarsContext.State?, NoError>
+    let starsState: Signal<JerkgramLocalStarsBalance.Presentation?, NoError>
     if let starsContext {
-        starsState = starsContext.state
+        starsState = JerkgramLocalStarsBalance.presentation(
+            accountPeerId: context.account.jerkgramPreferenceId,
+            native: starsContext.state |> map { $0?.balance }
+        )
     } else {
         starsState = .single(nil)
     }
@@ -1076,6 +1049,9 @@ public func peerInfoScreenSettingsData(context: AccountContext, peerId: EnginePe
         walletBalance = .single(nil)
     }
     
+    let localGram: Signal<JerkgramLocalGramBalance.OwnerBalance?, NoError> = peerId == context.account.peerId
+        ? JerkgramLocalGramBalance.ownerBalance(accountPeerId: context.account.jerkgramPreferenceId)
+        : .single(nil)
     let profileGiftsContext = ProfileGiftsContext(account: context.account, peerId: peerId)
     
     let businessConnectedBot = context.engine.data.subscribe(
@@ -1119,9 +1095,10 @@ public func peerInfoScreenSettingsData(context: AccountContext, peerId: EnginePe
         starsState,
         tonState,
         businessConnectedBot,
-        walletBalance
+        combineLatest(walletBalance, localGram)
     )
-    |> map { peerView, accountsAndPeers, accountSessions, privacySettings, sharedPreferences, notifications, stickerPacks, hasPassport, accountPreferences, suggestions, limits, hasPassword, isPowerSavingEnabled, hasStories, bots, personalChannel, starsState, tonState, businessConnectedBot, walletBalance -> PeerInfoScreenData in
+    |> map { peerView, accountsAndPeers, accountSessions, privacySettings, sharedPreferences, notifications, stickerPacks, hasPassport, accountPreferences, suggestions, limits, hasPassword, isPowerSavingEnabled, hasStories, bots, personalChannel, starsState, tonState, businessConnectedBot, walletAndLocalGram -> PeerInfoScreenData in
+        let (walletBalance, localGram) = walletAndLocalGram
         let (notificationExceptions, notificationsAuthorizationStatus, notificationsWarningSuppressed, contactsWarning) = notifications
         let (featuredStickerPacks, archivedStickerPacks) = stickerPacks
         
@@ -1217,7 +1194,7 @@ public func peerInfoScreenSettingsData(context: AccountContext, peerId: EnginePe
             savedMusicState: nil,
             managedByBot: nil,
             businessConnectedBot: businessConnectedBot,
-            isSettings: true
+            localGram: localGram
         )
     }
 }
@@ -1675,6 +1652,9 @@ public func peerInfoScreenData(
                 sharedMediaPeer = .single(nil)
             }
             
+            let localGram: Signal<JerkgramLocalGramBalance.OwnerBalance?, NoError> = isMyProfile && peerId == context.account.peerId
+                ? JerkgramLocalGramBalance.ownerBalance(accountPeerId: context.account.jerkgramPreferenceId)
+                : .single(nil)
             let walletBalance: Signal<Int64?, NoError>
             if isMyProfile, peerId == context.account.peerId, let walletContext = context.walletContext {
                 walletBalance = walletContext.state
@@ -1714,10 +1694,10 @@ public func peerInfoScreenData(
                 premiumGiftOptions,
                 webAppPermissions,
                 savedMusicContext.state,
-                combineLatest(businessConnectedBot, walletBalance, agentState)
+                combineLatest(businessConnectedBot, walletBalance, agentState, localGram)
             )
             |> mapToSignal { peerView, availablePanes, globalNotificationSettings, encryptionKeyFingerprint, status, hasStories, hasStoryArchive, recommendedBots, accountIsPremium, savedMessagesPeer, hasSavedMessagesChats, hasSavedMessages, hasSavedMessageTags, hasBotPreviewItems, personalChannel, privacySettings, starsRevenueContextAndState, revenueContextAndState, premiumGiftOptions, webAppPermissions, savedMusicState, businessConnectedBotAndWalletBalanceAndAgentState -> Signal<PeerInfoScreenData, NoError> in
-                let (businessConnectedBot, walletBalance, agentState) = businessConnectedBotAndWalletBalanceAndAgentState
+                let (businessConnectedBot, walletBalance, agentState, localGram) = businessConnectedBotAndWalletBalanceAndAgentState
                 var availablePanes = availablePanes
                 if isMyProfile {
                     availablePanes?.insert(.stories, at: 0)
@@ -1904,6 +1884,7 @@ public func peerInfoScreenData(
                         businessConnectedBot: businessConnectedBot,
                         sharedMediaPeer: sharedMediaPeer,
                         walletBalance: walletBalance,
+                        localGram: localGram,
                         agentSettingsContext: agentSettingsContext,
                         agentState: agentState
                     )
@@ -2606,21 +2587,6 @@ public func peerInfoScreenData(
 /// of the profile. A profile opened from a channel's direct messages lists that channel's thread,
 /// not the private chat, so it follows the direct-messages channel's own protection (which cannot
 /// be enabled today) and never the private chat's.
-public enum JerkgramProfileCapturePolicy {
-    public static func isProtected(nativeProtected: Bool) -> Bool {
-        guard nativeProtected else { return false }
-        return !JerkgramProtectedContentPolicy.allowsCapture
-    }
-}
-
-public func peerInfoDisablesScreenshots(data: PeerInfoScreenData, peerId: EnginePeer.Id, sharedMediaFromForumTopic: (EnginePeer.Id, Int64)?) -> Bool {
-    let nativeProtected = peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: sharedMediaFromForumTopic)
-    if peerId.namespace == Namespaces.Peer.SecretChat {
-        return nativeProtected
-    }
-    return JerkgramProfileCapturePolicy.isProtected(nativeProtected: nativeProtected)
-}
-
 public func peerInfoIsCopyProtected(data: PeerInfoScreenData, sharedMediaFromForumTopic: (EnginePeer.Id, Int64)?) -> Bool {
     if sharedMediaFromForumTopic != nil {
         return data.sharedMediaPeer?.isCopyProtectionEnabled ?? false
@@ -2631,7 +2597,7 @@ public func peerInfoIsCopyProtected(data: PeerInfoScreenData, sharedMediaFromFor
     } else if let peer = data.peer, peer.isCopyProtectionEnabled {
         isCopyProtected = true
     }
-    return isCopyProtected
+    return isCopyProtected && !JerkgramProtectedContentPolicy.allowsCapture()
 }
 
 public func canEditPeerInfo(context: AccountContext, peer: EnginePeer?, chatLocation: ChatLocation, threadData: MessageHistoryThreadData?) -> Bool {

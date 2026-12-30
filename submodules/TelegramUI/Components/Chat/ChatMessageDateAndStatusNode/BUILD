@@ -42,6 +42,11 @@ swift_library(
     ]),
     deps = [
         ":ChatMessageDateAndStatusNode",
+        "//submodules/SSignalKit/SwiftSignalKit",
+        "//submodules/TelegramUIPreferences",
+        "//submodules/AccountContext",
+        "//submodules/TelegramCore",
+        "//submodules/TelegramPresentationData",
     ],
 )
 

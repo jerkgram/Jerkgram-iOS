@@ -5,6 +5,7 @@ import TelegramPresentationData
 import ContextUI
 import AppBundle
 import ProfileModel
+import PresentationDataUtils
 
 /// How a menu item looks: today's title, icon and text style for each kind (report I §2–§4).
 struct ProfileMenuItemAppearance {
@@ -213,6 +214,8 @@ func profileMenuItemAppearance(_ item: ProfileMenuItem, strings: PresentationStr
         return ProfileMenuItemAppearance(text: strings.GroupInfo_ActionRestrict, icon: contextIcon("Restrict"), actsAfterDismissal: true)
     case .memberRemove:
         return ProfileMenuItemAppearance(text: strings.GroupInfo_ActionRemove, icon: contextIcon("Delete", destructive: true), actsAfterDismissal: true)
+    case .deleteForOtherOnly:
+        return ProfileMenuItemAppearance(text: retainedConversationTitle(strings: strings, peerName: peerName), icon: noIcon, actsAfterDismissal: true)
     case .deleteForEveryone:
         return ProfileMenuItemAppearance(text: strings.Conversation_DeleteMessagesFor(peerName).string, icon: noIcon)
     case .deleteForMe:

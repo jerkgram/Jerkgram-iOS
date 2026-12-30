@@ -5,13 +5,13 @@ import ComponentFlow
 import TelegramCore
 import TelegramPresentationData
 import TelegramStringFormatting
+import SettingsUI
 import AccountContext
 import PeerInfoData
 import ItemListUI
 import ItemListPeerItem
 import PhoneNumberFormat
 import SettingsModel
-import SettingsUI
 import WalletContext
 import NewsFeedSupport
 import DeviceAccess
@@ -41,8 +41,8 @@ enum SettingsRowBuilder {
     }
 
     /// Money's label: the balance padded to two decimals (today's).
-    static func walletBalanceText(_ balance: Int64, fontSize: CGFloat, color: UIColor, dateTimeFormat: PresentationDateTimeFormat) -> NSAttributedString {
-        var formatted = formatTonAmountText(balance, dateTimeFormat: dateTimeFormat)
+    static func walletBalanceText(_ balance: Int64, exact: Bool, fontSize: CGFloat, color: UIColor, dateTimeFormat: PresentationDateTimeFormat) -> NSAttributedString {
+        var formatted = formatTonAmountText(balance, dateTimeFormat: dateTimeFormat, maxDecimalPositions: exact ? nil : 2)
         if let decimalRange = formatted.range(of: dateTimeFormat.decimalSeparator) {
             let fractionalDigitsCount = formatted[decimalRange.upperBound...].count
             formatted += String(repeating: "0", count: max(0, 2 - fractionalDigitsCount))
@@ -56,6 +56,7 @@ enum SettingsRowBuilder {
         let strings = presentationData.strings
         let theme = c.theme
         let dateTimeFormat = presentationData.dateTimeFormat
+        let localGram = data.localGramBalance(for: context)
         var actions: [String: SettingsRowAction] = [:]
         var accountMenus: [String: AccountRecordId] = [:]
         var sections: [ProfileSectionStackView.Section] = []
@@ -71,15 +72,17 @@ enum SettingsRowBuilder {
             actions[id] = .open(destination)
             return ProfileScreenComponent.disclosureRow(id: id, icon: icon, title: title, value: value, titleBadge: titleBadge, valueAccessibilityText: valueAccessibilityText, rowsContext: c, contents: &contents)
         }
-        func notice(_ id: String, title: String, text: String, isWarning: Bool, linkAction: ((InfoListItemLinkAction) -> Void)?) -> ProfileInfoCardView.Row {
+        func notice(_ id: String, title: String, text: String, isWarning: Bool, containerOwnsBackground: Bool = false, linkAction: ((InfoListItemLinkAction) -> Void)?) -> ProfileInfoCardView.Row {
             let content = (contents[id] as? SettingsInfoRowContent) ?? SettingsInfoRowContent()
             contents[id] = content
-            content.state = SettingsInfoRowContent.State(presentationData: presentationData, title: title, text: .markdown(text), isWarning: isWarning, linkAction: linkAction, coloredText: c.isColored ? (c.colors.value, c.colors.label, c.colors.accentAction) : nil)
+            content.state = SettingsInfoRowContent.State(presentationData: presentationData, title: title, text: .markdown(text), isWarning: isWarning, containerOwnsBackground: containerOwnsBackground, linkAction: linkAction, coloredText: c.isColored ? (c.colors.value, c.colors.label, c.colors.accentAction) : nil)
             return ProfileInfoCardView.Row(id: id, label: "", value: NSAttributedString(), hasTap: false, hasMenu: false, accessibilityLabel: title, custom: content)
         }
         let accountsAndPeers = data.globalSettings?.accountsAndPeers ?? []
         let bots = data.globalSettings?.bots ?? []
 
+        let projectAnchor: SettingsSection = model.contains(where: { $0.section == .wallet }) ? .wallet : .myProfile
+        var projectIndex: Int?
         for (section, rows) in model {
             var cardRows: [ProfileInfoCardView.Row] = []
             for row in rows {
@@ -104,17 +107,15 @@ enum SettingsRowBuilder {
                         if case let .user(user) = data.peer {
                             phone = user.phone ?? ""
                         }
-                        let phoneNumber = formatPhoneNumber(context: context, number: phone)
-                        let hidden = jerkgramOwnPhoneHidden(accountPeerId: context.account.peerId.toInt64())
-                        let title = hidden ? strings.Settings_PhoneNumber : strings.Settings_CheckPhoneNumberTitle(phoneNumber).string
-                        let confirmTitle = hidden ? strings.jerkgram.keepCurrentPhoneNumber : strings.Settings_KeepPhoneNumber(phoneNumber).string
+                        let hidden = data.peer?.id == context.account.peerId && JerkgramOwnPhonePreference.isHidden(context)
+                        let phoneNumber = hidden ? "" : formatPhoneNumber(context: context, number: phone)
                         let anchor = strings.Settings_CheckPhoneNumberFAQAnchor
-                        cardRows.append(notice("phone.notice", title: title, text: strings.Settings_CheckPhoneNumberText, isWarning: false, linkAction: { link in
+                        cardRows.append(notice("phone.notice", title: hidden ? strings.Settings_PhoneNumber : strings.Settings_CheckPhoneNumberTitle(phoneNumber).string, text: strings.Settings_CheckPhoneNumberText, isWarning: false, containerOwnsBackground: true, linkAction: { link in
                             if case .tap = link {
                                 openFaq(anchor)
                             }
                         }))
-                        cardRows.append(actionRow("phone.action1", title: confirmTitle, image: nil, action: .dismissSuggestion(.validatePhoneNumber)))
+                        cardRows.append(actionRow("phone.action1", title: hidden ? JerkgramOwnPhonePreference.keepTitle(language: strings.baseLanguageCode) : strings.Settings_KeepPhoneNumber(phoneNumber).string, image: nil, action: .dismissSuggestion(.validatePhoneNumber)))
                         cardRows.append(actionRow("phone.action2", title: strings.Settings_ChangePhoneNumber, image: nil, action: .open(.phoneNumber)))
                     case .validatePassword:
                         cardRows.append(notice("phone.notice", title: strings.Settings_CheckPasswordTitle, text: strings.Settings_CheckPasswordText, isWarning: false, linkAction: { _ in }))
@@ -173,8 +174,8 @@ enum SettingsRowBuilder {
                     cardRows.append(disclosure("myProfile", icon: PresentationResourcesSettings.myProfile, title: strings.Settings_MyProfile, destination: .profile))
                 case let .wallet(showsBalance):
                     let value: ProfileDisclosureRowContent.Value
-                    if showsBalance, let balance = data.globalSettings?.walletBalance {
-                        value = .attributed(walletBalanceText(balance, fontSize: c.fontSize, color: c.colors.label, dateTimeFormat: dateTimeFormat))
+                    if showsBalance, let balance = data.globalSettings?.walletBalance.map({ localGram ?? $0 }) {
+                        value = .attributed(walletBalanceText(balance, exact: localGram != nil, fontSize: c.fontSize, color: c.colors.label, dateTimeFormat: dateTimeFormat))
                     } else {
                         value = .none
                     }
@@ -229,13 +230,13 @@ enum SettingsRowBuilder {
                 case let .stars(showsBalance):
                     var value: ProfileDisclosureRowContent.Value = .none
                     if showsBalance, let starsState = data.starsState {
-                        value = .attributed(balanceText(formatStarsAmountText(starsState.balance, dateTimeFormat: dateTimeFormat), fontSize: c.fontSize, color: c.colors.label, dateTimeFormat: dateTimeFormat))
+                        value = .attributed(balanceText(formatStarsAmountText(starsState.displayed, dateTimeFormat: dateTimeFormat, exact: starsState.local != nil), fontSize: c.fontSize, color: c.colors.label, dateTimeFormat: dateTimeFormat))
                     }
                     cardRows.append(disclosure("stars", icon: PresentationResourcesSettings.stars, title: strings.Settings_Stars, value: value, destination: .stars))
                 case .ton:
                     var value: ProfileDisclosureRowContent.Value = .none
                     if let tonState = data.tonState {
-                        value = .attributed(balanceText(formatTonAmountText(tonState.balance.value, dateTimeFormat: dateTimeFormat), fontSize: c.fontSize, color: c.colors.label, dateTimeFormat: dateTimeFormat))
+                        value = .attributed(balanceText(formatTonAmountText(localGram ?? tonState.balance.value, dateTimeFormat: dateTimeFormat, maxDecimalPositions: localGram == nil ? 2 : nil), fontSize: c.fontSize, color: c.colors.label, dateTimeFormat: dateTimeFormat))
                     }
                     cardRows.append(disclosure("ton", icon: PresentationResourcesSettings.gramEarnings, title: strings.Settings_MyTon, value: value, destination: .ton))
                 case .business:
@@ -257,16 +258,19 @@ enum SettingsRowBuilder {
             if !cardRows.isEmpty {
                 sections.append(ProfileSectionStackView.Section(id: "settings.\(section.rawValue)", header: nil, rows: cardRows, footer: nil))
             }
+            if section == projectAnchor, !cardRows.isEmpty, projectIndex == nil {
+                projectIndex = sections.count
+            }
         }
-        let jerkgramRows = jerkgramSettingsRootEntries(strings: strings, isBotAccount: jerkgramSettingsIsBotAccount(context: context, peer: data.peer)).map { entry in
-            return disclosure("jerkgram.\(entry.page)", icon: entry.icon, title: entry.title, destination: .jerkgram(entry.page))
+        // Keep the section reachable while the anchor is absent or empty.
+        // Construct the actions exactly once, including during account changes.
+        let isBotAccount = jerkgramSettingsIsBotAccount(context: context, peer: data.peer)
+        let projectRows = JerkgramSettingsPage.visible(isBotAccount: isBotAccount).map { page in
+            disclosure("jerkgram.\(page.name)", icon: page.icon, title: page.title(language: strings.baseLanguageCode), destination: .jerkgram(page))
         }
-        let adjacentSection: SettingsSection = model.contains(where: { $0.section == .wallet }) ? .wallet : .myProfile
-        if let index = sections.firstIndex(where: { $0.id == "settings.\(adjacentSection.rawValue)" }) {
-            sections.insert(ProfileSectionStackView.Section(id: "settings.jerkgram", header: nil, rows: jerkgramRows, footer: nil), at: index + 1)
-        } else {
-            sections.append(ProfileSectionStackView.Section(id: "settings.jerkgram", header: nil, rows: jerkgramRows, footer: nil))
-        }
+        let project = ProfileSectionStackView.Section(id: "settings.jerkgram", header: nil, rows: projectRows, footer: nil)
+        let insertion = projectIndex ?? sections.count
+        sections.insert(project, at: insertion)
         return SettingsCardRows(sections: sections, actions: actions, accountMenus: accountMenus)
     }
 }
@@ -274,6 +278,7 @@ enum SettingsRowBuilder {
 /// The facts the Settings model needs, from the settings data (today's `settingsItems` reads).
 func settingsFacts(data: PeerInfoScreenData, context: AccountContext) -> SettingsFacts {
     var f = SettingsFacts()
+    let localGram = data.localGramBalance(for: context)
     if case let .user(user) = data.peer {
         f.isPremium = user.isPremium
         f.hasEmojiStatus = user.emojiStatus != nil
@@ -291,7 +296,7 @@ func settingsFacts(data: PeerInfoScreenData, context: AccountContext) -> Setting
         f.suggestion = settingsSuggestion(gracePremium: settings.premiumGracePeriod, validatePhone: settings.suggestPhoneNumberConfirmation && isUser, validatePassword: settings.suggestPasswordConfirmation, setupPassword: settings.suggestPasswordSetup)
         f.otherAccounts = settings.accountsAndPeers.map { SettingsAccount(id: $0.0.account.id.int64, unread: $0.2) }
         f.walletAvailable = WalletConfiguration.with(appConfiguration: appConfiguration).isAvailable
-        f.walletBalanceNano = settings.walletBalance
+        f.walletBalanceNano = settings.walletBalance.map { localGram ?? $0 }
         if !settings.proxySettings.servers.isEmpty {
             if settings.proxySettings.enabled, let activeServer = settings.proxySettings.activeServer {
                 switch activeServer.connection {
@@ -332,11 +337,11 @@ func settingsFacts(data: PeerInfoScreenData, context: AccountContext) -> Setting
     f.premiumDisabled = PremiumConfiguration.with(appConfiguration: appConfiguration).isPremiumDisabled
     f.contextIsPremium = context.isPremium
     if let starsState = data.starsState {
-        f.starsValue = starsState.balance.value
-        f.starsIsPositive = starsState.balance > StarsAmount.zero
+        f.starsValue = starsState.displayed.value
+        f.starsIsPositive = starsState.displayed > StarsAmount.zero
     }
     if let tonState = data.tonState {
-        f.tonValue = tonState.balance.value
+        f.tonValue = localGram ?? tonState.balance.value
     }
     return f
 }

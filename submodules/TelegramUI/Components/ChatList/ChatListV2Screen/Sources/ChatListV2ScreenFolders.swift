@@ -56,7 +56,7 @@ extension ChatListV2Screen {
             var tabEntries: [ChatListFilterTabEntry] = []
             var items: [ChatListV2FolderId] = []
             var filters: [Int32: ChatListFilter] = [:]
-            let (presentedItems, filtersLimit) = jerkgramChatFolderTabs(countAndFilterItems.1, cloudLimit: isPremium == false ? limits.maxFoldersCount : nil)
+            let (presentedItems, filtersLimit) = personalFolderTabs(countAndFilterItems.1, cloudLimit: isPremium == false ? limits.maxFoldersCount : nil)
             for (filter, unreadCount, hasUnmutedUnread) in presentedItems {
                 switch filter {
                 case .allChats:
@@ -189,7 +189,8 @@ extension ChatListV2Screen {
                 )))
             )
         }
-        if let mediaPlayback = self.globalControlPanelsContextState?.mediaPlayback {
+        if let mediaPlayback = self.globalControlPanelsContextState?.mediaPlayback,
+           !MusicTabAccessory.replaces(mediaPlayback, in: self.context, hasTabPlayer: self.hasMusicTabPlayer) {
             if let playlistLocation = mediaPlayback.playlistLocation as? PeerMessagesPlaylistLocation, case let .custom(_, _, _, _, hidePanel) = playlistLocation, hidePanel {
 
             } else {

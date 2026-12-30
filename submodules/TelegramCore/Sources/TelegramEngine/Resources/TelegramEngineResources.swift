@@ -186,6 +186,12 @@ public final class EngineMediaResource: Equatable {
         public func export(to destinationPath: String) -> Bool {
             return self.mediaResourceData.export(to: destinationPath)
         }
+
+        @discardableResult
+        public func export(to destinationPath: String, isCancelled: () -> Bool) -> Bool {
+            guard self.isComplete else { return false }
+            return MediaBoxContent.export(path: self.storagePath, to: destinationPath, isCancelled: isCancelled)
+        }
     }
 
     public enum FetchStatus: Equatable {
@@ -612,6 +618,24 @@ public extension TelegramEngine {
 
         public func completedResourceStoragePath(id: EngineMediaResource.Id, pathExtension: String? = nil) -> String? {
             return self.account.postbox.mediaBox.completedResourceStoragePath(id: MediaResourceId(id.stringRepresentation), pathExtension: pathExtension)
+        }
+
+        /// A missing/truncated cache entry can fall back to another representation.
+        /// I/O errors or a cancellation must stop the archive instead of reporting success.
+        public func exportCompletedResource(_ resource: EngineRawMediaResource, expected: Int64?, to destination: URL,
+                                            isCancelled: () -> Bool) throws -> Bool {
+            guard !isCancelled() else { throw CocoaError(.userCancelled) }
+            guard let path = self.completedResourceStoragePath(id: EngineMediaResource.Id(resource.id)),
+                  let size = MediaBoxContent.contentSize(path: path), size > 0 else { return false }
+            if let expected = expected ?? resource.size, expected > 0, expected != size { return false }
+            guard MediaBoxContent.export(path: path, to: destination.path, isCancelled: isCancelled),
+                  let written = try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  Int64(written) == size else { throw CocoaError(isCancelled() ? .userCancelled : .fileWriteUnknown) }
+            return true
+        }
+
+        public func storeRecordedVideo(id: EngineMediaResource.Id, path: String, expectedBytes: Int64? = nil, maxBytes: Int, completion: @escaping (MediaBox.RecordedVideoStoreResult) -> Void) -> Disposable {
+            return self.account.postbox.mediaBox.storeRecordedVideo(MediaResourceId(id.stringRepresentation), fromTempPath: path, expectedBytes: expectedBytes, maxBytes: maxBytes, completion: completion)
         }
 
         public func storeResourceData(id: EngineMediaResource.Id, data: Data, synchronous: Bool = false) {

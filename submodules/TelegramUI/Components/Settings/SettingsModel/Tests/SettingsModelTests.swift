@@ -100,6 +100,21 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertFalse(self.rows(f, in: .payment).contains(.ton))
     }
 
+    func testDisplayedStarsChangeTheLabelWithoutChangingEntitlements() {
+        var f = self.facts()
+        f.premiumDisabled = true
+        XCTAssertTrue(self.rows(f, in: .payment).isEmpty)
+        // The Stars row uses whole units. Gift navigation counts fractions too.
+        f.starsValue = 0
+        f.starsIsPositive = true
+        XCTAssertEqual(self.rows(f, in: .payment), [.sendGift])
+        f.starsValue = 50
+        XCTAssertEqual(self.rows(f, in: .payment), [.stars(showsBalance: true), .sendGift])
+        f.starsValue = 0
+        f.starsIsPositive = false
+        XCTAssertTrue(self.rows(f, in: .payment).isEmpty)
+    }
+
     func testPassportOnlyWithValues() {
         var f = self.facts()
         XCTAssertTrue(self.rows(f, in: .extra).isEmpty)

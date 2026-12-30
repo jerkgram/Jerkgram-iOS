@@ -7,26 +7,26 @@ import TelegramPresentationData
 import ItemListUI
 import PresentationDataUtils
 
-class JerkgramAboutSettingsHeaderItem: ListViewItem, ItemListItem {
-    let strings: PresentationStrings
+final class JerkgramAboutSettingsHeaderItem: ListViewItem, ItemListItem {
+    let details: String
     let theme: PresentationTheme
     var isAlwaysPlain: Bool { true }
     let sectionId: ItemListSectionId
-    
-    init(theme: PresentationTheme, strings: PresentationStrings, sectionId: ItemListSectionId) {
-        self.strings = strings
+
+    init(theme: PresentationTheme, details: String, sectionId: ItemListSectionId) {
+        self.details = details
         self.theme = theme
         self.sectionId = sectionId
     }
-    
+
     func nodeConfiguredForParams(async: @escaping (@escaping () -> Void) -> Void, params: ListViewItemLayoutParams, synchronousLoads: Bool, neighbors: ListViewItemNeighbors, completion: @escaping (ListViewItemNode, @escaping () -> (Signal<Void, NoError>?, (ListViewItemApply) -> Void)) -> Void) {
         async {
             let node = JerkgramAboutSettingsHeaderItemNode()
             let (layout, apply) = node.asyncLayout()(self, params, itemListNeighbors(item: self, topFacet: neighbors.previous?.base(ItemListNeighborFacet.self), bottomFacet: neighbors.next?.base(ItemListNeighborFacet.self)))
-            
+
             node.contentSize = layout.contentSize
             node.insets = layout.insets
-            
+
             Queue.mainQueue().async {
                 completion(node, {
                     return (nil, { _ in apply() })
@@ -34,16 +34,16 @@ class JerkgramAboutSettingsHeaderItem: ListViewItem, ItemListItem {
             }
         }
     }
-    
+
     func updateNode(async: @escaping (@escaping () -> Void) -> Void, node: @escaping () -> ListViewItemNode, params: ListViewItemLayoutParams, neighbors: ListViewItemNeighbors, animation: ListViewItemUpdateAnimation, completion: @escaping (ListViewItemNodeLayout, @escaping (ListViewItemApply) -> Void) -> Void) {
         Queue.mainQueue().async {
             guard let nodeValue = node() as? JerkgramAboutSettingsHeaderItemNode else {
                 assertionFailure()
                 return
             }
-            
+
             let makeLayout = nodeValue.asyncLayout()
-            
+
             async {
                 let (layout, apply) = makeLayout(self, params, itemListNeighbors(item: self, topFacet: neighbors.previous?.base(ItemListNeighborFacet.self), bottomFacet: neighbors.next?.base(ItemListNeighborFacet.self)))
                 Queue.mainQueue().async {
@@ -60,6 +60,7 @@ class JerkgramAboutSettingsHeaderItem: ListViewItem, ItemListItem {
 // This row belongs to ListView; it cannot draw over the navigation title.
 private final class JerkgramAboutSettingsHeaderItemNode: ListViewItemNode {
     private let iconNode = ASImageNode()
+    private var iconTint: UIColor?
     private let titleNode = TextNode()
     private let detailsNode = TextNode()
 
@@ -80,8 +81,7 @@ private final class JerkgramAboutSettingsHeaderItemNode: ListViewItemNode {
         let makeTitle = TextNode.asyncLayout(self.titleNode)
         let makeDetails = TextNode.asyncLayout(self.detailsNode)
         return { [weak self] item, params, neighbors in
-            let labels = item.strings.jerkgram
-            let details = "\(labels.jerkgramVersion): \(JerkgramReleaseIdentity.displayVersion)\n\(labels.build): \(JerkgramReleaseIdentity.build)\n\(labels.telegramBase): \(JerkgramReleaseIdentity.telegramBase)"
+            let details = item.details
             let width = max(1.0, params.width - params.leftInset - params.rightInset - 64.0)
             let (title, applyTitle) = makeTitle(TextNodeLayoutArguments(attributedString: NSAttributedString(string: "Jerkgram", font: UIFontMetrics(forTextStyle: .headline).scaledFont(for: Font.semibold(20.0)), textColor: item.theme.list.itemPrimaryTextColor), backgroundColor: nil, maximumNumberOfLines: 0, truncationType: .end, constrainedSize: CGSize(width: width, height: .greatestFiniteMagnitude), alignment: .center, cutout: nil, insets: .zero))
             let (text, applyText) = makeDetails(TextNodeLayoutArguments(attributedString: NSAttributedString(string: details, font: UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: Font.regular(15.0)), textColor: item.theme.list.freeTextColor), backgroundColor: nil, maximumNumberOfLines: 0, truncationType: .end, constrainedSize: CGSize(width: width, height: .greatestFiniteMagnitude), alignment: .center, cutout: nil, insets: .zero))
@@ -92,13 +92,18 @@ private final class JerkgramAboutSettingsHeaderItemNode: ListViewItemNode {
             return (layout, {
                 guard let self else { return }
                 let center = params.leftInset + (params.width - params.leftInset - params.rightInset) / 2.0
-                self.iconNode.image = generateTintedImage(image: UIImage(bundleImageName: "Jerkgram/Settings/AboutPlane"), color: item.theme.list.itemAccentColor)
+                let tint = item.theme.list.itemAccentColor
+                if self.iconTint != tint {
+                    self.iconTint = tint
+                    self.iconNode.image = generateTintedImage(image: UIImage(bundleImageName: "Jerkgram/Settings/AboutPlane"), color: tint)
+                }
                 self.iconNode.frame = CGRect(x: floor(center - 64.0), y: -10.0, width: 128.0, height: 128.0)
                 let _ = applyTitle()
                 let _ = applyText()
                 self.titleNode.frame = CGRect(x: floor(center - title.size.width / 2.0), y: titleY, width: title.size.width, height: title.size.height)
                 self.detailsNode.frame = CGRect(x: floor(center - text.size.width / 2.0), y: textY, width: text.size.width, height: text.size.height)
                 self.titleNode.accessibilityLabel = "Jerkgram"
+                self.detailsNode.isAccessibilityElement = !details.isEmpty
                 self.detailsNode.accessibilityLabel = details
             })
         }

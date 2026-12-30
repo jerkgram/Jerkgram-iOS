@@ -102,6 +102,7 @@ public func chatMediaEditorEnqueueMessage(
     result: ChatMediaEditorResult,
     forceHd: Bool,
     originalMediaReference: AnyMediaReference? = nil,
+    parseMarkdown: Bool = true,
     storeResourceData: (EngineMediaResource.Id, Data) -> Void
 ) -> LegacyAssetPickerEnqueueMessage? {
     let stickerFiles = result.stickers
@@ -114,18 +115,18 @@ public func chatMediaEditorEnqueueMessage(
         media = imageMedia
     case let .video(path, values, duration):
         if result.isAnimation, let originalMediaReference, originalMediaReference.media is TelegramMediaFile, chatMediaEditorGifSendsOriginal(values: values, hasStickers: !stickerFiles.isEmpty) {
-            return chatMediaSendMessage(media: originalMediaReference.media, mediaReference: originalMediaReference, caption: chatMediaSendCaption(result.caption), stickerFiles: [], timer: nil, spoiler: false, groupingKey: nil, uniqueId: nil)
+            return chatMediaSendMessage(media: originalMediaReference.media, mediaReference: originalMediaReference, caption: chatMediaSendCaption(result.caption, parseMarkdown: parseMarkdown), stickerFiles: [], timer: nil, spoiler: false, groupingKey: nil, uniqueId: nil)
         }
         let sendValues = result.isAnimation ? values.withUpdatedQualityPreset(.animation).withUpdatedVideoIsMuted(true) : values
         let resource = LocalFileVideoMediaResource(randomId: Int64.random(in: Int64.min ... Int64.max), path: path, adjustments: chatMediaEditorVideoAdjustments(values: sendValues))
         media = chatMediaSendEditedVideoFile(resource: resource, values: sendValues, duration: duration, fileName: "video.mp4", thumbnail: result.thumbnail, cover: nil, stickerFiles: stickerFiles, storeResourceData: storeResourceData)
     }
-    return chatMediaSendMessage(media: media, caption: chatMediaSendCaption(result.caption), stickerFiles: stickerFiles, timer: nil, spoiler: false, groupingKey: nil, uniqueId: nil)
+    return chatMediaSendMessage(media: media, caption: chatMediaSendCaption(result.caption, parseMarkdown: parseMarkdown), stickerFiles: stickerFiles, timer: nil, spoiler: false, groupingKey: nil, uniqueId: nil)
 }
 
 public func chatMediaEditorEnqueueMessages(context: AccountContext, result: ChatMediaEditorResult, forceHd: Bool, originalMediaReference: AnyMediaReference? = nil) -> Signal<[LegacyAssetPickerEnqueueMessage], Void> {
     return Signal { subscriber in
-        let message = chatMediaEditorEnqueueMessage(result: result, forceHd: forceHd, originalMediaReference: originalMediaReference, storeResourceData: { id, data in
+        let message = chatMediaEditorEnqueueMessage(result: result, forceHd: forceHd, originalMediaReference: originalMediaReference, parseMarkdown: context.account.jerkgramOptions.parsesMarkdown, storeResourceData: { id, data in
             context.engine.resources.storeResourceData(id: id, data: data)
         })
         if let message {

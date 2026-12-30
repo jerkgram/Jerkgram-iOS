@@ -156,7 +156,7 @@ typedef enum
 
 @implementation TGVideoMessageCaptureController
 
-- (instancetype)initWithContext:(id<LegacyComponentsContext>)context forStory:(bool)forStory assets:(TGVideoMessageCaptureControllerAssets *)assets transitionInView:(UIView *(^)(void))transitionInView parentController:(TGViewController *)parentController controlsFrame:(CGRect)controlsFrame isAlreadyLocked:(bool (^)(void))isAlreadyLocked liveUploadInterface:(id<TGLiveUploadInterface>)liveUploadInterface pallete:(TGModernConversationInputMicPallete *)pallete slowmodeTimestamp:(int32_t)slowmodeTimestamp slowmodeView:(UIView *(^)(void))slowmodeView canSendSilently:(bool)canSendSilently canSchedule:(bool)canSchedule reminder:(bool)reminder
+- (instancetype)initWithContext:(id<LegacyComponentsContext>)context forStory:(bool)forStory startWithRearCamera:(bool)startWithRearCamera assets:(TGVideoMessageCaptureControllerAssets *)assets transitionInView:(UIView *(^)(void))transitionInView parentController:(TGViewController *)parentController controlsFrame:(CGRect)controlsFrame isAlreadyLocked:(bool (^)(void))isAlreadyLocked liveUploadInterface:(id<TGLiveUploadInterface>)liveUploadInterface pallete:(TGModernConversationInputMicPallete *)pallete slowmodeTimestamp:(int32_t)slowmodeTimestamp slowmodeView:(UIView *(^)(void))slowmodeView canSendSilently:(bool)canSendSilently canSchedule:(bool)canSchedule reminder:(bool)reminder
 {
     self = [super initWithContext:context];
     if (self != nil)
@@ -179,6 +179,8 @@ typedef enum
         
         _previousDuration = 0.0;
         _preferredPosition = AVCaptureDevicePositionFront;
+        if (startWithRearCamera && [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionBack] != nil)
+            _preferredPosition = AVCaptureDevicePositionBack;
         
         self.isImportant = true;
         _controlsFrame = controlsFrame;
@@ -347,7 +349,7 @@ typedef enum
     
     _placeholderView = [[UIImageView alloc] initWithFrame:_circleView.bounds];
     _placeholderView.backgroundColor = [UIColor blackColor];
-    _placeholderView.image = [TGVideoMessageCaptureController startImage];
+    _placeholderView.image = _preferredPosition == AVCaptureDevicePositionFront ? [TGVideoMessageCaptureController startImage] : TGComponentsImageNamed(@"VideoMessagePlaceholder.jpg");
     [_circleView addSubview:_placeholderView];
     
     _shimmerView = [[TGVideoMessageShimmerView alloc] initWithFrame:_circleView.bounds];
@@ -1013,6 +1015,7 @@ typedef enum
     {
         [UIView transitionWithView:_circleWrapperView duration:0.4f options:UIViewAnimationOptionTransitionFlipFromLeft | UIViewAnimationOptionCurveEaseOut animations:^
         {
+            _placeholderView.image = _preferredPosition == AVCaptureDevicePositionFront ? [TGVideoMessageCaptureController startImage] : TGComponentsImageNamed(@"VideoMessagePlaceholder.jpg");
             _placeholderView.hidden = false;
         } completion:^(__unused BOOL finished)
         {
@@ -1068,7 +1071,9 @@ typedef enum
     CGFloat minSize = MIN(thumbnailImage.size.width, thumbnailImage.size.height);
     CGFloat maxSize = MAX(thumbnailImage.size.width, thumbnailImage.size.height);
     
-    bool mirrored = true;
+    // Take the orientation of the first rendered frame even if the user
+    // has switched to the other camera since recording began.
+    bool mirrored = _capturePipeline.recordingThumbnailMirrored;
     UIImageOrientation orientation = [self orientationForThumbnailWithTransform:_capturePipeline.videoTransform mirrored:mirrored];
     
     UIImage *image = TGPhotoEditorCrop(thumbnailImage, nil, orientation, 0.0f, CGRectMake((maxSize - minSize) / 2.0f, 0.0f, minSize, minSize), mirrored, CGSizeMake(240.0f, 240.0f), thumbnailImage.size, true);
@@ -1076,8 +1081,9 @@ typedef enum
     NSDictionary *fileDictionary = [[NSFileManager defaultManager] attributesOfItemAtPath:url.path error:NULL];
     NSUInteger fileSize = (NSUInteger)[fileDictionary fileSize];
     
-    UIImage *startImage = TGSecretBlurredAttachmentImage(image, image.size, NULL, false, 0);
-    [TGVideoMessageCaptureController saveStartImage:startImage];
+    // The existing cache is for the front camera only.
+    if (mirrored && image != nil)
+        [TGVideoMessageCaptureController saveStartImage:TGSecretBlurredAttachmentImage(image, image.size, NULL, false, 0)];
     
     TGVideoEditAdjustments *adjustments = nil;
     if (_stopped)
@@ -1346,7 +1352,11 @@ typedef enum
         _otherAudioPlaying = [[AVAudioSession sharedInstance] isOtherAudioPlaying];
         
         __weak TGVideoMessageCaptureController *weakSelf = self;
-        id<SDisposable> disposable = [[LegacyComponentsGlobals provider] requestAudioSession:speaker ? TGAudioSessionTypePlayAndRecordHeadphones : TGAudioSessionTypePlayAndRecord
+        TGAudioSessionType type = speaker ? TGAudioSessionTypePlayAndRecordHeadphones : TGAudioSessionTypePlayAndRecord;
+        if (self.prefersBuiltInMicrophone) {
+            type = TGAudioSessionTypePlayAndRecordBuiltInMicrophone;
+        }
+        id<SDisposable> disposable = [[LegacyComponentsGlobals provider] requestAudioSession:type
         activated:^{
             __strong TGVideoMessageCaptureController *strongSelf = weakSelf;
             if (strongSelf != nil) {

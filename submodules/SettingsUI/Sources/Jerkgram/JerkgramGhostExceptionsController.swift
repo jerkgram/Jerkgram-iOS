@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import AlertUI
 import AsyncDisplayKit
 import Display
 import SwiftSignalKit
@@ -13,13 +14,14 @@ import PresentationDataUtils
 import AccountContext
 
 private let ghostExceptionFlags: [JerkgramGhostFlag] = [
-    .readMessages, .typingActions, .recordingActions, .uploadingActions,
+    .readMessages, .anonymousStories, .typingActions, .recordingActions, .uploadingActions,
     .stickerActivity, .gameActivity, .emojiActivity
 ]
 
 private func ghostExceptionTitle(_ flag: JerkgramGhostFlag, russian: Bool) -> String {
     switch flag {
     case .readMessages: return russian ? "Скрывать прочтение сообщений" : "Hide read receipts"
+    case .anonymousStories: return russian ? "Анонимный просмотр историй" : "View stories anonymously"
     case .typingActions: return russian ? "Скрывать набор текста" : "Hide typing"
     case .recordingActions: return russian ? "Скрывать запись голоса и видео" : "Hide voice and video recording"
     case .uploadingActions: return russian ? "Скрывать загрузку медиа и файлов" : "Hide media and file uploads"
@@ -44,6 +46,16 @@ private struct GhostExceptionsState: Equatable {
     var editing = false
     var revealed: Int64?
     var overrides: [Int64: [JerkgramGhostFlag: JerkgramGhostPeerOverride]]
+}
+
+// Show the saved choice even while the account's master switch is off.
+private func ghostExceptionSwitchValue(_ stored: JerkgramGhostPeerOverride, accountId: Int64, flag: JerkgramGhostFlag) -> Bool {
+    return stored == .inherit ? JerkgramGhostModePolicy.shared.configuredValue(accountPeerId: accountId, flag: flag) : stored == .suppress
+}
+
+private func ghostExceptionsUnavailable(russian: Bool) -> String {
+    return russian ? "Режим призрака недоступен. Исключения сейчас не действуют."
+        : "Ghost Mode is unavailable. Exceptions are not in effect."
 }
 
 private final class GhostExceptionsArguments {
@@ -132,12 +144,20 @@ private struct GhostExceptionEntry: ItemListNodeEntry {
                 linkAction: { action in
                     if case let .tap(url) = action, url == "jerkgram-inherit" { arguments.choose(id, flag, .inherit) }
                 })
-            return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass,
+            let item = ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass,
                 title: self.title, text: self.inherited ? self.label : nil, value: self.value, maximumNumberOfLines: 0,
                 sectionId: self.section, style: .blocks,
                 updated: { arguments.choose(id, flag, $0 ? .suppress : .allow) },
                 action: { arguments.choose(id, flag, self.value ? .allow : .suppress) },
                 detailTextItem: resetItem)
+            // A rejected write leaves the list diff empty. Restore the actual
+            // value immediately, without rebuilding a row or observing defaults.
+            let accountId = arguments.context.account.jerkgramPreferenceId
+            item.confirmedValue = {
+                let stored = JerkgramGhostModePolicy.shared.peerOverrides(accountPeerId: accountId)[id]?[flag] ?? .inherit
+                return ghostExceptionSwitchValue(stored, accountId: accountId, flag: flag)
+            }
+            return item
         case let .remove(id):
             return ItemListActionItem(presentationData: presentationData, systemStyle: .glass,
                 title: self.title, kind: .destructive, alignment: .natural, sectionId: self.section,
@@ -148,7 +168,7 @@ private struct GhostExceptionEntry: ItemListNodeEntry {
 
 public func jerkgramGhostExceptionsController(context: AccountContext) -> ViewController {
     let policy = JerkgramGhostModePolicy.shared
-    let accountId = context.account.peerId.toInt64()
+    let accountId = context.account.jerkgramPreferenceId
     policy.reload(accountPeerId: accountId)
     let stored = policy.peerOverrides(accountPeerId: accountId)
     let initial = GhostExceptionsState(peerIds: Set(stored.keys), overrides: stored)
@@ -160,6 +180,19 @@ public func jerkgramGhostExceptionsController(context: AccountContext) -> ViewCo
         statePromise.set(stateValue.modify(f))
     }
     var presentImpl: ((ViewController, ViewControllerPresentationArguments?) -> Void)?
+    weak var failureAlert: ViewController?
+    func showWriteFailure() {
+        guard failureAlert == nil else { return }
+        let data = context.sharedContext.currentPresentationData.with { $0 }
+        let russian = data.strings.baseLanguageCode.lowercased().hasPrefix("ru")
+        let message = policy.isReady(accountPeerId: accountId)
+            ? (russian ? "Не удалось изменить исключение. Попробуйте ещё раз." : "Could not update the exception. Please try again.")
+            : ghostExceptionsUnavailable(russian: russian)
+        let alert = textAlertController(context: context, title: nil, text: message,
+            actions: [TextAlertAction(type: .defaultAction, title: data.strings.Common_OK, action: {})])
+        failureAlert = alert
+        presentImpl?(alert, nil)
+    }
     var openProfileImpl: ((EnginePeer) -> Void)?
     let disposables = DisposableSet()
     let pickerDisposable = MetaDisposable()
@@ -175,7 +208,7 @@ public func jerkgramGhostExceptionsController(context: AccountContext) -> ViewCo
                 selectedChats: Set(), additionalCategories: nil, chatListFilters: nil,
                 onlyUsers: false, disableChannels: true, disableBots: false, disableContacts: false)),
             filters: [.excludeSelf], alwaysEnabled: true))
-        picker.jerkgramPreparesInheritedSettingsSurface = true
+        picker.jerkgramSettingsSurface?.preparesInitialSettingsTheme = true
         pickerDisposable.set((picker.result |> take(1) |> deliverOnMainQueue).start(next: { [weak picker] result in
             guard case let .result(peerIds, _) = result else { return }
             let ids = peerIds.compactMap { value -> Int64? in
@@ -203,15 +236,20 @@ public func jerkgramGhostExceptionsController(context: AccountContext) -> ViewCo
             return state
         }
     }, remove: { id in
-        policy.removePeerOverride(accountPeerId: accountId, peerId: id)
+        guard stateValue.with({ $0.peerIds.contains(id) }) else { return }
+        let removed = policy.removePeerOverride(accountPeerId: accountId, peerId: id)
+        let snapshot = policy.peerOverrides(accountPeerId: accountId)
         updateState { current in
             var state = current
-            state.peerIds.remove(id)
-            state.expanded.remove(id)
-            state.overrides.removeValue(forKey: id)
+            if removed {
+                state.peerIds.remove(id)
+                state.expanded.remove(id)
+            }
+            state.overrides = snapshot
             if state.revealed == id { state.revealed = nil }
             return state
         }
+        if !removed { showWriteFailure() }
     }, reveal: { id, fromId in
         updateState { current in
             var state = current
@@ -228,6 +266,9 @@ public func jerkgramGhostExceptionsController(context: AccountContext) -> ViewCo
             var state = current
             state.overrides = snapshot
             return state
+        }
+        if (snapshot[id]?[flag] ?? .inherit) != value || !policy.isReady(accountPeerId: accountId) {
+            showWriteFailure()
         }
     })
 
@@ -257,9 +298,13 @@ public func jerkgramGhostExceptionsController(context: AccountContext) -> ViewCo
                 revealed: revealed, dateTimeFormat: data.dateTimeFormat, nameOrder: data.nameDisplayOrder))
         }
         append(.add, section: 0, title: russian ? "Добавить исключение" : "Add Exception")
-        append(.explanation, section: 0, title: russian
-            ? "Исключения действуют, когда режим призрака включён. По общей настройке — использовать переключатель аккаунта."
-            : "Exceptions apply while Ghost Mode is on. Use account setting follows the account's switch.")
+        if policy.isReady(accountPeerId: accountId) {
+            append(.explanation, section: 0, title: russian
+                ? "Исключения действуют, когда режим призрака включён. По общей настройке — использовать переключатель аккаунта."
+                : "Exceptions apply while Ghost Mode is on. Use account setting follows the account's switch.")
+        } else {
+            append(.explanation, section: 0, title: ghostExceptionsUnavailable(russian: russian))
+        }
         for (index, id) in state.peerIds.sorted().enumerated() {
             let section = Int32(index + 1)
             let expanded = state.expanded.contains(id)
@@ -272,7 +317,7 @@ public func jerkgramGhostExceptionsController(context: AccountContext) -> ViewCo
                 for flag in ghostExceptionFlags {
                     let stored = state.overrides[id]?[flag] ?? .inherit
                     let inherited = stored == .inherit
-                    let value = inherited ? policy.configuredValue(accountPeerId: accountId, flag: flag) : stored == .suppress
+                    let value = ghostExceptionSwitchValue(stored, accountId: accountId, flag: flag)
                     append(.flag(id, flag), section: section, title: ghostExceptionTitle(flag, russian: russian),
                         label: russian ? "По общей настройке" : "Uses Account Setting", value: value, inherited: inherited)
                 }

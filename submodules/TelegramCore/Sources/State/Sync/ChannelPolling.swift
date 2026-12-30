@@ -114,7 +114,6 @@ func keepPollingChannel(accountPeerId: PeerId, postbox: Postbox, network: Networ
 }
 
 func resetChannels(accountPeerId: PeerId, postbox: Postbox, network: Network, peers: [Peer], state: AccountMutableState) -> Signal<AccountMutableState, NoError> {
-    if jerkgramIsBotAccount(accountPeerId: accountPeerId, peer: state.peers[accountPeerId]) { return .single(state) }
     var inputPeers: [Api.InputDialogPeer] = []
     for peer in peers {
         if let inputDialogPeer = apiInputDialogPeer(peer) {

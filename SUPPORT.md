@@ -1,15 +1,14 @@
-# Support Jerkgram
+# Jerkgram · Help and updates
 
-## Community
+| Telegram | English | Русский |
+| --- | --- | --- |
+| [@JerkgramApp](https://t.me/JerkgramApp) | Project news | Новости проекта |
+| [@JerkgramiOS](https://t.me/JerkgramiOS) | iPhone and iPad releases | Релизы для iPhone и iPad |
+| [@JerkgramAndroid](https://t.me/JerkgramAndroid) | Android releases | Релизы для Android |
+| [@JerkgramCommunity](https://t.me/JerkgramCommunity) | Help, beta testing and feedback | Помощь, бета-тестирование и отзывы |
 
-For beta feedback, installation discussion, bug reports and general project conversation:
+[Installation · Установка](docs/RELEASES.md) · [Bug reports · Сообщить об ошибке](https://github.com/jerkgram/Jerkgram-iOS/issues/new/choose) · [Security · Безопасность](SECURITY.md)
 
-**[@JerkgramCommunity](https://t.me/JerkgramCommunity)**
+Voluntary support helps cover hardware and development costs. [Support Jerkgram](https://jerkgram.app/support/)
 
-Stable announcements are published through **[@JerkgramApp](https://t.me/JerkgramApp)**.
-
-## Hardware sponsorship
-
-Hardware sponsorship is welcome when it directly improves Jerkgram development, build iteration, debugging or on-device testing.
-
-The project does not require sponsorship in order to keep its public source available. Any future sponsorship information should remain clearly separate from release/source integrity.
+Помочь с оборудованием и расходами на разработку можно на [странице поддержки проекта](https://jerkgram.app/ru/support/).

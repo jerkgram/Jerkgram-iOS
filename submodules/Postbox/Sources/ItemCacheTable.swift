@@ -19,6 +19,13 @@ public final class ItemCacheEntryId: Equatable, Hashable {
     }
 }
 
+/// A failed observation cannot authorize a put or a removal.
+public enum ItemCacheLookup {
+    case failed
+    case missing
+    case entry(CodableEntry)
+}
+
 private enum ItemCacheSection: Int8 {
     case items = 0
     case accessIndexToItemId = 1
@@ -76,23 +83,46 @@ final class ItemCacheTable: Table {
         return nil
     }
     
-    /// Bounded ascending collection scan. The cursor is the item key, not
-    /// the table's section/collection prefix; continuation is exclusive.
+    /// One page within the current transaction, with exclusive item cursor.
+    /// No access-counter mutation, cached value reads or subscriptions.
     func keys(collectionId: ItemCacheCollectionId, after: ValueBoxKey?, limit: Int) -> [ValueBoxKey] {
-        guard limit > 0 else { return [] }
-        let lower = self.lowerBound(collectionId: collectionId)
-        let upper = self.upperBound(collectionId: collectionId)
-        let start = after.map { self.itemKey(id: ItemCacheEntryId(collectionId: collectionId, key: $0)) } ?? lower
-        guard start >= lower, start < upper else { return [] }
-        var result: [ValueBoxKey] = []
-        self.valueBox.range(self.table, start: start, end: upper, keys: { key in
-            guard key.length > 2 else { return true }
-            let item = ValueBoxKey(length: key.length - 2)
-            memcpy(item.memory, key.memory.advanced(by: 2), item.length)
-            result.append(item)
-            return true
-        }, limit: min(limit, 128))
-        return result
+        let count = min(128, limit)
+        guard count > 0 else { return [] }
+        let prefix = self.lowerBound(collectionId: collectionId)
+        let end = prefix.successor
+        let cursor = after.map { self.itemKey(id: ItemCacheEntryId(collectionId: collectionId, key: $0)) } ?? prefix
+        var page: [ValueBoxKey] = []
+        page.reserveCapacity(count)
+        self.valueBox.range(self.table, start: cursor, end: end, keys: { row in
+            let length = row.length - prefix.length
+            guard length > 0 else { return true }
+            // ValueBox can reuse a statement's storage on the very next step.
+            let owned = ValueBoxKey(length: length)
+            memcpy(owned.memory, row.memory.advanced(by: prefix.length), length)
+            page.append(owned)
+            return page.count < count
+        }, limit: count)
+        return page
+    }
+
+    /// Read the proof together with the key. A checked value range is
+    /// ascending, with an exclusive cursor, even when the last item was deleted.
+    func reviewPage(collectionId: ItemCacheCollectionId, after: ValueBoxKey?, limit: Int) -> [(ValueBoxKey, CodableEntry)]? {
+        guard (1 ... 128).contains(limit) else { return nil }
+        let prefix = self.lowerBound(collectionId: collectionId)
+        let cursor = after.map { self.itemKey(id: ItemCacheEntryId(collectionId: collectionId, key: $0)) } ?? prefix
+        var rows: [(ValueBoxKey, CodableEntry)] = []
+        rows.reserveCapacity(limit)
+        var valid = true
+        self.valueBox.range(self.table, start: cursor, end: prefix.successor, values: { row, value in
+            let length = row.length - prefix.length
+            guard length > 0 else { valid = false; return false }
+            let key = ValueBoxKey(length: length)
+            memcpy(key.memory, row.memory.advanced(by: prefix.length), length)
+            rows.append((key, CodableEntry(data: value.makeData())))
+            return rows.count < limit
+        }, limit: limit)
+        return valid ? rows : nil
     }
 
     func remove(id: ItemCacheEntryId, metaTable: ItemCacheMetaTable) {

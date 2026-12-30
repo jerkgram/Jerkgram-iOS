@@ -86,9 +86,9 @@ final class HorizontalListContextResultsChatInputPanelItem: ListViewItem {
     }
 }
 
-private let titleFont = Font.medium(16.0)
-private let textFont = Font.regular(15.0)
-private let iconFont = Font.medium(25.0)
+private var titleFont: UIFont { Font.medium(16.0) }
+private var textFont: UIFont { Font.regular(15.0) }
+private var iconFont: UIFont { Font.medium(25.0) }
 private let iconTextBackgroundImage = generateStretchableFilledCircleImage(radius: 2.0, color: UIColor(rgb: 0xdfdfdf))
 
 final class HorizontalListContextResultsChatInputPanelItemNode: ListViewItemNode {

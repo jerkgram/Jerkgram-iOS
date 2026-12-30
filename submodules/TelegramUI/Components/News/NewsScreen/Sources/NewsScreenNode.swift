@@ -996,6 +996,7 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
             self.endHeaderRecording()
         }
         self.selectedSegment = index
+        JerkgramAmbientPlane.invalidate()
         if let (layout, navigationBarHeight) = self.validLayout {
             self.containerLayoutUpdated(layout, navigationBarHeight: navigationBarHeight, transition: transition)
         }
@@ -1708,6 +1709,7 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
         self.listsContainerNode.view.insertSubview(newList, aboveSubview: oldList)
         oldList.detach()
         self.addedList = newList
+        JerkgramAmbientPlane.invalidate()
         self.bindAddedList(newList)
         self.updateFloatingDisplayTop()
 
@@ -2290,4 +2292,10 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
 struct NewsListAnalytics {
     let surface: EngineFeedSurface
     let recommendation: (EngineMessage.Id) -> EngineFeedRecommendation?
+}
+
+extension NewsScreenNode: JerkgramAmbientProviding {
+    var jerkgramAmbientPlane: JerkgramAmbientPlane? {
+        return .canvas(activeList.coreList)
+    }
 }

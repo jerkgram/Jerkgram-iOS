@@ -849,6 +849,7 @@ public final class PresentationGroupCallImpl: PresentationGroupCall {
     public let isStream: Bool
     private let streamPeerId: EnginePeer.Id?
     private let sharedAudioContext: SharedCallAudioContext?
+    private let prefersBuiltInMicrophone: Bool
     
     public let isConference: Bool
     private let beginWithVideo: Bool
@@ -939,6 +940,7 @@ public final class PresentationGroupCallImpl: PresentationGroupCall {
         self.streamPeerId = streamPeerId
         self.conferenceSourceId = conferenceSourceId
         self.isConference = isConference
+        self.prefersBuiltInMicrophone = !isStream && !isRtmpStream && accountContext.account.jerkgramOptions.current.contains(isConference ? .deviceMicCalls : .deviceMicVoiceChats)
         self.beginWithVideo = beginWithVideo
         self.keyPair = keyPair
         
@@ -1022,9 +1024,11 @@ public final class PresentationGroupCallImpl: PresentationGroupCall {
             }
             
             if useSharedAudio {
-                let sharedAudioContextValue = SharedCallAudioContext.get(audioSession: audioSession, callKitIntegration: callKitIntegration, defaultToSpeaker: true, reuseCurrent: canReuseCurrent && callKitIntegration == nil, enableMicrophone: !isStream, legacyBehavior: legacyAudioDeviceBehavior)
+                let sharedAudioContextValue = SharedCallAudioContext.get(audioSession: audioSession, callKitIntegration: callKitIntegration, defaultToSpeaker: true, reuseCurrent: canReuseCurrent && callKitIntegration == nil, enableMicrophone: !isStream, prefersBuiltInMicrophone: self.prefersBuiltInMicrophone, legacyBehavior: legacyAudioDeviceBehavior)
                 sharedAudioContext = sharedAudioContextValue
             }
+        } else {
+            sharedAudioContext?.setPrefersBuiltInMicrophone(self.prefersBuiltInMicrophone)
         }
         
         self.sharedAudioContext = sharedAudioContext
@@ -3868,7 +3872,7 @@ public final class PresentationGroupCallImpl: PresentationGroupCall {
             self.audioOutputStatePromise.set(.single(([], .speaker)))
         }
         
-        self.audioSessionDisposable = audioSession.push(audioSessionType: self.isStream ? .play(mixWithOthers: false) : .voiceCall, activateImmediately: true, manualActivate: { [weak self] control in
+        self.audioSessionDisposable = audioSession.push(audioSessionType: self.isStream ? .play(mixWithOthers: false) : .voiceCall, prefersBuiltInMicrophone: self.prefersBuiltInMicrophone, activateImmediately: true, manualActivate: { [weak self] control in
             Queue.mainQueue().async {
                 if let self {
                     self.updateSessionState(internalState: self.internalState, audioSessionControl: control)

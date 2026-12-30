@@ -8,6 +8,7 @@ import AccountContext
 import AvatarNode
 import PeerInfoAvatarListNode
 import ProfileModel
+import PeerInfoCommon
 
 /// The expanded photo (slice 2b, F §2.3): today's photo list (`PeerInfoAvatarListContainerNode`, with its hi-res
 /// loading, video avatars, pages and strips) laid out once at the band's width and scaled to the pose per frame, as the
@@ -45,6 +46,71 @@ final class ProfilePhotoView: UIView {
     private var fadeWidth: CGFloat = 0.0
     private let pagerArbiter = ProfilePhotoPagerArbiter()
     private var underlayDisposable: Disposable?
+    var onPrimaryStillChanged: (() -> Void)?
+    private var settingsImages: ProfileSettingsImageSource?
+    private weak var underlayContext: AccountContext?
+    private weak var listContext: AccountContext?
+
+    func settingsImageSource() -> ProfileSettingsImageSource {
+        if let source = self.settingsImages { return source }
+        let source = ProfileSettingsImageSource()
+        self.settingsImages = source
+        return source
+    }
+
+    func notifyStillChanged() {
+        self.onPrimaryStillChanged?()
+        self.settingsImages?.changed()
+    }
+
+    private var materialExpanded = false
+    private weak var primaryStill: UIImage?
+    private var underlayPending = false
+    private var underlayRevision: UInt = 0
+
+    func compactAvatarVideo(for peer: EnginePeer?, context: AccountContext, material: ProfilePrimaryMaterial) -> UniversalVideoNode? {
+        guard !self.materialExpanded, let peer, self.listContext === context, let list = self.listContainer,
+              list.peer?.id == peer.id, list.currentIndex == 0, let page = list.currentItemNode else { return nil }
+        switch page.item {
+        case let .topImage(_, videos, _)?, let .image(_, _, videos, _, _, nil)?:
+            guard !videos.isEmpty, material.observePage(page.imageNode, observe: page.observePoster) else { return nil }
+            return page.playingAvatar
+        default:
+            return nil
+        }
+    }
+
+    func materialStill(for peer: EnginePeer?, context: AccountContext, material: ProfilePrimaryMaterial) -> UIImage? {
+        guard self.underlayContext === context else { return nil }
+        if self.materialExpanded, self.listContext === context, let list = self.listContainer {
+            guard list.peer?.id == peer?.id, let page = list.currentItemNode else { return nil }
+            switch page.item {
+            case .topImage?,
+                 .image(_, _, _, _, _, nil)?:
+                material.offerAvatarVideo(page.playingAvatar)
+                return material.selectedStill(page.imageNode, poster: page.currentPoster, observe: page.observePoster)
+            default:
+                if list.currentIndex != 0 { return nil }
+            }
+        }
+        guard let peer, self.underlayPeerId == peer.id, self.underlayRepresentation == peer.smallProfileImage else {
+            return nil
+        }
+        if !self.materialExpanded {
+            if self.listContext === context, let list = self.listContainer, list.peer?.id == peer.id,
+               list.currentIndex == 0, list.currentItemNode?.imageNode.captureProtected == true {
+                return nil
+            }
+            material.offerAvatarVideo(self.compactAvatarVideo(for: peer, context: context, material: material))
+        }
+        // Warm the same shared request while the small avatar is in flight.
+        // A ready full image alone never authorizes painting the background.
+        let ready = self.primaryStill != nil
+        guard ready || (!self.materialExpanded && !self.isSettings && self.underlayPending) else { return nil }
+        let full = material.compactStill(for: peer, sharing: self.settingsImageSource())
+        return ready ? full : nil
+    }
+
     private var readyDisposable: Disposable?
     private var underlayPeerId: EnginePeer.Id?
     private var underlayRepresentation: TelegramMediaImageRepresentation?
@@ -122,17 +188,20 @@ final class ProfilePhotoView: UIView {
             listContainer = current
         } else {
             listContainer = PeerInfoAvatarListContainerNode(context: context, isSettings: self.isSettings)
+            self.listContext = context
             self.listContainer = listContainer
             self.photoContentView.insertSubview(listContainer.view, aboveSubview: self.underlayView)
             self.photoContentView.insertSubview(self.collapseOverlayView, aboveSubview: listContainer.view)
             self.addSubview(listContainer.controlsClippingOffsetNode.view)
             listContainer.currentIndexUpdated = { [weak self] in
+                self?.notifyStillChanged()
                 self?.updateStandIn()
                 self?.onListChanged?()
             }
             // A photo deleted on the shown page (the gallery's Delete) changes the items without moving the index. On the
             // next turn: the list lays its new pages out right after reporting them.
             listContainer.itemsUpdated = { [weak self] _ in
+                self?.notifyStillChanged()
                 DispatchQueue.main.async {
                     self?.updateStandIn()
                     self?.onListChanged?()
@@ -162,9 +231,7 @@ final class ProfilePhotoView: UIView {
         }
         self.width = width
 
-        if let peer {
-            self.updateUnderlay(context: context, peer: peer)
-        }
+        self.updateUnderlay(context: context, peer: peer)
 
         let size = CGSize(width: width, height: width)
         if self.layoutKey?.width != width || self.layoutKey?.statusBarHeight != statusBarHeight || self.layoutKey?.cutoutBottom != cutoutBottom {
@@ -196,6 +263,10 @@ final class ProfilePhotoView: UIView {
         // more), not in the screen's rounded corners.
         listContainer.stripSideInsets = UIEdgeInsets(top: 0.0, left: 8.0, bottom: 0.0, right: 8.0)
         // The container builds its pages for `peer`, which its host sets (today's header does, `PeerInfoHeaderNode`).
+        if self.materialExpanded != isExpanded {
+            self.materialExpanded = isExpanded
+            self.notifyStillChanged()
+        }
         listContainer.peer = peer
         listContainer.update(size: size, peer: peer, isExpanded: isExpanded, transition: .immediate)
         // The update lays out the list's pages, making the first one once its photos are known.
@@ -243,28 +314,41 @@ final class ProfilePhotoView: UIView {
     }
 
     /// The round avatar's current photo, unrounded, from the cache the chat's avatar already filled.
-    private func updateUnderlay(context: AccountContext, peer: EnginePeer) {
-        let representation = peer.smallProfileImage
-        if self.underlayPeerId == peer.id && self.underlayRepresentation == representation {
+    private func updateUnderlay(context: AccountContext, peer: EnginePeer?) {
+        let representation = peer?.isDeleted == false ? peer?.smallProfileImage : nil
+        if self.underlayContext === context && self.underlayPeerId == peer?.id && self.underlayRepresentation == representation {
             return
         }
-        self.underlayPeerId = peer.id
-        self.underlayRepresentation = representation
-        guard representation != nil else {
-            self.underlayDisposable?.dispose()
-            self.underlayDisposable = nil
-            self.underlayView.image = nil
-            self.collapseOverlayView.image = nil
-            return
-        }
+        self.underlayRevision &+= 1
+        let revision = self.underlayRevision
         self.underlayDisposable?.dispose()
-        self.underlayDisposable = (peerAvatarCompleteImage(account: context.account, peer: peer, size: CGSize(width: 240.0, height: 240.0), round: false, drawLetters: false)
-        |> deliverOnMainQueue).startStrict(next: { [weak self] image in
-            guard let self, let image else {
+        self.underlayDisposable = nil
+        self.underlayContext = context
+        self.underlayPeerId = peer?.id
+        self.underlayRepresentation = representation
+        self.underlayView.image = nil
+        self.collapseOverlayView.image = nil
+        self.primaryStill = nil
+        self.underlayPending = representation != nil
+        self.notifyStillChanged()
+        guard let peer, let representation else { return }
+        self.underlayDisposable = (peerAvatarCompleteImage(account: context.account, peer: peer, forceProvidedRepresentation: true, representation: representation, size: CGSize(width: 240.0, height: 240.0), round: false, drawLetters: false)
+        |> deliverOnMainQueue).startStrict(next: { [weak self, weak context] image in
+            guard let self, let context, self.underlayContext === context, self.underlayRevision == revision, self.primaryStill !== image else {
                 return
             }
             self.underlayView.image = image
             self.collapseOverlayView.image = image
+            self.primaryStill = image
+            self.notifyStillChanged()
+        }, completed: { [weak self] in
+            guard let self, self.underlayRevision == revision else { return }
+            self.underlayPending = false
+            if self.primaryStill == nil {
+                // A cache miss can emit nil before the download completes. Only
+                // terminal failure lets the material release its pending request.
+                self.notifyStillChanged()
+            }
         })
     }
 

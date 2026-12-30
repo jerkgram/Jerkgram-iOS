@@ -22,6 +22,8 @@ final class JerkgramMessagesPreviewItem: ListViewItem, ItemListItem {
     let presentController: (ViewController) -> Void
     let showingHistory: Bool
     let openHistory: () -> Void
+    var compactExample = false
+    var wallpaperOverlay: ((UIView, UIView, Bool) -> Void)?
 
     init(context: AccountContext, presentationData: PresentationData, showDeleted: Bool, showEditHistory: Bool, portableReply: Bool, sectionId: ItemListSectionId, presentController: @escaping (ViewController) -> Void, showingHistory: Bool, openHistory: @escaping () -> Void) {
         self.context = context
@@ -37,6 +39,10 @@ final class JerkgramMessagesPreviewItem: ListViewItem, ItemListItem {
 
     // Use the original Quick Reaction container, layout and gesture recognizer.
     private func nativePreview() -> ListViewItem {
+        if let overlay = self.wallpaperOverlay {
+            return jerkgramQuickReactionPreviewItem(context: context, presentationData: presentationData, sectionId: sectionId,
+                messages: sampleMessages(), wallpaperOverlay: overlay)
+        }
         let samples = self.sampleMessages()
         guard let message = samples.first(where: { $0.id.id == 2 }) else {
             return jerkgramQuickReactionPreviewItem(context: self.context, presentationData: self.presentationData, sectionId: self.sectionId, messages: samples)
@@ -96,10 +102,17 @@ final class JerkgramMessagesPreviewItem: ListViewItem, ItemListItem {
         func message(id: Int32, text: String, outgoing: Bool = false, attributes: [EngineMessage.Attribute] = [], associated: EngineSimpleDictionary<EngineMessage.Id, EngineRawMessage> = EngineSimpleDictionary()) -> EngineRawMessage {
             return EngineRawMessage(stableId: UInt32(id), stableVersion: 0, id: EngineMessage.Id(peerId: peerId, namespace: 0, id: id), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: sampleTimestamp + id * 60, flags: outgoing ? [] : [.Incoming], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: outgoing ? outgoingPeer : authorPeer, text: text, attributes: attributes, media: [], peers: peers, associatedMessages: associated, associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
         }
-        let deleted = message(id: 1, text: self.deleted, attributes: [GhostBaseMessageAttribute(originalText: self.deleted, editHistoryTexts: [], editHistoryDates: [], isDeleted: true, deletedAt: sampleTimestamp + 120)])
+        if self.wallpaperOverlay != nil {
+            if compactExample {
+                return [EngineMessage(message(id: 1, text: russian ? "Встречаемся в 19:00?" : "See you at 7?"))]
+            }
+            return [EngineMessage(message(id: 1, text: russian ? "Встречаемся в 19:00?" : "See you at 7?")),
+                    EngineMessage(message(id: 2, text: russian ? "Да, до встречи!" : "Yes, see you then!", outgoing: true))]
+        }
+        let deleted = message(id: 1, text: self.deleted, attributes: [JerkgramMessageAttribute(originalText: self.deleted, editHistoryTexts: [], editHistoryDates: [], isDeleted: true, deletedAt: sampleTimestamp + 120)])
         let edited = message(id: 2, text: self.edited, attributes: [
             EditedMessageAttribute(date: sampleTimestamp + 150, isHidden: false),
-            GhostBaseMessageAttribute(originalText: self.original, editHistoryTexts: [self.original, self.edited], editHistoryDates: [String(sampleTimestamp + 120), String(sampleTimestamp + 150)], isDeleted: false, deletedAt: 0)
+            JerkgramMessageAttribute(originalText: self.original, editHistoryTexts: [self.original, self.edited], editHistoryDates: [String(sampleTimestamp + 120), String(sampleTimestamp + 150)], isDeleted: false, deletedAt: 0)
         ])
         var messages: [EngineMessage] = []
         if self.showDeleted { messages.append(EngineMessage(deleted)) }

@@ -162,8 +162,8 @@ final class SyncCoreHistoryPageBox {
     /// The newest id the fill's space proved when the request went out (`historyFillSpaceProvenTop`, I-2's trigger).
     let newestAtSend: MessageId.Id?
     var candidates: [MessageId]?
-    var candidateVersions: [MessageId: UInt32] = [:]
-    var answerVersions: [MessageId: UInt32] = [:]
+    var candidateVersions: [MessageId: StoredMessageRevision] = [:]
+    var answerVersions: [MessageId: StoredMessageRevision] = [:]
     var batch: [MessageId] = []
     var confirmation: StoredMessageConfirmation?
 
@@ -294,9 +294,7 @@ extension AccountStateManager.Impl {
                 let storedTopId = transaction.getTopPeerMessageId(peerId: hole.peerId, namespace: hole.namespace)?.id ?? 0
                 let invalidatedPts = (transaction.getPeerChatState(hole.peerId) as? ChannelState)?.invalidatedPts
                 let newestAtSend = historyFillSpaceProvenTop(transaction: transaction, peerId: hole.peerId, threadId: hole.threadId, namespace: hole.namespace, space: viewEntry.space)
-                // Keep the legacy user-only fill contract when LeanSyncCore is active.
-                let isBot = jerkgramIsBotAccount(accountPeerId: accountPeerId, peer: transaction.getPeer(accountPeerId))
-                guard !isBot, let peer = transaction.getPeer(hole.peerId) else {
+                guard let peer = transaction.getPeer(hole.peerId) else {
                     return (source, nil, nil, holeSequence, storedTopId, invalidatedPts, newestAtSend)
                 }
                 let subPeer = peerInput.requestSubPeerId(accountPeerId: accountPeerId, peer: peer).flatMap(transaction.getPeer)
@@ -351,7 +349,7 @@ extension AccountStateManager.Impl {
             host.feedHistory(.candidates(token: token, ids: []))
             return
         }
-        let signal = self.postbox.transaction { transaction -> ([MessageId], [MessageId: UInt32], [MessageId: UInt32]) in
+        let signal = self.postbox.transaction { transaction -> ([MessageId], [MessageId: StoredMessageRevision], [MessageId: StoredMessageRevision]) in
             let candidates = historyFillCandidates(transaction: transaction, peer: box.peer, peerInput: box.peerInput, namespace: box.namespace, space: box.viewEntry.space, direction: box.viewEntry.direction, filledRange: box.filledRange, storeMessages: box.answer.storeMessages)
             return (candidates, historyFillVersions(transaction: transaction, ids: candidates), historyFillAnswerVersions(transaction: transaction, storeMessages: box.answer.storeMessages))
         }

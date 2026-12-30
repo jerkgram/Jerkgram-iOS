@@ -206,6 +206,64 @@ public func saveToCameraRoll(context: AccountContext, userLocation: MediaResourc
     }
 }
 
+// A download reaching 100% is not confirmation from Photos. Validate the
+// selected message again after the download and the system permission sheet.
+public func saveGalleryResourceToPhotos(context: AccountContext, userLocation: MediaResourceUserLocation,
+        mediaReference: AnyMediaReference, validate: @escaping () -> Signal<Bool, NoError>) -> Signal<Bool, NoError> {
+    let download = fetchMediaData(context: context, userLocation: userLocation, mediaReference: mediaReference)
+    |> filter { state, _ in
+        if case let .data(data) = state { return data.isComplete }
+        return false
+    }
+    |> take(1)
+    |> timeout(300, queue: .concurrentDefaultQueue(), alternate: .complete())
+    |> deliverOnMainQueue
+    return download
+    |> mapToSignal { state, isImage -> Signal<Bool, NoError> in
+        guard case let .data(data) = state else { return .single(false) }
+        return validate()
+        |> take(1)
+        |> deliverOnMainQueue
+        |> mapToSignal { valid -> Signal<Bool, NoError> in
+            guard valid else { return .single(false) }
+            return Signal { subscriber in
+                DeviceAccess.authorizeAccess(to: .mediaLibrary(.save), presentationData: context.sharedContext.currentPresentationData.with { $0 },
+                    present: { context.sharedContext.presentGlobalController($0, $1) },
+                    openSettings: context.sharedContext.applicationBindings.openSettings, { authorized in
+                        subscriber.putNext(authorized)
+                        subscriber.putCompletion()
+                    })
+                return EmptyDisposable
+            }
+        }
+        |> deliverOnMainQueue
+        |> mapToSignal { authorized -> Signal<Bool, NoError> in
+            return authorized ? validate() : .single(false)
+        }
+        |> take(1)
+        |> mapToSignal { allowed -> Signal<Bool, NoError> in
+            guard allowed else { return .single(false) }
+            return Signal { subscriber in
+                let url = URL(fileURLWithPath: data.path)
+                PHPhotoLibrary.shared().performChanges({
+                    let options = PHAssetResourceCreationOptions()
+                    if !isImage, let file = mediaReference.media as? TelegramMediaFile {
+                        if file.mimeType == "video/mp4" { options.uniformTypeIdentifier = "public.mpeg-4" }
+                        if file.mimeType == "video/quicktime" { options.uniformTypeIdentifier = "com.apple.quicktime-movie" }
+                    }
+                    PHAssetCreationRequest.forAsset().addResource(with: isImage ? .photo : .video, fileURL: url, options: options)
+                }, completionHandler: { success, error in
+                    subscriber.putNext(success && error == nil)
+                    subscriber.putCompletion()
+                })
+                return EmptyDisposable
+            }
+        }
+    }
+    |> then(.single(false))
+    |> take(1)
+}
+
 public func copyToPasteboard(context: AccountContext, userLocation: MediaResourceUserLocation, mediaReference: AnyMediaReference) -> Signal<Void, NoError> {
     return fetchMediaData(context: context, userLocation: userLocation, mediaReference: mediaReference)
     |> mapToSignal { state, isImage -> Signal<Void, NoError> in

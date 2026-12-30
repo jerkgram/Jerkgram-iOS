@@ -9,12 +9,27 @@ import Photos
 
 private final class MediaResourceDataCopyFile : MediaResourceDataFetchCopyLocalItem {
     let path: String
-    init(path: String) {
+    private let retained: JerkgramAttachmentFetch?
+
+    private let canCopy: (() -> Bool)?
+
+    init(path: String, retained: JerkgramAttachmentFetch? = nil, canCopy: (() -> Bool)? = nil) {
         self.path = path
+        self.retained = retained
+        self.canCopy = canCopy
     }
+
     func copyTo(url: URL) -> Bool {
+        guard self.canCopy?() != false else { return false }
         do {
-            try FileManager.default.copyItem(at: URL(fileURLWithPath: self.path), to: url)
+            if let retained = self.retained {
+                // A captured resource may already be encrypted by this MediaBox.
+                // The fetch consumer expects the original bytes before encryption.
+                guard retained.isCurrent(path: self.path) else { return false }
+                try MediaBoxContent.copyItem(atPath: self.path, toPath: url.path)
+            } else {
+                try FileManager.default.copyItem(at: URL(fileURLWithPath: self.path), to: url)
+            }
             return true
         } catch {
             return false
@@ -48,13 +63,13 @@ func fetchCloudMediaLocation(
     )
 }
 
-private func fetchLocalFileResource(path: String, move: Bool) -> Signal<MediaResourceDataFetchResult, NoError> {
+private func fetchLocalFileResource(path: String, move: Bool, retained: JerkgramAttachmentFetch?) -> Signal<MediaResourceDataFetchResult, NoError> {
     return Signal { subscriber in
         if move {
             subscriber.putNext(.moveLocalFile(path: path))
             subscriber.putCompletion()
         } else {
-            subscriber.putNext(.copyLocalItem(MediaResourceDataCopyFile(path: path)))
+            subscriber.putNext(.copyLocalItem(MediaResourceDataCopyFile(path: path, retained: retained)))
             subscriber.putCompletion()
         }
         return EmptyDisposable
@@ -62,7 +77,7 @@ private func fetchLocalFileResource(path: String, move: Bool) -> Signal<MediaRes
 }
 
 func fetchResource(account: Account, resource: MediaResource, intervals: Signal<[(Range<Int64>, MediaBoxFetchPriority)], NoError>, parameters: MediaResourceFetchParameters?) -> Signal<MediaResourceDataFetchResult, MediaResourceDataFetchError>? {
-    return fetchResource(
+    let original = fetchResource(
         accountPeerId: account.peerId,
         postbox: account.postbox,
         network: account.network,
@@ -73,6 +88,26 @@ func fetchResource(account: Account, resource: MediaResource, intervals: Signal<
         intervals: intervals,
         parameters: parameters
     )
+    guard let original, let info = parameters?.info as? TelegramCloudMediaResourceFetchInfo,
+          case let .media(.message(reference, _), requested) = info.reference,
+          requested.id == resource.id, let id = reference.id, reference.isSecret == false,
+          id.peerId.namespace == Namespaces.Peer.CloudUser, id.namespace == Namespaces.Message.Cloud else {
+        return original
+    }
+    if let a = requested.size, let b = resource.size, a != 0, b != 0, a != b { return original }
+
+    // Offline multipart fetches can wait indefinitely instead of failing.
+    // Read a verified local copy first, subscribing to the original signal
+    // only on a miss. Never race cache writes from two different producers.
+    return jerkgramLocalConversationResource(account: account, id: id,
+        resource: (resource.size ?? 0) > 0 ? resource : requested, timestamp: reference.timestamp)
+    |> castError(MediaResourceDataFetchError.self)
+    |> mapToSignal { path -> Signal<MediaResourceDataFetchResult, MediaResourceDataFetchError> in
+        guard let path, account.jerkgramArchiveAccessAllowed,
+              let canCopy = jerkgramRetainedConversationCopyGuard(account: account, path: path),
+              canCopy() else { return original }
+        return .single(.copyLocalItem(MediaResourceDataCopyFile(path: path, canCopy: canCopy)))
+    }
 }
     
 func fetchResource(
@@ -134,7 +169,21 @@ func fetchResource(
             ))
         }
     } else if let localFileResource = resource as? LocalFileReferenceMediaResource {
-        return fetchLocalFileResource(path: localFileResource.localFilePath, move: localFileResource.isUniquelyReferencedTemporaryFile)
+        let path = localFileResource.localFilePath
+        if path.hasSuffix("/" + JerkgramRetainedMedia.payload), path.contains("-deleted-media/") {
+            guard !isTestingEnvironment, !localFileResource.isUniquelyReferencedTemporaryFile else { return .fail(.generic) }
+            // A queued reply can resume before account startup has migrated
+            // its retained file. Resolve its path and receipt off Postbox.
+            return deferred { () -> Signal<MediaResourceDataFetchResult, MediaResourceDataFetchError> in
+                guard let fetch = JerkgramAttachmentFetch(postbox: postbox, accountPeerId: accountPeerId, path: path) else {
+                    return .fail(.generic)
+                }
+                return fetchLocalFileResource(path: fetch.path, move: false, retained: fetch)
+                |> castError(MediaResourceDataFetchError.self)
+            }
+            |> runOn(Queue.concurrentDefaultQueue())
+        }
+        return fetchLocalFileResource(path: path, move: localFileResource.isUniquelyReferencedTemporaryFile, retained: nil)
         |> castError(MediaResourceDataFetchError.self)
     } else if let httpReference = resource as? HttpReferenceMediaResource {
         return .single(.dataPart(resourceOffset: 0, data: Data(), range: 0 ..< 0, complete: false))

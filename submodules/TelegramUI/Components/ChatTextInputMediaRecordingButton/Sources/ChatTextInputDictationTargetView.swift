@@ -400,7 +400,7 @@ final class ChatTextInputDictationTargetView: UIView, TGModernConversationInputM
 /// with a light rim drawn along it. The glass comes and goes the way glass does (materializing, not by opacity, which
 /// it does not follow), and the text and the rim fade on the same curve.
 private final class ChatTextInputDictationHintView: UIView {
-    private static let font = Font.regular(14.0)
+    private static var font: UIFont { Font.regular(14.0) }
     private static let insets = UIEdgeInsets(top: 8.0, left: 13.0, bottom: 8.0, right: 13.0)
     /// From the plate's edge to the tail's tip.
     static let tailLength: CGFloat = 8.0

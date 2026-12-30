@@ -325,6 +325,95 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
     private let style: Style
     private let warpContentsOnEdges: Bool
     
+    public var jgRoundVideoAllowed: Bool {
+        get { self.interaction?.editingState.jgRoundVideoAllowed ?? false }
+        set { self.interaction?.editingState.jgRoundVideoAllowed = newValue }
+    }
+    public var jgCanSendRoundVideo: (() -> Bool)? {
+        get { self.interaction?.editingState.jgCanSendRoundVideo }
+        set { self.interaction?.editingState.jgCanSendRoundVideo = newValue }
+    }
+
+    private var canSendRoundVideoNow: Bool {
+        return Thread.isMainThread && self.jgRoundVideoAllowed && self.bannedSendVideos == nil && self.jgCanSendRoundVideo?() == true
+    }
+
+    private func acceptsRoundSelection(_ ids: [String], draft: MediaPickerRoundVideoDraft? = nil, prepared: [LegacyAssetPickerEnqueueMessage]? = nil) -> Bool {
+        guard self.canSendRoundVideoNow, let selection = self.interaction?.selectionState,
+              Int(selection.count()) == ids.count,
+              (selection.selectedItemsIdentifiers()?.array ?? []) as? [String] == ids else { return false }
+        if let draft, draft.owner !== self.interaction?.editingState || !draft.isValid { return false }
+        guard let prepared else { return true }
+        // Paid albums arrive as a single message. Compare the underlying
+        // attachments so a failed read cannot silently send the neighbours.
+        var count = 0
+        var rounds = 0
+        func record(_ media: EngineRawMedia) {
+            count += 1
+            if (media as? TelegramMediaFile)?.isInstantVideo == true { rounds += 1 }
+        }
+        for item in prepared {
+            guard case let .message(_, _, _, reference, _, _, _, _, _, _) = item.message, let media = reference?.media else { return false }
+            if let paid = media as? TelegramMediaPaidContent {
+                for part in paid.extendedMedia {
+                    guard case let .full(inner) = part else { return false }
+                    record(inner)
+                }
+            } else {
+                record(media)
+            }
+        }
+        let expected = ids.count + (draft.map { ids.contains($0.uniqueId) ? 0 : 1 } ?? 0)
+        let expectedRounds = self.selectedRoundCount(excluding: draft?.uniqueId) + (draft == nil ? 0 : 1)
+        return count == expected && rounds > 0 && rounds == expectedRounds
+    }
+
+    // The legacy gallery stores the round preset directly on selected items.
+    // A V2 draft has its own immutable selection, including the empty case.
+    private func selectedRoundCount(excluding draftId: String?) -> Int {
+        guard let interaction = self.interaction, let selection = interaction.selectionState else { return 0 }
+        var count = 0
+        for case let item as (NSObject & TGMediaEditableItem) in selection.selectedItems() ?? [] where item.isVideo {
+            if let draftId, item.uniqueIdentifier == draftId { continue }
+            if let edit = interaction.editingState.adjustments(for: item) as? TGVideoEditAdjustments,
+               edit.preset == TGMediaVideoConversionPresetVideoMessage {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    private func selectedRoundBatch() -> [String]? {
+        guard self.selectedRoundCount(excluding: nil) > 0, let selection = self.interaction?.selectionState else { return nil }
+        return (selection.selectedItemsIdentifiers()?.array ?? []).compactMap { $0 as? String }
+    }
+
+    private func includeGalleryItem(_ item: TGMediaSelectableItem, in selection: TGMediaSelectionContext) -> Bool {
+        guard let id = item.uniqueIdentifier, !id.isEmpty else { return false }
+        // setItem returns false for an existing selection too. Revalidate it
+        // without changing its position or adding the same ID twice.
+        if selection.isIdentifierSelected(id) {
+            guard selection.attemptSelectingItem?(item) != false else { return false }
+        } else {
+            guard Int(selection.count()) < Int(selection.selectionLimit) else {
+                if let exceeded = selection.selectionLimitExceeded {
+                    exceeded()
+                } else {
+                    self.presentMediaUnavailableAlert(selectionFull: true)
+                }
+                return false
+            }
+            _ = selection.setItem(item, selected: true)
+        }
+        guard item.uniqueIdentifier == id, selection.isIdentifierSelected(id) else { return false }
+        // A restored selection can still list an identifier that Photos
+        // removed from the backing item map while the gallery was open.
+        guard selection.selectedItems()?.count == Int(selection.count()) else {
+            self.presentMediaUnavailableAlert()
+            return false
+        }
+        return true
+    }
     fileprivate var interaction: MediaPickerInteraction?
     
     private let peer: EnginePeer?
@@ -1604,6 +1693,9 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
         }
         
         private weak var currentGalleryController: TGModernGalleryController?
+        fileprivate var legacySendInterface: TGMediaPickerGalleryInterfaceView? {
+            return (self.currentGalleryController?.model as? TGMediaPickerGalleryModel)?.interfaceView
+        }
         private weak var currentGalleryParentController: ViewController?
         private weak var currentChatMediaGallery: ViewController?
         private let chatMediaSendDisposable = MetaDisposable()
@@ -1705,9 +1797,10 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
             } else {
                 reversed = false
             }
+            let editableVideo = controller.jgRoundVideoAllowed && !controller.subjectIsFile && fetchResult[index].mediaType == .video
             let index = reversed ? fetchResult.count - index - 1 : index
-            
-            if self.openChatMediaGallery(source: .fetchResult(fetchResult, index: index, reversed: reversed), immediateThumbnail: immediateThumbnail, transitionHostView: { [weak self] in
+
+            if !editableVideo && self.openChatMediaGallery(source: .fetchResult(fetchResult, index: index, reversed: reversed), immediateThumbnail: immediateThumbnail, transitionHostView: { [weak self] in
                 return self?.gridHost.view
             }) {
                 return
@@ -1763,7 +1856,8 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
                 self.dismissInput()
             }
             
-            if let uniqueId = item.uniqueIdentifier, self.openChatMediaGallery(source: .selection(focusUniqueId: uniqueId), immediateThumbnail: immediateThumbnail, transitionHostView: { [weak self] in
+            let editableVideo = controller.jgRoundVideoAllowed && !controller.subjectIsFile && (item as? TGMediaAsset)?.type == TGMediaAssetVideoType
+            if !editableVideo, let uniqueId = item.uniqueIdentifier, self.openChatMediaGallery(source: .selection(focusUniqueId: uniqueId), immediateThumbnail: immediateThumbnail, transitionHostView: { [weak self] in
                 return self?.selectionNode?.view
             }) {
                 return
@@ -1914,11 +2008,15 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
                     self?.updateIsCameraActive()
                 },
                 sendSelected: { [weak self] item, silently, scheduleTime, completion in
-                    guard let self, let item = item as? TGMediaSelectableItem, let interaction = self.controller?.interaction else {
+                    if let draft = item as? MediaPickerRoundVideoDraft {
+                        return self?.sendRoundDraft(draft, silently: silently, scheduleTime: scheduleTime, completion: completion) ?? false
+                    }
+                    guard let self, let item = item as? TGMediaSelectableItem, let controller = self.controller,
+                          !controller.isDismissing, !controller.completed, let interaction = controller.interaction else {
                         return false
                     }
                     interaction.sendSelected(item, silently, scheduleTime, false, nil, completion)
-                    return true
+                    return controller.isDismissing || controller.completed
                 },
                 dismissAll: { [weak self] in
                     self?.controller?.dismissAll()
@@ -1978,8 +2076,16 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
                 return
             }
             
-            if !asFile && !controller.subjectIsFile && self.sendThroughChatMediaSend(fromGallery: fromGallery, silently: silently, scheduleTime: scheduleTime, animated: animated, parameters: parameters, completion: completion) {
-                return
+            let roundSelection = asFile || controller.subjectIsFile ? nil : controller.selectedRoundBatch()
+            if !asFile && !controller.subjectIsFile {
+                if let roundSelection, !controller.acceptsRoundSelection(roundSelection) {
+                    controller.isDismissing = false
+                    controller.presentMediaUnavailableAlert()
+                    return
+                }
+                if self.sendThroughChatMediaSend(fromGallery: fromGallery, silently: silently, scheduleTime: scheduleTime, animated: animated, parameters: parameters, roundSelection: roundSelection, completion: completion) {
+                    return
+                }
             }
             
             var hasHeic = false
@@ -1992,7 +2098,10 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
                 }
             }
             
-            let proceed: (Bool) -> Void = { [weak self] convertToJpeg in
+            let proceed: (Bool) -> Void = { [weak self, weak controller] convertToJpeg in
+                // The HEIC confirmation may outlive its picker. Only the original
+                // live pair can start preparation or mark the request completed.
+                guard let self, let controller, self.controller === controller, !controller.completed else { return }
                 let signals: [Any]!
                 switch controller.subject {
                 case .assets:
@@ -2001,9 +2110,17 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
                     signals = TGMediaAssetsController.pasteboardResultSignals(for: controller.interaction?.selectionState, editingContext: controller.interaction?.editingState, intent: asFile ? TGMediaAssetsControllerSendFileIntent : TGMediaAssetsControllerSendMediaIntent, currentItem: nil, descriptionGenerator: legacyAssetPickerItemGenerator())
                 }
                 guard let signals = signals else {
+                    controller.isDismissing = false
+                    controller.presentMediaUnavailableAlert()
                     return
                 }
                 controller.completed = true
+                if let roundSelection {
+                    // Legacy-only batches also resolve asynchronous Photos
+                    // signals before handing the caption over to the chat.
+                    self.prepareLegacyRound(signals, selection: roundSelection, fromGallery: fromGallery, silently: silently, scheduleTime: scheduleTime, animated: animated, parameters: parameters, completion: completion)
+                    return
+                }
                 controller.legacyCompletion(fromGallery, signals, silently, scheduleTime, parameters, { [weak self] identifier in
                     return !asFile ? self?.getItemSnapshot(identifier) : nil
                 }, { [weak self] in
@@ -2069,7 +2186,65 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
             }))
         }
 
-        private func sendThroughChatMediaSend(fromGallery: Bool, silently: Bool, scheduleTime: Int32?, animated: Bool, parameters: ChatSendMessageActionSheetController.SendParameters?, completion: @escaping () -> Void) -> Bool {
+        private func prepareLegacyRound(_ signals: [Any], selection: [String], fromGallery: Bool, silently: Bool, scheduleTime: Int32?, animated: Bool, parameters: ChatSendMessageActionSheetController.SendParameters?, completion: @escaping () -> Void) {
+            guard let controller = self.controller else { return }
+            let reset: () -> Void = { [weak controller] in
+                controller?.completed = false
+                controller?.isDismissing = false
+            }
+            guard !signals.isEmpty, let preparedCompletion = controller.preparedCompletion, controller.acceptsRoundSelection(selection) else {
+                reset()
+                controller.presentMediaUnavailableAlert()
+                return
+            }
+            let disposable = MetaDisposable()
+            self.chatMediaSendDisposable.set(disposable)
+            let messages: Signal<[LegacyAssetPickerEnqueueMessage], NoError> = legacyAssetPickerEnqueueMessages(context: controller.context, account: controller.context.account, signals: signals)
+            |> `catch` { _ -> Signal<[LegacyAssetPickerEnqueueMessage], NoError> in .single([]) }
+            |> then(.single([]))
+            |> take(1)
+            |> deliverOnMainQueue
+            disposable.set(messages.startStandalone(next: { [weak self, weak controller] items in
+                guard let self, let controller, self.controller === controller else { reset(); return }
+                guard controller.acceptsRoundSelection(selection, prepared: items) else {
+                    reset()
+                    controller.presentMediaUnavailableAlert()
+                    return
+                }
+                preparedCompletion(fromGallery, .single(items), Int32(items.count), silently, scheduleTime, parameters, { [weak self] identifier in
+                    return self?.getItemSnapshot(identifier)
+                }, { [weak self] in
+                    completion()
+                    self?.controller?.dismiss(animated: animated)
+                })
+                Queue.mainQueue().after(1.5) { reset() }
+            }))
+        }
+
+        private func sendRoundDraft(_ draft: MediaPickerRoundVideoDraft, silently: Bool, scheduleTime: Int32?, completion: @escaping () -> Void) -> Bool {
+            guard let controller = self.controller, !controller.completed, !controller.isDismissing,
+                  !controller.subjectIsFile, !controller.subject.isPassportMode, !controller.isActionButtonDone,
+                  !controller.isScheduledMessages, controller.acceptsRoundSelection(draft.selectedIds, draft: draft),
+                  case .assets = controller.subject, let interaction = controller.interaction,
+                  let selection = interaction.selectionState else {
+                return false
+            }
+            if !selection.isIdentifierSelected(draft.uniqueId) && Int(selection.count()) >= Int(selection.selectionLimit) {
+                selection.selectionLimitExceeded?()
+                return false
+            }
+            guard selection.attemptSelectingItem?(draft.item) != false, controller.acceptsRoundSelection(draft.selectedIds, draft: draft) else { return false }
+            controller.dismissAllTooltips()
+            controller.isDismissing = true
+            let parameters = ChatSendMessageActionSheetController.SendParameters(effect: nil, textIsAboveMedia: interaction.editingState.isCaptionAbove())
+            let started = self.sendThroughChatMediaSend(fromGallery: true, silently: silently, scheduleTime: scheduleTime, animated: false, parameters: parameters, roundDraft: draft, completion: completion)
+            if !started {
+                controller.isDismissing = false
+            }
+            return started
+        }
+
+        private func sendThroughChatMediaSend(fromGallery: Bool, silently: Bool, scheduleTime: Int32?, animated: Bool, parameters: ChatSendMessageActionSheetController.SendParameters?, roundSelection: [String]? = nil, roundDraft: MediaPickerRoundVideoDraft? = nil, completion: @escaping () -> Void) -> Bool {
             guard let controller = self.controller, let preparedCompletion = controller.preparedCompletion, let store = controller.chatMediaEditorItemStore, let interaction = controller.interaction else {
                 return false
             }
@@ -2080,8 +2255,9 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
             case .media:
                 isPasteboard = true
             }
-            let legacyContext = MediaPickerChatMediaSendLegacyContext(selectionContext: interaction.selectionState, editingContext: interaction.editingState, isPasteboard: isPasteboard)
-            if let fallback = mediaPickerChatMediaSendFallback(selection: legacyContext, editing: legacyContext, store: store, assetFor: { legacyContext.source(for: $0, thumbnail: nil) }) {
+            let legacyContext = MediaPickerChatMediaSendLegacyContext(selectionContext: interaction.selectionState, editingContext: interaction.editingState, isPasteboard: isPasteboard, roundDraft: roundDraft)
+            let roundSelection = roundDraft?.selectedIds ?? roundSelection
+            if roundDraft == nil, let fallback = mediaPickerChatMediaSendFallback(selection: legacyContext, editing: legacyContext, store: store, assetFor: { legacyContext.source(for: $0, thumbnail: nil) }) {
                 Logger.shared.log("MediaPicker", "chat media send falls back to legacy: \(fallback)")
                 return false
             }
@@ -2136,9 +2312,23 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
                     chatMediaSendDiscardCameraRollImages(outcome.cameraRollImagePaths)
                     return
                 }
+                // Never send just the neighbours if the requested round video
+                // failed, or send an ordinary video after losing permission.
+                if roundSelection != nil && (!outcome.droppedUniqueIds.isEmpty || outcome.messages.isEmpty) {
+                    chatMediaSendDiscardCameraRollImages(outcome.cameraRollImagePaths)
+                    reset()
+                    controller.presentMediaUnavailableAlert()
+                    return
+                }
                 let commit: () -> Void = { [weak self] in
-                    guard let self, self.controller != nil else {
+                    guard let self, let controller = self.controller else {
                         chatMediaSendDiscardCameraRollImages(outcome.cameraRollImagePaths)
+                        return
+                    }
+                    if let roundSelection, !controller.acceptsRoundSelection(roundSelection, draft: roundDraft, prepared: outcome.messages) {
+                        chatMediaSendDiscardCameraRollImages(outcome.cameraRollImagePaths)
+                        reset()
+                        controller.presentMediaUnavailableAlert()
                         return
                     }
                     chatMediaSendSaveToCameraRoll(paths: outcome.cameraRollImagePaths)
@@ -2661,7 +2851,15 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
     private let assetAvailabilityDisposable = MetaDisposable()
     private let batchDownloadDisposable = MetaDisposable()
     
-    private var isDismissing = false
+    private weak var pendingLegacySend: TGMediaPickerGalleryInterfaceView?
+    private var isDismissing = false {
+        didSet {
+            if oldValue && !self.isDismissing {
+                self.pendingLegacySend?.jgAllowSendRetry()
+                self.pendingLegacySend = nil
+            }
+        }
+    }
     
     fileprivate let mainButtonStatePromise = Promise<AttachmentMainButtonState?>(nil)
     fileprivate let secondaryButtonStatePromise = Promise<AttachmentMainButtonState?>(nil)
@@ -3001,10 +3199,14 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
                 return false
             }
         }, sendSelected: { [weak self] currentItem, silently, scheduleTime, animated, parameters, completion in
-            if let strongSelf = self, let selectionState = strongSelf.interaction?.selectionState, !strongSelf.isDismissing {
+            if let strongSelf = self, let selectionState = strongSelf.interaction?.selectionState, !strongSelf.isDismissing, !strongSelf.completed {
                 strongSelf.isDismissing = true
                 if let currentItem = currentItem {
-                    selectionState.setItem(currentItem, selected: true)
+                    strongSelf.pendingLegacySend = strongSelf.controllerNode.legacySendInterface
+                    guard strongSelf.includeGalleryItem(currentItem, in: selectionState) else {
+                        strongSelf.isDismissing = false
+                        return
+                    }
                 }
                 strongSelf.controllerNode.send(fromGallery: currentItem != nil, asFile: strongSelf.subjectIsFile, silently: silently, scheduleTime: scheduleTime, animated: animated, parameters: parameters, completion: completion)
             }
@@ -3173,14 +3375,17 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
         }))
     }
     
-    fileprivate func presentMediaUnavailableAlert() {
+    fileprivate func presentMediaUnavailableAlert(selectionFull: Bool = false) {
         let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }.withUpdated(theme: defaultDarkColorPresentationTheme)
+        let text = selectionFull ? (presentationData.strings.jerkgram.languageCode == "ru"
+            ? "Достигнут лимит вложений. Снимите выделение с другого файла и повторите."
+            : "You’ve reached the attachment limit. Deselect another file and try again.") : presentationData.strings.Story_Editor_MediaUnavailable
         self.present(
             textAlertController(
                 context: self.context,
                 forceTheme: defaultDarkColorPresentationTheme,
                 title: nil,
-                text: presentationData.strings.Story_Editor_MediaUnavailable,
+                text: text,
                 actions: [TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_OK, action: {})]
             ),
             in: .window(.root)
@@ -3745,7 +3950,13 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
         var updateNavigationStackImpl: ((AttachmentContainable) -> Void)?
         let groupsController = MediaGroupsScreen(context: self.context, updatedPresentationData: self.updatedPresentationData, mediaAssetsContext: self.controllerNode.mediaAssetsContext, embedded: embedded, openGroup: { [weak self] collection in
             if let strongSelf = self {
+                let parentAttempt = strongSelf.interaction?.selectionState?.attemptSelectingItem
                 let mediaPicker = MediaPickerScreenImpl(context: strongSelf.context, updatedPresentationData: strongSelf.updatedPresentationData, warpContentsOnEdges: strongSelf.warpContentsOnEdges, peer: strongSelf.peer, threadTitle: strongSelf.threadTitle, chatLocation: strongSelf.chatLocation, isScheduledMessages: strongSelf.isScheduledMessages, bannedSendPhotos: strongSelf.bannedSendPhotos, bannedSendVideos: strongSelf.bannedSendVideos, subject: .assets(collection, mode), editingContext: strongSelf.interaction?.editingState, selectionContext: strongSelf.interaction?.selectionState, chatMediaEditorItemStore: strongSelf.chatMediaEditorItemStore)
+                // A shared selection must not retain a weak permission hook
+                // for a child album that disappears on the way back.
+                if let parentAttempt {
+                    mediaPicker.interaction?.selectionState?.attemptSelectingItem = parentAttempt
+                }
                 
                 mediaPicker.presentSchedulePicker = strongSelf.presentSchedulePicker
                 mediaPicker.presentTimerPicker = strongSelf.presentTimerPicker

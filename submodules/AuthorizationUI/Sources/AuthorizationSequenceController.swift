@@ -179,7 +179,11 @@ public final class AuthorizationSequenceController: NavigationController, ASAuth
                     return
                 }
                 if !strongSelf.otherAccountPhoneNumbers.1.isEmpty {
+                    let login = strongSelf.account.jerkgramGhostLogin
+                    let recordId = strongSelf.account.id
                     let _ = (strongSelf.sharedContext.accountManager.transaction { transaction -> Void in
+                        guard transaction.getCurrentAuth()?.id == recordId else { return }
+                        JerkgramGhostModePolicy.shared.selectBeforeLogin(login, enabled: false)
                         transaction.removeAuth()
                     }).startStandalone()
                 } else {

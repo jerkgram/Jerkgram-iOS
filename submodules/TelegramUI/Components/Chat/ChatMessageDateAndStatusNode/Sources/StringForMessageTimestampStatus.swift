@@ -117,6 +117,21 @@ public func messageTimestampStatusAuthorTitle(context: AccountContext, message: 
     return authorTitle
 }
 
+@inline(__always)
+func messageStatusTimeText(
+    timestamp: Int32,
+    dateTimeFormat: PresentationDateTimeFormat,
+    fullDate: Bool,
+    captured: Bool?,
+    fallback: @autoclosure () -> Bool
+) -> String {
+    if !fullDate && timestamp == scheduleWhenOnlineTimestamp {
+        return "         "
+    }
+    let seconds = !fullDate && (captured ?? fallback())
+    return stringForMessageTimestamp(timestamp: timestamp, dateTimeFormat: dateTimeFormat, withSeconds: seconds)
+}
+
 public func stringForMessageTimestampStatus(
     context: AccountContext,
     message: EngineMessage,
@@ -163,22 +178,20 @@ public func stringForMessageTimestampStatus(
         timestamp = orignalDate
     }
     
-    let ghostBaseMessageSeconds = (
-        JerkgramHotSettings.object(
-            forKey: "jerkgram.Appearance.MessageSeconds"
-        ) as? Bool
-    ) ?? false
-
-    var dateText = stringForMessageTimestamp(
+    // Build 203 keeps full dates (including the full edited date) at minute
+    // precision. A pending scheduled message returns its compact string first.
+    let pending = message.id.namespace == Namespaces.Message.ScheduledCloud && message.pendingProcessingAttribute != nil
+    let usesFullDate = displayFullDate && !pending
+    let timeText = messageStatusTimeText(
         timestamp: timestamp,
         dateTimeFormat: dateTimeFormat,
-        withSeconds: ghostBaseMessageSeconds
+        fullDate: usesFullDate,
+        captured: associatedData.compactMessageSeconds,
+        fallback: JerkgramMessageSecondsPreference.forContext(context).current
     )
-    if timestamp == scheduleWhenOnlineTimestamp {
-        dateText = "         "
-    }
-    
-    if let repeatPeriod = message.scheduleRepeatPeriod {
+    var dateText = timeText
+
+    if !usesFullDate, let repeatPeriod = message.scheduleRepeatPeriod {
         let repeatString: String
         switch repeatPeriod {
         case 60:
@@ -205,7 +218,7 @@ public func stringForMessageTimestampStatus(
         dateText = strings.Message_RepeatAt(repeatString, dateText).string
     }
     
-    if message.id.namespace == Namespaces.Message.ScheduledCloud, let _ = message.pendingProcessingAttribute {
+    if pending {
         return strings.Message_Approximate(dateText).string
     }
     
@@ -237,12 +250,12 @@ public func stringForMessageTimestampStatus(
         }
         if isFullEditedDate {
             if dayText.isEmpty {
-                dateText = strings.Message_EditTodayFullDateFormat(stringForMessageTimestamp(timestamp: timestamp, dateTimeFormat: dateTimeFormat)).string
+                dateText = strings.Message_EditTodayFullDateFormat(timeText).string
             } else {
-                dateText = strings.Message_EditFullDateFormat(dayText, stringForMessageTimestamp(timestamp: timestamp, dateTimeFormat: dateTimeFormat)).string
+                dateText = strings.Message_EditFullDateFormat(dayText, timeText).string
             }
         } else {
-            dateText = strings.Message_FullDateFormat(dayText, stringForMessageTimestamp(timestamp: timestamp, dateTimeFormat: dateTimeFormat)).string
+            dateText = strings.Message_FullDateFormat(dayText, timeText).string
         }
     } else if let forwardInfo = message.forwardInfo, forwardInfo.flags.contains(.isImported) {
         dateText = strings.Message_ImportedDateFormat(dateStringForDay(strings: strings, dateTimeFormat: dateTimeFormat, timestamp: forwardInfo.date), stringForMessageTimestamp(timestamp: forwardInfo.date, dateTimeFormat: dateTimeFormat), dateText).string
@@ -268,5 +281,9 @@ public func stringForMessageTimestampStatus(
         }
     }
     
+    if message._asMessage().attributes.contains(where: { ($0 as? JerkgramMessageAttribute)?.isLocalHistoryCopy == true }) {
+        let marker = strings.baseLanguageCode.hasPrefix("ru") ? "Локально" : "Local"
+        return marker + " · " + dateText
+    }
     return dateText
 }

@@ -49,27 +49,83 @@ private func checkTableKey(_ table: ValueBoxTable, _ key: ValueBoxKey) {
     }
 }
 
+// Only the retained-history writer can turn a local decision into a remote
+// clear. Keep normal Postbox transactions and extension error policy unchanged.
+// This synchronous scope never leaves the serial database queue.
+final class RetainedHistorySQL {
+    private static let key = "Postbox.RetainedHistorySQL"
+    private let handle: OpaquePointer
+    private var failed = false
+    private var committing = false
+
+    private init(_ handle: OpaquePointer) {
+        self.handle = handle
+    }
+
+    // Ordinary successful statements never look up the thread dictionary.
+    static func recordFailure(_ handle: OpaquePointer?) {
+        if let scope = Thread.current.threadDictionary[key] as? RetainedHistorySQL, scope.handle == handle {
+            scope.failed = true
+        }
+    }
+
+    static func run(_ handle: OpaquePointer, _ body: () -> Bool) -> Bool {
+        let local = Thread.current.threadDictionary
+        guard local[key] == nil, sqlite3_get_autocommit(handle) != 0,
+              sqlite3_exec(handle, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return false }
+        let scope = RetainedHistorySQL(handle)
+        local[key] = scope
+        // SQLITE_FULL / RAISE(ROLLBACK) can end the transaction inside a
+        // statement. Veto any later implicit commit, including the outbox.
+        sqlite3_commit_hook(handle, { raw in
+            guard let raw else { return 1 }
+            let state = Unmanaged<RetainedHistorySQL>.fromOpaque(raw).takeUnretainedValue()
+            return state.committing && !state.failed ? 0 : 1
+        }, Unmanaged.passUnretained(scope).toOpaque())
+        defer {
+            sqlite3_commit_hook(handle, nil, nil)
+            local.removeObject(forKey: key)
+            if sqlite3_get_autocommit(handle) == 0 {
+                sqlite3_exec(handle, "ROLLBACK", nil, nil, nil)
+                precondition(sqlite3_get_autocommit(handle) != 0, "Retained history rollback failed")
+            }
+        }
+        guard body(), !scope.failed, sqlite3_get_autocommit(handle) == 0 else { return false }
+        scope.committing = true
+        return sqlite3_exec(handle, "COMMIT", nil, nil, nil) == SQLITE_OK && sqlite3_get_autocommit(handle) != 0
+    }
+}
+
 struct SqlitePreparedStatement {
     let statement: OpaquePointer?
+
+    // A failed bind can leave a NULL parameter and sqlite3_step can still
+    // succeed. Mark the owning transaction before another call resets rc.
+    @inline(__always)
+    private func checkBind(_ code: Int32) {
+        if code != SQLITE_OK {
+            RetainedHistorySQL.recordFailure(sqlite3_db_handle(self.statement))
+        }
+    }
     
     func bind(_ index: Int, data: UnsafeRawPointer, length: Int) {
-        sqlite3_bind_blob(statement, Int32(index), data, Int32(length), SQLITE_TRANSIENT)
+        self.checkBind(sqlite3_bind_blob(statement, Int32(index), data, Int32(length), SQLITE_TRANSIENT))
     }
     
     func bindText(_ index: Int, data: UnsafeRawPointer, length: Int) {
-        sqlite3_bind_text(statement, Int32(index), data.assumingMemoryBound(to: Int8.self), Int32(length), SQLITE_TRANSIENT)
+        self.checkBind(sqlite3_bind_text(statement, Int32(index), data.assumingMemoryBound(to: Int8.self), Int32(length), SQLITE_TRANSIENT))
     }
     
     func bind(_ index: Int, number: Int64) {
-        sqlite3_bind_int64(statement, Int32(index), number)
+        self.checkBind(sqlite3_bind_int64(statement, Int32(index), number))
     }
     
     func bindNull(_ index: Int) {
-        sqlite3_bind_null(statement, Int32(index))
+        self.checkBind(sqlite3_bind_null(statement, Int32(index)))
     }
     
     func bind(_ index: Int, number: Int32) {
-        sqlite3_bind_int(statement, Int32(index), number)
+        self.checkBind(sqlite3_bind_int(statement, Int32(index), number))
     }
     
     func reset() {
@@ -80,6 +136,7 @@ struct SqlitePreparedStatement {
     func step(handle: OpaquePointer?, _ initial: Bool = false, pathToRemoveOnError: String?) -> Bool {
         let res = sqlite3_step(statement)
         if res != SQLITE_ROW && res != SQLITE_DONE {
+            RetainedHistorySQL.recordFailure(handle)
             let errorString: String
             if let error = sqlite3_errmsg(handle), let str = NSString(utf8String: error) {
                 errorString = "SQL error \(res): \(str) on step"
@@ -112,6 +169,7 @@ struct SqlitePreparedStatement {
     func tryStep(handle: OpaquePointer?, _ initial: Bool = false, pathToRemoveOnError: String?) -> Result<Void, SqlError> {
         let res = sqlite3_step(statement)
         if res != SQLITE_ROW && res != SQLITE_DONE {
+            RetainedHistorySQL.recordFailure(handle)
             if let error = sqlite3_errmsg(handle), let str = NSString(utf8String: error) {
                 postboxLog("SQL error \(res): \(str) on step")
             } else {
@@ -235,7 +293,383 @@ private struct TablePairKey: Hashable {
     let table2: Int32
 }
 
+#if JERKGRAM_PERF_AUDIT
+public enum PersonalImportFault {
+    case begin, tag(Int, rollback: Bool), preference(ValueBoxKey), commit
+}
+
+public enum HistoryReadFault: Equatable {
+    case peers, page, body, verification
+}
+#endif
+
+// An import must distinguish a missing row from a failed read and SQLITE_DONE
+// from a failed write. Keep its statements and any new table definitions local
+// to this transaction. SQLite can end the transaction itself (e.g. FULL).
+private final class CheckedImportSQL {
+    private let handle: OpaquePointer
+    private let borrowsTransaction: Bool
+    private var statements: [String: OpaquePointer] = [:]
+    private(set) var tables: [Int32: SqliteValueBoxTable]
+    private(set) var failure: Int32?
+    private var absent = Set<Int32>()
+    #if JERKGRAM_PERF_AUDIT
+    var fault: PersonalImportFault?
+    private var tagWrites = 0
+    var interruptRead: ((HistoryReadFault) -> Bool)?
+    var verifying = false
+
+    private var interruptNextStep = false
+
+    // SQLCipher omits progress callbacks. An interrupt issued on an idle
+    // connection has no effect, so hold a read VM open across the first
+    // step of the real, already bound query, including empty result sets.
+    private func diagnosticStep(_ statement: OpaquePointer) -> Int32 {
+        guard self.interruptNextStep else { return sqlite3_step(statement) }
+        self.interruptNextStep = false
+        var cursor: OpaquePointer?
+        let prepared = sqlite3_prepare_v2(self.handle, "SELECT 1", -1, &cursor, nil)
+        guard prepared == SQLITE_OK, let cursor else { preconditionFailure("Cannot prepare interruption probe") }
+        defer { sqlite3_finalize(cursor) }
+        let started = sqlite3_step(cursor)
+        precondition(started == SQLITE_ROW)
+        sqlite3_interrupt(self.handle)
+        let result = sqlite3_step(statement)
+        precondition(result == SQLITE_INTERRUPT)
+        return result
+    }
+    #endif
+
+    init(handle: OpaquePointer, tables: [Int32: SqliteValueBoxTable], borrowsTransaction: Bool = false) {
+        self.handle = handle
+        self.borrowsTransaction = borrowsTransaction
+        self.tables = tables
+    }
+
+    deinit {
+        for statement in self.statements.values { sqlite3_finalize(statement) }
+    }
+
+    private func fail(_ result: Int32) {
+        if self.failure == nil {
+            self.failure = result
+            postboxLog("Personal import SQL failed (\(result))")
+        }
+    }
+
+    private var active: Bool {
+        guard self.failure == nil else { return false }
+        guard sqlite3_get_autocommit(self.handle) == 0 else {
+            self.fail(SQLITE_ABORT)
+            return false
+        }
+        return true
+    }
+
+    // Borrow the current Postbox transaction. Neither open a nested
+    // transaction nor publish a partial read after an unsuccessful step.
+    func read<T>(_ body: () -> T?) -> T? {
+        guard self.active, let result = body(), self.active else { return nil }
+        return result
+    }
+
+    func run<T>(_ body: () -> T?) -> T? {
+        guard sqlite3_get_autocommit(self.handle) != 0 else { return nil }
+        #if JERKGRAM_PERF_AUDIT
+        if case .begin? = self.fault {
+            sqlite3_set_authorizer(self.handle, { _, action, _, _, _, _ in
+                action == SQLITE_TRANSACTION ? SQLITE_DENY : SQLITE_OK
+            }, nil)
+        }
+        #endif
+        let begin = sqlite3_exec(self.handle, "BEGIN IMMEDIATE", nil, nil, nil)
+        #if JERKGRAM_PERF_AUDIT
+        if case .begin? = self.fault { sqlite3_set_authorizer(self.handle, nil, nil) }
+        #endif
+        guard begin == SQLITE_OK else { self.fail(begin); return nil }
+        defer {
+            if sqlite3_get_autocommit(self.handle) == 0 {
+                sqlite3_exec(self.handle, "ROLLBACK", nil, nil, nil)
+                // Never let an unrelated transaction commit an unresolved write.
+                precondition(sqlite3_get_autocommit(self.handle) != 0, "Import rollback failed")
+            }
+        }
+        guard let value = body(), self.active else { return nil }
+        #if JERKGRAM_PERF_AUDIT
+        if case .commit? = self.fault { sqlite3_commit_hook(self.handle, { _ in 1 }, nil) }
+        #endif
+        let commit = sqlite3_exec(self.handle, "COMMIT", nil, nil, nil)
+        #if JERKGRAM_PERF_AUDIT
+        if case .commit? = self.fault { sqlite3_commit_hook(self.handle, nil, nil) }
+        #endif
+        guard commit == SQLITE_OK, sqlite3_get_autocommit(self.handle) != 0 else {
+            self.fail(commit)
+            return nil
+        }
+        return value
+    }
+
+    private func execute(_ sql: String, bind: (OpaquePointer) -> Int32 = { _ in SQLITE_OK },
+                         row: ((SqlitePreparedStatement) -> Bool)? = nil) {
+        guard self.active else { return }
+        let statement: OpaquePointer
+        if let cached = self.statements[sql] {
+            statement = cached
+        } else {
+            var ptr: OpaquePointer?
+            let code = sqlite3_prepare_v2(self.handle, sql, -1, &ptr, nil)
+            guard code == SQLITE_OK, let ptr else { self.fail(code); return }
+            self.statements[sql] = ptr
+            statement = ptr
+        }
+        self.execute(statement, bind: bind, row: row)
+    }
+
+    private func execute(_ statement: OpaquePointer, bind: (OpaquePointer) -> Int32,
+                         row: ((SqlitePreparedStatement) -> Bool)?) {
+        defer {
+            let code = sqlite3_reset(statement)
+            if code != SQLITE_OK { self.fail(code) }
+            let cleared = sqlite3_clear_bindings(statement)
+            if cleared != SQLITE_OK { self.fail(cleared) }
+        }
+        let code = bind(statement)
+        guard code == SQLITE_OK else { self.fail(code); return }
+        while self.active {
+            #if JERKGRAM_PERF_AUDIT
+            let step = self.diagnosticStep(statement)
+            #else
+            let step = sqlite3_step(statement)
+            #endif
+            if step == SQLITE_DONE { return }
+            guard step == SQLITE_ROW, let row else { self.fail(step); return }
+            if !row(SqlitePreparedStatement(statement: statement)) { return }
+        }
+    }
+
+    private func known(_ table: ValueBoxTable) -> Bool {
+        guard self.active else { return false }
+        if let cached = self.tables[table.id] {
+            guard cached.table.keyType == table.keyType else { self.fail(SQLITE_SCHEMA); return false }
+            return true
+        }
+        if !self.absent.contains(table.id) {
+            // A table created since this connection opened is not an empty table.
+            self.execute("SELECT 1 FROM sqlite_master WHERE name='t\(table.id)'", row: { _ in
+                self.fail(SQLITE_SCHEMA)
+                return false
+            })
+            self.absent.insert(table.id)
+        }
+        return false
+    }
+
+    private func bind(_ statement: OpaquePointer, _ table: ValueBoxTable, key: ValueBoxKey) -> Int32 {
+        switch table.keyType {
+        case .int64: return sqlite3_bind_int64(statement, 1, key.getInt64(0))
+        case .binary: return sqlite3_bind_blob(statement, 1, key.memory, Int32(key.length), SQLITE_TRANSIENT)
+        }
+    }
+
+    func exists(_ table: ValueBoxTable, key: ValueBoxKey) -> Bool {
+        guard self.known(table) else { return false }
+        var found = false
+        self.execute("SELECT 1 FROM t\(table.id) WHERE key=?", bind: { self.bind($0, table, key: key) }) { _ in
+            found = true
+            return false
+        }
+        return found
+    }
+
+    func get(_ table: ValueBoxTable, key: ValueBoxKey, prepare: () -> OpaquePointer? = { nil }) -> ReadBuffer? {
+        guard self.known(table) else { return nil }
+        #if JERKGRAM_PERF_AUDIT
+        self.interruptNextStep = self.interruptRead?(self.verifying ? .verification : .body) == true
+        #endif
+        var result: ReadBuffer?
+        func consume(_ row: SqlitePreparedStatement) -> Bool {
+            if result != nil { self.fail(SQLITE_CONSTRAINT); return false }
+            result = row.valueAt(0)
+            return true
+        }
+        // Only a read borrowing the current Postbox transaction can use its
+        // cached SELECT. Import and verification own their statements and schema.
+        if self.borrowsTransaction {
+            guard let statement = prepare() else { self.fail(sqlite3_errcode(self.handle)); return nil }
+            guard sqlite3_stmt_busy(statement) == 0 else { self.fail(SQLITE_BUSY); return nil }
+            self.execute(statement, bind: { self.bind($0, table, key: key) }, row: consume)
+        } else {
+            self.execute("SELECT value FROM t\(table.id) WHERE key=?", bind: { self.bind($0, table, key: key) }, row: consume)
+        }
+        return result
+    }
+
+    func range(_ table: ValueBoxTable, start: ValueBoxKey, end: ValueBoxKey,
+               values: (ValueBoxKey, ReadBuffer) -> Bool, limit: Int) {
+        guard self.known(table) else { return }
+        guard table.keyType == .binary, start < end, limit > 0 else { self.fail(SQLITE_MISUSE); return }
+        #if JERKGRAM_PERF_AUDIT
+        self.interruptNextStep = self.interruptRead?(.page) == true
+        #endif
+        withoutActuallyEscaping(values) { consume in
+            self.execute("SELECT key,value FROM t\(table.id) WHERE key>? AND key<? ORDER BY key LIMIT ?", bind: { statement in
+                var code = self.bind(statement, table, key: start)
+                if code == SQLITE_OK { code = sqlite3_bind_blob(statement, 2, end.memory, Int32(end.length), SQLITE_TRANSIENT) }
+                if code == SQLITE_OK { code = sqlite3_bind_int(statement, 3, Int32(limit)) }
+                return code
+            }) { row in consume(row.keyAt(0), row.valueAt(1)) }
+        }
+    }
+
+    func historyKeys(_ table: ValueBoxTable, start: ValueBoxKey, end: ValueBoxKey,
+                     keys: (ValueBoxKey) -> Bool, limit: Int) {
+        guard self.known(table) else { return }
+        guard table.keyType == .binary, end < start, limit > 0, let count = Int32(exactly: limit) else {
+            self.fail(SQLITE_MISUSE)
+            return
+        }
+        #if JERKGRAM_PERF_AUDIT
+        self.interruptNextStep = self.interruptRead?(.page) == true
+        #endif
+        withoutActuallyEscaping(keys) { consume in
+            self.execute("SELECT key FROM t\(table.id) WHERE key<? AND key>? ORDER BY key DESC LIMIT ?", bind: { statement in
+                var code = self.bind(statement, table, key: start)
+                if code == SQLITE_OK { code = sqlite3_bind_blob(statement, 2, end.memory, Int32(end.length), SQLITE_TRANSIENT) }
+                if code == SQLITE_OK { code = sqlite3_bind_int(statement, 3, count) }
+                return code
+            }) { row in
+                guard sqlite3_column_type(row.statement, 0) == SQLITE_BLOB,
+                      sqlite3_column_bytes(row.statement, 0) == start.length else {
+                    self.fail(SQLITE_CORRUPT)
+                    return false
+                }
+                return consume(row.keyAt(0))
+            }
+        }
+    }
+
+    func scanInt64(_ table: ValueBoxTable, keys: (Int64) -> Bool) {
+        guard self.known(table) else { return }
+        guard table.keyType == .int64 else { self.fail(SQLITE_MISUSE); return }
+        #if JERKGRAM_PERF_AUDIT
+        self.interruptNextStep = self.interruptRead?(.peers) == true
+        #endif
+        withoutActuallyEscaping(keys) { consume in
+            self.execute("SELECT key FROM t\(table.id) ORDER BY key", row: { row in
+                guard sqlite3_column_type(row.statement, 0) == SQLITE_INTEGER else {
+                    self.fail(SQLITE_CORRUPT)
+                    return false
+                }
+                return consume(sqlite3_column_int64(row.statement, 0))
+            })
+        }
+    }
+
+    func scan(_ table: ValueBoxTable, keys: (ValueBoxKey) -> Bool) {
+        guard self.known(table) else { return }
+        guard table.keyType == .binary else { self.fail(SQLITE_MISUSE); return }
+        withoutActuallyEscaping(keys) { consume in
+            self.execute("SELECT key FROM t\(table.id) ORDER BY key", row: { consume($0.keyAt(0)) })
+        }
+    }
+
+    func set(_ table: ValueBoxTable, key: ValueBoxKey, value: MemoryBuffer) {
+        if !self.known(table) {
+            guard self.active, table.keyType == .binary, !table.compactValuesOnCreation else {
+                self.fail(SQLITE_SCHEMA)
+                return
+            }
+            self.execute("CREATE TABLE t\(table.id) (key BLOB PRIMARY KEY, value BLOB)")
+            guard self.active else { return }
+            self.tables[table.id] = SqliteValueBoxTable(table: table, hasPrimaryKey: true)
+        }
+        #if JERKGRAM_PERF_AUDIT
+        if table.id == 0x4a470001 { self.tagWrites += 1 }
+        let action: String?
+        switch self.fault {
+        case let .tag(index, rollback)? where table.id == 0x4a470001 && index == self.tagWrites:
+            action = rollback ? "ROLLBACK" : "ABORT"
+        case let .preference(target)? where table.id == 35 && target == key:
+            action = "ABORT"
+        default:
+            action = nil
+        }
+        if let action {
+            self.execute("CREATE TEMP TRIGGER importFault BEFORE INSERT ON t\(table.id) BEGIN SELECT RAISE(\(action),'test'); END")
+        }
+        #endif
+        let insert = "INSERT INTO t\(table.id) (key,value) VALUES(?,?)"
+        let sql: String
+        if self.tables[table.id]?.hasPrimaryKey == true {
+            sql = insert + " ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        } else {
+            // Legacy preferences tables can have a plain index on key.
+            sql = self.get(table, key: key) == nil ? insert : "UPDATE t\(table.id) SET value=?2 WHERE key=?1"
+        }
+        self.execute(sql, bind: { statement in
+            let code = self.bind(statement, table, key: key)
+            guard code == SQLITE_OK else { return code }
+            return value.length == 0 ? sqlite3_bind_null(statement, 2)
+                : sqlite3_bind_blob(statement, 2, value.memory, Int32(value.length), SQLITE_TRANSIENT)
+        })
+        if self.active && sqlite3_changes(self.handle) != 1 { self.fail(SQLITE_CONSTRAINT) }
+    }
+}
+
 public final class SqliteValueBox: ValueBox {
+    private var checkedImport: CheckedImportSQL?
+
+    func withRetainedHistoryWrite(_ body: () -> Bool) -> Bool {
+        precondition(self.queue.isCurrent())
+        guard self.checkedImport == nil, !self.isReadOnly, let handle = self.database.handle else { return false }
+        let committed = RetainedHistorySQL.run(handle, body)
+        if !committed { self.reloadTables(database: self.database) }
+        return committed
+    }
+
+    func checkedHistoryRead<T>(_ body: () -> T?) -> T? {
+        precondition(self.queue.isCurrent())
+        guard self.checkedImport == nil, let handle = self.database.handle else { return nil }
+        let batch = CheckedImportSQL(handle: handle, tables: self.tables, borrowsTransaction: true)
+        #if JERKGRAM_PERF_AUDIT
+        batch.interruptRead = self.interruptHistoryRead
+        #endif
+        self.checkedImport = batch
+        defer { self.checkedImport = nil }
+        return batch.read(body)
+    }
+
+    func withCheckedImport<T>(verifying: Bool = false, _ body: () -> T?) -> T? {
+        precondition(self.queue.isCurrent())
+        guard self.checkedImport == nil, !self.isReadOnly, let handle = self.database.handle else { return nil }
+        let batch = CheckedImportSQL(handle: handle, tables: self.tables)
+        #if JERKGRAM_PERF_AUDIT
+        if verifying {
+            batch.verifying = true
+            batch.interruptRead = self.interruptHistoryRead
+        } else {
+            batch.fault = self.nextImportFault
+            self.nextImportFault = nil
+        }
+        #endif
+        self.checkedImport = batch
+        defer { self.checkedImport = nil }
+        guard let value = batch.run(body) else { return nil }
+        self.tables = batch.tables
+        return value
+    }
+
+    #if JERKGRAM_PERF_AUDIT
+    var nextImportFault: PersonalImportFault?
+    var historyFault: (HistoryReadFault, Int)?
+
+    private func interruptHistoryRead(_ kind: HistoryReadFault) -> Bool {
+        guard let (point, remaining) = self.historyFault, point == kind else { return false }
+        self.historyFault = remaining > 0 ? (point, remaining - 1) : nil
+        return remaining == 0
+    }
+    #endif
+
     public func releaseMemory() {
         precondition(self.queue.isCurrent())
         if let database = self.database, let handle = database.handle {
@@ -775,12 +1209,21 @@ public final class SqliteValueBox: ValueBox {
     }
 
     public func commit() {
+        _ = self.commitAndReport()
+    }
+
+    func commitAndReport() -> Bool {
         precondition(self.queue.isCurrent())
-        let resultCode = self.database.execute("COMMIT")
-        checkTransactionResult(resultCode, database: self.database, operation: "COMMIT")
-        if !resultCode {
+        let committed = self.database.execute("COMMIT")
+        checkTransactionResult(committed, database: self.database, operation: "COMMIT")
+        if !committed {
+            if let handle = self.database.handle, sqlite3_get_autocommit(handle) == 0 {
+                sqlite3_exec(handle, "ROLLBACK", nil, nil, nil)
+                precondition(sqlite3_get_autocommit(handle) != 0, "Postbox rollback failed")
+            }
             self.reloadTables(database: self.database)
         }
+        return committed
     }
 
     private func reloadTables(database: Database) {
@@ -1035,23 +1478,20 @@ public final class SqliteValueBox: ValueBox {
         }
     }
     
-    private func getStatement(_ table: ValueBoxTable, key: ValueBoxKey) -> SqlitePreparedStatement {
+    private func preparedGet(_ table: ValueBoxTable) -> SqlitePreparedStatement? {
         precondition(self.queue.isCurrent())
+        if let statement = self.getStatements[table.id] { return statement }
+        var statement: OpaquePointer?
+        let status = sqlite3_prepare_v3(self.database.handle, "SELECT value FROM t\(table.id) WHERE key=?", -1, SQLITE_PREPARE_PERSISTENT, &statement, nil)
+        guard status == SQLITE_OK, let statement else { return nil }
+        let prepared = SqlitePreparedStatement(statement: statement)
+        self.getStatements[table.id] = prepared
+        return prepared
+    }
+
+    private func getStatement(_ table: ValueBoxTable, key: ValueBoxKey) -> SqlitePreparedStatement {
         checkTableKey(table, key)
-        
-        let resultStatement: SqlitePreparedStatement
-        
-        if let statement = self.getStatements[table.id] {
-            resultStatement = statement
-        } else {
-            var statement: OpaquePointer? = nil
-            let status = sqlite3_prepare_v3(self.database.handle, "SELECT value FROM t\(table.id) WHERE key=?", -1, SQLITE_PREPARE_PERSISTENT, &statement, nil)
-            precondition(status == SQLITE_OK)
-            let preparedStatement = SqlitePreparedStatement(statement: statement)
-            self.getStatements[table.id] = preparedStatement
-            resultStatement =  preparedStatement
-        }
-        
+        guard let resultStatement = self.preparedGet(table) else { preconditionFailure("Cannot prepare value lookup") }
         resultStatement.reset()
         
         switch table.keyType {
@@ -1846,6 +2286,9 @@ public final class SqliteValueBox: ValueBox {
     
     public func get(_ table: ValueBoxTable, key: ValueBoxKey) -> ReadBuffer? {
         precondition(self.queue.isCurrent())
+        if let checkedImport = self.checkedImport {
+            return checkedImport.get(table, key: key) { self.preparedGet(table)?.statement }
+        }
         if let _ = self.tables[table.id] {
             let statement = self.getStatement(table, key: key)
             
@@ -1911,6 +2354,7 @@ public final class SqliteValueBox: ValueBox {
     
     public func exists(_ table: ValueBoxTable, key: ValueBoxKey) -> Bool {
         precondition(self.queue.isCurrent())
+        if let checkedImport = self.checkedImport { return checkedImport.exists(table, key: key) }
         if let _ = self.tables[table.id] {
             let statement = self.existsStatement(table, key: key)
             let result = statement.step(handle: self.database.handle, pathToRemoveOnError: self.pathToRemoveOnError)
@@ -1923,6 +2367,7 @@ public final class SqliteValueBox: ValueBox {
     
     public func range(_ table: ValueBoxTable, start: ValueBoxKey, end: ValueBoxKey, values: (ValueBoxKey, ReadBuffer) -> Bool, limit: Int) {
         precondition(self.queue.isCurrent())
+        if let checkedImport = self.checkedImport { return checkedImport.range(table, start: start, end: end, values: values, limit: limit) }
         if start == end {
             return
         }
@@ -2065,6 +2510,7 @@ public final class SqliteValueBox: ValueBox {
     
     public func range(_ table: ValueBoxTable, start: ValueBoxKey, end: ValueBoxKey, keys: (ValueBoxKey) -> Bool, limit: Int) {
         precondition(self.queue.isCurrent())
+        if let checkedImport = self.checkedImport { return checkedImport.historyKeys(table, start: start, end: end, keys: keys, limit: limit) }
         if let _ = self.tables[table.id] {
             let statement: SqlitePreparedStatement
             
@@ -2147,6 +2593,7 @@ public final class SqliteValueBox: ValueBox {
     
     public func scan(_ table: ValueBoxTable, keys: (ValueBoxKey) -> Bool) {
         precondition(self.queue.isCurrent())
+        if let checkedImport = self.checkedImport { return checkedImport.scan(table, keys: keys) }
         
         if let _ = self.tables[table.id] {
             let statement: SqlitePreparedStatement = self.scanKeysStatement(table)
@@ -2184,6 +2631,7 @@ public final class SqliteValueBox: ValueBox {
     
     public func scanInt64(_ table: ValueBoxTable, keys: (Int64) -> Bool) {
         precondition(self.queue.isCurrent())
+        if let checkedImport = self.checkedImport { return checkedImport.scanInt64(table, keys: keys) }
         
         if let _ = self.tables[table.id] {
             let statement: SqlitePreparedStatement = self.scanKeysStatement(table)
@@ -2202,6 +2650,7 @@ public final class SqliteValueBox: ValueBox {
     
     public func set(_ table: ValueBoxTable, key: ValueBoxKey, value: MemoryBuffer) {
         precondition(self.queue.isCurrent())
+        if let checkedImport = self.checkedImport { return checkedImport.set(table, key: key, value: value) }
         let sqliteTable = self.checkTable(table)
         
         if sqliteTable.hasPrimaryKey {

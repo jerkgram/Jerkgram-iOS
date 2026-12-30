@@ -109,7 +109,7 @@ private func writeAccountReset(postbox: Postbox, network: Network, accountPeerId
         let writesNothing = Atomic<Bool>(value: false)
         // The messages a private chat or basic group keeps above its top with the account past the reset's pts, with the
         // versions the write left them at: asked about once the write has committed (below).
-        let keptToConfirm = Atomic<(ids: [MessageId], versions: [MessageId: UInt32])>(value: ([], [:]))
+        let keptToConfirm = Atomic<(ids: [MessageId], versions: [MessageId: StoredMessageRevision])>(value: ([], [:]))
         let register: ((Transaction, [StoreMessage]) -> Void)? = registerReferences.map { registerReferences in
             return { transaction, messages in
                 if !writesNothing.with({ $0 }) {
@@ -337,10 +337,10 @@ private func writeAccountReset(postbox: Postbox, network: Network, accountPeerId
             // 2026-11-21: the minors fixed; `testAnAccountResetPastTheAnswerConfirmsTheMessagesKeptAboveATop`,
             // `testAnAccountResetPastTheAnswerKeepsAConfirmedMessageAboveATop`).
             if !keptRegularIds.isEmpty {
-                var versions: [MessageId: UInt32] = [:]
+                var versions: [MessageId: StoredMessageRevision] = [:]
                 for id in keptRegularIds {
                     if let message = transaction.getMessage(id) {
-                        versions[id] = message.stableVersion
+                        versions[id] = StoredMessageRevision(message)
                     }
                 }
                 let _ = keptToConfirm.swap((keptRegularIds, versions))

@@ -64,6 +64,19 @@ private func galleryMediaForMedia(media: Media) -> Media? {
     return nil
 }
 
+func paidGalleryMedia(_ content: TelegramMediaPaidContent) -> [Media] {
+    return content.extendedMedia.compactMap { item in
+        guard case let .full(media) = item else { return nil }
+        return galleryMediaForMedia(media: media)
+    }
+}
+
+func paidGalleryItem(_ content: TelegramMediaPaidContent, subject: GalleryMediaSubject?) -> Media? {
+    let media = paidGalleryMedia(content)
+    let index = paidMediaIndexForSubject(subject) ?? 0
+    return media.indices.contains(index) ? media[index] : nil
+}
+
 func mediaForMessage(message: Message, mediaSubject: GalleryMediaSubject? = nil) -> [(Media, TelegramMediaImage?)] {
     if case let .richTextMedia(mediaId) = mediaSubject {
         // The caller named the exact medium (a tap on one block of a rich message), so resolve it by id
@@ -102,13 +115,7 @@ func mediaForMessage(message: Message, mediaSubject: GalleryMediaSubject? = nil)
                 break
             }
         } else if let paidContent = media as? TelegramMediaPaidContent {
-            var results: [(Media, TelegramMediaImage?)] = []
-            for case let .full(fullMedia) in paidContent.extendedMedia {
-                if let result = galleryMediaForMedia(media: fullMedia) {
-                    results.append((result, nil))
-                }
-            }
-            return results
+            return paidGalleryMedia(paidContent).map { ($0, nil) }
         } else if let webpage = media as? TelegramMediaWebpage {
             switch webpage.content {
                 case let .Loaded(content):
@@ -146,9 +153,7 @@ func selectedMediaAndMediaImageForMessage(message: Message, mediaSubject: Galler
     let messageMedia = mediaForMessage(message: message, mediaSubject: mediaSubject)
     switch mediaSubject {
     case let .paidMediaIndex(mediaIndex):
-        if mediaIndex < messageMedia.count {
-            return messageMedia[mediaIndex]
-        }
+        return messageMedia.indices.contains(mediaIndex) ? messageMedia[mediaIndex] : nil
     case let .pollOption(opaqueIdentifier):
         if let poll = message.media.first(where: { $0 is TelegramMediaPoll }) as? TelegramMediaPoll, let optionMedia = poll.options.first(where: { $0.opaqueIdentifier == opaqueIdentifier })?.media {
             return messageMedia.first(where: { $0.0.id == optionMedia.id })
@@ -206,10 +211,10 @@ public func internalDocumentItemSupportsMimeType(_ type: String, fileName: Strin
     return false
 }
 
-private let textFont = Font.regular(17.0)
-private let boldFont = Font.bold(17.0)
-private let italicFont = Font.italic(17.0)
-private let boldItalicFont = Font.semiboldItalic(17.0)
+private var textFont: UIFont { Font.regular(17.0) }
+private var boldFont: UIFont { Font.bold(17.0) }
+private var italicFont: UIFont { Font.italic(17.0) }
+private var boldItalicFont: UIFont { Font.semiboldItalic(17.0) }
 private let fixedFont = UIFont(name: "Menlo-Regular", size: 17.0) ?? textFont
 
 public func galleryCaptionStringWithAppliedEntities(context: AccountContext, text: String, entities: [MessageTextEntity], message: Message?, cachedMessageSyntaxHighlight: CachedMessageSyntaxHighlight? = nil) -> NSAttributedString {
@@ -302,10 +307,17 @@ public func galleryItemForEntry(
     guard let (media, mediaImage) = mediaAndMediaImage else {
         return nil
     }
+    let jerkgramAllowsCapture = JerkgramProtectedContentPolicy.allowsCapture(options: context.account.jerkgramOptions)
+    let jerkgramAllowsOneTimeCapture = JerkgramProtectedContentPolicy.isEnabled(.oneTimeScreenshots, options: context.account.jerkgramOptions)
+        && JerkgramProtectedContentPolicy.isEnabled(.oneTimeScreenRecording, options: context.account.jerkgramOptions)
+    let jerkgramCaptureProtected = (message.containsSecretMedia && message.minAutoremoveOrClearTimeout != viewOnceTimeout)
+        || (message.minAutoremoveOrClearTimeout == viewOnceTimeout && !jerkgramAllowsOneTimeCapture)
+        || message.paidContent != nil
+        || (!jerkgramAllowsCapture && (message.isCopyProtected() || peerIsCopyProtected))
     
     if let image = media as? TelegramMediaImage {
         if let file = image.video {
-            let captureProtected = (message.containsSecretMedia && message.minAutoremoveOrClearTimeout != viewOnceTimeout) || (message.minAutoremoveOrClearTimeout == viewOnceTimeout && !(((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeScreenshots") as? Bool) ?? false) && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeScreenRecording") as? Bool) ?? false) && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true) && message.id.peerId.namespace != Namespaces.Peer.SecretChat)) || message.paidContent != nil || (!JerkgramProtectedContentPolicy.allowsCapture && (message.isCopyProtected() || peerIsCopyProtected))
+            let captureProtected = jerkgramCaptureProtected
             
             var originData = GalleryItemOriginData(title: message.effectiveAuthor.flatMap(EnginePeer.init)?.displayTitle(strings: presentationData.strings, displayOrder: presentationData.nameDisplayOrder), timestamp: message.timestamp)
             if Namespaces.Message.allNonRegular.contains(message.id.namespace) {
@@ -318,7 +330,7 @@ public func galleryItemForEntry(
             if entry.mediaSubject == nil {
                 if let translateToLanguage, !text.isEmpty {
                     for attribute in message.attributes {
-                        if let attribute = attribute as? TranslationMessageAttribute, !attribute.text.isEmpty, attribute.toLang == translateToLanguage, attribute.isValidForMessage(message, accountPeerId: context.account.peerId.toInt64()) {
+                        if let attribute = attribute as? TranslationMessageAttribute, !attribute.text.isEmpty, attribute.toLang == translateToLanguage, attribute.isValidForMessage(message, options: context.account.jerkgramOptions) {
                             text = attribute.text
                             entities = attribute.entities
                             break
@@ -362,7 +374,7 @@ public func galleryItemForEntry(
     } else if let file = media as? TelegramMediaFile {
         if file.isVideo {
             let content: UniversalVideoContent
-            let captureProtected = (message.containsSecretMedia && message.minAutoremoveOrClearTimeout != viewOnceTimeout) || (message.minAutoremoveOrClearTimeout == viewOnceTimeout && !(((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeScreenshots") as? Bool) ?? false) && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeScreenRecording") as? Bool) ?? false) && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true) && message.id.peerId.namespace != Namespaces.Peer.SecretChat)) || message.paidContent != nil || (!JerkgramProtectedContentPolicy.allowsCapture && (message.isCopyProtected() || peerIsCopyProtected))
+            let captureProtected = jerkgramCaptureProtected
             if file.isAnimated {
                 content = NativeVideoContent(id: .message(message.stableId, file.fileId), userLocation: .peer(message.id.peerId), fileReference: .message(message: MessageReference(message), media: file), imageReference: mediaImage.flatMap({ ImageMediaReference.message(message: MessageReference(message), media: $0) }), loopVideo: true, enableSound: false, tempFilePath: tempFilePath, captureProtected: captureProtected, storeAfterDownload: generateStoreAfterDownload?(message, file))
             } else {
@@ -405,7 +417,7 @@ public func galleryItemForEntry(
             if entry.mediaSubject == nil {
                 if let translateToLanguage, !text.isEmpty {
                     for attribute in message.attributes {
-                        if let attribute = attribute as? TranslationMessageAttribute, !attribute.text.isEmpty, attribute.toLang == translateToLanguage, attribute.isValidForMessage(message, accountPeerId: context.account.peerId.toInt64()) {
+                        if let attribute = attribute as? TranslationMessageAttribute, !attribute.text.isEmpty, attribute.toLang == translateToLanguage, attribute.isValidForMessage(message, options: context.account.jerkgramOptions) {
                             text = attribute.text
                             entities = attribute.entities
                             break
@@ -503,11 +515,11 @@ public func galleryItemForEntry(
         var content: UniversalVideoContent?
         switch websiteType(of: webpageContent.websiteName) {
         case .instagram where webpageContent.file != nil && webpageContent.image != nil && webpageContent.file!.isVideo:
-            content = NativeVideoContent(id: .message(message.stableId, webpageContent.file?.id ?? webpage.webpageId), userLocation: .peer(message.id.peerId), fileReference: .message(message: MessageReference(message), media: webpageContent.file!), imageReference: webpageContent.image.flatMap({ ImageMediaReference.message(message: MessageReference(message), media: $0) }), streamVideo: .conservative, enableSound: true, captureProtected: message.containsSecretMedia || (!JerkgramProtectedContentPolicy.allowsCapture && (message.isCopyProtected() || peerIsCopyProtected)), storeAfterDownload: nil)
+            content = NativeVideoContent(id: .message(message.stableId, webpageContent.file?.id ?? webpage.webpageId), userLocation: .peer(message.id.peerId), fileReference: .message(message: MessageReference(message), media: webpageContent.file!), imageReference: webpageContent.image.flatMap({ ImageMediaReference.message(message: MessageReference(message), media: $0) }), streamVideo: .conservative, enableSound: true, captureProtected: jerkgramCaptureProtected, storeAfterDownload: nil)
         default:
             if let embedUrl = webpageContent.embedUrl, let image = webpageContent.image {
                 if let file = webpageContent.file, file.isVideo {
-                    content = NativeVideoContent(id: .message(message.stableId, file.fileId), userLocation: .peer(message.id.peerId), fileReference: .message(message: MessageReference(message), media: file), imageReference: mediaImage.flatMap({ ImageMediaReference.message(message: MessageReference(message), media: $0) }), streamVideo: .conservative, loopVideo: loopVideos, tempFilePath: tempFilePath, captureProtected: message.containsSecretMedia || (!JerkgramProtectedContentPolicy.allowsCapture && (message.isCopyProtected() || peerIsCopyProtected)), storeAfterDownload: generateStoreAfterDownload?(message, file))
+                    content = NativeVideoContent(id: .message(message.stableId, file.fileId), userLocation: .peer(message.id.peerId), fileReference: .message(message: MessageReference(message), media: file), imageReference: mediaImage.flatMap({ ImageMediaReference.message(message: MessageReference(message), media: $0) }), streamVideo: .conservative, loopVideo: loopVideos, tempFilePath: tempFilePath, captureProtected: jerkgramCaptureProtected, storeAfterDownload: generateStoreAfterDownload?(message, file))
                 } else if URL(string: embedUrl)?.pathExtension == "mp4" {
                     content = SystemVideoContent(userLocation: .peer(message.id.peerId), url: embedUrl, imageReference: .webPage(webPage: WebpageReference(webpage), media: image), dimensions: webpageContent.embedSize?.cgSize ?? CGSize(width: 640.0, height: 640.0), duration: webpageContent.duration.flatMap(Double.init) ?? 0.0)
                 }

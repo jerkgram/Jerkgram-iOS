@@ -24,7 +24,7 @@ final class BrowserFontSizeContextMenuItem: ContextMenuCustomItem {
     }
 }
 
-private let textFont = Font.regular(17.0)
+private var textFont: UIFont { Font.regular(17.0) }
 private let highlightAlpha: CGFloat = 0.1
 private let highlightSideInset: CGFloat = 10.0
 private let highlightSpacing: CGFloat = 4.0

@@ -9,7 +9,7 @@ import AccountContext
 import ItemListUI
 import ItemListPeerItem
 import PeerInfoData
-import PeerInfoScreen
+import SettingsUI
 import ContextUI
 
 /// A member of a group's short list (slice 5a, M §3): today's row (`PeerInfoScreenMemberItem`), an `ItemListPeerItem`
@@ -56,7 +56,9 @@ final class ProfileMemberRowContent: ProfileInfoRowCustomContent {
 
     private var botBadgeTitle: String? {
         guard let state = self.state, case .account = state.member else { return nil }
-        return JerkgramBotAccountBadge.title(peer: state.member.peer, languageCode: state.presentationData.strings.baseLanguageCode)
+        let account = state.itemContext?.engine.account ?? state.context.account
+        return JerkgramBotAccountBadge.title(peer: state.member.peer, languageCode: state.presentationData.strings.baseLanguageCode,
+                                            testingEnvironment: account.testingEnvironment)
     }
     /// The coloured page's theme for the row, kept while its base and colours are the same: `ItemListPeerItem` compares
     /// themes by identity, and a new one would redraw its assets on every layout.

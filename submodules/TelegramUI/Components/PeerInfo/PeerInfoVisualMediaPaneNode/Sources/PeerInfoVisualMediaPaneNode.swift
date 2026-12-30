@@ -31,13 +31,6 @@ import ChatControllerInteraction
 import UIKitRuntimeUtils
 import PeerInfoPaneNode
 
-func peerInfoMediaRequiresCaptureProtection(_ message: EngineRawMessage) -> Bool {
-    return message.containsSecretMedia || message.minAutoremoveOrClearTimeout == viewOnceTimeout
-        || message.paidContent != nil || message.media.contains {
-            ($0 as? TelegramMediaInvoice)?.extendedMedia != nil
-        }
-}
-
 private final class FrameSequenceThumbnailNode: ASDisplayNode {
     private let context: AccountContext
     private let file: FileMediaReference
@@ -266,7 +259,7 @@ struct VisualMediaMonth: Equatable {
     }
 }
 
-let visualMediaDurationFont = Font.semibold(11.0)
+var visualMediaDurationFont: UIFont { Font.semibold(11.0) }
 let visualMediaMinDurationImage: UIImage = {
     let image = generateImage(CGSize(width: 20.0, height: 20.0), rotatedContext: { size, context in
         context.clear(CGRect(origin: CGPoint(), size: size))
@@ -802,7 +795,7 @@ private final class SparseItemGridBindingImpl: SparseItemGridBinding, ListShimme
         self.listItemInteraction = listItemInteraction
         self.chatControllerInteraction = chatControllerInteraction
         self.directMediaImageCache = directMediaImageCache
-        self.captureProtected = captureProtected
+        self.captureProtected = false //captureProtected
 
         let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
         self.strings = presentationData.strings
@@ -980,10 +973,6 @@ private final class SparseItemGridBindingImpl: SparseItemGridBinding, ListShimme
                 guard let view = displayItem.view as? ItemView else {
                     continue
                 }
-                let captureProtected = peerInfoMediaRequiresCaptureProtection(item.message._asMessage())
-                if getLayerDisableScreenshots(view.layer) != captureProtected {
-                    setLayerDisableScreenshots(view.layer, captureProtected)
-                }
                 view.bind(
                     item: item,
                     presentationData: chatPresentationData,
@@ -1014,10 +1003,6 @@ private final class SparseItemGridBindingImpl: SparseItemGridBinding, ListShimme
                 }
 
                 let message = item.message._asMessage()
-                let captureProtected = self.captureProtected || peerInfoMediaRequiresCaptureProtection(message)
-                if getLayerDisableScreenshots(layer) != captureProtected {
-                    setLayerDisableScreenshots(layer, captureProtected)
-                }
                 var hasSpoiler = message.attributes.contains(where: { $0 is MediaSpoilerMessageAttribute }) && !self.revealedSpoilerMessageIds.contains(message.id)
                 if message.isSensitiveContent(platform: "ios", contentSettings: self.context.currentContentSettings.with { $0 }) {
                     hasSpoiler = true
@@ -1268,8 +1253,8 @@ public final class PeerInfoVisualMediaPaneNode: ASDisplayNode, PeerInfoPaneNode,
     private let contextGestureContainerNode: ContextControllerSourceNode
     private let itemGrid: SparseItemGrid
     private let itemGridBinding: SparseItemGridBindingImpl
-    private var ghostBaseGlassEnabled: Bool
-    private var jerkgramVisualRevision: UInt64 = 0
+    private var jerkgramGlassEnabled: Bool
+    private var jerkgramAllowsBlur = false
     private let listBackgroundView: UIImageView
     /// v2's coloured profile: the island showing the profile's card colours (a portal), over `listBackgroundView`.
     private let islandView = PeerInfoIslandView(cornerRadius: 26.0)
@@ -1353,9 +1338,9 @@ public final class PeerInfoVisualMediaPaneNode: ASDisplayNode, PeerInfoPaneNode,
     /// The layout's presentation data last applied (`followsLayoutPresentationData`).
     private var appliedLayoutPresentationData: PresentationData?
         
-    public init(context: AccountContext, chatControllerInteraction: ChatControllerInteraction, peerId: EnginePeer.Id, chatLocation: ChatLocation, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>, contentType: ContentType, captureProtected: Bool, initialFocusMessageIndex: EngineMessage.Index?, ghostBaseGlassEnabled: Bool = false) {
+    public init(context: AccountContext, chatControllerInteraction: ChatControllerInteraction, peerId: EnginePeer.Id, chatLocation: ChatLocation, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>, contentType: ContentType, captureProtected: Bool, initialFocusMessageIndex: EngineMessage.Index?, jerkgramGlassEnabled: Bool = false) {
         self.context = context
-        self.ghostBaseGlassEnabled = ghostBaseGlassEnabled
+        self.jerkgramGlassEnabled = jerkgramGlassEnabled
         self.peerId = peerId
         self.chatLocation = chatLocation
         self.chatLocationContextHolder = chatLocationContextHolder
@@ -2410,12 +2395,12 @@ public final class PeerInfoVisualMediaPaneNode: ASDisplayNode, PeerInfoPaneNode,
         }
     }
     
-    public func updateJerkgramVisualState(glassEnabled: Bool, revision: UInt64) {
-        guard self.ghostBaseGlassEnabled != glassEnabled || self.jerkgramVisualRevision != revision else {
+    public func updateJerkgramVisualState(glassEnabled: Bool, allowsBlur: Bool) {
+        guard self.jerkgramGlassEnabled != glassEnabled || self.jerkgramAllowsBlur != allowsBlur else {
             return
         }
-        self.ghostBaseGlassEnabled = glassEnabled
-        self.jerkgramVisualRevision = revision
+        self.jerkgramGlassEnabled = glassEnabled
+        self.jerkgramAllowsBlur = allowsBlur
     }
 
     public func update(size: CGSize, topInset: CGFloat, sideInset: CGFloat, bottomInset: CGFloat, deviceMetrics: DeviceMetrics, visibleHeight: CGFloat, isScrollingLockedAtTop: Bool, expandProgress: CGFloat, navigationHeight: CGFloat, presentationData: PresentationData, synchronous: Bool, transition: ContainedViewLayoutTransition) {
@@ -2524,10 +2509,10 @@ public final class PeerInfoVisualMediaPaneNode: ASDisplayNode, PeerInfoPaneNode,
             }
 
             self.listBackgroundView.isHidden = !isList
-            self.islandView.isHidden = !isList || self.ghostBaseGlassEnabled
-            self.listMaskView.isHidden = !isList || self.ghostBaseGlassEnabled
+            self.islandView.isHidden = !isList || self.jerkgramGlassEnabled
+            self.listMaskView.isHidden = !isList || self.jerkgramGlassEnabled
             if isList {
-                if self.ghostBaseGlassEnabled {
+                if self.jerkgramGlassEnabled {
                     self.listBackgroundView.tintColor = UIColor(white: presentationData.theme.overallDarkAppearance ? 0.0 : 1.0, alpha: presentationData.theme.overallDarkAppearance ? 0.26 : 0.18)
                 } else {
                     if self.followsLayoutPresentationData {

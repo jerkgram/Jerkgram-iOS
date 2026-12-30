@@ -4,8 +4,8 @@ import UIKit
 import AsyncDisplayKit
 import TelegramPresentationData
 
-private let textFont = Font.regular(14.0)
-private let selectedTextFont = Font.semibold(14.0)
+private var textFont: UIFont { Font.regular(14.0) }
+private var selectedTextFont: UIFont { Font.semibold(14.0) }
 
 public enum SegmentedControlLayout {
     case stretchToFill(width: CGFloat)

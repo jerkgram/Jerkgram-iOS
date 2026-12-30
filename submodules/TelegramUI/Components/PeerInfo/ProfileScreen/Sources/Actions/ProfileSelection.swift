@@ -166,11 +166,8 @@ final class ProfileSelection: ProfileActionHandler {
             guard let self, self.environment.chatPeerId.namespace != Namespaces.Peer.SecretChat else {
                 return
             }
-            if options.hideNames {
-                self.router?.perform(.forwardMessagesWithoutAuthor(self.selectedRefs))
-            } else {
-                self.router?.perform(.forwardMessages(self.selectedRefs))
-            }
+            let selected = self.selectedRefs
+            self.router?.perform(options?.hideNames == true ? .forwardMessagesWithoutAuthor(selected) : .forwardMessages(selected))
         }, reportMessages: { [weak self] in
             guard let self else {
                 return

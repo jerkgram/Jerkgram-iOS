@@ -45,6 +45,10 @@ enum JerkgramDeletedReplyLabel {
 }
 
 struct JerkgramDeletedReplyText {
+    static func permitsAttachment(text: String, limit: Int, hasMedia: Bool, scheduled: Bool) -> Bool {
+        !scheduled && !hasMedia && (text as NSString).length <= limit
+    }
+
     private(set) var text = ""
     private var utf16Length = 0
 

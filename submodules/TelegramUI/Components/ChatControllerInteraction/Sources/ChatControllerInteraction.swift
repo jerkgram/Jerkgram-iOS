@@ -329,6 +329,8 @@ public final class ChatControllerInteraction: ChatControllerInteractionProtocol 
     /// Synchronous editability predicate for rich-text checkbox toggling (bridges the
     /// internal `canEditMessage`, which the component module cannot call). Mirrors `canSetupReply`.
     public let canEditMessageRichText: (EngineRawMessage) -> Bool
+    /// Returns true only if the active composer accepted the gesture for editing.
+    public let editOwnMessageOnDoubleTap: (EngineRawMessage) -> Bool
     /// Toggle a rich-message checklist checkbox at `path` to `value` and persist via an edit.
     public let toggleMessageRichTextCheckbox: (EngineMessage.Id, [Int], Bool) -> Void
     /// Opens the translation sheet for a rich message's page (the context menu's Translate), keeping its formatting; a
@@ -541,6 +543,7 @@ public final class ChatControllerInteraction: ChatControllerInteractionProtocol 
         requestToggleTodoMessageItem: @escaping (EngineMessage.Id, Int32, Bool) -> Void,
         displayTodoToggleUnavailable: @escaping (EngineMessage.Id) -> Void,
         canEditMessageRichText: @escaping (EngineRawMessage) -> Bool = { _ in false },
+        editOwnMessageOnDoubleTap: @escaping (EngineRawMessage) -> Bool = { _ in false },
         toggleMessageRichTextCheckbox: @escaping (EngineMessage.Id, [Int], Bool) -> Void = { _, _, _ in },
         translateRichMessage: @escaping (EngineMessage.Id, InstantPage, Bool) -> Void = { _, _, _ in },
         openStarsPurchase: @escaping (Int64?) -> Void,
@@ -665,6 +668,7 @@ public final class ChatControllerInteraction: ChatControllerInteractionProtocol 
         
         self.requestMessageUpdate = requestMessageUpdate
         self.canEditMessageRichText = canEditMessageRichText
+        self.editOwnMessageOnDoubleTap = editOwnMessageOnDoubleTap
         self.toggleMessageRichTextCheckbox = toggleMessageRichTextCheckbox
         self.translateRichMessage = translateRichMessage
         self.cancelInteractiveKeyboardGestures = cancelInteractiveKeyboardGestures

@@ -22,7 +22,7 @@ private final class CaptionsNeighbourLineView: UIControl {
     private let leftArrow = UIImageView()
     private let rightArrow = UIImageView()
 
-    private static let font = UIFont.systemFont(ofSize: 13.0, weight: .medium)
+    private static var font: UIFont { Font.jerkgram(ofSize: 13.0, weight: .medium) }
     private static let color = UIColor(white: 1.0, alpha: 0.6)
     private static let arrowSpacing: CGFloat = 6.0
 
@@ -85,7 +85,7 @@ private final class CaptionsNeighbourLineView: UIControl {
 private final class CaptionsPhraseFieldView: UIView {
     let textView = UITextView()
 
-    static let font = UIFont.boldSystemFont(ofSize: 24.0)
+    static var font: UIFont { Font.bold(24.0) }
     private static let insets = UIEdgeInsets(top: 8.0, left: 14.0, bottom: 8.0, right: 14.0)
 
     override init(frame: CGRect) {

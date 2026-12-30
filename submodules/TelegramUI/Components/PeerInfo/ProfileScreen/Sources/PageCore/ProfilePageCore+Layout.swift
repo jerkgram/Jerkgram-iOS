@@ -1,4 +1,5 @@
 import Foundation
+import JerkgramTide
 import UIKit
 import Display
 import ComponentFlow
@@ -64,6 +65,7 @@ extension ProfilePageCore {
     /// with the returned layout (its cards' frames) after it.
     func layOutHeader(_ page: ProfilePageHeaderInput, transition: ComponentTransition) -> ProfilePageHeaderResult? {
         guard let context = self.context, let presentationData = self.presentationData else {
+            self.musicDetails.clear()
             return nil
         }
         let availableSize = page.size
@@ -108,7 +110,7 @@ extension ProfilePageCore {
         var balanceAmount: String?
         let balanceTitle = strings.Wallet_Send_Balance("").string.trimmingCharacters(in: .whitespacesAndNewlines)
         if profileShowsWalletBalance(balanceNano: snapshot.walletBalanceNano), let balance = snapshot.walletBalanceNano {
-            let amount = formatTonAmountText(balance, dateTimeFormat: dateTimeFormat, maxDecimalPositions: 2)
+            let amount = formatTonAmountText(balance, dateTimeFormat: dateTimeFormat, maxDecimalPositions: snapshot.walletBalanceExact ? nil : 2)
             balanceAmount = amount
             input.balancePillSize = ProfileHeaderPillView.measure(ProfileHeaderView.balanceContent(title: balanceTitle, amount: amount, decimalSeparator: dateTimeFormat.decimalSeparator, color: .white, iconColor: .white), style: ProfileHeaderPillView.balanceStyle)
         }
@@ -116,9 +118,13 @@ extension ProfilePageCore {
         // The music island (slice 8b): the profile's track, measured for the header's band. None on a media-only page.
         var musicContent: ProfileMusicIslandView.Content?
         if !snapshot.isMediaOnly, self.controller?.musicHandler?.track != nil, let track = self.controller?.musicHandler?.displayTrack {
-            let content = ProfilePageCore.musicContent(track, strings: strings)
+            let verified = self.musicDetails.fields(account: context.account, peerId: self.peer?.id, file: track,
+                fallback: self.musicLabel.metadata(for: track))
+            let content = ProfilePageCore.musicContent(track, strings: strings, cache: self.musicLabel, verified: verified)
             musicContent = content
             input.musicIslandWidth = ProfileMusicIslandView.measure(content)
+        } else {
+            self.musicDetails.clear()
         }
 
         let nameLines = ProfileHeaderView.nameLines(snapshot: snapshot, maxWidth: profileHeaderLayout(input).nameMaxWidth)
@@ -174,6 +180,7 @@ extension ProfilePageCore {
             CATransaction.commit()
         }
         // A Saved sub-chat's header shows the saved peer (today's `savedMessagesPeer ?? peer`, slice 7a).
+        let previousAvatar = self.headerView.avatarView
         self.headerView.update(context: context, peer: page.headerPeer, snapshot: snapshot, nameLines: nameLines, layout: layout, bandMinX: bandMinX, bandWidth: bandWidth, titleMaxWidth: titleMaxWidth, colors: colors, pills: pills, theme: theme, strings: strings, transition: transition)
         self.applyAvatarUpload()
         self.headerView.updateStoryRing(self.isEditing ? nil : self.storyRing, colors: profileStoryRingColors(context: context, theme: theme, peer: self.peer), isLoading: self.isLoadingStories, transition: transition)
@@ -208,7 +215,9 @@ extension ProfilePageCore {
         self.photoView.updateStories(self.photoStoryParams(peer: self.peer))
         let reachesScreenTop = page.reachesScreenTop
         self.photoView.update(context: context, peer: self.peer, width: bandWidth, statusBarHeight: page.statusBarHeight, cutoutBottom: reachesScreenTop ? cutout?.frame.maxY : nil, isExpanded: self.isPhotoExpanded)
-        self.updateJerkgramBackdropSource()
+        if self.headerView.avatarView !== previousAvatar {
+            self.photoView.notifyStillChanged()
+        }
         self.updateAvatarHasMenu()
         self.photoView.listContainer?.view.isUserInteractionEnabled = self.isPhotoExpanded
         let restCollapse = profileCollapse(restGeometry)

@@ -209,9 +209,6 @@ final class GiftPagerComponent: Component {
                 self.isUpdating = false
             }
             
-            // Keep the profile grid subdued behind the gift sheet.
-            self.dimView.backgroundColor = UIColor(white: 0.0, alpha: 0.4)
-
             transition.setFrame(view: self.dimView, frame: CGRect(origin: CGPoint(), size: availableSize), completion: nil)
             
             var validIds: [AnyHashable] = []

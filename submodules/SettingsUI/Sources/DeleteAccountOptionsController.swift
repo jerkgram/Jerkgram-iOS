@@ -12,7 +12,7 @@ import AccountContext
 import AlertUI
 import PresentationDataUtils
 import UrlHandling
-import AccountUtils
+import SettingsModel
 import PremiumUI
 import PasswordSetupUI
 import StorageUsageScreen
@@ -146,13 +146,11 @@ private enum DeleteAccountOptionsEntry: ItemListNodeEntry, Equatable {
     }
 }
 
-private func deleteAccountOptionsEntries(presentationData: PresentationData, canAddAccounts: Bool, hasTwoStepAuth: Bool, hasPasscode: Bool) -> [DeleteAccountOptionsEntry] {
+private func deleteAccountOptionsEntries(presentationData: PresentationData, hasTwoStepAuth: Bool, hasPasscode: Bool) -> [DeleteAccountOptionsEntry] {
     var entries: [DeleteAccountOptionsEntry] = []
 
     entries.append(.changePhoneNumber(presentationData.theme, presentationData.strings.DeleteAccount_Options_ChangePhoneNumberTitle, presentationData.strings.DeleteAccount_Options_ChangePhoneNumberText))
-    if canAddAccounts {
-        entries.append(.addAccount(presentationData.theme, presentationData.strings.DeleteAccount_Options_AddAccountTitle, presentationData.strings.DeleteAccount_Options_AddAccountText))
-    }
+    entries.append(.addAccount(presentationData.theme, presentationData.strings.DeleteAccount_Options_AddAccountTitle, presentationData.strings.DeleteAccount_Options_AddAccountText))
 
     entries.append(.changePrivacy(presentationData.theme, presentationData.strings.DeleteAccount_Options_ChangePrivacyTitle, presentationData.strings.DeleteAccount_Options_ChangePrivacyText))
     if !hasTwoStepAuth {
@@ -170,6 +168,39 @@ private func deleteAccountOptionsEntries(presentationData: PresentationData, can
     entries.append(.deleteAccount(presentationData.theme, presentationData.strings.DeleteAccount_DeleteMyAccount))
 
     return entries
+}
+
+/// The row stays available like the Settings tab. Check the live account set at
+/// invocation so neither a cached search result nor an old sheet can start a
+/// second authorization or apply another account's limit.
+func requestAddAccountFromSettings(context: AccountContext, presentLimit: @escaping (ViewController) -> Void, didStart: @escaping () -> Void = {}) {
+    let _ = (context.sharedContext.activeAccountContexts
+    |> take(1)
+    |> deliverOnMainQueue).startStandalone(next: { primary, accounts, currentAuth in
+        guard currentAuth == nil, let primary, primary.account.id == context.account.id else {
+            return
+        }
+        let current = SettingsAccountKind(isPremium: primary.isPremium, isTest: primary.account.testingEnvironment)
+        let others = accounts.compactMap { id, account, _ -> SettingsAccountKind? in
+            guard id != primary.account.id else { return nil }
+            return SettingsAccountKind(isPremium: account.isPremium, isTest: account.account.testingEnvironment)
+        }
+        let limit = settingsAddAccountLimit(current: current, others: others)
+        if limit.reached {
+            var replaceImpl: ((ViewController) -> Void)?
+            let controller = PremiumLimitScreen(context: context, subject: .accounts, count: Int32(limit.count), action: {
+                replaceImpl?(PremiumIntroScreen(context: context, source: .accounts))
+                return true
+            })
+            replaceImpl = { [weak controller] c in
+                controller?.replace(with: c)
+            }
+            presentLimit(controller)
+        } else {
+            context.sharedContext.beginNewAuth(testingEnvironment: context.account.testingEnvironment)
+            didStart()
+        }
+    })
 }
 
 public func deleteAccountOptionsController(context: AccountContext, navigationController: NavigationController, hasTwoStepAuth: Bool, twoStepAuthData: TwoStepVerificationAccessConfiguration?) -> ViewController {
@@ -197,40 +228,10 @@ public func deleteAccountOptionsController(context: AccountContext, navigationCo
     }, addAccount: {
         context.engine.accountData.addAppLogEvent(type: "deactivate.options_add_account_tap")
         
-        let _ = (activeAccountsAndPeers(context: context)
-        |> take(1)
-        |> deliverOnMainQueue
-        ).start(next: { accountAndPeer, accountsAndPeers in
-            var maximumAvailableAccounts: Int = 3
-            if accountAndPeer?.1.isPremium == true && !context.account.testingEnvironment {
-                maximumAvailableAccounts = 4
-            }
-            var count: Int = 1
-            for (accountContext, peer, _) in accountsAndPeers {
-                if !accountContext.account.testingEnvironment {
-                    if peer.isPremium {
-                        maximumAvailableAccounts = 4
-                    }
-                    count += 1
-                }
-            }
-
-            if count >= maximumAvailableAccounts {
-                var replaceImpl: ((ViewController) -> Void)?
-                let controller = PremiumLimitScreen(context: context, subject: .accounts, count: Int32(count), action: {
-                    let controller = PremiumIntroScreen(context: context, source: .accounts)
-                    replaceImpl?(controller)
-                    return true
-                })
-                replaceImpl = { [weak controller] c in
-                    controller?.replace(with: c)
-                }
-                pushControllerImpl?(controller)
-            } else {
-                context.sharedContext.beginNewAuth(testingEnvironment: context.account.testingEnvironment)
-
-                dismissImpl?()
-            }
+        requestAddAccountFromSettings(context: context, presentLimit: { controller in
+            pushControllerImpl?(controller)
+        }, didStart: {
+            dismissImpl?()
         })
     }, setupPrivacy: {
         context.engine.accountData.addAppLogEvent(type: "deactivate.options_privacy_tap")
@@ -406,10 +407,9 @@ public func deleteAccountOptionsController(context: AccountContext, navigationCo
 
     let signal = combineLatest(queue: .mainQueue(),
         context.sharedContext.presentationData,
-        context.sharedContext.accountManager.accessChallengeData(),
-        activeAccountsAndPeers(context: context)
+        context.sharedContext.accountManager.accessChallengeData()
     )
-    |> map { presentationData, accessChallengeData, accountsAndPeers -> (ItemListControllerState, (ItemListNodeState, Any)) in
+    |> map { presentationData, accessChallengeData -> (ItemListControllerState, (ItemListNodeState, Any)) in
         let leftNavigationButton = ItemListNavigationButton(content: .icon(.close), style: .regular, enabled: true, action: {
             dismissImpl?()
         })
@@ -422,10 +422,8 @@ public func deleteAccountOptionsController(context: AccountContext, navigationCo
                 break
         }
         
-        let canAddAccounts = true
-
         let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(presentationData.strings.DeleteAccount_AlternativeOptionsTitle), leftNavigationButton: leftNavigationButton, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
-        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: deleteAccountOptionsEntries(presentationData: presentationData, canAddAccounts: canAddAccounts, hasTwoStepAuth: hasTwoStepAuth, hasPasscode: hasPasscode), style: .blocks)
+        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: deleteAccountOptionsEntries(presentationData: presentationData, hasTwoStepAuth: hasTwoStepAuth, hasPasscode: hasPasscode), style: .blocks)
 
         return (controllerState, (listState, arguments))
     }

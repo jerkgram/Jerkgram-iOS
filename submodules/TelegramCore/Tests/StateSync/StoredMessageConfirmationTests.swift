@@ -43,19 +43,19 @@ final class StoredMessageConfirmationTests: StateSyncTestCase {
         return index < requests.count ? requests[index].payload : nil
     }
 
-    private func storedVersions(_ ids: [MessageId]) -> [MessageId: UInt32] {
-        return self.fixture.transaction { transaction -> [MessageId: UInt32] in
-            var result: [MessageId: UInt32] = [:]
+    private func storedVersions(_ ids: [MessageId]) -> [MessageId: StoredMessageRevision] {
+        return self.fixture.transaction { transaction -> [MessageId: StoredMessageRevision] in
+            var result: [MessageId: StoredMessageRevision] = [:]
             for id in ids {
                 if let message = transaction.getMessage(id) {
-                    result[id] = message.stableVersion
+                    result[id] = StoredMessageRevision(message)
                 }
             }
             return result
         } ?? [:]
     }
 
-    private func apply(_ confirmation: StoredMessageConfirmation, versions: [MessageId: UInt32], file: StaticString = #filePath, line: UInt = #line) -> [MessageId]? {
+    private func apply(_ confirmation: StoredMessageConfirmation, versions: [MessageId: StoredMessageRevision], file: StaticString = #filePath, line: UInt = #line) -> [MessageId]? {
         let mediaBox = self.fixture.postbox.mediaBox
         return self.fixture.transaction({ transaction -> [MessageId] in
             return applyStoredMessageConfirmation(transaction: transaction, accountPeerId: StateSyncFixture.accountPeerId, mediaBox: mediaBox, confirmation: confirmation, versions: versions)
@@ -125,6 +125,26 @@ final class StoredMessageConfirmationTests: StateSyncTestCase {
 
         XCTAssertEqual(self.existingIds(confirmation), [])
         XCTAssertEqual(confirmation?.missing, Set([self.messageId(user, 16)]))
+    }
+
+    func testForeignTombstoneCannotProveAnotherMessageMissing() {
+        let user = StateSyncFixture.userPeerId(200)
+        self.server.on(Name.messagesGetMessages, .result(StateSyncApi.messages([
+            ConfirmationApi.messageEmpty(id: 15, peer: StateSyncApi.peerUser(201))
+        ])))
+        let confirmation = self.confirm([self.messageId(user, 15), self.messageId(user, 16)])
+        XCTAssertEqual(self.existingIds(confirmation), [])
+        XCTAssertEqual(confirmation?.missing, Set<MessageId>())
+    }
+
+    func testOnlyEmptyPlaceholdersCanExceedTheExactCount() {
+        let present = self.incomingMessage(10, from: 200)
+        let empty = ConfirmationApi.messageEmpty(id: 11, peer: StateSyncApi.peerUser(200))
+        XCTAssertFalse(StoredMessageConfirmation.completePage(flags: 0, count: 0, messages: [present]))
+        XCTAssertFalse(StoredMessageConfirmation.completePage(flags: 0, count: 0, messages: [empty, present]))
+        XCTAssertTrue(StoredMessageConfirmation.completePage(flags: 0, count: 0, messages: [empty]))
+        XCTAssertTrue(StoredMessageConfirmation.completePage(flags: 0, count: 1, messages: [present, empty]))
+        XCTAssertTrue(StoredMessageConfirmation.completePage(flags: 0, count: 2, messages: [empty, present]))
     }
 
     /// An error is retried with the same ids, and only the answer decides what is missing.

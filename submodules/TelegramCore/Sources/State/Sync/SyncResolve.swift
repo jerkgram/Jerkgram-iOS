@@ -928,7 +928,6 @@ func resolveAssociatedMessages(accountPeerId: PeerId, postbox: Postbox, network:
 }
 
 func resolveMissingPeerChatInfos(accountPeerId: PeerId, network: Network, state: AccountMutableState) -> Signal<(AccountMutableState, Bool), NoError> {
-    if jerkgramIsBotAccount(accountPeerId: accountPeerId, peer: state.peers[accountPeerId]) { return .single((state, false)) }
     var missingPeers: [PeerId: Api.InputDialogPeer] = [:]
     var hadError = false
     

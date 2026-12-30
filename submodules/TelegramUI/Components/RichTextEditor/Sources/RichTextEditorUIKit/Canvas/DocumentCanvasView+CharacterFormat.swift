@@ -82,9 +82,9 @@ extension DocumentCanvasView {
 
     func rangeIsItalic(_ storage: NSTextStorage, _ range: NSRange) -> Bool {
         var all = true
-        storage.enumerateAttribute(.font, in: range, options: []) { v, _, stop in
-            let f = (v as? UIFont) ?? UIFont.systemFont(ofSize: 16)
-            if !f.fontDescriptor.symbolicTraits.contains(.traitItalic) { all = false; stop.pointee = true }
+        storage.enumerateAttributes(in: range, options: []) { attrs, _, stop in
+            let rendered = (attrs[.font] as? UIFont)?.fontDescriptor.symbolicTraits.contains(.traitItalic) ?? false
+            if !((attrs[.rtItalic] as? Bool) ?? rendered) { all = false; stop.pointee = true }
         }
         return all
     }
@@ -223,14 +223,22 @@ extension DocumentCanvasView {
         if selectionIsEntirelyInPullQuoteAuthorRegion() { return }
         if selectionIsEntirelyInCodeLanguageRegion() { return }   // a language is a plain string on the wire
         applyCharacterToggle(isSet: { s, r in self.rangeIsItalic(s, r) }, setOn: { storage, range, allOn in
-            storage.enumerateAttribute(.font, in: range, options: []) { v, sub, _ in
-                let f = (v as? UIFont) ?? UIFont.systemFont(ofSize: 16)
-                var t = f.fontDescriptor.symbolicTraits
-                if allOn { t.remove(.traitItalic) } else { t.insert(.traitItalic) }
-                if let d = f.fontDescriptor.withSymbolicTraits(t) {
-                    storage.addAttribute(.font, value: UIFont(descriptor: d, size: f.pointSize), range: sub)
+            storage.enumerateAttributes(in: range, options: []) { attrs, sub, _ in
+                let f = (attrs[.font] as? UIFont) ?? UIFont.systemFont(ofSize: 16)
+                var traits = f.fontDescriptor.symbolicTraits
+                if allOn { traits.remove(.traitItalic) } else { traits.insert(.traitItalic) }
+                let candidate = f.fontDescriptor.withSymbolicTraits(traits).map { UIFont(descriptor: $0, size: f.pointSize) }
+                if let candidate, candidate.fontDescriptor.symbolicTraits.contains(.traitItalic) == !allOn {
+                    storage.addAttribute(.font, value: candidate, range: sub)
+                } else {
+                    let logical = attrs.logicalFontSize(f)
+                    let fallback = FontResolver.font(family: nil, size: logical, bold: traits.contains(.traitBold), italic: !allOn)
+                    storage.addAttribute(.font, value: fallback, range: sub)
+                    storage.addAttribute(.rtLogicalFontSize, value: NSNumber(value: Double(logical)), range: sub)
                 }
             }
+            if allOn { storage.removeAttribute(.rtItalic, range: range) }
+            else { storage.addAttribute(.rtItalic, value: true, range: range) }
         })
     }
 
@@ -305,6 +313,7 @@ extension DocumentCanvasView {
                         Self.removeTrait(.traitBold, from: storage, in: sub)
                     }
                     if !italicIsAmbient {
+                        storage.removeAttribute(.rtItalic, range: range)
                         Self.removeTrait(.traitItalic, from: storage, in: range)
                     }
                     storage.removeAttribute(.strikethroughStyle, range: range)
@@ -371,8 +380,8 @@ extension DocumentCanvasView {
     func toggleInlineCode() {
         if selectionIsEntirelyInCodeLanguageRegion() { return }   // a language is a plain string on the wire
         applyCharacterToggle(isSet: { s, r in self.rangeIsInlineCode(s, r) }, setOn: { storage, range, allOn in
-            storage.enumerateAttribute(.font, in: range, options: []) { v, sub, _ in
-                let size = ((v as? UIFont) ?? UIFont.systemFont(ofSize: 16)).pointSize
+            storage.enumerateAttributes(in: range, options: []) { attrs, sub, _ in
+                let size = attrs.logicalFontSize((attrs[.font] as? UIFont) ?? UIFont.systemFont(ofSize: 16))
                 if allOn {
                     storage.removeAttribute(.rtInlineCode, range: sub)
                     storage.removeAttribute(.backgroundColor, range: sub)

@@ -1125,7 +1125,8 @@ BOOL _fileIsSymbolicLink(const unz_file_info *fileInfo);
            compressionLevel:(int)compressionLevel
                    password:(nullable NSString *)password
                         AES:(BOOL)aes
-            progressHandler:(void(^ _Nullable)(NSUInteger entryNumber, NSUInteger total))progressHandler {
+            progressHandler:(void(^ _Nullable)(NSUInteger entryNumber, NSUInteger total))progressHandler
+             storeChatMedia:(BOOL)storeChatMedia {
     
     SSZipArchive *zipArchive = [[SSZipArchive alloc] initWithPath:path];
     BOOL success = [zipArchive open];
@@ -1151,10 +1152,10 @@ BOOL _fileIsSymbolicLink(const unz_file_info *fileInfo);
             }
             
             BOOL isDir;
-            [fileManager fileExistsAtPath:fullFilePath isDirectory:&isDir];
+            if (!success || ![fileManager fileExistsAtPath:fullFilePath isDirectory:&isDir]) { success = NO; break; }
             if (!isDir) {
-                // file
-                success &= [zipArchive writeFileAtPath:fullFilePath withFileName:fileName compressionLevel:compressionLevel password:password AES:aes];
+                int level = storeChatMedia && [fileName hasPrefix:@"media/"] ? Z_NO_COMPRESSION : compressionLevel;
+                success &= [zipArchive writeFileAtPath:fullFilePath withFileName:fileName compressionLevel:level password:password AES:aes];
             } else {
                 // directory
                 if (![fileManager enumeratorAtPath:fullFilePath].nextObject) {
@@ -1170,6 +1171,22 @@ BOOL _fileIsSymbolicLink(const unz_file_info *fileInfo);
         success &= [zipArchive close];
     }
     return success;
+}
+
++ (BOOL)createZipFileAtPath:(NSString *)path
+    withContentsOfDirectory:(NSString *)directoryPath
+        keepParentDirectory:(BOOL)keepParentDirectory
+           compressionLevel:(int)compressionLevel
+                   password:(nullable NSString *)password
+                        AES:(BOOL)aes
+            progressHandler:(void(^ _Nullable)(NSUInteger entryNumber, NSUInteger total))progressHandler {
+    return [self createZipFileAtPath:path withContentsOfDirectory:directoryPath keepParentDirectory:keepParentDirectory
+                    compressionLevel:compressionLevel password:password AES:aes progressHandler:progressHandler storeChatMedia:NO];
+}
+
++ (BOOL)jgChatArchive:(NSString *)path directory:(NSString *)directory {
+    return [self createZipFileAtPath:path withContentsOfDirectory:directory keepParentDirectory:NO
+                    compressionLevel:Z_BEST_SPEED password:nil AES:NO progressHandler:nil storeChatMedia:YES];
 }
 
 // disabling `init` because designated initializer is `initWithPath:`
@@ -1201,9 +1218,9 @@ BOOL _fileIsSymbolicLink(const unz_file_info *fileInfo);
     [SSZipArchive zipInfo:&zipInfo setAttributesOfItemAtPath:path];
     
     int error = _zipOpenEntry(_zip, [folderName stringByAppendingString:@"/"], &zipInfo, Z_NO_COMPRESSION, password, NO);
-    const void *buffer = NULL;
-    zipWriteInFileInZip(_zip, buffer, 0);
-    zipCloseFileInZip(_zip);
+    if (error != ZIP_OK) return NO;
+    error = zipWriteInFileInZip(_zip, NULL, 0);
+    if (zipCloseFileInZip(_zip) != ZIP_OK) return NO;
     return error == ZIP_OK;
 }
 
@@ -1244,17 +1261,26 @@ BOOL _fileIsSymbolicLink(const unz_file_info *fileInfo);
         return NO;
     }
     
+#define JG_ZIP_CANCELLED() [[NSProgress currentProgress] isCancelled]
     int error = _zipOpenEntry(_zip, fileName, &zipInfo, compressionLevel, password, aes);
     
-    while (!feof(input) && !ferror(input))
-    {
-        unsigned int len = (unsigned int) fread(buffer, 1, CHUNK, input);
-        zipWriteInFileInZip(_zip, buffer, len);
+    if (error == ZIP_OK) {
+        for (;;) {
+            if (JG_ZIP_CANCELLED()) { error = -1; break; }
+            size_t len = fread(buffer, 1, CHUNK, input);
+            if (ferror(input) || (len && zipWriteInFileInZip(_zip, buffer, (unsigned int)len) != ZIP_OK)) {
+                error = -1;
+                break;
+            }
+            if (len < CHUNK) {
+                if (!feof(input)) error = -1;
+                break;
+            }
+        }
+        if (zipCloseFileInZip(_zip) != ZIP_OK) error = -1;
     }
-    
-    zipCloseFileInZip(_zip);
     free(buffer);
-    fclose(input);
+    if (fclose(input) != 0) error = -1;
     return error == ZIP_OK;
 }
 
@@ -1276,9 +1302,14 @@ BOOL _fileIsSymbolicLink(const unz_file_info *fileInfo);
     
     int error = _zipOpenEntry(_zip, filename, &zipInfo, compressionLevel, password, aes);
     
-    zipWriteInFileInZip(_zip, data.bytes, (unsigned int)data.length);
-    
-    zipCloseFileInZip(_zip);
+    if (error != ZIP_OK) return NO;
+    for (NSUInteger offset = 0; offset < data.length;) {
+        unsigned int len = (unsigned int)MIN(data.length - offset, CHUNK);
+        error = zipWriteInFileInZip(_zip, (const char *)data.bytes + offset, len);
+        if (error != ZIP_OK) break;
+        offset += len;
+    }
+    if (zipCloseFileInZip(_zip) != ZIP_OK) return NO;
     return error == ZIP_OK;
 }
 
@@ -1381,8 +1412,9 @@ BOOL _fileIsSymbolicLink(const unz_file_info *fileInfo);
             // Get the short value for the permissions
             short permissionsShort = permissionsValue.shortValue;
             
-            // Convert this into an octal by adding 010000, 010000 being the flag for a regular file
-            NSInteger permissionsOctal = 0100000 + permissionsShort;
+            // A trailing slash and the Unix type must agree for empty folders.
+            NSInteger type = [attr[NSFileType] isEqual:NSFileTypeDirectory] ? 0040000 : 0100000;
+            NSInteger permissionsOctal = type | (permissionsShort & 07777);
             
             // Convert this into a long value
             uLong permissionsLong = @(permissionsOctal).unsignedLongValue;

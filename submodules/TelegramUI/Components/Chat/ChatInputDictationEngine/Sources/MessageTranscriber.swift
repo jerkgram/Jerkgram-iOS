@@ -15,6 +15,74 @@ public enum MessageServerReason: Equatable {
     case failed
 }
 
+/// One model request on the recognition worker. The library only starts a
+/// download here and calls back asynchronously. A timed-out identifier must
+/// not publish progress, wake or unregister the next pack request.
+final class MessageModelPreparation {
+    private final class Step {
+        let signal = DispatchSemaphore(value: 0)
+        var answer: Bool?
+    }
+
+    private let lock = NSLock()
+    private var current: Step?
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        return self.cancelled
+    }
+
+    func cancel() {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        guard !self.cancelled else { return }
+        self.cancelled = true
+        self.current?.signal.signal()
+    }
+
+    func wait(timeout: Double?, callbackQueue: DispatchQueue, progress: @escaping (Double?) -> Void,
+              start: (@escaping (Double) -> Void, @escaping (Bool) -> Void) -> () -> Void) -> Bool {
+        let step = Step()
+        self.lock.lock()
+        guard !self.cancelled else {
+            self.lock.unlock()
+            return false
+        }
+        self.current = step
+        self.lock.unlock()
+
+        let deadline = timeout.map { DispatchTime.now() + $0 } ?? .distantFuture
+        // Never hold the lock over a call into the library. It may answer
+        // immediately, or cancellation may arrive while starting the request.
+        let release = start({ [weak self, weak step] value in
+            guard let self, let step else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            guard !self.cancelled, self.current === step, step.answer == nil else { return }
+            callbackQueue.async { progress(value) }
+        }, { [weak self, weak step] answer in
+            guard let self, let step else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            guard !self.cancelled, self.current === step, step.answer == nil else { return }
+            step.answer = answer
+            step.signal.signal()
+        })
+
+        let timedOut = step.signal.wait(timeout: deadline) == .timedOut
+        self.lock.lock()
+        self.current = nil
+        let interrupted = self.cancelled || timedOut
+        let ready = !interrupted && step.answer == true
+        self.lock.unlock()
+        if interrupted { release() }
+        callbackQueue.async { progress(nil) }
+        return ready
+    }
+}
+
 /// One message transcribed on the device, as the integration guide's §7.2 does it: the first 90 s cut to speech by
 /// energy (`SpeechTrim`), tinylid on the first 30 s of that, then the route (sure at 0.60 → `routeFor`, unsure →
 /// `routeAmong`, no verdict → the default route; never the dictation's `other` mapping, and no sibling rule), then
@@ -111,21 +179,20 @@ public final class MessageTranscriber {
 
     private let store: DictationModelStore
     private let routing: () -> SpeechRouting
-    private let prepare: (Need, @escaping (Double) -> Void) -> Bool
+    public typealias Prepare = (Need, @escaping (Double) -> Void, @escaping (Bool) -> Void) -> () -> Void
+    private let startPreparation: Prepare
+    private let preparation = MessageModelPreparation()
     private let configuration: Configuration
     private let log: ((String) -> Void)?
     private let queue = DispatchQueue(label: "org.telegram.transcription", qos: .userInitiated)
 
-    private let lock = NSLock()
-    private var cancelled = false
-
     /// `routing`: the packs, those downloaded, and the default candidates (`siblingRule` false, `systemLanguages`
-    /// empty). `prepare`: makes a step's models available (the app downloads them), blocking, with its progress 0...1;
-    /// false when they can't be had.
-    public init(store: DictationModelStore, routing: @escaping () -> SpeechRouting, prepare: @escaping (Need, @escaping (Double) -> Void) -> Bool, configuration: Configuration = Configuration(), log: ((String) -> Void)? = nil) {
+    /// empty). `prepare` starts the library request and returns its release handle.
+    /// The recognition worker waits for completion, cancellation or the identification deadline.
+    public init(store: DictationModelStore, routing: @escaping () -> SpeechRouting, prepare: @escaping Prepare, configuration: Configuration = Configuration(), log: ((String) -> Void)? = nil) {
         self.store = store
         self.routing = routing
-        self.prepare = prepare
+        self.startPreparation = prepare
         self.configuration = configuration
         self.log = log
     }
@@ -141,78 +208,42 @@ public final class MessageTranscriber {
         }
     }
 
-    /// Stops between tinyasr's pieces; `completion` then gets `.cancelled`.
+    /// Wakes the model wait or stops between tinyasr's pieces.
     public func cancel() {
-        self.lock.lock()
-        self.cancelled = true
-        self.lock.unlock()
+        self.preparation.cancel()
     }
 
     private var isCancelled: Bool {
-        self.lock.lock()
-        defer { self.lock.unlock() }
-        return self.cancelled
+        return self.preparation.isCancelled
     }
 
     // MARK: - On the queue
 
-    /// `prepare` for a step, its progress relayed, then nil. With `wait`, gives up after that many seconds (the step
-    /// goes on in the background) and answers false.
     private func prepare(_ need: Need, wait: Double? = nil, callbackQueue: DispatchQueue, downloadProgress: @escaping (Double?) -> Void) -> Bool {
-        let progress: (Double) -> Void = { value in
-            callbackQueue.async {
-                downloadProgress(value)
-            }
+        return self.preparation.wait(timeout: wait, callbackQueue: callbackQueue, progress: downloadProgress) { progress, completion in
+            return self.startPreparation(need, progress, completion)
         }
-        let ready: Bool
-        if let wait {
-            final class Answer: @unchecked Sendable {
-                let lock = NSLock()
-                var value = false
-            }
-            let answer = Answer()
-            let semaphore = DispatchSemaphore(value: 0)
-            let prepare = self.prepare
-            DispatchQueue.global(qos: .userInitiated).async {
-                let value = prepare(need, progress)
-                answer.lock.lock()
-                answer.value = value
-                answer.lock.unlock()
-                semaphore.signal()
-            }
-            if semaphore.wait(timeout: .now() + wait) == .timedOut {
-                ready = false
-            } else {
-                answer.lock.lock()
-                ready = answer.value
-                answer.lock.unlock()
-            }
-        } else {
-            ready = self.prepare(need, progress)
-        }
-        callbackQueue.async {
-            downloadProgress(nil)
-        }
-        return ready
     }
 
     private func run(_ samples: [Float], callbackQueue: DispatchQueue, downloadProgress: @escaping (Double?) -> Void, update: @escaping (String) -> Void) -> Outcome {
+        if self.isCancelled { return .cancelled }
+        guard samples.count <= MessageAudioSamples.maximumCount else { return .server(.tooLong) }
         let rate = Double(DictationAudioStore.sampleRate)
         let start = CFAbsoluteTimeGetCurrent()
         let routing = self.routing()
 
         // Which language: tinylid on the speech of the first 90 s, waited for at most `identifierWait` the first time.
         var scores: [String: Double]?
-        let head = Array(samples.prefix(Int(self.configuration.head * rate)))
-        let ranges = SpeechTrim.keptRanges(of: head, limitSamples: Int(self.configuration.languageWindow * rate))
+        let ranges = SpeechTrim.keptRanges(of: samples, prefixSamples: Int(self.configuration.head * rate), limitSamples: Int(self.configuration.languageWindow * rate))
         let speechSamples = ranges.reduce(0) { $0 + $1.count }
         let speech = Double(speechSamples) / rate
         self.log?("\(String(format: "%.1f", Double(samples.count) / rate)) s of audio, \(String(format: "%.1f", speech)) s of speech heard")
+        if self.isCancelled { return .cancelled }
         if speech >= self.configuration.minimumSpeech {
             var window: [Float] = []
             window.reserveCapacity(speechSamples)
             for range in ranges {
-                window += head[range]
+                window += samples[range]
             }
             if let identify = self.configuration.identify {
                 scores = identify(window)
@@ -261,33 +292,36 @@ public final class MessageTranscriber {
             self.log?("\(pack.name) doesn't load → server")
             return .server(.noModel)
         }
+        if self.isCancelled { return .cancelled }
         guard let file = TinyASRFile(models: models, samples: samples, languages: languages, beam: self.configuration.beam, preferredCodes: self.configuration.preferredCodes) else {
             self.log?("tinyasr refused \(languages.joined(separator: ",")) → server")
             return .server(.failed)
         }
-        var timedWords: [TinyASRWord] = []
+        var transcript = MessageTranscript()
         var lastUpdate: CFAbsoluteTime = 0.0
         var firstText: CFAbsoluteTime?
-        while let piece = file.next() {
+        while !self.isCancelled, let piece = file.next() {
             if self.isCancelled {
-                self.log?("cancelled after \(timedWords.count) words")
+                self.log?("cancelled after \(transcript.words.count) words")
                 return .cancelled
             }
-            let spoken = piece.filter { !$0.text.isEmpty }
-            timedWords += spoken
+            let before = transcript.words.count
+            transcript.append(piece)
+            guard transcript.words.count > before else { continue }
             let now = CFAbsoluteTimeGetCurrent()
-            if !timedWords.isEmpty, now - lastUpdate >= self.configuration.updateInterval {
+            if now - lastUpdate >= self.configuration.updateInterval {
                 lastUpdate = now
                 if firstText == nil {
                     firstText = now
                 }
-                let text = TinyASRWord.joinedText(timedWords)
+                let text = transcript.text
                 callbackQueue.async {
                     update(text)
                 }
             }
         }
-        let text = TinyASRWord.joinedText(timedWords)
+        if self.isCancelled { return .cancelled }
+        let text = transcript.text
         if text.isEmpty {
             self.log?("tinyasr wrote nothing → server")
             return .server(.noSpeech)
@@ -295,8 +329,8 @@ public final class MessageTranscriber {
         let language = file.language
         let elapsed = CFAbsoluteTimeGetCurrent() - start
         let firstMilliseconds = firstText.map { Int((($0 - start) * 1000.0).rounded()) } ?? 0
-        self.log?("\(language) on \(pack.name): \(timedWords.count) words, first text in \(firstMilliseconds) ms, real-time factor \(String(format: "%.3f", elapsed / (Double(samples.count) / rate))), threads \(models.threads)")
-        return .transcribed(language: language, text: text, words: timedWords)
+        self.log?("\(language) on \(pack.name): \(transcript.words.count) words, first text in \(firstMilliseconds) ms, real-time factor \(String(format: "%.3f", elapsed / (Double(samples.count) / rate))), threads \(models.threads)")
+        return .transcribed(language: language, text: text, words: transcript.words)
     }
 
     /// The store's models, waited for here (never on the store's own queue).

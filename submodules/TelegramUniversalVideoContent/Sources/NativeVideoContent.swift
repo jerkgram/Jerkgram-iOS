@@ -287,7 +287,18 @@ public extension ChunkMediaPlayerV2.MediaDataReaderParams {
     }
 }
 
-private final class NativeVideoContentNode: ASDisplayNode, UniversalVideoContentNode, UniversalVideoSecondaryOutputContentNode {
+private final class NativeVideoContentNode: ASDisplayNode, UniversalVideoContentNode, AvatarVideoPresentation {
+    func attachAvatarOutput(_ layer: AVSampleBufferDisplayLayer, context: AccountContext, peer: PeerReference) -> Disposable? {
+        guard self.postbox === context.account.postbox, !self.captureProtected,
+              !self.isAudioVideoMessage, self.loopVideo, !self.enableSound,
+              case let .avatarList(owner, _) = self.fileReference, owner == peer,
+              let player = self.player else { return nil }
+        switch player {
+        case let .chunked(player): return player.attachAvatarOutput(layer)
+        case let .legacy(player): return player.attachAvatarOutput(layer, peer: peer)
+        }
+    }
+
     private let postbox: Postbox
     private let userLocation: MediaResourceUserLocation
     private let fileReference: FileMediaReference
@@ -693,14 +704,6 @@ private final class NativeVideoContentNode: ASDisplayNode, UniversalVideoContent
         }
     }
     
-    func addSecondaryVideoLayer(_ layer: AVSampleBufferDisplayLayer) {
-        self.playerNode.addSecondaryVideoLayer(layer)
-    }
-
-    func removeSecondaryVideoLayer(_ layer: AVSampleBufferDisplayLayer) {
-        self.playerNode.removeSecondaryVideoLayer(layer)
-    }
-
     func updateLayout(size: CGSize, actualSize: CGSize, transition: ContainedViewLayoutTransition) {
         self.validLayout = (size, actualSize)
         

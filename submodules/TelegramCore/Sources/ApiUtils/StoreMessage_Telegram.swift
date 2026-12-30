@@ -1067,7 +1067,9 @@ extension StoreMessage {
                 switch chatPeerId {
                     case .peerUser:
                         peerId = chatPeerId.peerId
-                        authorId = resolvedFromId
+                        // A direct outgoing message may omit from_id. peer_id
+                        // is the conversation partner, not the sender.
+                        authorId = fromId == nil && (flags & (1 << 1)) != 0 ? accountPeerId : resolvedFromId
                     case let .peerChat(peerChatData):
                         let chatId = peerChatData.chatId
                         peerId = PeerId(namespace: Namespaces.Peer.CloudGroup, id: PeerId.Id._internalFromInt64Value(chatId))

@@ -60,6 +60,22 @@ final class HarnessAccountContextTests: XCTestCase {
         XCTAssertEqual(makeContext(backend: .engine).account.peerId, HarnessAccount.harnessPeerId)
     }
 
+    func testGlassUsesOneOwnerPerDisposableAccount() throws {
+        let first = makeAccount()
+        let second = makeAccount()
+        defer { UserDefaults.standard.removePersistentDomain(forName: first.preferenceDomain) }
+        let engine: AccountContext = makeContext(backend: .engine, account: first)
+        let legacy: AccountContext = makeContext(backend: .legacy, account: first)
+        let other: AccountContext = makeContext(backend: .engine, account: second)
+        XCTAssertTrue(engine.jerkgramGlass === legacy.jerkgramGlass)
+        XCTAssertFalse(engine.jerkgramGlass.current)
+        engine.jerkgramGlass.setEnabled(true)
+        XCTAssertTrue(legacy.jerkgramGlass.current)
+        XCTAssertFalse(other.jerkgramGlass.current)
+        let isolated = try XCTUnwrap(UserDefaults(suiteName: first.preferenceDomain))
+        XCTAssertTrue(JerkgramGlassPreference(accountPeerId: engine.account.jerkgramPreferenceId, defaults: isolated).current)
+    }
+
     /// Emoji suggestions read the shared account manager on every keystroke that ends in an emoji
     /// (`EmojiSuggestionsComponent.suggestionData` from `ChatTextInputPanelNode.updateInputField`);
     /// an unprovided member trapped there and took the whole app down on the first emoji.

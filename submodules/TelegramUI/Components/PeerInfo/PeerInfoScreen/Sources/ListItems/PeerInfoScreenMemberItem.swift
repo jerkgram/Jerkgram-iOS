@@ -9,22 +9,7 @@ import AccountContext
 import TelegramCore
 import ItemListUI
 import PeerInfoData
-
-public enum JerkgramBotAccountBadge {
-    public static let textColor = UIColor(rgb: 0x8f5bd7)
-    public static let backgroundColor = textColor.withAlphaComponent(0.18)
-    public static let font = Font.semibold(10.0)
-    public static let height: CGFloat = 18.0
-    public static let horizontalPadding: CGFloat = 10.0
-
-    public static func title(peer: EnginePeer, languageCode: String) -> String? {
-        guard case let .user(user) = peer,
-              user.botInfo != nil || UserDefaults.standard.bool(forKey: "jerkgram.BotAccount.\(user.id.toInt64())") else {
-            return nil
-        }
-        return languageCode.lowercased().hasPrefix("ru") ? "БОТ" : "BOT"
-    }
-}
+import SettingsUI
 
 enum PeerInfoScreenMemberItemAction {
     case open
@@ -75,9 +60,9 @@ private final class PeerInfoScreenMemberItemNode: PeerInfoScreenItemNode {
     private let maskNode: ASImageNode
     private let bottomSeparatorNode: ASDisplayNode
     
-    private let ghostBaseBotBadgeBackgroundNode: ASDisplayNode
-    private let ghostBaseBotBadgeTextNode: ImmediateTextNode
-    
+    private let jerkgramBotBadgeBackgroundNode: ASDisplayNode
+    private let jerkgramBotBadgeTextNode: ImmediateTextNode
+
     private var item: PeerInfoScreenMemberItem?
     private var itemNode: ItemListPeerItemNode?
     
@@ -88,16 +73,16 @@ private final class PeerInfoScreenMemberItemNode: PeerInfoScreenItemNode {
         self.bottomSeparatorNode = ASDisplayNode()
         self.bottomSeparatorNode.isLayerBacked = true
         
-        self.ghostBaseBotBadgeBackgroundNode = ASDisplayNode()
-        self.ghostBaseBotBadgeBackgroundNode.isUserInteractionEnabled = false
-        self.ghostBaseBotBadgeTextNode = ImmediateTextNode()
-        self.ghostBaseBotBadgeTextNode.isUserInteractionEnabled = false
-        
+        self.jerkgramBotBadgeBackgroundNode = ASDisplayNode()
+        self.jerkgramBotBadgeBackgroundNode.isUserInteractionEnabled = false
+        self.jerkgramBotBadgeTextNode = ImmediateTextNode()
+        self.jerkgramBotBadgeTextNode.isUserInteractionEnabled = false
+
         super.init()
         
         self.addSubnode(self.bottomSeparatorNode)
-        self.addSubnode(self.ghostBaseBotBadgeBackgroundNode)
-        self.addSubnode(self.ghostBaseBotBadgeTextNode)
+        self.addSubnode(self.jerkgramBotBadgeBackgroundNode)
+        self.addSubnode(self.jerkgramBotBadgeTextNode)
     }
     
     override func didLoad() {
@@ -145,7 +130,7 @@ private final class PeerInfoScreenMemberItemNode: PeerInfoScreenItemNode {
         
         self.item = item
 
-        let botBadgeTitle = item.isAccount ? JerkgramBotAccountBadge.title(peer: item.member.peer, languageCode: presentationData.strings.baseLanguageCode) : nil
+        let botBadgeTitle = item.isAccount ? JerkgramBotAccountBadge.title(peer: item.member.peer, languageCode: presentationData.strings.baseLanguageCode, testingEnvironment: item.context.engine.account.testingEnvironment) : nil
         
         let sideInset: CGFloat = 16.0 + safeInsets.left
         
@@ -294,13 +279,13 @@ private final class PeerInfoScreenMemberItemNode: PeerInfoScreenItemNode {
             let badgeBackgroundColor = JerkgramBotAccountBadge.backgroundColor
             let badgeFont = JerkgramBotAccountBadge.font
 
-            self.ghostBaseBotBadgeTextNode.attributedText = NSAttributedString(
+            self.jerkgramBotBadgeTextNode.attributedText = NSAttributedString(
                 string: botBadgeTitle,
                 font: badgeFont,
                 textColor: badgeTextColor
             )
 
-            let textSize = self.ghostBaseBotBadgeTextNode.updateLayout(
+            let textSize = self.jerkgramBotBadgeTextNode.updateLayout(
                 CGSize(width: 40.0, height: 20.0)
             )
             let badgeSize = CGSize(
@@ -330,17 +315,17 @@ private final class PeerInfoScreenMemberItemNode: PeerInfoScreenItemNode {
             )
             let badgeY = floor((height - badgeSize.height) * 0.5)
 
-            self.ghostBaseBotBadgeBackgroundNode.backgroundColor = badgeBackgroundColor
-            self.ghostBaseBotBadgeBackgroundNode.cornerRadius = badgeSize.height * 0.5
-            self.ghostBaseBotBadgeBackgroundNode.isHidden = false
-            self.ghostBaseBotBadgeTextNode.isHidden = false
+            self.jerkgramBotBadgeBackgroundNode.backgroundColor = badgeBackgroundColor
+            self.jerkgramBotBadgeBackgroundNode.cornerRadius = badgeSize.height * 0.5
+            self.jerkgramBotBadgeBackgroundNode.isHidden = false
+            self.jerkgramBotBadgeTextNode.isHidden = false
 
             transition.updateFrame(
-                node: self.ghostBaseBotBadgeBackgroundNode,
+                node: self.jerkgramBotBadgeBackgroundNode,
                 frame: CGRect(origin: CGPoint(x: badgeX, y: badgeY), size: badgeSize)
             )
             transition.updateFrame(
-                node: self.ghostBaseBotBadgeTextNode,
+                node: self.jerkgramBotBadgeTextNode,
                 frame: CGRect(
                     origin: CGPoint(
                         x: badgeX + floor((badgeSize.width - textSize.width) * 0.5),
@@ -350,10 +335,10 @@ private final class PeerInfoScreenMemberItemNode: PeerInfoScreenItemNode {
                 )
             )
         } else {
-            self.ghostBaseBotBadgeBackgroundNode.isHidden = true
-            self.ghostBaseBotBadgeTextNode.isHidden = true
+            self.jerkgramBotBadgeBackgroundNode.isHidden = true
+            self.jerkgramBotBadgeTextNode.isHidden = true
         }
-        
+
         transition.updateFrame(node: itemNode, frame: CGRect(origin: CGPoint(), size: itemNode.bounds.size))
         
         
@@ -361,7 +346,7 @@ private final class PeerInfoScreenMemberItemNode: PeerInfoScreenItemNode {
         let hasTopCorners = hasCorners && topItem == nil
         let hasBottomCorners = hasCorners && bottomItem == nil
         
-        self.maskNode.image = hasCorners ? PresentationResourcesItemList.cornersImage(presentationData.theme, top: hasTopCorners, bottom: hasBottomCorners, glass: true) : nil
+        self.maskNode.image = hasCorners && !self.sectionOwnsBackground ? PresentationResourcesItemList.cornersImage(presentationData.theme, top: hasTopCorners, bottom: hasBottomCorners, glass: true) : nil
         self.maskNode.frame = CGRect(origin: CGPoint(x: safeInsets.left, y: 0.0), size: CGSize(width: width - safeInsets.left - safeInsets.right, height: height))
         self.bottomSeparatorNode.isHidden = hasBottomCorners
         

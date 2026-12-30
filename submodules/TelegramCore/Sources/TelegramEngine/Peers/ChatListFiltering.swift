@@ -4,119 +4,6 @@ import SwiftSignalKit
 internal import TelegramApi
 
 
-// BEGIN JERKGRAM DEFAULT FOLDER FOUNDATION
-public enum JerkgramDefaultFolderSettings {
-    // Retain stored opt-in/order for a future repair; all runtime consumers stay native.
-    public static let runtimeEnabled = false
-    public static let preferenceKey = "jerkgram.UnlockDefaultChatFolder"
-    public static let changed = Notification.Name("JerkgramDefaultFolderPolicyChanged")
-    private static let lock = NSLock()
-    private static var values: [Int64: (Bool, UInt64)] = [:]
-    private static var order: [Int64] = []
-    private static var epoch: UInt64 = 0
-    public static func scopedKey(accountPeerId: Int64) -> String { return "jerkgram.account.\(accountPeerId).setting.\(preferenceKey)" }
-    private static func value(_ id: Int64) -> (Bool, UInt64) {
-        if let value = values[id] { return value }
-        epoch &+= 1
-        let value = (UserDefaults.standard.object(forKey: scopedKey(accountPeerId: id)) as? Bool ?? false, epoch)
-        values[id] = value
-        order.append(id)
-        while order.count > 16 { values.removeValue(forKey: order.removeFirst()) }
-        return value
-    }
-    public static func snapshot(accountPeerId: Int64) -> (enabled: Bool, generation: UInt64) {
-        lock.lock(); defer { lock.unlock() }
-        let current = value(accountPeerId)
-        return (runtimeEnabled && current.0, current.1)
-    }
-    public static func enabled(accountPeerId: Int64) -> Bool { return snapshot(accountPeerId: accountPeerId).enabled }
-    public static func generation(accountPeerId: Int64) -> UInt64 { return snapshot(accountPeerId: accountPeerId).generation }
-    public static func update(accountPeerId: Int64, enabled: Bool) {
-        lock.lock()
-        guard value(accountPeerId).0 != enabled else { lock.unlock(); return }
-        epoch &+= 1
-        values[accountPeerId] = (enabled, epoch)
-        lock.unlock()
-        NotificationCenter.default.post(name: changed, object: accountPeerId)
-    }
-}
-
-// Pure policy is shared by presentation, both reorder surfaces and transaction cleanup.
-public enum JerkgramFolderOrder {
-    public static func startupReady(enabled: Bool, premium: Bool?, localRead: Bool) -> Bool {
-        return localRead && (!JerkgramDefaultFolderSettings.runtimeEnabled || !enabled || premium != nil)
-    }
-    public static func bounded(_ ids: [Int32]) -> [Int32] {
-        var result: [Int32] = []
-        var seen = Set<Int32>()
-        for id in ids.prefix(256) where id >= 0 {
-            if seen.insert(id).inserted { result.append(id) }
-        }
-        if !seen.contains(0) {
-            if result.count == 256 { result.removeLast() }
-            result.append(0)
-        }
-        return result
-    }
-    public static func effective(native: [Int32], saved: [Int32], allowed: Set<Int32>, active: Bool) -> [Int32] {
-        guard JerkgramDefaultFolderSettings.runtimeEnabled && active else { return native }
-        let movable = [Int32(0)] + native.filter { $0 != 0 && allowed.contains($0) }
-        let movableSet = Set(movable)
-        var result = bounded(saved).filter { movableSet.contains($0) }
-        for id in movable where !result.contains(id) { result.append(id) }
-        if let first = saved.first, !movableSet.contains(first) {
-            result.removeAll(where: { $0 == 0 }); result.insert(0, at: 0)
-        }
-        // Locked folders retain their native suffix, so ordinal-based native gates stay valid.
-        result.append(contentsOf: native.filter { $0 != 0 && !allowed.contains($0) })
-        return result
-    }
-    public static func server(native: [Int32], accepted: [Int32]) -> [Int32] {
-        var result = accepted.filter { native.contains($0) }
-        for id in native where !result.contains(id) { result.append(id) }
-        if native.contains(0) { result.removeAll(where: { $0 == 0 }); result.insert(0, at: 0) }
-        return result
-    }
-    public static func pruned(saved: [Int32], old: [Int32], new: [Int32]) -> [Int32] {
-        let removed = Set(old).subtracting(new)
-        var result = bounded(saved).filter { !removed.contains($0) }
-        if let first = saved.first, first != 0, removed.contains(first) {
-            result.removeAll(where: { $0 == 0 }); result.insert(0, at: 0)
-        }
-        return result
-    }
-    public static func proposalIsCurrent(enabled: Bool, premium: Bool?, generation: UInt64, proposedGeneration: UInt64) -> Bool {
-        return JerkgramDefaultFolderSettings.runtimeEnabled && enabled && premium == false && generation == proposedGeneration
-    }
-}
-
-struct JerkgramFolderProposalToken {
-    private let lifetime: ObjectIdentifier
-    let generation: UInt64
-    init(lifetime: AnyObject, generation: UInt64) {
-        self.lifetime = ObjectIdentifier(lifetime)
-        self.generation = generation
-    }
-    func matches(lifetime: AnyObject, generation: UInt64) -> Bool {
-        return self.lifetime == ObjectIdentifier(lifetime) && self.generation == generation
-    }
-}
-
-private struct JerkgramDefaultFolderOrder: Codable, Equatable {
-    let ids: [Int32]
-    init(ids: [Int32]) { self.ids = JerkgramFolderOrder.bounded(ids) }
-    private enum CodingKeys: String, CodingKey { case ids }
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        // Decode at most the storage bound, even for a corrupt oversized preference.
-        var values = try container.nestedUnkeyedContainer(forKey: .ids)
-        var ids: [Int32] = []
-        while !values.isAtEnd && ids.count < 256 { ids.append(try values.decode(Int32.self)) }
-        self.init(ids: ids)
-    }
-}
-// END JERKGRAM DEFAULT FOLDER FOUNDATION
-
 public struct ChatListFilterPeerCategories: OptionSet, Hashable {
     public var rawValue: Int32
     
@@ -380,6 +267,145 @@ public struct ChatListFilterData: Equatable, Hashable {
     }
 }
 
+// Local records must be losslessly editable. Native entity decoding
+// deliberately tolerates future discriminators and missing payloads, and
+// some recognized sticker packs cannot be encoded again. Check the wire
+// spelling before constructing a MessageTextEntity or a packed PeerId.
+private typealias FolderFields = PostboxDecoder.PreservedFields<StringCodingKey>
+
+// JSONDecoder reports a duplicate property only once, including when
+// the second spelling uses a Unicode escape. Count the fields seen by
+// the strict reader once per object. After Foundation validates JSON,
+// each colon outside a string must correspond to one decoded field.
+private final class PersonalFolderKeys {
+    static let key = CodingUserInfoKey(rawValue: "personalFolderKeys")!
+    private var count = 0
+
+    static func checked(in fields: KeyedDecodingContainer<StringCodingKey>, from decoder: Decoder) throws -> Set<String> {
+        let keys = try FolderFields.checkedKeys(in: fields, from: decoder)
+        if let counter = decoder.userInfo[Self.key] as? PersonalFolderKeys {
+            counter.count += keys.count
+        }
+        return keys
+    }
+
+    func matches(_ utf8: Data) -> Bool {
+        var quoted = false
+        var escaped = false
+        var remaining = self.count
+        for byte in utf8 {
+            if byte == 0 { return false }
+            if escaped {
+                escaped = false
+            } else if byte == 0x5c && quoted {
+                escaped = true
+            } else if byte == 0x22 {
+                quoted.toggle()
+            } else if byte == 0x3a && !quoted {
+                remaining -= 1
+            }
+        }
+        return remaining == 0
+    }
+}
+
+private struct PersonalFolderTitleMetadata: Decodable {
+    private struct StickerPack: Decodable {
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: StringCodingKey.self)
+            let actual = try PersonalFolderKeys.checked(in: fields, from: decoder)
+            let keys: Set<String>
+            switch try fields.decode(Int32.self, forKey: "r") {
+            case 0:
+                keys = ["r", "i", "h"]
+            case 1:
+                keys = ["r", "n"]
+            case 2, 4, 5:
+                keys = ["r"]
+            case 3:
+                keys = ["r", "e"]
+                _ = try fields.decodeIfPresent(String.self, forKey: "e")
+            default:
+                throw CocoaError(.fileReadUnknown)
+            }
+            guard actual.isSubset(of: keys) else { throw CocoaError(.fileReadUnknown) }
+        }
+    }
+
+    private struct Entity: Decodable {
+        let start: Int32
+        let end: Int32
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: StringCodingKey.self)
+            let actual = try PersonalFolderKeys.checked(in: fields, from: decoder)
+            var keys: Set<String> = ["start", "end", "_rawValue"]
+            switch try fields.decode(Int32.self, forKey: "_rawValue") {
+            case 1...8, 12, 13, 15...17, 20:
+                break
+            case 9:
+                keys.insert("language")
+                _ = try fields.decodeIfPresent(String.self, forKey: "language")
+            case 10:
+                keys.insert("url")
+                _ = try fields.decode(String.self, forKey: "url")
+            case 11:
+                keys.insert("peerId")
+                guard PersonalFolderTitleMetadata.representable(try fields.decode(Int64.self, forKey: "peerId")) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+            case 14:
+                keys.insert("cl")
+            case 18:
+                keys.formUnion(["f", "s"])
+                _ = try fields.decodeIfPresent(StickerPack.self, forKey: "s")
+            case 19:
+                keys.formUnion(["date", "format"])
+                if let format = try fields.decodeIfPresent(Int32.self, forKey: "format"),
+                   MessageTextEntityType.DateTimeFormat(rawValue: format).rawValue != format {
+                    throw CocoaError(.fileReadUnknown)
+                }
+            case Int32.max:
+                keys.insert("type")
+                _ = try fields.decode(Int32.self, forKey: "type")
+            default:
+                throw CocoaError(.fileReadUnknown)
+            }
+            guard actual.isSubset(of: keys) else { throw CocoaError(.fileReadUnknown) }
+            self.start = try fields.decode(Int32.self, forKey: "start")
+            self.end = try fields.decode(Int32.self, forKey: "end")
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: StringCodingKey.self)
+        guard try PersonalFolderKeys.checked(in: fields, from: decoder).isSubset(of: ["text", "entities", "enableAnimations"]) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let length = try fields.decode(String.self, forKey: "text").utf16.count
+        let entities = try fields.decode([Entity].self, forKey: "entities")
+        guard entities.allSatisfy({ $0.start >= 0 && $0.end > $0.start && $0.end <= length }) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+    }
+
+    static func representable(_ id: Int64) -> Bool {
+        // PeerId uses 56 id bits plus three namespace bits. Namespace
+        // seven with a zero id has a different legacy sentinel encoding.
+        return (id >> 59 == 0 && id != (7 << 32)) || id == 0x7fffffff00000000
+    }
+}
+
+// A positive id inside the local array is invalid too. Reject it before
+// dispatching to the more permissive native folder decoder.
+private struct PersonalFolderRecord: Decodable {
+    let value: ChatListFilter
+
+    init(from decoder: Decoder) throws {
+        self.value = try ChatListFilter(from: decoder, localOnly: true)
+    }
+}
+
 public struct ChatFolderTitle: Codable, Equatable {
     public let text: String
     public let entities: [MessageTextEntity]
@@ -411,9 +437,11 @@ public struct ChatFolderTitle: Codable, Equatable {
 public enum ChatListFilter: Codable, Equatable {
     case allChats
     case filter(id: Int32, title: ChatFolderTitle, emoticon: String?, data: ChatListFilterData)
-    
-    public var isJerkgramLocal: Bool { return self.id < -1 }
 
+    public var isPersonalFolder: Bool {
+        return self.id < -1
+    }
+    
     public var id: Int32 {
         switch self {
             case .allChats:
@@ -424,14 +452,30 @@ public enum ChatListFilter: Codable, Equatable {
     }
     
     public init(from decoder: Decoder) throws {
+        try self.init(from: decoder, localOnly: false)
+    }
+
+    fileprivate init(from decoder: Decoder, localOnly: Bool) throws {
         let container = try decoder.container(keyedBy: StringCodingKey.self)
-        
+        if localOnly {
+            guard try PersonalFolderKeys.checked(in: container, from: decoder).isSubset(of: [
+                "t", "id", "title", "titleWithEntities", "emoticon", "isShared", "hasSharedLinks", "categories",
+                "excludeMuted", "excludeRead", "excludeArchived", "includePeers", "pinnedPeers", "excludePeers", "color"
+            ]) else { throw CocoaError(.fileReadUnknown) }
+        }
         let type = try container.decodeIfPresent(Int32.self, forKey: "t") ?? 1
-        if type == 0 {
+        if type == 0 && !localOnly {
             self = .allChats
         } else {
             let id = try container.decode(Int32.self, forKey: "id")
-            
+            if localOnly || id < 0 {
+                guard type == 1, id < -1,
+                      !container.contains("title") || !container.contains("titleWithEntities") else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                _ = try container.decodeIfPresent(PersonalFolderTitleMetadata.self, forKey: "titleWithEntities")
+            }
+
             let title: ChatFolderTitle
             if let titleWithEntities = try container.decodeIfPresent(ChatFolderTitle.self, forKey: "titleWithEntities") {
                 title = titleWithEntities
@@ -441,18 +485,34 @@ public enum ChatListFilter: Codable, Equatable {
             
             let emoticon = try container.decodeIfPresent(String.self, forKey: "emoticon")
             
+            func peers(_ key: StringCodingKey) throws -> [PeerId] {
+                let values = try container.decode([Int64].self, forKey: key)
+                if id < 0 && !values.allSatisfy(PersonalFolderTitleMetadata.representable) {
+                    throw DecodingError.dataCorruptedError(forKey: key, in: container, debugDescription: "Invalid local folder peer")
+                }
+                return values.map(PeerId.init)
+            }
+
+            func flag(_ key: StringCodingKey) throws -> Bool {
+                let value = try container.decode(Int32.self, forKey: key)
+                guard id >= 0 || value == 0 || value == 1 else {
+                    throw DecodingError.dataCorruptedError(forKey: key, in: container, debugDescription: "Unsupported local folder flag")
+                }
+                return value != 0
+            }
+
             let data = ChatListFilterData(
                 isShared: try container.decodeIfPresent(Bool.self, forKey: "isShared") ?? false,
                 hasSharedLinks: try container.decodeIfPresent(Bool.self, forKey: "hasSharedLinks") ?? false,
                 categories: ChatListFilterPeerCategories(rawValue: try container.decode(Int32.self, forKey: "categories")),
-                excludeMuted: (try container.decode(Int32.self, forKey: "excludeMuted")) != 0,
-                excludeRead: (try container.decode(Int32.self, forKey: "excludeRead")) != 0,
-                excludeArchived: (try container.decode(Int32.self, forKey: "excludeArchived")) != 0,
+                excludeMuted: try flag("excludeMuted"),
+                excludeRead: try flag("excludeRead"),
+                excludeArchived: try flag("excludeArchived"),
                 includePeers: ChatListFilterIncludePeers(
-                    peers: (try container.decode([Int64].self, forKey: "includePeers")).map(PeerId.init),
-                    pinnedPeers: (try container.decode([Int64].self, forKey: "pinnedPeers")).map(PeerId.init)
+                    peers: try peers("includePeers"),
+                    pinnedPeers: try peers("pinnedPeers")
                 ),
-                excludePeers: (try container.decode([Int64].self, forKey: "excludePeers")).map(PeerId.init),
+                excludePeers: try peers("excludePeers"),
                 color: (try container.decodeIfPresent(Int32.self, forKey: "color")).flatMap(PeerNameColor.init(rawValue:))
             )
             self = .filter(id: id, title: title, emoticon: emoticon, data: data)
@@ -486,6 +546,33 @@ public enum ChatListFilter: Codable, Equatable {
                 try container.encodeIfPresent(data.color?.rawValue, forKey: "color")
         }
     }
+}
+
+// Both tab bars and their swipe containers lock a positional suffix.
+// Keep the unread tuple attached to the folder when moving that suffix.
+public func personalFolderTabs(_ items: [(ChatListFilter, Int, Bool)], cloudLimit: Int32?) -> ([(ChatListFilter, Int, Bool)], Int32?) {
+    guard let cloudLimit, items.contains(where: { $0.0.isPersonalFolder }) else {
+        return (items, cloudLimit)
+    }
+    var visible: [(ChatListFilter, Int, Bool)] = []
+    var locked: [(ChatListFilter, Int, Bool)] = []
+    var cloudCount = 0
+    var localCount = 0
+    visible.reserveCapacity(items.count)
+    for item in items {
+        if item.0.isPersonalFolder {
+            localCount += 1
+        } else if item.0.id != 0 {
+            cloudCount += 1
+            if cloudCount > cloudLimit {
+                locked.append(item)
+                continue
+            }
+        }
+        visible.append(item)
+    }
+    visible.append(contentsOf: locked)
+    return (visible, locked.isEmpty ? nil : Int32(clamping: Int(cloudLimit) + localCount))
 }
 
 extension ChatListFilter {
@@ -698,7 +785,7 @@ public enum RequestUpdateChatListFilterError {
 /// `retryingTransientErrors`: the folders' sync asks a transient error again with the account's backoff, so only a
 /// definite answer fails it (M6's O-6); an interactive call fails on any error, as before.
 func _internal_requestUpdateChatListFilter(postbox: Postbox, network: Network, id: Int32, filter: ChatListFilter?, retryingTransientErrors: Bool = false, once: SyncCoreOutboxAttempt? = nil) -> Signal<Never, RequestUpdateChatListFilterError> {
-    guard id >= 0, filter?.isJerkgramLocal != true else { return .fail(.generic) }
+    guard id >= 0, (filter?.id ?? id) >= 0 else { return .fail(.generic) }
     return postbox.transaction { transaction -> Api.DialogFilter? in
         return filter?.apiFilter(transaction: transaction)
     }
@@ -729,7 +816,8 @@ public enum RequestUpdateChatListFilterOrderError {
 }
 
 func _internal_requestUpdateChatListFilterOrder(account: Account, ids: [Int32]) -> Signal<Never, RequestUpdateChatListFilterOrderError> {
-    return account.network.request(Api.functions.messages.updateDialogFiltersOrder(order: ids.filter { $0 >= 0 }))
+    guard ids.allSatisfy({ $0 >= 0 }) else { return .fail(.generic) }
+    return account.network.request(Api.functions.messages.updateDialogFiltersOrder(order: ids))
     |> mapError { _ -> RequestUpdateChatListFilterOrderError in
         return .generic
     }
@@ -1203,6 +1291,191 @@ struct ChatListFiltersState: Codable, Equatable {
         }
     }
     
+    // Build 203 kept personal records beside the native list. They must
+    // survive a cloud refresh and count towards visible folder limits,
+    // but never enter a cloud request or shared link.
+    struct PersonalFolders: Codable, Equatable {
+        let folders: [ChatListFilter]
+        let visibleOrder: [Int32]
+
+        init(folders: [ChatListFilter], visibleOrder: [Int32]) {
+            self.folders = folders
+            self.visibleOrder = visibleOrder
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: StringCodingKey.self)
+            guard try PersonalFolderKeys.checked(in: fields, from: decoder).isSubset(of: ["folders", "visibleOrder"]) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            self.folders = try fields.decode([PersonalFolderRecord].self, forKey: "folders").map(\.value)
+            self.visibleOrder = try fields.decode([Int32].self, forKey: "visibleOrder")
+        }
+
+        // Editors also construct models directly. Reject values that
+        // would trap inside the native encoder or produce an unreadable
+        // local block on the next launch.
+        private static func writable(_ title: ChatFolderTitle) -> Bool {
+            guard !title.text.isEmpty else { return false }
+            guard !title.entities.isEmpty else { return true }
+            let length = title.text.utf16.count
+            return title.entities.allSatisfy { entity in
+                guard !entity.range.isEmpty, entity.range.lowerBound >= 0,
+                      entity.range.upperBound <= length, entity.range.upperBound <= Int32.max else { return false }
+                switch entity.type {
+                case .Unknown:
+                    return false
+                case let .CustomEmoji(pack?, _):
+                    switch pack {
+                    case .id, .name, .animatedEmoji, .dice, .animatedEmojiAnimations, .premiumGifts:
+                        return true
+                    default:
+                        return false
+                    }
+                default:
+                    return true
+                }
+            }
+        }
+
+        var valid: Bool {
+            let ids = Set(self.folders.map(\.id))
+            let order = Set(self.visibleOrder)
+            return ids.count == self.folders.count && order.count == self.visibleOrder.count
+                && ids.isSubset(of: order) && self.folders.allSatisfy { folder in
+                    guard case let .filter(id, title, _, data) = folder else { return false }
+                    return id < -1 && Self.writable(title) && !data.isShared && !data.hasSharedLinks && data.categories.isSubset(of: .all)
+                }
+        }
+
+        // Only the trusted on-device legacy field may have an incomplete
+        // order. Build 203 used the last occurrence as the surviving anchor
+        // and appended unlisted folders. Portable input stays strict.
+        static func restoring(_ folders: [ChatListFilter], order: [Int32]) -> Self? {
+            let localIds = Set(folders.map(\.id))
+            var seen = Set<Int32>()
+            var reversed: [Int32] = []
+            for id in order.reversed() where (id >= 0 || localIds.contains(id)) && seen.insert(id).inserted {
+                reversed.append(id)
+            }
+            var ids = Array(reversed.reversed())
+            for folder in folders where !seen.contains(folder.id) {
+                ids.append(folder.id)
+            }
+            let result = Self(folders: folders, visibleOrder: ids)
+            return result.valid ? result : nil
+        }
+
+        // Anchor personal records to their next surviving native neighbour.
+        // Never reorder the native list when an old anchor disappears.
+        func rebased(on filters: [ChatListFilter]) -> [Int32] {
+            let native = Set(filters.map(\.id))
+            let local = Set(self.folders.map(\.id))
+            var before: [Int32: [Int32]] = [:]
+            var anchor: Int32 = -1
+            for id in self.visibleOrder.reversed() {
+                if native.contains(id) {
+                    anchor = id
+                } else if local.contains(id) {
+                    before[anchor, default: []].append(id)
+                }
+            }
+            var result: [Int32] = []
+            for folder in filters {
+                result.append(contentsOf: (before[folder.id] ?? []).reversed())
+                result.append(folder.id)
+            }
+            result.append(contentsOf: (before[-1] ?? []).reversed())
+            return result
+        }
+    }
+
+    private static let localKey = "jerkgramLocalFolders"
+    private static let orderKey = "jerkgramVisibleFolderOrder"
+    private var preserved: FolderFields?
+    private var writeOrder = false
+    private(set) var canReplacePersonalFolders = true
+
+    // A cloud rewrite never migrates personal records. Only a local
+    // mutation takes ownership of that field. Reordering alone need not
+    // touch the folder array (it may still use the legacy title spelling).
+    fileprivate(set) var personalFolders: PersonalFolders? {
+        didSet {
+            if oldValue != self.personalFolders {
+                if oldValue?.folders != self.personalFolders?.folders {
+                    self.preserved?.remove([Self.localKey])
+                }
+                self.preserved?.remove([Self.orderKey])
+                self.writeOrder = true
+            }
+        }
+    }
+
+    // A failure of the whole native record is not a new account. A writer
+    // must return the original entry if we cannot even read its cloud keys.
+    static func editable(_ entry: PreferencesEntry?) -> Self? {
+        guard let entry else { return .default }
+        guard PostboxDecoder.isSingleObject(entry.data, forKey: "_") else { return nil }
+        return entry.get(Self.self)
+    }
+
+    // Only list consumers see the combined order. Reconciliation, server
+    // updates and sync retries continue to read the native filters alone.
+    var visibleFilters: [ChatListFilter] {
+        guard let personal = self.personalFolders else { return self.filters }
+        var values: [Int32: ChatListFilter] = [:]
+        for folder in self.filters { values[folder.id] = folder }
+        for folder in personal.folders { values[folder.id] = folder }
+        return personal.rebased(on: self.filters).compactMap { values[$0] }
+    }
+
+    func hasCloudFolderSlot(limit: Int32) -> Bool {
+        // The native id allocator draws from 2 ... 254.
+        return self.filters.lazy.filter { $0.id > 0 }.count < min(Int(limit), 253)
+    }
+
+    // Only the explicit create action may add a new device-local identity.
+    // Reordering and stale editors still cannot introduce an unknown id.
+    mutating func appendPersonalFolder(title: ChatFolderTitle, data: ChatListFilterData, limit: Int32) -> ChatListFilter? {
+        guard self.canReplacePersonalFolders, !self.hasCloudFolderSlot(limit: limit),
+              !data.isShared, !data.hasSharedLinks else { return nil }
+        var local = self.personalFolders?.folders ?? []
+        let used = Set(local.map(\.id))
+        var id = Int32.random(in: Int32.min ... -2)
+        while used.contains(id) {
+            id = id == -2 ? Int32.min : id + 1
+        }
+        let folder = ChatListFilter.filter(id: id, title: title, emoticon: nil, data: data)
+        local.append(folder)
+        let block = PersonalFolders(folders: local, visibleOrder: self.visibleFilters.map(\.id) + [id])
+        guard block.valid else { return nil }
+        self.personalFolders = block
+        return folder
+    }
+
+    // An interactive edit may change or remove an existing personal folder,
+    // never manufacture one from a stale editor. Return only the sync decision.
+    mutating func applyVisible(_ updated: [ChatListFilter]) -> Bool {
+        if self.personalFolders == nil {
+            guard updated != self.filters, !updated.contains(where: { $0.id < 0 }) else { return false }
+            self.filters = updated
+            return true
+        }
+        guard let existing = self.personalFolders else { return false }
+        let native = updated.filter { $0.id >= 0 }
+        let previous = Dictionary(uniqueKeysWithValues: existing.folders.map { ($0.id, $0) })
+        let local = updated.filter { $0.id < 0 }
+        guard local.allSatisfy({ previous[$0.id] != nil }) else { return false }
+        let sameContent = local.count == previous.count && local.allSatisfy({ previous[$0.id] == $0 })
+        let personal = PersonalFolders(folders: sameContent ? existing.folders : local, visibleOrder: updated.map(\.id))
+        guard personal.valid else { return false }
+        if !sameContent || personal.visibleOrder != existing.rebased(on: native) {
+            self.personalFolders = local.isEmpty ? nil : personal
+        }
+        guard native != self.filters else { return false }
+        self.filters = native
+        return true
+    }
     var filters: [ChatListFilter]
     var remoteFilters: [ChatListFilter]?
     
@@ -1224,11 +1497,28 @@ struct ChatListFiltersState: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: StringCodingKey.self)
 
+        let native: Set<String> = ["filters", "remoteFilters", "updates", "remoteDisplayTags", "displayTags"]
+        let preserved = try FolderFields(from: decoder, excluding: native)
+        let extra = preserved?.keys ?? container.allKeys.map(\.stringValue).filter { !native.contains($0) }
+        self.preserved = extra.isEmpty ? nil : preserved
         self.filters = try container.decode([ChatListFilter].self, forKey: "filters")
-        let local = try container.decodeIfPresent([ChatListFilter].self, forKey: "jerkgramLocalFolders") ?? []
-        if !local.isEmpty {
-            let order = try container.decodeIfPresent([Int32].self, forKey: "jerkgramVisibleFolderOrder") ?? []
-            self.filters = jerkgramPlaceLocalFolders(local.filter(\.isJerkgramLocal), in: self.filters, order: order)
+        let localKeys = extra.filter { $0.hasPrefix("jerkgram") }
+        if !localKeys.isEmpty {
+            do {
+                // Build 203 has no version discriminator. An extension,
+                // even next to a recognizable list, needs its own reader.
+                guard localKeys.allSatisfy({ $0 == Self.localKey || $0 == Self.orderKey }) else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                let folders = try container.decode([PersonalFolderRecord].self, forKey: StringCodingKey(Self.localKey)).map(\.value)
+                let order = try container.decodeIfPresent([Int32].self, forKey: StringCodingKey(Self.orderKey)) ?? folders.map(\.id)
+                guard let restored = PersonalFolders.restoring(folders, order: order) else { throw CocoaError(.fileReadCorruptFile) }
+                self.personalFolders = folders.isEmpty ? nil : restored
+            } catch {
+                // Only Postbox can replay an unsupported record verbatim.
+                guard preserved != nil else { throw error }
+                self.canReplacePersonalFolders = false
+            }
         }
         self.remoteFilters = try container.decodeIfPresent([ChatListFilter].self, forKey: "remoteFilters")
         self.updates = try container.decodeIfPresent([ChatListFilterUpdates].self, forKey: "updates") ?? []
@@ -1239,11 +1529,16 @@ struct ChatListFiltersState: Codable, Equatable {
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: StringCodingKey.self)
 
-        try container.encode(self.filters.filter { !$0.isJerkgramLocal }, forKey: "filters")
-        let local = self.filters.filter(\.isJerkgramLocal)
-        if !local.isEmpty {
-            try container.encode(local, forKey: "jerkgramLocalFolders")
-            try container.encode(self.filters.map(\.id), forKey: "jerkgramVisibleFolderOrder")
+        try container.encode(self.filters, forKey: "filters")
+        try self.preserved?.encode(to: encoder)
+        if let personal = self.personalFolders {
+            let writeFolders = self.preserved?.keys.contains(Self.localKey) != true
+            if writeFolders {
+                try container.encode(personal.folders, forKey: StringCodingKey(Self.localKey))
+            }
+            if writeFolders || self.writeOrder {
+                try container.encode(personal.visibleOrder, forKey: StringCodingKey(Self.orderKey))
+            }
         }
         try container.encodeIfPresent(self.remoteFilters, forKey: "remoteFilters")
         try container.encode(self.updates, forKey: "updates")
@@ -1251,6 +1546,19 @@ struct ChatListFiltersState: Codable, Equatable {
         try container.encode(self.displayTags, forKey: "displayTags")
     }
     
+    mutating func assignMissingFolderColors(_ color: () -> PeerNameColor) {
+        var visible = self.visibleFilters
+        var changed = false
+        for index in visible.indices {
+            guard case let .filter(id, title, emoticon, data) = visible[index], data.color == nil else { continue }
+            var updated = data
+            updated.color = color()
+            visible[index] = .filter(id: id, title: title, emoticon: emoticon, data: updated)
+            changed = true
+        }
+        if changed { _ = self.applyVisible(visible) }
+    }
+
     mutating func normalize() {
         if self.updates.isEmpty {
             return
@@ -1259,221 +1567,482 @@ struct ChatListFiltersState: Codable, Equatable {
     }
 }
 
-public struct JerkgramChatListFilterProposal {
-    fileprivate let token: JerkgramFolderProposalToken
-    fileprivate let nativeIds: [Int32]
-    fileprivate let allowedIds: Set<Int32>
-}
+/// Build 203 stores the folder list as a Data field inside one account's
+/// settings. Only ordinary cloud peer references can travel between devices.
+public struct PersonalFolderTransfer: Codable, Equatable {
+    fileprivate let value: ChatListFiltersState.PersonalFolders
+    public var count: Int { self.value.folders.count }
 
-public struct JerkgramChatListFilterSnapshot {
-    public let filters: [ChatListFilter]
-    public let nativeFilters: [ChatListFilter]
-    public let isPremium: Bool?
-    public let limits: EngineConfiguration.UserLimits
-    public let allowedIds: Set<Int32>
-    public let localReady: Bool
-    public let policyEnabled: Bool
-    public let configuredDefaultId: Int32
-    public let generation: UInt64
-    public let localActive: Bool
-    public let defaultMissing: Bool
-    public let proposal: JerkgramChatListFilterProposal?
-    public var startupReady: Bool { return JerkgramFolderOrder.startupReady(enabled: self.policyEnabled, premium: self.isPremium, localRead: self.localReady) }
-    public func normalizedOrder(_ ids: [Int32]) -> [Int32] {
-        return JerkgramFolderOrder.effective(native: self.nativeFilters.map { $0.id }, saved: ids, allowed: self.allowedIds, active: self.localActive)
+    fileprivate init(state: ChatListFiltersState) {
+        self.value = .init(folders: state.personalFolders?.folders ?? [], visibleOrder: state.visibleFilters.map(\.id))
     }
-}
 
-private func jerkgramFolderPolicy(accountPeerId: Int64) -> Signal<(enabled: Bool, generation: UInt64), NoError> {
-    return Signal { subscriber in
-        let observer = NotificationCenter.default.addObserver(forName: JerkgramDefaultFolderSettings.changed, object: nil, queue: nil) { notification in
-            guard let id = notification.object as? Int64, id == accountPeerId else { return }
-            subscriber.putNext(JerkgramDefaultFolderSettings.snapshot(accountPeerId: accountPeerId))
+    // PersonalFolderRecord validates the packed representation before
+    // PeerId.init. The portable subset excludes device-specific peers.
+    private static func portable(_ id: Int64) -> Bool {
+        guard id > 0, id >> 58 == 0, ((id >> 32) & 7) <= 2 else { return false }
+        return id >> 35 != 0 || (id & 0xffffffff) != 0
+    }
+
+    private static func checked(_ bytes: Data) throws -> ChatListFiltersState.PersonalFolders {
+        guard bytes.count <= 8 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
+        let decoder = JSONDecoder()
+        let fields = PersonalFolderKeys()
+        decoder.userInfo[PersonalFolderKeys.key] = fields
+        let value = try decoder.decode(ChatListFiltersState.PersonalFolders.self, from: bytes)
+        guard fields.matches(bytes), value.valid, !value.visibleOrder.contains(-1),
+              value.visibleOrder.filter({ $0 < 0 }).count == value.folders.count else {
+            throw CocoaError(.fileReadCorruptFile)
         }
-        subscriber.putNext(JerkgramDefaultFolderSettings.snapshot(accountPeerId: accountPeerId))
-        return ActionDisposable { NotificationCenter.default.removeObserver(observer) }
-    }
-}
-
-func _internal_updatedJerkgramChatListFilters(account: Account) -> Signal<JerkgramChatListFilterSnapshot, NoError> {
-    let preferencesKey = PostboxViewKey.preferences(keys: Set([PreferencesKeys.chatListFilters, PreferencesKeys.jerkgramDefaultFolderOrder, PreferencesKeys.appConfiguration]))
-    let peerKey = PostboxViewKey.basicPeer(account.peerId)
-    return combineLatest(
-        account.postbox.combinedView(keys: [preferencesKey, peerKey]),
-        account.viewTracker.hiddenChatListFilterIds,
-        jerkgramFolderPolicy(accountPeerId: account.peerId.toInt64())
-    ) |> map { views, hiddenIds, policy -> JerkgramChatListFilterSnapshot in
-        guard let preferences = views.views[preferencesKey] as? PreferencesView,
-              let peerView = views.views[peerKey] as? BasicPeerView else { preconditionFailure() }
-        let state = preferences.values[PreferencesKeys.chatListFilters]?.get(ChatListFiltersState.self) ?? .default
-        let saved = preferences.values[PreferencesKeys.jerkgramDefaultFolderOrder]?.get(JerkgramDefaultFolderOrder.self)?.ids ?? [0]
-        let premium = peerView.peer?.isPremium
-        let configuration = preferences.values[PreferencesKeys.appConfiguration]?.get(AppConfiguration.self) ?? .defaultValue
-        let limits = EngineConfiguration.UserLimits(UserLimitsConfiguration(appConfiguration: configuration, isPremium: false))
-        let limit = max(0, Int(limits.maxFoldersCount))
-        let native = state.filters.filter { !hiddenIds.contains($0.id) }
-        let allowed = Set(native.filter { $0.id != 0 }.prefix(limit).map(\.id))
-        let active = policy.enabled && premium == false
-        let ids = JerkgramFolderOrder.effective(native: native.map { $0.id }, saved: saved, allowed: allowed, active: active)
-        let filters = ids.compactMap { id -> ChatListFilter? in
-            if id == 0 { return .allChats }
-            return native.first(where: { $0.id == id })
-        }
-        return JerkgramChatListFilterSnapshot(filters: filters, nativeFilters: native, isPremium: premium, limits: limits, allowedIds: allowed, localReady: true, policyEnabled: policy.enabled, configuredDefaultId: saved.first ?? 0, generation: policy.generation, localActive: active, defaultMissing: active && saved.first != 0 && !allowed.contains(saved.first ?? 0), proposal: active ? JerkgramChatListFilterProposal(token: JerkgramFolderProposalToken(lifetime: account.postbox, generation: policy.generation), nativeIds: native.map { $0.id }, allowedIds: allowed) : nil)
-    }
-}
-
-// Returns one value even when obsolete: both native Done handlers must finish editing.
-func _internal_updateJerkgramChatListFilterOrder(account: Account, ids: [Int32], proposal: JerkgramChatListFilterProposal) -> Signal<[ChatListFilter], NoError> {
-    return account.viewTracker.hiddenChatListFilterIds |> take(1) |> mapToSignal { hiddenIds in
-        return account.postbox.transaction { transaction -> [ChatListFilter] in
-            let state = _internal_currentChatListFiltersState(transaction: transaction)
-            guard JerkgramDefaultFolderSettings.runtimeEnabled else { return state.filters }
-            let policy = JerkgramDefaultFolderSettings.snapshot(accountPeerId: account.peerId.toInt64())
-            let premium = transaction.getPeer(account.peerId)?.isPremium
-            let configuration = transaction.getPreferencesEntry(key: PreferencesKeys.appConfiguration)?.get(AppConfiguration.self) ?? .defaultValue
-            let limit = max(0, Int(UserLimitsConfiguration(appConfiguration: configuration, isPremium: false).maxFoldersCount))
-            let native = state.filters.filter { !hiddenIds.contains($0.id) }
-            let allowed = Set(native.filter { $0.id != 0 }.prefix(limit).map(\.id))
-            guard proposal.token.matches(lifetime: account.postbox, generation: policy.generation),
-                  JerkgramFolderOrder.proposalIsCurrent(enabled: policy.enabled, premium: premium, generation: policy.generation, proposedGeneration: proposal.token.generation),
-                  proposal.nativeIds == native.map({ $0.id }), proposal.allowedIds == allowed else { return state.filters }
-            let accepted = JerkgramFolderOrder.effective(native: native.map { $0.id }, saved: ids, allowed: allowed, active: true)
-            transaction.updatePreferencesEntry(key: PreferencesKeys.jerkgramDefaultFolderOrder, { _ in PreferencesEntry(JerkgramDefaultFolderOrder(ids: accepted)) })
-            // Preserve every synchronized member, including hidden filters; All is never synthesized into RPC state.
-            let serverIds = JerkgramFolderOrder.server(native: state.filters.map { $0.id }, accepted: accepted.filter { $0 == 0 || allowed.contains($0) })
-            _internal_updateChatListFiltersInteractively(transaction: transaction, { current in
-                return serverIds.compactMap { id in current.first(where: { $0.id == id }) }
-            })
-            return accepted.compactMap { id in id == 0 ? .allChats : native.first(where: { $0.id == id }) }
-        }
-    }
-}
-
-private func jerkgramPruneDefaultFolderOrder(transaction: Transaction, old: [ChatListFilter], new: [ChatListFilter]) {
-    guard JerkgramDefaultFolderSettings.runtimeEnabled else { return }
-    guard !Set(old.map { $0.id }).subtracting(new.map { $0.id }).isEmpty,
-          let saved = transaction.getPreferencesEntry(key: PreferencesKeys.jerkgramDefaultFolderOrder)?.get(JerkgramDefaultFolderOrder.self) else { return }
-    let ids = JerkgramFolderOrder.pruned(saved: saved.ids, old: old.map { $0.id }, new: new.map { $0.id })
-    if ids != saved.ids {
-        transaction.updatePreferencesEntry(key: PreferencesKeys.jerkgramDefaultFolderOrder, { _ in PreferencesEntry(JerkgramDefaultFolderOrder(ids: ids)) })
-    }
-}
-
-/// The locked cloud suffix remains positional for the stock tab and swipe controls.
-public func jerkgramChatFolderTabs(_ items: [(ChatListFilter, Int, Bool)], cloudLimit: Int32?) -> (items: [(ChatListFilter, Int, Bool)], limit: Int32?) {
-    guard let cloudLimit, items.contains(where: { $0.0.isJerkgramLocal }) else { return (items, cloudLimit) }
-    var available: [(ChatListFilter, Int, Bool)] = []
-    var locked: [(ChatListFilter, Int, Bool)] = []
-    var cloudCount = 0
-    var localCount = 0
-    for item in items {
-        if item.0.isJerkgramLocal {
-            localCount += 1
-        } else if item.0.id != 0 {
-            cloudCount += 1
-            if cloudCount > cloudLimit {
-                locked.append(item)
-                continue
+        for folder in value.folders {
+            guard case let .filter(_, title, emoticon, data) = folder else { throw CocoaError(.fileReadCorruptFile) }
+            let included = Set(data.includePeers.peers)
+            let pinned = Set(data.includePeers.pinnedPeers)
+            let length = title.text.utf16.count
+            guard length <= 1024, title.text.count <= 12, (emoticon?.utf16.count ?? 0) <= 128,
+                  title.entities.count <= length, title.entities.allSatisfy({ entity in
+                      if case let .TextMention(id) = entity.type, !portable(id.toInt64()) { return false }
+                      return entity.range.lowerBound >= 0 && !entity.range.isEmpty && entity.range.upperBound <= length
+                          && Range(NSRange(location: entity.range.lowerBound, length: entity.range.count), in: title.text) != nil
+                  }), included.allSatisfy({ portable($0.toInt64()) }),
+                  data.excludePeers.allSatisfy({ portable($0.toInt64()) }),
+                  included.count == data.includePeers.peers.count, pinned.count == data.includePeers.pinnedPeers.count,
+                  pinned.isSubset(of: included), included.isDisjoint(with: data.excludePeers),
+                  Set(data.excludePeers).count == data.excludePeers.count else {
+                throw CocoaError(.fileReadCorruptFile)
             }
         }
-        available.append(item)
+        return value
     }
-    let visibleLimit = locked.isEmpty ? nil : Int32(clamping: Int(cloudLimit) + localCount)
-    return (available + locked, visibleLimit)
-}
 
-private func jerkgramPlaceLocalFolders(_ local: [ChatListFilter], in cloud: [ChatListFilter], order: [Int32]) -> [ChatListFilter] {
-    guard !local.isEmpty else { return cloud }
-    let cloudIds = Set(cloud.map(\.id))
-    let localById = Dictionary(local.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    var leading: [Int32: [ChatListFilter]] = [:]
-    var anchor: Int32?
-    var inserted = Set<Int32>()
-    for id in order.reversed() {
-        if cloudIds.contains(id) {
-            anchor = id
-        } else if let folder = localById[id], inserted.insert(id).inserted {
-            leading[anchor ?? -1, default: []].append(folder)
+    public init(from decoder: Decoder) throws {
+        self.value = try Self.checked(decoder.singleValueContainer().decode(Data.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        let bytes = try JSONEncoder().encode(self.value)
+        guard try Self.checked(bytes) == self.value else { throw CocoaError(.fileWriteUnknown) }
+        var container = encoder.singleValueContainer()
+        try container.encode(bytes)
+    }
+
+    fileprivate func fits(_ state: ChatListFiltersState, limits: UserLimitsConfiguration) -> Bool {
+        let nativeCount = state.filters.filter { $0.id != 0 }.count
+        guard state.canReplacePersonalFolders else { return false }
+        if self.count == 0 { return true }
+        guard nativeCount + self.count <= Int(limits.maxFoldersCount) else { return false }
+        return self.value.folders.allSatisfy { folder in
+            guard case let .filter(_, _, _, data) = folder else { return false }
+            return data.includePeers.peers.count <= Int(limits.maxFolderChatsCount)
+                && data.excludePeers.count <= Int(limits.maxFolderChatsCount)
         }
     }
-    var result: [ChatListFilter] = []
-    for folder in cloud {
-        result.append(contentsOf: (leading[folder.id] ?? []).reversed())
-        result.append(folder)
+}
+
+/// Opaque per-account metadata, independent of Telegram reactions and
+/// entitlements. Export and merge never request or create Saved Messages.
+public struct PersonalSavedTags: Codable, Equatable {
+    fileprivate let payload: PersonalTagPayload
+    public var owner: Int64 { self.payload.owner }
+    public var count: Int { self.payload.tagCount }
+    public var links: Int { self.payload.linkCount }
+
+    fileprivate init(_ payload: PersonalTagPayload) { self.payload = payload }
+    public init(from decoder: Decoder) throws { self.payload = try PersonalTagPayload(from: decoder) }
+    public func encode(to encoder: Encoder) throws { try self.payload.encode(to: encoder) }
+}
+
+// Retain the exact source entries, including the distinction between an
+// absent setting, a legacy receipt and an explicitly saved default style.
+fileprivate struct PersonalAppearanceSelection {
+    let current: PreferencesEntry?
+    let legacy: PreferencesEntry?
+    let settings: JerkgramLocalAppearanceSettings
+    let stored: Bool
+
+    init?(current: PreferencesEntry?, legacy: PreferencesEntry?, account: AccountRecordId, peer: PeerId) {
+        guard let settings = JerkgramLocalAppearanceStore.read(current: current, legacy: legacy,
+            owner: account.int64, peer: peer.toInt64(), testing: false) else { return nil }
+        self.current = current
+        self.legacy = legacy
+        self.settings = settings
+        self.stored = current != nil || legacy?.get(JerkgramLocalAppearanceSettings.self) != nil
     }
-    result.append(contentsOf: (leading[-1] ?? []).reversed())
-    result.append(contentsOf: local.filter { !inserted.contains($0.id) })
-    return result
-}
 
-private func jerkgramMergeSyncedChatFolders(current: [ChatListFilter], read: [ChatListFilter], merged: [ChatListFilter]) -> [ChatListFilter] {
-    let cloud = chatListFiltersMergedOntoCurrent(current: current.filter { !$0.isJerkgramLocal }, read: read, merged: merged)
-    return jerkgramPlaceLocalFolders(current.filter(\.isJerkgramLocal), in: cloud, order: current.map(\.id))
-}
-
-public struct JerkgramLocalChatFolderBackup: Codable {
-    fileprivate var folders: [ChatListFilter]
-    fileprivate var visibleOrder: [Int32]
-
-    public static func decode(_ data: Data) throws -> Self {
-        guard data.count <= 8 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
-        let backup = try JSONDecoder().decode(Self.self, from: data)
-        let ids = backup.folders.map(\.id)
-        let orderIds = Set(backup.visibleOrder)
-        guard Set(ids).count == ids.count, orderIds.count == backup.visibleOrder.count, Set(ids).isSubset(of: orderIds),
-              backup.folders.allSatisfy({ folder in
-                  guard case let .filter(_, title, _, data) = folder else { return false }
-                  return folder.isJerkgramLocal && !data.isShared && !data.hasSharedLinks && !title.text.isEmpty
-              }) else { throw CocoaError(.fileReadCorruptFile) }
-        return backup
-    }
-}
-
-private func jerkgramArchiveFolderOwnerIsCurrent(_ account: Account, transaction: Transaction) -> Bool {
-    guard account.jerkgramArchiveAccessAllowed(), let state = transaction.getState() as? AuthorizedAccountState else { return false }
-    return state.peerId == account.peerId && state.isTestingEnvironment == account.testingEnvironment
-}
-
-func jerkgramLocalChatFolderBackup(account: Account, admission: JerkgramArchiveFolderAdmission) -> Signal<JerkgramLocalChatFolderBackup?, NoError> {
-    return account.postbox.transaction { transaction -> JerkgramLocalChatFolderBackup? in
-        return admission.execute { () -> JerkgramLocalChatFolderBackup? in
-            guard jerkgramArchiveFolderOwnerIsCurrent(account, transaction: transaction) else { return nil }
-            let folders = _internal_currentChatListFilters(transaction: transaction)
-            return JerkgramLocalChatFolderBackup(folders: folders.filter(\.isJerkgramLocal), visibleOrder: folders.map(\.id))
-        } ?? nil
+    func unchanged(_ current: PreferencesEntry?, _ legacy: PreferencesEntry?) -> Bool {
+        self.current == current && self.legacy == legacy
     }
 }
 
-func jerkgramRestoreLocalChatFolders(account: Account, backup: JerkgramLocalChatFolderBackup, admission: JerkgramArchiveFolderAdmission) -> Signal<Bool, NoError> {
-    return account.postbox.transaction { transaction -> Bool in
-        return admission.execute {
-            guard jerkgramArchiveFolderOwnerIsCurrent(account, transaction: transaction) else { return false }
-            _internal_updateChatListFiltersInteractively(transaction: transaction) { folders in
-                return jerkgramPlaceLocalFolders(backup.folders, in: folders.filter { !$0.isJerkgramLocal }, order: backup.visibleOrder)
+/// A complete export includes explicit empty inventories. An absent
+/// result means that at least one of the source stores could not be read.
+public struct PersonalOrganizationExport {
+    public let folders: PersonalFolderTransfer
+    public let tags: PersonalSavedTags
+    public let appearance: JerkgramLocalAppearanceBackup?
+}
+
+public struct PersonalOrganizationPreview {
+    fileprivate let account: AccountRecordId
+    fileprivate let peer: PeerId
+    fileprivate let incomingFolders: PersonalFolderTransfer?
+    fileprivate let incomingTags: PersonalSavedTags?
+    fileprivate let appearance: PersonalAppearanceSelection?
+    fileprivate let incomingAppearance: JerkgramLocalAppearanceBackup?
+    public var appearanceForExport: JerkgramLocalAppearanceBackup? {
+        guard self.incomingFolders == nil, self.incomingTags == nil, self.incomingAppearance == nil,
+              let appearance = self.appearance, appearance.stored else { return nil }
+        return JerkgramLocalAppearanceBackup(settings: appearance.settings)
+    }
+    public let folders: PersonalFolderTransfer
+    fileprivate let exportedFolderEntry: PreferencesEntry?
+    fileprivate let inventory: PersonalTagInventory?
+    public var linkCount: Int { self.inventory?.links ?? 0 }
+    public var projectedLinks: Int { self.merge?.resultingLinks ?? self.linkCount }
+    public var exceedsTagLimit: Bool { !(self.merge?.withinExportLimit ?? self.inventory?.withinExportLimit ?? true) }
+    fileprivate let merge: PersonalTagMerge?
+
+    public var newTags: Int { self.merge?.names ?? 0 }
+    public var newLinks: Int { self.merge?.links ?? 0 }
+    public var skipped: Int { self.merge?.unavailable ?? 0 }
+    public var preserved: Int { self.merge?.retainedNames ?? 0 }
+}
+
+/// The most recent confirmed import, committed with the local organization in
+/// the account Postbox. The operation id identifies the exact journal intent.
+/// Version 2 retains only the confirmed portable targets for an explicit retry.
+/// Version 3 is written exclusively by the checked SQL import path.
+/// Never store previous values, source URLs or folder/tag contents here.
+public struct PersonalImportReceipt: Codable, Equatable {
+    static func key(legacy: PreferencesEntry?, current: PreferencesEntry?, recordId: Int64, peer: Int64, testing: Bool) -> ValueBoxKey? {
+        if let legacy {
+            if case .committed = Self.read(legacy, recordId: recordId, peer: peer) {
+                guard current == nil else { return nil }
+                // Continue an existing Foundation operation in its original slot.
+                return JerkgramLocalAppearanceStore.legacyKey
             }
-            return true
-        } ?? false
-    }
-}
-
-func jerkgramCreateChatFolder(account: Account, title: ChatFolderTitle, emoticon: String?, data: ChatListFilterData) -> Signal<[ChatListFilter], NoError> {
-    return account.postbox.transaction { transaction in
-        let configuration = transaction.getPreferencesEntry(key: PreferencesKeys.appConfiguration)?.get(AppConfiguration.self) ?? .defaultValue
-        let premium = transaction.getPeer(account.peerId)?.isPremium ?? false
-        let limit = UserLimitsConfiguration(appConfiguration: configuration, isPremium: premium).maxFoldersCount
-        _internal_updateChatListFiltersInteractively(transaction: transaction) { folders in
-            let cloudCount = folders.lazy.filter { $0.id > 0 }.count
-            var id: Int32
-            if cloudCount < min(Int(limit), 253) {
-                id = _internal_generateNewChatListFilterId(filters: folders)
-            } else {
-                let used = Set(folders.map(\.id))
-                repeat { id = Int32.random(in: Int32.min ... -2) } while used.contains(id)
-            }
-            return folders + [.filter(id: id, title: title, emoticon: emoticon, data: data)]
+            guard JerkgramLocalAppearanceStore.decode(legacy, owner: recordId, peer: peer, testing: testing) != nil else { return nil }
         }
-        return _internal_currentChatListFilters(transaction: transaction)
+        return JerkgramLocalAppearanceStore.receiptKey
+    }
+
+    let version: Int32
+    public let recordId: Int64
+    let peer: Int64
+    public let operationId: String
+    public let manifestSHA256: String
+    public let keys: [String]
+    public let settingsDigest: Data
+    public let foldersApplied: Bool
+    public let tagRevision: Int64?
+    public internal(set) var settingsValues: [String]? = nil
+
+    public internal(set) var appearanceRevision: Int64? = nil
+
+    public var confirmsOrganization: Bool { self.version == 3 || self.version == 4 || self.version == 5 || (!self.foldersApplied && self.tagRevision == nil) }
+
+    private func valid(recordId: Int64, peer: Int64) -> Bool {
+        guard (self.version == 5) == (self.appearanceRevision != nil),
+              (self.appearanceRevision ?? 0) >= 0 else { return false }
+        switch (self.version, self.settingsValues) {
+        case (1, nil): break
+        case let (2, .some(values)), let (3, .some(values)):
+            guard values.count == self.keys.count, values.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 64 }) else { return false }
+        case let (4, .some(values)), let (5, .some(values)):
+            guard values.count == self.keys.count, self.keys.count <= 64,
+                  self.version == 5 || self.keys.contains(JerkgramGhostExceptionsSnapshot.key) || self.keys.contains(JerkgramRetentionPreferences.importKey) || self.keys.contains("jerkgram.seasonalEffects.v1") else { return false }
+            for (key, value) in zip(self.keys, values) {
+                if key == JerkgramGhostExceptionsSnapshot.key {
+                    guard JerkgramGhostExceptionsSnapshot.recover(value) != nil else { return false }
+                } else if key == JerkgramRetentionPreferences.importKey {
+                    guard JerkgramRetentionPreferences.recover(value, account: peer) != nil else { return false }
+                } else if key == "jerkgram.seasonalEffects.v1" {
+                    // Same bound as the settings payload. SettingsUI validates
+                    // the closed v1 schema and projects only the receiving owner.
+                    guard !value.isEmpty, value.utf8.count <= 18 * 1024 * 1024,
+                          let object = try? JSONSerialization.jsonObject(with: Data(value.utf8)),
+                          object is [String: Any] else { return false }
+                } else if value.isEmpty || value.utf8.count > 64 {
+                    return false
+                }
+            }
+        default: return false
+        }
+        return self.recordId == recordId && self.peer == peer
+            && UUID(uuidString: self.operationId)?.uuidString == self.operationId
+            && self.manifestSHA256.utf8.count == 64 && self.manifestSHA256.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            && self.settingsDigest.count == 32 && self.keys.count <= 64 && self.keys == Set(self.keys).sorted()
+            && self.keys.allSatisfy { $0.hasPrefix("jerkgram.") && $0.utf8.count <= 128 }
+            && (!self.keys.isEmpty || self.foldersApplied || self.tagRevision != nil || self.appearanceRevision != nil)
+    }
+
+    public func matches(recordId: Int64, peer: Int64, operation: UUID, manifestSHA256: String) -> Bool {
+        self.valid(recordId: recordId, peer: peer) && self.operationId == operation.uuidString && self.manifestSHA256 == manifestSHA256
+    }
+
+    static func read(_ entry: PreferencesEntry?, recordId: Int64, peer: Int64) -> PersonalImportStatus {
+        guard let entry else { return .none }
+        guard let value = entry.get(Self.self), value.valid(recordId: recordId, peer: peer), PreferencesEntry(value) == entry else { return .unavailable }
+        return .committed(value)
+    }
+}
+
+public enum PersonalImportStatus: Equatable {
+    case none
+    case unavailable
+    case committed(PersonalImportReceipt)
+}
+
+// TelegramMediaAction.id is nil, so Postbox always embeds this placeholder.
+// Its id can equal that of the last real message in an older archive.
+func isPersonalTagPlaceholder(_ media: Media) -> Bool {
+    guard let action = media as? TelegramMediaAction, case .historyCleared = action.action else { return false }
+    return true
+}
+
+public extension Account {
+    internal var personalOrganization: PersonalOrganizationStore {
+        return PersonalOrganizationStore(postbox: self.postbox, id: self.id, peerId: self.peerId, testingEnvironment: self.testingEnvironment)
+    }
+
+    func personalOrganizationPreview(folders: PersonalFolderTransfer?, tags: PersonalSavedTags?, appearance: JerkgramLocalAppearanceBackup? = nil, allowed: @escaping () -> Bool) -> Signal<PersonalOrganizationPreview?, NoError> {
+        return self.personalOrganization.personalOrganizationPreview(folders: folders, tags: tags, appearance: appearance, allowed: allowed)
+    }
+
+    func exportPersonalOrganization(allowed: @escaping () -> Bool) -> Signal<PersonalOrganizationExport?, NoError> {
+        let store = self.personalOrganization
+        return store.personalOrganizationPreview(folders: nil, tags: nil, allowed: allowed)
+        |> mapToSignal { preview -> Signal<PersonalOrganizationExport?, NoError> in
+            guard let preview, allowed() else { return .single(nil) }
+            return store.confirmPersonalExport(preview, allowed: allowed)
+        }
+    }
+
+    func personalImportStatus(allowed: @escaping () -> Bool) -> Signal<PersonalImportStatus, NoError> {
+        return self.personalOrganization.personalImportStatus(allowed: allowed)
+    }
+
+    func restorePersonalOrganization(_ preview: PersonalOrganizationPreview?, operation: UUID, manifestSHA256: String,
+                                     keys: [String], settingsValues: [String], settingsDigest: Data, allowed: @escaping () -> Bool) -> Signal<PersonalImportReceipt?, NoError> {
+        return self.personalOrganization.restorePersonalOrganization(preview, operation: operation, manifestSHA256: manifestSHA256,
+            keys: keys, settingsValues: settingsValues, settingsDigest: settingsDigest, allowed: allowed)
+    }
+}
+
+/// Keep the same account identity and real Postbox across preview, import and recovery.
+struct PersonalOrganizationStore {
+    let postbox: Postbox
+    let id: AccountRecordId
+    let peerId: PeerId
+    let testingEnvironment: Bool
+
+    private func personalImportAuthorized(_ transaction: PersonalImportTransaction) -> Bool {
+        guard !self.testingEnvironment, let state = transaction.getState() as? AuthorizedAccountState else { return false }
+        return !state.isTestingEnvironment && state.peerId == self.peerId
+    }
+
+    private func folderTransferLimits(_ transaction: PersonalImportTransaction) -> UserLimitsConfiguration? {
+        guard self.personalImportAuthorized(transaction), let peer = transaction.getPeer(self.peerId), peer.id == self.peerId else { return nil }
+        let configuration: AppConfiguration
+        if let entry = transaction.getPreferencesEntry(key: PreferencesKeys.appConfiguration) {
+            guard let stored = entry.get(AppConfiguration.self) else { return nil }
+            configuration = stored
+        } else {
+            configuration = .defaultValue
+        }
+        return UserLimitsConfiguration(appConfiguration: configuration, isPremium: peer.isPremium)
+    }
+
+    private func personalImportAuthorized(_ transaction: Transaction) -> Bool {
+        guard !self.testingEnvironment, let state = transaction.getState() as? AuthorizedAccountState else { return false }
+        return !state.isTestingEnvironment && state.peerId == self.peerId
+    }
+
+    private func folderTransferLimits(_ transaction: Transaction) -> UserLimitsConfiguration? {
+        guard self.personalImportAuthorized(transaction), let peer = transaction.getPeer(self.peerId) else { return nil }
+        return UserLimitsConfiguration(appConfiguration: currentAppConfiguration(transaction: transaction), isPremium: peer.isPremium)
+    }
+
+    func personalOrganizationPreview(folders: PersonalFolderTransfer?, tags: PersonalSavedTags?, appearance: JerkgramLocalAppearanceBackup? = nil, allowed: @escaping () -> Bool) -> Signal<PersonalOrganizationPreview?, NoError> {
+        return self.postbox.transaction { transaction -> PersonalOrganizationPreview? in
+            guard allowed(), let limits = self.folderTransferLimits(transaction) else { return nil }
+            let folderEntry = transaction.getPreferencesEntry(key: PreferencesKeys.chatListFilters)
+            guard let state = ChatListFiltersState.editable(folderEntry) else { return nil }
+            if let folders, !folders.fits(state, limits: limits) { return nil }
+            let exporting = folders == nil && tags == nil && appearance == nil
+            var selection: PersonalAppearanceSelection?
+            if exporting || appearance != nil {
+                guard let user = transaction.getPeer(self.peerId) as? TelegramUser, user.id == self.peerId,
+                      let snapshot = PersonalAppearanceSelection(
+                        current: transaction.getPreferencesEntry(key: JerkgramLocalAppearanceStore.key),
+                        legacy: transaction.getPreferencesEntry(key: JerkgramLocalAppearanceStore.legacyKey),
+                        account: self.id, peer: self.peerId) else { return nil }
+                if let appearance {
+                    guard user.botInfo == nil, appearance.replacing(snapshot.settings) != nil else { return nil }
+                }
+                selection = snapshot
+            }
+            var plan: PersonalTagMerge?
+            var inventory: PersonalTagInventory?
+            if let tags {
+                guard let result = try? transaction.mergePersonalTagMetadata(owner: self.peerId, payload: tags.payload,
+                    excludingEmbeddedMedia: isPersonalTagPlaceholder, allowed: allowed) else { return nil }
+                plan = result
+            } else if exporting {
+                guard state.canReplacePersonalFolders,
+                      let current = try? transaction.personalTagInventory(owner: self.peerId),
+                      current.withinExportLimit else { return nil }
+                inventory = current
+            }
+            guard allowed() else { return nil }
+            return PersonalOrganizationPreview(account: self.id, peer: self.peerId, incomingFolders: folders, incomingTags: tags,
+                                               appearance: selection, incomingAppearance: appearance,
+                                               folders: PersonalFolderTransfer(state: state), exportedFolderEntry: exporting ? folderEntry : nil,
+                                               inventory: inventory, merge: plan)
+        }
+    }
+
+    func confirmPersonalExport(_ preview: PersonalOrganizationPreview, allowed: @escaping () -> Bool) -> Signal<PersonalOrganizationExport?, NoError> {
+        guard preview.account == self.id, preview.peer == self.peerId, preview.incomingFolders == nil,
+              preview.incomingTags == nil, preview.incomingAppearance == nil, let appearance = preview.appearance,
+              let inventory = preview.inventory else { return .single(nil) }
+        enum Page {
+            case more
+            case finished(PersonalOrganizationExport?)
+        }
+        return Signal { subscriber in
+            // A cursor belongs to one subscription. Revalidate each page,
+            // including the last page of an initially empty catalogue.
+            var cursor = PersonalTagExport(matching: inventory)
+            let step = self.postbox.transaction { transaction -> Page in
+                guard allowed(), self.personalImportAuthorized(transaction), transaction.getPeer(self.peerId)?.id == self.peerId,
+                      appearance.unchanged(transaction.getPreferencesEntry(key: JerkgramLocalAppearanceStore.key),
+                        transaction.getPreferencesEntry(key: JerkgramLocalAppearanceStore.legacyKey)),
+                      preview.exportedFolderEntry == transaction.getPreferencesEntry(key: PreferencesKeys.chatListFilters)
+                else { return .finished(nil) }
+                do {
+                    guard let payload = try transaction.exportPersonalTagPage(owner: self.peerId, cursor: &cursor,
+                        excludingEmbeddedMedia: isPersonalTagPlaceholder, allowed: allowed) else { return .more }
+                    guard allowed() else { return .finished(nil) }
+                    return .finished(PersonalOrganizationExport(folders: preview.folders, tags: PersonalSavedTags(payload),
+                        appearance: preview.appearanceForExport))
+                } catch {
+                    return .finished(nil)
+                }
+            }
+            // Only a non-final page can request more work. Install the slot
+            // before starting, even when a transaction answers synchronously.
+            let current = MetaDisposable()
+            func advance() {
+                let slot = MetaDisposable()
+                current.set(slot)
+                slot.set(step.start(next: { page in
+                    switch page {
+                    case .more:
+                        advance()
+                    case let .finished(value):
+                        subscriber.putNext(value)
+                        subscriber.putCompletion()
+                    }
+                }))
+            }
+            advance()
+            return current
+        }
+    }
+
+    func personalImportStatus(allowed: @escaping () -> Bool) -> Signal<PersonalImportStatus, NoError> {
+        return self.postbox.personalImport(allowed: allowed) { transaction -> PersonalImportStatus? in
+            guard allowed(), self.personalImportAuthorized(transaction) else { return .unavailable }
+            guard let key = PersonalImportReceipt.key(
+                legacy: transaction.getPreferencesEntry(key: JerkgramLocalAppearanceStore.legacyKey),
+                current: transaction.getPreferencesEntry(key: JerkgramLocalAppearanceStore.receiptKey),
+                recordId: self.id.int64, peer: self.peerId.toInt64(), testing: self.testingEnvironment) else { return .unavailable }
+            let status = PersonalImportReceipt.read(transaction.getPreferencesEntry(key: key),
+                recordId: self.id.int64, peer: self.peerId.toInt64())
+            if case let .committed(receipt) = status, let revision = receipt.appearanceRevision {
+                guard let selection = PersonalAppearanceSelection(
+                    current: transaction.getPreferencesEntry(key: JerkgramLocalAppearanceStore.key),
+                    legacy: transaction.getPreferencesEntry(key: JerkgramLocalAppearanceStore.legacyKey),
+                    account: self.id, peer: self.peerId), selection.stored,
+                    selection.settings.revision == revision else { return .unavailable }
+            }
+            return status
+        } |> map { $0 ?? .unavailable }
+    }
+
+    func restorePersonalOrganization(_ preview: PersonalOrganizationPreview?, operation: UUID, manifestSHA256: String,
+                                     keys: [String], settingsValues: [String], settingsDigest: Data, allowed: @escaping () -> Bool) -> Signal<PersonalImportReceipt?, NoError> {
+        return self.postbox.personalImport(allowed: allowed) { transaction -> PersonalImportReceipt? in
+            guard allowed(), self.personalImportAuthorized(transaction) else { return nil }
+            let record = self.id.int64
+            let peer = self.peerId.toInt64()
+            guard let key = PersonalImportReceipt.key(
+                legacy: transaction.getPreferencesEntry(key: JerkgramLocalAppearanceStore.legacyKey),
+                current: transaction.getPreferencesEntry(key: JerkgramLocalAppearanceStore.receiptKey),
+                recordId: record, peer: peer, testing: self.testingEnvironment) else { return nil }
+            let previous = PersonalImportReceipt.read(transaction.getPreferencesEntry(key: key), recordId: record, peer: peer)
+            guard previous != .unavailable else { return nil }
+            let folders = preview?.incomingFolders
+            let tags = preview?.incomingTags
+            if let preview {
+                // An export preview never grants a mutation.
+                guard preview.account == self.id, preview.peer == self.peerId, !preview.exceedsTagLimit,
+                      folders != nil || tags != nil || preview.incomingAppearance != nil else { return nil }
+            }
+            let hasStructuredSettings = keys.contains(JerkgramGhostExceptionsSnapshot.key) || keys.contains(JerkgramRetentionPreferences.importKey) || keys.contains("jerkgram.seasonalEffects.v1")
+            var appearanceEntry: PreferencesEntry?
+            var appearanceRevision: Int64?
+            if let incoming = preview?.incomingAppearance {
+                guard let user = transaction.getPeer(self.peerId) as? TelegramUser,
+                      user.id == self.peerId, user.botInfo == nil, let selection = preview?.appearance,
+                      selection.unchanged(transaction.getPreferencesEntry(key: JerkgramLocalAppearanceStore.key),
+                        transaction.getPreferencesEntry(key: JerkgramLocalAppearanceStore.legacyKey)),
+                      let next = incoming.replacing(selection.settings) else { return nil }
+                if !selection.stored || next != selection.settings {
+                    guard let entry = PreferencesEntry(next),
+                          JerkgramLocalAppearanceStore.decode(entry, owner: record, peer: peer, testing: false) == next else { return nil }
+                    appearanceEntry = entry
+                }
+                appearanceRevision = next.revision
+            }
+            let version: Int32 = appearanceRevision != nil ? 5 : (hasStructuredSettings ? 4 : 3)
+            var receipt = PersonalImportReceipt(version: version, recordId: record, peer: peer, operationId: operation.uuidString,
+                manifestSHA256: manifestSHA256, keys: keys, settingsDigest: settingsDigest,
+                foldersApplied: folders != nil, tagRevision: preview?.merge?.resultingRevision, settingsValues: settingsValues)
+            receipt.appearanceRevision = appearanceRevision
+            guard let entry = PreferencesEntry(receipt),
+                  PersonalImportReceipt.read(entry, recordId: record, peer: peer) == .committed(receipt) else { return nil }
+
+            // Resolve every ownership and merge constraint before mutation.
+            // A later refusal or SQL failure rolls back the complete batch.
+            var folderEntry: PreferencesEntry?
+            if let folders, let preview {
+                guard let limits = self.folderTransferLimits(transaction), var updated = ChatListFiltersState.editable(transaction.getPreferencesEntry(key: PreferencesKeys.chatListFilters)),
+                      PersonalFolderTransfer(state: updated) == preview.folders,
+                      folders.fits(updated, limits: limits) else { return nil }
+                // Only an explicitly present, reviewed inventory can replace
+                // the local folder set. Never rewrite the native filter order.
+                updated.personalFolders = folders.count == 0 ? nil : folders.value
+                guard let entry = PreferencesEntry(updated) else { return nil }
+                folderEntry = entry
+            }
+            if let tags {
+                guard let plan = preview?.merge,
+                      (try? transaction.mergePersonalTagMetadata(owner: self.peerId, payload: tags.payload, over: plan,
+                        excludingEmbeddedMedia: isPersonalTagPlaceholder, allowed: allowed)) != nil else { return nil }
+            } else if preview?.merge != nil || !allowed() {
+                return nil
+            }
+            if let folderEntry {
+                transaction.setPreferencesEntry(key: PreferencesKeys.chatListFilters, value: folderEntry)
+            }
+            if let appearanceEntry {
+                transaction.setPreferencesEntry(key: JerkgramLocalAppearanceStore.key, value: appearanceEntry)
+            }
+            transaction.setPreferencesEntry(key: key, value: entry)
+            return receipt
+        }
     }
 }
 
@@ -1486,25 +2055,121 @@ func _internal_generateNewChatListFilterId(filters: [ChatListFilter]) -> Int32 {
     }
 }
 
+private enum FolderSave {
+    case cloud(ChatListFilter)
+    case personal
+}
+
+extension PersonalOrganizationStore {
+    // The creation limit comes from the real account, never the projected
+    // profile. The native operation and its sync request stay in one transaction.
+    func saveFolder(original: ChatListFilter?, title: ChatFolderTitle, data: ChatListFilterData) -> Signal<[ChatListFilter]?, NoError> {
+        let prepare: Signal<FolderSave?, NoError>
+        if original?.isPersonalFolder == true {
+            prepare = .single(.personal)
+        } else {
+            prepare = self.postbox.transaction { transaction -> FolderSave? in
+                let key = PreferencesKeys.chatListFilters
+                guard let auth = transaction.getState() as? AuthorizedAccountState,
+                      auth.peerId == self.peerId, auth.isTestingEnvironment == self.testingEnvironment,
+                      var state = ChatListFiltersState.editable(transaction.getPreferencesEntry(key: key)) else { return nil }
+                let folder: ChatListFilter
+                var visible = state.visibleFilters
+                if let original {
+                    guard original.id > 0, let index = visible.firstIndex(where: { $0.id == original.id }),
+                          case let .filter(id, _, emoticon, live) = visible[index] else { return nil }
+                    // Pinned peers and link state may have changed outside the editor.
+                    var updated = data
+                    updated.isShared = live.isShared
+                    updated.hasSharedLinks = live.hasSharedLinks
+                    updated.includePeers = live.includePeers
+                    updated.includePeers.setPeers(data.includePeers.peers)
+                    folder = .filter(id: id, title: title, emoticon: emoticon, data: updated)
+                    if visible[index] == folder { return .cloud(folder) }
+                    visible[index] = folder
+                } else {
+                    guard !data.isShared, !data.hasSharedLinks,
+                          let peer = transaction.getPeer(self.peerId), peer.id == self.peerId else { return nil }
+                    let limit = UserLimitsConfiguration(appConfiguration: currentAppConfiguration(transaction: transaction), isPremium: peer.isPremium).maxFoldersCount
+                    guard state.hasCloudFolderSlot(limit: limit) else { return .personal }
+                    let id = _internal_generateNewChatListFilterId(filters: state.filters)
+                    folder = .filter(id: id, title: title, emoticon: nil, data: data)
+                    visible.append(folder)
+                }
+                guard state.applyVisible(visible) else { return nil }
+                state.normalize()
+                guard let entry = PreferencesEntry(state) else { return nil }
+                transaction.updatePreferencesEntry(key: key, { _ in entry })
+                requestChatListFiltersSync(transaction: transaction)
+                return .cloud(folder)
+            }
+        }
+        return prepare
+        |> mapToSignal { plan -> Signal<[ChatListFilter]?, NoError> in
+            guard let plan else { return .single(nil) }
+            // Read committed data without the ordinary preferences cache.
+            // For a local insert the same checked transaction revalidates the
+            // limit and owner and only publishes after the write commits.
+            return self.postbox.personalImport(allowed: { true }) { transaction -> [ChatListFilter]? in
+                let key = PreferencesKeys.chatListFilters
+                guard let auth = transaction.getState() as? AuthorizedAccountState,
+                      auth.peerId == self.peerId, auth.isTestingEnvironment == self.testingEnvironment,
+                      var state = ChatListFiltersState.editable(transaction.getPreferencesEntry(key: key)) else { return nil }
+                switch plan {
+                case let .cloud(folder):
+                    let visible = state.visibleFilters
+                    return visible.contains(folder) ? visible : nil
+                case .personal:
+                    guard state.canReplacePersonalFolders else { return nil }
+                    let visible: [ChatListFilter]
+                    if let original {
+                        // Reject a stale editor even after an import reused the same id.
+                        guard original.isPersonalFolder, case let .filter(id, _, emoticon, _) = original else { return nil }
+                        var proposed = state.visibleFilters
+                        guard let index = proposed.firstIndex(of: original) else { return nil }
+                        proposed[index] = .filter(id: id, title: title, emoticon: emoticon, data: data)
+                        if original == proposed[index] { return proposed }
+                        guard !state.applyVisible(proposed) else { return nil }
+                        visible = proposed
+                    } else {
+                        guard let peer = transaction.getPeer(self.peerId), peer.id == self.peerId else { return nil }
+                        var config = AppConfiguration.defaultValue
+                        if let entry = transaction.getPreferencesEntry(key: PreferencesKeys.appConfiguration) {
+                            guard let stored = entry.get(AppConfiguration.self) else { return nil }
+                            config = stored
+                        }
+                        let limit = UserLimitsConfiguration(appConfiguration: config, isPremium: peer.isPremium).maxFoldersCount
+                        guard let inserted = state.appendPersonalFolder(title: title, data: data, limit: limit) else { return nil }
+                        visible = state.visibleFilters
+                        guard visible.last == inserted else { return nil }
+                    }
+                    guard let entry = PreferencesEntry(state), let saved = ChatListFiltersState.editable(entry),
+                          saved.visibleFilters == visible, saved.filters == state.filters,
+                          saved.personalFolders == state.personalFolders else { return nil }
+                    transaction.setPreferencesEntry(key: key, value: entry)
+                    return visible
+                }
+            }
+        }
+    }
+}
+
 func _internal_updateChatListFiltersInteractively(postbox: Postbox, _ f: @escaping ([ChatListFilter]) -> [ChatListFilter]) -> Signal<[ChatListFilter], NoError> {
     return postbox.transaction { transaction -> [ChatListFilter] in
-        let oldFilters = _internal_currentChatListFilters(transaction: transaction)
         var updated: [ChatListFilter] = []
         var hasUpdates = false
         transaction.updatePreferencesEntry(key: PreferencesKeys.chatListFilters, { entry in
-            var state = entry?.get(ChatListFiltersState.self) ?? ChatListFiltersState.default
-            let updatedFilters = f(state.filters)
-            if updatedFilters != state.filters {
-                state.filters = updatedFilters
-                hasUpdates = updatedFilters.filter { !$0.isJerkgramLocal } != oldFilters.filter { !$0.isJerkgramLocal }
+            guard var state = ChatListFiltersState.editable(entry) else { return entry }
+            let visible = state.visibleFilters
+            let updatedFilters = f(visible)
+            if updatedFilters != visible {
+                hasUpdates = state.applyVisible(updatedFilters)
             }
-            updated = updatedFilters
-            
+            updated = state.personalFolders == nil ? state.filters : state.visibleFilters
             state.normalize()
             
             return PreferencesEntry(state)
         })
-        jerkgramPruneDefaultFolderOrder(transaction: transaction, old: oldFilters, new: updated)
         if hasUpdates {
             requestChatListFiltersSync(transaction: transaction)
         }
@@ -1516,25 +2181,14 @@ func _internal_updateChatListFiltersDisplayTagsInteractively(postbox: Postbox, d
     return postbox.transaction { transaction -> Void in
         var hasUpdates = false
         transaction.updatePreferencesEntry(key: PreferencesKeys.chatListFilters, { entry in
-            var state = entry?.get(ChatListFiltersState.self) ?? ChatListFiltersState.default
+            guard var state = ChatListFiltersState.editable(entry) else { return entry }
             if displayTags != state.displayTags {
                 state.displayTags = displayTags
                 
                 if state.displayTags {
-                    for i in 0 ..< state.filters.count {
-                        switch state.filters[i] {
-                        case .allChats:
-                            break
-                        case let .filter(id, title, emoticon, data):
-                            if data.color == nil {
-                                var data = data
-                                data.color = PeerNameColor(rawValue: Int32.random(in: 0 ... 7))
-                                state.filters[i] = .filter(id: id, title: title, emoticon: emoticon, data: data)
-                            }
-                        }
-                    }
+                    state.assignMissingFolderColors { PeerNameColor(rawValue: Int32.random(in: 0 ... 7)) }
                 }
-                
+
                 hasUpdates = true
             }
             
@@ -1550,19 +2204,17 @@ func _internal_updateChatListFiltersDisplayTagsInteractively(postbox: Postbox, d
 }
 
 func _internal_updateChatListFiltersInteractively(transaction: Transaction, _ f: ([ChatListFilter]) -> [ChatListFilter]) {
-    let oldFilters = _internal_currentChatListFilters(transaction: transaction)
     var hasUpdates = false
     transaction.updatePreferencesEntry(key: PreferencesKeys.chatListFilters, { entry in
-        var state = entry?.get(ChatListFiltersState.self) ?? ChatListFiltersState.default
-        let updatedFilters = f(state.filters)
-        if updatedFilters != state.filters {
-            state.filters = updatedFilters
-            hasUpdates = updatedFilters.filter { !$0.isJerkgramLocal } != oldFilters.filter { !$0.isJerkgramLocal }
+        guard var state = ChatListFiltersState.editable(entry) else { return entry }
+        let visible = state.visibleFilters
+        let updatedFilters = f(visible)
+        if updatedFilters != visible {
+            hasUpdates = state.applyVisible(updatedFilters)
         }
         state.normalize()
         return PreferencesEntry(state)
     })
-    jerkgramPruneDefaultFolderOrder(transaction: transaction, old: oldFilters, new: _internal_currentChatListFilters(transaction: transaction))
     if hasUpdates {
         requestChatListFiltersSync(transaction: transaction)
     }
@@ -1575,7 +2227,7 @@ func _internal_updatedChatListFilters(postbox: Postbox, hiddenIds: Signal<Set<In
     )
     |> map { preferences, hiddenIds -> [ChatListFilter] in
         let filtersState = preferences.values[PreferencesKeys.chatListFilters]?.get(ChatListFiltersState.self) ?? ChatListFiltersState.default
-        return filtersState.filters.filter { filter in
+        return filtersState.visibleFilters.filter { filter in
             if hiddenIds.contains(filter.id) {
                 return false
             } else {
@@ -1599,7 +2251,7 @@ func _internal_updatedChatListFiltersInfo(postbox: Postbox) -> Signal<(filters: 
     return postbox.preferencesView(keys: [PreferencesKeys.chatListFilters])
     |> map { preferences -> (filters: [ChatListFilter], synchronized: Bool) in
         let filtersState = preferences.values[PreferencesKeys.chatListFilters]?.get(ChatListFiltersState.self) ?? ChatListFiltersState.default
-        return (filtersState.filters, filtersState.remoteFilters != nil)
+        return (filtersState.visibleFilters, filtersState.remoteFilters != nil)
     }
     |> distinctUntilChanged(isEqual: { lhs, rhs -> Bool in
         if lhs.filters != rhs.filters {
@@ -1615,13 +2267,13 @@ func _internal_updatedChatListFiltersInfo(postbox: Postbox) -> Signal<(filters: 
 func _internal_currentChatListFilters(postbox: Postbox) -> Signal<[ChatListFilter], NoError> {
     return postbox.transaction { transaction -> [ChatListFilter] in
         let settings = transaction.getPreferencesEntry(key: PreferencesKeys.chatListFilters)?.get(ChatListFiltersState.self) ?? ChatListFiltersState.default
-        return settings.filters
+        return settings.visibleFilters
     }
 }
 
 func _internal_currentChatListFilters(transaction: Transaction) -> [ChatListFilter] {
     let settings = transaction.getPreferencesEntry(key: PreferencesKeys.chatListFilters)?.get(ChatListFiltersState.self) ?? ChatListFiltersState.default
-    return settings.filters
+    return settings.visibleFilters
 }
 
 func _internal_currentChatListFiltersState(transaction: Transaction) -> ChatListFiltersState {
@@ -1630,16 +2282,14 @@ func _internal_currentChatListFiltersState(transaction: Transaction) -> ChatList
 }
 
 func updateChatListFiltersState(transaction: Transaction, _ f: (ChatListFiltersState) -> ChatListFiltersState) -> ChatListFiltersState {
-    let oldFilters = _internal_currentChatListFilters(transaction: transaction)
     var result: ChatListFiltersState?
     transaction.updatePreferencesEntry(key: PreferencesKeys.chatListFilters, { entry in
-        let settings = entry?.get(ChatListFiltersState.self) ?? ChatListFiltersState.default
+        guard let settings = ChatListFiltersState.editable(entry) else { return entry }
         var updated = f(settings)
         updated.normalize()
         result = updated
         return PreferencesEntry(updated)
     })
-    jerkgramPruneDefaultFolderOrder(transaction: transaction, old: oldFilters, new: (result ?? .default).filters)
     return result ?? .default
 }
 
@@ -2056,7 +2706,7 @@ func synchronizeChatListFilters(transaction: Transaction, accountPeerId: PeerId,
     switch operation.content {
     case .sync:
         let settings = transaction.getPreferencesEntry(key: PreferencesKeys.chatListFilters)?.get(ChatListFiltersState.self) ?? ChatListFiltersState.default
-        let localFilters = settings.filters.filter { !$0.isJerkgramLocal }
+        let localFilters = settings.filters
         let locallyKnownRemoteFilters = settings.remoteFilters ?? []
         let localDisplayTags = settings.displayTags
         let locallyKnownRemoteDisplayTags = settings.remoteDisplayTags ?? false
@@ -2074,7 +2724,7 @@ func synchronizeChatListFilters(transaction: Transaction, accountPeerId: PeerId,
                         let serverFilters = remoteFilters.map { remoteFilter in
                             return remoteFilter.withLocalOnlyPeers(from: currentFilters.first(where: { $0.id == remoteFilter.id }))
                         }
-                        state.filters = jerkgramMergeSyncedChatFolders(current: currentFilters, read: localFilters, merged: serverFilters)
+                        state.filters = chatListFiltersMergedOntoCurrent(current: currentFilters, read: localFilters, merged: serverFilters)
                         state.remoteFilters = serverFilters
                         state.displayTags = remoteTagsEnabled
                         state.remoteDisplayTags = state.displayTags
@@ -2269,7 +2919,7 @@ func synchronizeChatListFilters(transaction: Transaction, accountPeerId: PeerId,
             // after this write leaves the two agreeing: the base alone moved made a folder made elsewhere read as
             // deleted here, and one deleted elsewhere as made here, by the next sync.
             let storeAtAnswer = storeAnswered({ state in
-                state.filters = jerkgramMergeSyncedChatFolders(current: state.filters, read: localFilters, merged: mergedFilters)
+                state.filters = chatListFiltersMergedOntoCurrent(current: state.filters, read: localFilters, merged: mergedFilters)
                 var base = state.remoteFilters ?? []
                 for remoteFilter in remoteFilters {
                     guard let merged = mergedFilters.first(where: { $0.id == remoteFilter.id }), remoteFilter.withLocalOnlyPeers(from: merged) == merged else {
@@ -2315,7 +2965,7 @@ func synchronizeChatListFilters(transaction: Transaction, accountPeerId: PeerId,
                 postbox.transaction { transaction -> Void in
                     let _ = updateChatListFiltersState(transaction: transaction, { state in
                         var state = state
-                        state.filters = jerkgramMergeSyncedChatFolders(current: state.filters, read: localFilters, merged: mergedFilters)
+                        state.filters = chatListFiltersMergedOntoCurrent(current: state.filters, read: localFilters, merged: mergedFilters)
                         state.remoteFilters = chatListFiltersKnownToServer(
                             remoteFilters: remoteFilters,
                             mergedFilters: mergedFilters,

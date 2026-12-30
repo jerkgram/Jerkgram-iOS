@@ -191,17 +191,8 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
     private let shareButton: GlassButtonView
     private let tagButton: GlassButtonView
     private let tagEditButton: GlassButtonView
-    private let localTagsButton: GlassButtonView
-    // TelegramUI supplies this typed local-domain action. Existing callers and
-    // native cloud tag/reaction actions keep their original behavior.
-    public var localTagsAction: (([EngineMessage.Id]) -> Void)?
-    public var localTagsTitle: String = "" {
-        didSet { self.localTagsButton.button.accessibilityLabel = self.localTagsTitle }
-    }
-    public var localTagsCaption: String = "" {
-        didSet { self.localTagsButton.button.setTitle(self.localTagsCaption, for: .normal) }
-    }
-    
+    public var localTagsAction: (([EngineMessage.Id], MessageReaction.Reaction, @escaping () -> Void) -> Void)?
+
     private let reactionOverlayContainer: ChatMessageSelectionInputPanelNodeViewForOverlayContent
     
     private var validLayout: (width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, bottomInset: CGFloat, additionalSideInsets: UIEdgeInsets, maxHeight: CGFloat, maxOverlayHeight: CGFloat, metrics: LayoutMetrics, isSecondary: Bool, isMediaInputExpanded: Bool, deviceMetrics: DeviceMetrics)?
@@ -241,7 +232,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
         self.forwardButton.icon = "Chat/Input/Accessory Panels/MessageSelectionForward"
         self.forwardButton.isAccessibilityElement = true
         self.forwardButton.accessibilityLabel = strings.VoiceOver_MessageContextForward
-        
+
         self.forwardWithoutAuthorButton = GlassButtonView()
         self.forwardWithoutAuthorButton.icon = "Chat/Input/Accessory Panels/MessageSelectionForward"
         self.forwardWithoutAuthorButton.isAccessibilityElement = true
@@ -262,12 +253,6 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
         self.tagEditButton.isAccessibilityElement = true
         self.tagEditButton.accessibilityLabel = strings.VoiceOver_MessageSelectionButtonTag
         
-        self.localTagsButton = GlassButtonView()
-        self.localTagsButton.isHidden = true
-        self.localTagsButton.button.isAccessibilityElement = true
-        self.localTagsButton.button.titleLabel?.font = UIFont.preferredFont(forTextStyle: .caption2)
-        self.localTagsButton.button.titleLabel?.adjustsFontForContentSizeCategory = true
-
         self.reactionOverlayContainer = ChatMessageSelectionInputPanelNodeViewForOverlayContent()
         
         super.init()
@@ -279,7 +264,6 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
         self.view.addSubview(self.shareButton)
         self.view.addSubview(self.tagButton)
         self.view.addSubview(self.tagEditButton)
-        self.view.addSubview(self.localTagsButton)
         
         self.viewForOverlayContent = self.reactionOverlayContainer
         
@@ -292,7 +276,6 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
         self.forwardButton.button.addTarget(self, action: #selector(self.forwardButtonPressed), for: .touchUpInside)
         self.forwardWithoutAuthorButton.button.addTarget(self, action: #selector(self.forwardWithoutAuthorButtonPressed), for: .touchUpInside)
         self.shareButton.button.addTarget(self, action: #selector(self.shareButtonPressed), for: .touchUpInside)
-        self.localTagsButton.button.addTarget(self, action: #selector(self.localTagsButtonPressed), for: .touchUpInside)
         self.tagButton.button.addTarget(self, action: #selector(self.tagButtonPressed), for: .touchUpInside)
         self.tagEditButton.button.addTarget(self, action: #selector(self.tagButtonPressed), for: .touchUpInside)
     }
@@ -301,21 +284,16 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
         self.canDeleteMessagesDisposable.dispose()
     }
     
-    @objc private func localTagsButtonPressed() {
-        // Complete selection, including offscreen messages and all album IDs.
-        // The local service validates the raw quota; never take a prefix.
-        self.localTagsAction?(Array(self.selectedMessages))
-    }
-
     private func updateActions() {
+        let selection = self.selectedMessages
         self.actions = nil
         self.forwardButton.isImplicitlyDisabled = true
         self.forwardWithoutAuthorButton.isImplicitlyDisabled = true
-        self.forwardButton.isEnabled = self.selectedMessages.count != 0
-        self.forwardWithoutAuthorButton.isEnabled = self.selectedMessages.count != 0
-        
-        if self.selectedMessages.isEmpty {
-            self.actions = nil
+        self.shareButton.isImplicitlyDisabled = true
+        self.forwardButton.isEnabled = !selection.isEmpty
+        self.forwardWithoutAuthorButton.isEnabled = !selection.isEmpty
+
+        if selection.isEmpty {
             if let (width, leftInset, rightInset, bottomInset, additionalSideInsets, maxHeight, maxOverlayHeight, metrics, isSecondary, isMediaInputExpanded, deviceMetrics) = self.validLayout, let interfaceState = self.presentationInterfaceState {
                 let _ = self.updateLayout(width: width, leftInset: leftInset, rightInset: rightInset, bottomInset: bottomInset, additionalSideInsets: additionalSideInsets, maxHeight: maxHeight, maxOverlayHeight: maxOverlayHeight, isSecondary: isSecondary, transition: .immediate, interfaceState: interfaceState, metrics: metrics, deviceMetrics: deviceMetrics, isMediaInputExpanded: isMediaInputExpanded)
             }
@@ -323,7 +301,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
         } else if let context = self.context {
             self.canDeleteMessagesDisposable.set((context.sharedContext.chatAvailableMessageActions(engine: context.engine, accountPeerId: context.account.peerId, messageIds: self.selectedMessages, keepUpdated: true)
             |> deliverOnMainQueue).startStrict(next: { [weak self] actions in
-                if let strongSelf = self {
+                if let strongSelf = self, strongSelf.selectedMessages == selection {
                     strongSelf.actions = actions
                     if let (width, leftInset, rightInset, bottomInset, additionalSideInsets, maxHeight, maxOverlayHeight: maxOverlayHeight, metrics, isSecondary, isMediaInputExpanded, deviceMetrics) = strongSelf.validLayout, let interfaceState = strongSelf.presentationInterfaceState {
                         let _ = strongSelf.updateLayout(width: width, leftInset: leftInset, rightInset: rightInset, bottomInset: bottomInset, additionalSideInsets: additionalSideInsets, maxHeight: maxHeight, maxOverlayHeight: maxOverlayHeight, isSecondary: isSecondary, transition: .immediate, interfaceState: interfaceState, metrics: metrics, deviceMetrics: deviceMetrics, isMediaInputExpanded: isMediaInputExpanded)
@@ -354,35 +332,21 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
         if let actions = self.actions, actions.isCopyProtected && !actions.options.contains(.forward) {
             self.interfaceInteraction?.displayCopyProtectionTip(self.forwardButton, false)
         } else if !self.forwardButton.isImplicitlyDisabled {
-            self.interfaceInteraction?.updateForwardOptionsState { _ in
-                ChatInterfaceForwardOptionsState(
-                    hideNames: false,
-                    hideCaptions: false,
-                    unhideNamesOnCaptionChange: false
-                )
-            }
-            self.interfaceInteraction?.forwardSelectedMessages()
+            self.interfaceInteraction?.forwardSelectedMessages(nil)
         }
     }
     
     @objc private func forwardWithoutAuthorButtonPressed() {
-        if let _ = self.presentationInterfaceState?.renderedPeer?.peer as? TelegramSecretChat {
-            return
-        }
-        if let actions = self.actions, actions.isCopyProtected && !actions.options.contains(.forward) {
+        guard let actions = self.actions, let state = self.presentationInterfaceState,
+              !(state.renderedPeer?.peer is TelegramSecretChat), !self.selectedMessages.isEmpty else { return }
+        if (actions.isCopyProtected || state.copyProtectionEnabled || state.myCopyProtectionEnabled)
+            && !actions.options.contains(.forward) {
             self.interfaceInteraction?.displayCopyProtectionTip(self.forwardWithoutAuthorButton, false)
-        } else if !self.forwardWithoutAuthorButton.isImplicitlyDisabled {
-            self.interfaceInteraction?.updateForwardOptionsState { _ in
-                ChatInterfaceForwardOptionsState(
-                    hideNames: true,
-                    hideCaptions: false,
-                    unhideNamesOnCaptionChange: false
-                )
-            }
-            self.interfaceInteraction?.forwardSelectedMessages()
+        } else if !self.forwardWithoutAuthorButton.isImplicitlyDisabled, actions.options.contains(.forwardWithoutAuthor) {
+            self.interfaceInteraction?.forwardSelectedMessages(.withoutAuthor)
         }
     }
-    
+
     @objc private func shareButtonPressed() {
         if let _ = self.presentationInterfaceState?.renderedPeer?.peer as? TelegramSecretChat {
             return
@@ -403,27 +367,36 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
             return
         }
         
-        let reactionItems: Signal<[ReactionItem], NoError> = tagMessageReactions(context: context, subPeerId: self.presentationInterfaceState?.chatLocation.threadId.flatMap(EnginePeer.Id.init))
+        let reactionItems: Signal<[ReactionItem], NoError> = tagMessageReactions(context: context, subPeerId: self.presentationInterfaceState?.chatLocation.threadId.flatMap(EnginePeer.Id.init), local: self.localTagsAction != nil)
         
-        let _ = (reactionItems
+        let local = self.localTagsAction != nil
+        let assign = self.localTagsAction
+        let ids = self.selectedMessages
+        let selected: Signal<Set<String>, NoError> = local ? LocalSavedTagsService(account: context.account).selectedEmoji(messageIds: Array(ids)) : .single([])
+        let _ = (combineLatest(reactionItems, selected)
         |> take(1)
-        |> deliverOnMainQueue).start(next: { [weak self] reactionItems in
+        |> deliverOnMainQueue).start(next: { [weak self] reactionItems, emoji in
             guard let self, let actions = self.actions, let context = self.context else {
                 return
             }
             
             let presentationData = context.sharedContext.currentPresentationData.with { $0 }
             
+            guard self.reactionOverlayContainer.reactionContextNode == nil, ids == self.selectedMessages,
+                  local == (self.localTagsAction != nil),
+                  !local || (!context.isPremium && assign != nil) else { return }
+            let chosen = local ? Set(emoji.map { MessageReaction.Reaction.localTagReaction($0) }) : actions.editTags
             let reactionContextNode = ReactionContextNode(
                 context: context,
                 animationCache: context.animationCache,
                 presentationData: presentationData,
                 items: reactionItems.map { ReactionContextItem.reaction(item: $0, icon: .none) },
-                selectedItems: actions.editTags,
-                title: actions.editTags.isEmpty ? presentationData.strings.Chat_ReactionSelectionTitleAddTag : presentationData.strings.Chat_ReactionSelectionTitleEditTag,
+                selectedItems: chosen,
+                title: chosen.isEmpty ? presentationData.strings.Chat_ReactionSelectionTitleAddTag : presentationData.strings.Chat_ReactionSelectionTitleEditTag,
                 reactionsLocked: false,
                 alwaysAllowPremiumReactions: false,
                 allPresetReactionsAreAvailable: true,
+                localTagUpdates: local ? tagMessageReactions(context: context, subPeerId: nil, local: true, updates: true) : nil,
                 getEmojiContent: { animationCache, animationRenderer in
                     let mappedReactionItems: [EmojiComponentReactionItem] = reactionItems.map { reaction -> EmojiComponentReactionItem in
                         return EmojiComponentReactionItem(reaction: reaction.reaction.rawValue, file: reaction.stillAnimation)
@@ -440,8 +413,8 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
                         areUnicodeEmojiEnabled: false,
                         areCustomEmojiEnabled: true,
                         chatPeerId: context.account.peerId,
-                        selectedItems: Set(),
-                        premiumIfSavedMessages: false
+                        selectedItems: local ? Set(chosen.compactMap { $0.localTagFileId }) : Set(),
+                        premiumIfSavedMessages: local
                     )
                 },
                 isExpandedUpdated: { [weak self] transition in
@@ -468,6 +441,15 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
                     return
                 }
                 
+                if local || self.localTagsAction != nil {
+                    self.reactionOverlayContainer.dismissReactionSelection()
+                    guard local, self.localTagsAction != nil, ids == self.selectedMessages else { return }
+                    assign?(Array(ids), updateReaction.reaction, { [weak self] in
+                        guard let self, self.selectedMessages == ids else { return }
+                        self.interfaceInteraction?.cancelMessageSelection(.animated(duration: 0.4, curve: .spring))
+                    })
+                    return
+                }
                 self.interfaceInteraction?.cancelMessageSelection(.animated(duration: 0.4, curve: .spring))
                 
                 if actions.editTags.contains(updateReaction.reaction) {
@@ -533,12 +515,9 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
             self.deleteButton.isEnabled = false
             self.reportButton.isEnabled = false
             self.forwardButton.isImplicitlyDisabled = !actions.options.contains(.forward)
-            let forwardWithoutAuthorKey = "jerkgram.Messages.ForwardWithoutAuthor"
-            let scopedKey = self.context.map { "jerkgram.account.\($0.account.peerId.toInt64()).setting.\(forwardWithoutAuthorKey)" }
-            let defaults = UserDefaults.standard
-            let anonymousForwardEnabled = scopedKey.flatMap { defaults.object(forKey: $0) as? Bool }
-                ?? (defaults.object(forKey: forwardWithoutAuthorKey) as? Bool) ?? true
-            self.forwardWithoutAuthorButton.isImplicitlyDisabled = !anonymousForwardEnabled || !actions.options.contains(.forwardWithoutAuthor)
+            self.forwardWithoutAuthorButton.isImplicitlyDisabled = !actions.options.contains(.forwardWithoutAuthor)
+                || actions.isCopyProtected || interfaceState.copyProtectionEnabled || interfaceState.myCopyProtectionEnabled
+                || self.context?.account.jerkgramOptions.offersForwardWithoutAuthor != true
             
             if self.peerMedia {
                 self.deleteButton.isEnabled = !actions.options.intersection([.deleteLocally, .deleteGlobally]).isEmpty
@@ -555,8 +534,8 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
             }
             self.reportButton.isHidden = !self.reportButton.isEnabled
             
-            if actions.setTag {
-                if !actions.editTags.isEmpty {
+            if actions.setTag || self.localTagsAction != nil {
+                if self.localTagsAction == nil && !actions.editTags.isEmpty {
                     self.tagButton.isHidden = true
                     self.tagEditButton.isHidden = false
                 } else {
@@ -601,6 +580,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
             tagButton = self.tagEditButton
         }
         
+        self.forwardWithoutAuthorButton.accessibilityLabel = interfaceState.strings.jerkgram.forwardWithoutAuthor
         var buttons: [GlassButtonView]
         if self.reportButton.isHidden {
             if let tagButton {
@@ -659,13 +639,6 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
             }
         }
         
-        self.localTagsButton.isHidden = self.localTagsAction == nil
-        self.localTagsButton.isEnabled = !self.selectedMessages.isEmpty
-        self.localTagsButton.button.setTitleColor(interfaceState.theme.chat.inputPanel.panelControlColor, for: .normal)
-        if !self.localTagsButton.isHidden {
-            buttons.insert(self.localTagsButton, at: min(1, buttons.count))
-        }
-
         let buttonSize = CGSize(width: 40.0, height: 40.0)
         
         let availableWidth = width - leftInset - rightInset

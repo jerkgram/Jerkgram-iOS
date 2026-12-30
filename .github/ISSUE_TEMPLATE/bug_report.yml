@@ -1,48 +1,51 @@
-name: Bug report
-description: Report a reproducible Jerkgram problem
+name: Bug report · Сообщить об ошибке
+description: Help us reproduce an issue on iOS · Опишите ошибку в Jerkgram для iOS
 title: "[Bug] "
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug. Do not post private messages, credentials, tokens or sensitive user data.
+        This report will be public. Hide personal data and never include tokens or sign-in codes.
+        Отчёт будет общедоступным. Скройте личные данные, токены и коды входа.
   - type: input
     id: version
     attributes:
-      label: Jerkgram version / build
-      placeholder: "e.g. Build 124 or v1.0.0"
+      label: Jerkgram version and build · Версия и сборка
+      placeholder: "2.0.0 (243)"
     validations:
       required: true
   - type: input
     id: device
     attributes:
-      label: Device and iOS version
-      placeholder: "e.g. iPhone 14 Pro, iOS 26.x"
+      label: Device and iOS version · Устройство и версия iOS
+      placeholder: "iPhone 14 Pro, iOS 26.1"
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
-      label: Reproduction steps
-      placeholder: "1. Open …
-2. Tap …
-3. Observe …"
+      label: Steps to reproduce · Как повторить
+      description: Include relevant settings · Укажите настройки, при которых возникает ошибка
+      placeholder: |
+        1. …
+        2. …
+        3. …
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
-      label: Expected behavior
+      label: Expected behavior · Что ожидали
     validations:
       required: true
   - type: textarea
     id: actual
     attributes:
-      label: Actual behavior
+      label: Actual behavior · Что произошло
     validations:
       required: true
   - type: textarea
     id: evidence
     attributes:
-      label: Additional evidence
-      description: Add sanitized screenshots, recordings or logs only if useful.
+      label: Screenshots or recordings · Скриншоты или запись экрана
+      description: Optional. Hide private details first. · По желанию. Сначала скройте личные данные.

@@ -164,23 +164,27 @@ public struct ChatAvailableMessageActionOptions: OptionSet {
     public static let sendGift = ChatAvailableMessageActionOptions(rawValue: 1 << 11)
     public static let selectionExternalShare = ChatAvailableMessageActionOptions(rawValue: 1 << 12)
     public static let forwardWithoutAuthor = ChatAvailableMessageActionOptions(rawValue: 1 << 13)
+    public static let deleteLocalHistory = ChatAvailableMessageActionOptions(rawValue: 1 << 14)
 }
 
-// Insert these capabilities only after the existing structural forward guards pass.
-// Keep raw copy-protection metadata separate from action-specific permission.
-public func jerkgramSelectionActions(isCopyProtected: Bool, canOverrideProtection: Bool, enabled: Bool, allowForward: Bool, allowSave: Bool) -> ChatAvailableMessageActionOptions {
-    var result: ChatAvailableMessageActionOptions = []
-    if !isCopyProtected || (canOverrideProtection && enabled && allowForward) {
-        result.insert(.forward)
+public extension ChatInterfaceForwardOptionsState {
+    static var withoutAuthor: Self {
+        return Self(hideNames: true, hideCaptions: false, unhideNamesOnCaptionChange: false)
     }
-    if !isCopyProtected || (canOverrideProtection && enabled && allowSave) {
-        result.insert(.selectionExternalShare)
+
+    /// The recipient picker may request additional omissions. It cannot
+    /// reintroduce a name the initiating action already excluded.
+    static func forwardAttribute(requested: Self?, recipient: Self? = nil) -> ForwardOptionsMessageAttribute {
+        return ForwardOptionsMessageAttribute(
+            hideNames: requested?.hideNames == true || recipient?.hideNames == true,
+            hideCaptions: requested?.hideCaptions == true || recipient?.hideCaptions == true
+        )
     }
-    return result
 }
 
 public struct ChatAvailableMessageActions {
     public var options: ChatAvailableMessageActionOptions
+    public var localHistoryIds: Set<EngineMessage.Id> = []
     public var banAuthor: EnginePeer?
     public var banAuthors: [EnginePeer]
     public var disableDelete: Bool
@@ -197,6 +201,36 @@ public struct ChatAvailableMessageActions {
         self.setTag = setTag
         self.editTags = editTags
     }
+}
+
+public extension ChatAvailableMessageActions {
+    func canForwardFromProfile(_ message: EngineRawMessage, screenProtected: Bool, options: JerkgramOptions? = nil) -> Bool {
+        let protectedOverride = JerkgramProtectedContentPolicy.allows(.chatForward, for: message, options: options)
+        guard self.options.contains(.forward),
+              message.id.peerId.namespace != Namespaces.Peer.SecretChat, !message.containsSecretMedia,
+              message.minAutoremoveOrClearTimeout == nil,
+              !message.media.contains(where: {
+                  $0 is TelegramMediaPaidContent || $0 is TelegramMediaAction || $0 is TelegramMediaExpiredContent
+              }),
+              (!self.isCopyProtected && !screenProtected && !message.isCopyProtected() && message.peers[message.id.peerId]?.isCopyProtectionEnabled != true) || protectedOverride else {
+            return false
+        }
+        return true
+    }
+}
+
+// Keep the Build220 selection contract in one place. The normal Telegram
+// guards remain mandatory; Jerkgram can only add the two actions for an
+// ordinary cloud message when the corresponding preference is enabled.
+public func jerkgramSelectionActions(isCopyProtected: Bool, canOverrideProtection: Bool, enabled: Bool, allowForward: Bool, allowSave: Bool) -> ChatAvailableMessageActionOptions {
+    var result: ChatAvailableMessageActionOptions = []
+    if !isCopyProtected || (canOverrideProtection && enabled && allowForward) {
+        result.insert(.forward)
+    }
+    if !isCopyProtected || (canOverrideProtection && enabled && allowSave) {
+        result.insert(.selectionExternalShare)
+    }
+    return result
 }
 
 public enum CommunityViewScreenMode: Equatable {
@@ -2017,9 +2051,20 @@ public struct StickerPackScreenActionResult {
     }
 }
 
+public extension Account {
+    /// Local settings only. Cloud user ids occupy the non-negative range.
+    /// Keep all existing production keys and reserve negative keys for the
+    /// test environment. Never pass this key to Telegram or to an archive.
+    var jerkgramPreferenceId: Int64 {
+        let id = self.peerId.toInt64()
+        return self.testingEnvironment ? ~id : id
+    }
+}
+
 public protocol AccountContext: AnyObject {
     var sharedContext: SharedAccountContext { get }
     var account: Account { get }
+    var jerkgramGlass: JerkgramGlassPreference { get }
     var engine: TelegramEngine { get }
     var jerkgramLocalAppearance: JerkgramLocalAppearanceStore { get }
     var twoStepAuthData: Promise<TwoStepAuthData?> { get }

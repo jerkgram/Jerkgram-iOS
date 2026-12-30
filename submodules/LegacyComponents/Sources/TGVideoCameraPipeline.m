@@ -86,6 +86,14 @@ const NSInteger TGVideoCameraRetainedBufferCount = 16;
 
 @end
 
+static bool JGRoundSupports30FPS(AVCaptureDeviceFormat *format)
+{
+    for (AVFrameRateRange *range in format.videoSupportedFrameRateRanges)
+        if (range.minFrameRate <= 30.0 && range.maxFrameRate >= 30.0)
+            return true;
+    return false;
+}
+
 @implementation TGVideoCameraPipeline
 
 - (instancetype)initWithDelegate:(id<TGVideoCameraPipelineDelegate>)delegate position:(AVCaptureDevicePosition)position callbackQueue:(dispatch_queue_t)queue liveUploadInterface:(id<TGLiveUploadInterface>)liveUploadInterface
@@ -323,7 +331,7 @@ const NSInteger TGVideoCameraRetainedBufferCount = 16;
 
 - (void)setupVideoPipelineWithInputFormatDescription:(CMFormatDescriptionRef)inputFormatDescription
 {
-	[_renderer prepareForInputWithFormatDescription:inputFormatDescription outputRetainedBufferCountHint:TGVideoCameraRetainedBufferCount];
+    [_renderer prepareForInputWithFormatDescription:inputFormatDescription outputRetainedBufferCountHint:TGVideoCameraRetainedBufferCount];
     self.outputVideoFormatDescription = _renderer.outputFormatDescription;
 }
 
@@ -518,6 +526,7 @@ const NSInteger TGVideoCameraRetainedBufferCount = 16;
                 {
                     UIImage *image = [self imageFromImageBuffer:sourcePixelBuffer];
                     _recordingThumbnail = image;
+                    _recordingThumbnailMirrored = _renderer.mirror;
                 }
                 
                 if (_recordingStatus == TGVideoCameraRecordingStatusRecording && !repeatingFrames)
@@ -613,10 +622,10 @@ const NSInteger TGVideoCameraRetainedBufferCount = 16;
     size_t width = CVPixelBufferGetWidth(imageBuffer);
     size_t height = CVPixelBufferGetHeight(imageBuffer);
     
-    size_t cropX = (size_t)((width - height) / 2.0);
-    size_t cropY = 0;
-    size_t cropWidth = height;
-    size_t cropHeight = height;
+    size_t cropWidth = MIN(width, height);
+    size_t cropHeight = cropWidth;
+    size_t cropX = (width - cropWidth) / 2;
+    size_t cropY = (height - cropHeight) / 2;
     size_t outWidth = 66;
     size_t outHeight = 66;
 
@@ -938,10 +947,7 @@ static CGFloat angleOffsetFromPortraitOrientationToOrientation(AVCaptureVideoOri
             }
         }
         
-        _renderer.mirror = deviceForTargetPosition.position == AVCaptureDevicePositionFront;
-        _renderer.orientation = _orientation;
-        
-        AVCaptureDeviceInput *newVideoInput = [[AVCaptureDeviceInput alloc] initWithDevice:deviceForTargetPosition error:&error];
+        AVCaptureDeviceInput *newVideoInput = deviceForTargetPosition == nil ? nil : [[AVCaptureDeviceInput alloc] initWithDevice:deviceForTargetPosition error:&error];
         if (newVideoInput != nil)
         {
             [_captureSession beginConfiguration];
@@ -960,7 +966,11 @@ static CGFloat angleOffsetFromPortraitOrientationToOrientation(AVCaptureVideoOri
             [_captureSession commitConfiguration];
         }
         
-        _videoDevice = deviceForTargetPosition;
+        _videoDevice = _videoInput.device;
+        @synchronized (_renderer) {
+            _renderer.mirror = _videoDevice.position == AVCaptureDevicePositionFront;
+            _renderer.orientation = _orientation;
+        }
         
         _videoConnection = [_videoOutput connectionWithMediaType:AVMediaTypeVideo];
 
@@ -1001,9 +1011,10 @@ static CGFloat angleOffsetFromPortraitOrientationToOrientation(AVCaptureVideoOri
         return;
     
     NSError *error = nil;
-    [device lockForConfiguration:&error];
-    block(device);
-    [device unlockForConfiguration];
+    if ([device lockForConfiguration:&error]) {
+        block(device);
+        [device unlockForConfiguration];
+    }
     
     if (error != nil)
         TGLegacyLog(@"ERROR: failed to reconfigure camera: %@", error);
@@ -1057,8 +1068,10 @@ static CGFloat angleOffsetFromPortraitOrientationToOrientation(AVCaptureVideoOri
     CMTime frameDuration = CMTimeMake(1, 30);
     [self _reconfigureDevice:_videoDevice withBlock:^(AVCaptureDevice *device)
     {
-        device.activeVideoMaxFrameDuration = frameDuration;
-        device.activeVideoMinFrameDuration = frameDuration;
+        if (JGRoundSupports30FPS(device.activeFormat)) {
+            device.activeVideoMaxFrameDuration = frameDuration;
+            device.activeVideoMinFrameDuration = frameDuration;
+        }
     }];
 }
 

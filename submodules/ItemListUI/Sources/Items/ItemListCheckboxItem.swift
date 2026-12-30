@@ -33,6 +33,7 @@ public class ItemListCheckboxItem: ListViewItem, ItemListItem {
     let iconPlacement: IconPlacement
     let title: String
     let attributedTitle: NSAttributedString?
+    let maximumTitleLines: Int
     let subtitle: String?
     let style: ItemListCheckboxItemStyle
     let color: ItemListCheckboxItemColor
@@ -45,14 +46,29 @@ public class ItemListCheckboxItem: ListViewItem, ItemListItem {
     let deleteAction: (() -> Void)?
     public let tag: Any?
     
-    public init(presentationData: ItemListPresentationData, systemStyle: ItemListSystemStyle = .legacy, icon: UIImage? = nil, iconSize: CGSize? = nil, iconPlacement: IconPlacement = .default, title: String, subtitle: String? = nil, style: ItemListCheckboxItemStyle, color: ItemListCheckboxItemColor = .accent, textColor: TextColor = .primary, checked: Bool, enabled: Bool = true, zeroSeparatorInsets: Bool, sectionId: ItemListSectionId, action: @escaping () -> Void, deleteAction: (() -> Void)? = nil, tag: Any? = nil, attributedTitle: NSAttributedString? = nil) {
+    public init(presentationData: ItemListPresentationData, systemStyle: ItemListSystemStyle = .legacy, icon: UIImage? = nil, iconSize: CGSize? = nil, iconPlacement: IconPlacement = .default, title: String, attributedTitle: NSAttributedString? = nil, subtitle: String? = nil, style: ItemListCheckboxItemStyle, color: ItemListCheckboxItemColor = .accent, textColor: TextColor = .primary, checked: Bool, enabled: Bool = true, zeroSeparatorInsets: Bool, sectionId: ItemListSectionId, action: @escaping () -> Void, deleteAction: (() -> Void)? = nil, tag: Any? = nil, maximumTitleLines: Int = 1, titleSample: NSAttributedString? = nil) {
         self.presentationData = presentationData
         self.systemStyle = systemStyle
         self.icon = icon
         self.iconSize = iconSize
         self.iconPlacement = iconPlacement
         self.title = title
-        self.attributedTitle = attributedTitle
+        self.maximumTitleLines = maximumTitleLines
+        // The sample is separate from the semantic label used by VoiceOver.
+        // Preserve both faces while a pending selection disables the item.
+        if let titleSample, let attributedTitle, attributedTitle.string == title {
+            let text = NSMutableAttributedString(attributedString: attributedTitle)
+            if text.length > 0 && titleSample.length > 0 {
+                text.append(NSAttributedString(string: "\n", attributes: attributedTitle.attributes(at: 0, effectiveRange: nil)))
+            }
+            text.append(titleSample)
+            if !enabled {
+                text.addAttribute(.foregroundColor, value: presentationData.theme.list.itemDisabledTextColor, range: NSRange(location: 0, length: text.length))
+            }
+            self.attributedTitle = text
+        } else {
+            self.attributedTitle = enabled && attributedTitle?.string == title ? attributedTitle : nil
+        }
         self.subtitle = subtitle
         self.style = style
         self.color = color
@@ -188,7 +204,8 @@ public class ItemListCheckboxItemNode: ItemListRevealOptionsItemNode {
         self.addSubnode(self.activateArea)
         
         self.activateArea.activate = { [weak self] in
-            self?.item?.action()
+            guard let item = self?.item, item.enabled else { return false }
+            item.action()
             return true
         }
     }
@@ -238,7 +255,7 @@ public class ItemListCheckboxItemNode: ItemListRevealOptionsItemNode {
                 titleColor = item.presentationData.theme.list.itemDisabledTextColor
             }
             
-            let (titleLayout, titleApply) = makeTitleLayout(TextNodeLayoutArguments(attributedString: item.attributedTitle ?? NSAttributedString(string: item.title, font: titleFont, textColor: titleColor), backgroundColor: nil, maximumNumberOfLines: 1, truncationType: .end, constrainedSize: CGSize(width: params.width - leftInset - trailingInset, height: CGFloat.greatestFiniteMagnitude), alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
+            let (titleLayout, titleApply) = makeTitleLayout(TextNodeLayoutArguments(attributedString: item.attributedTitle ?? NSAttributedString(string: item.title, font: titleFont, textColor: titleColor), backgroundColor: nil, maximumNumberOfLines: item.maximumTitleLines, truncationType: .end, constrainedSize: CGSize(width: params.width - leftInset - trailingInset, height: CGFloat.greatestFiniteMagnitude), alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
             
             let (subtitleLayout, subtitleApply) = makeSubtitleLayout(TextNodeLayoutArguments(attributedString: NSAttributedString(string: item.subtitle ?? "", font: subtitleFont, textColor: subtitleColor), backgroundColor: nil, maximumNumberOfLines: 1, truncationType: .end, constrainedSize: CGSize(width: params.width - leftInset - trailingInset, height: CGFloat.greatestFiniteMagnitude), alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
             

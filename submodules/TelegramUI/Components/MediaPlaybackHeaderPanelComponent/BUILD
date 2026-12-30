@@ -10,7 +10,13 @@ swift_library(
         "-warnings-as-errors",
     ],
     deps = [
+        "//submodules/JerkgramTide",
+        "//submodules/AppBundle",
+        "//submodules/UIKitRuntimeUtils",
+        "//submodules/TelegramUI/Components/GlassBackgroundComponent",
+        "//submodules/TelegramUI/Components/TabBarLayout",
         "//submodules/Display",
+        "//submodules/ComponentFlow",
         "//submodules/AsyncDisplayKit",
         "//submodules/TelegramPresentationData",
         "//submodules/AccountContext",

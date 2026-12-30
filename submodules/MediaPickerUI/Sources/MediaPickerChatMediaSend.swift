@@ -12,6 +12,7 @@ import ChatMediaSend
 
 final class MediaPickerChatMediaSendLegacyContext: MediaPickerChatMediaSendSelection, MediaPickerChatMediaSendEditing {
     private let editingContext: TGMediaEditingContext?
+    let roundDraft: MediaPickerRoundVideoDraft?
     private let isPasteboard: Bool
     private let itemsById: [String: NSObject]
 
@@ -20,8 +21,9 @@ final class MediaPickerChatMediaSendLegacyContext: MediaPickerChatMediaSendSelec
     let forcedCaption: NSAttributedString?
     let isHighQualityPhoto: Bool
 
-    init(selectionContext: TGMediaSelectionContext?, editingContext: TGMediaEditingContext?, isPasteboard: Bool) {
+    init(selectionContext: TGMediaSelectionContext?, editingContext: TGMediaEditingContext?, isPasteboard: Bool, roundDraft: MediaPickerRoundVideoDraft? = nil) {
         self.editingContext = editingContext
+        self.roundDraft = roundDraft
         self.isPasteboard = isPasteboard
 
         var selectedUniqueIds: [String] = []
@@ -34,6 +36,14 @@ final class MediaPickerChatMediaSendLegacyContext: MediaPickerChatMediaSendSelec
                 selectedUniqueIds.append(uniqueId)
             }
             itemsById[uniqueId] = item
+        }
+        // Include the focused video in this send only. Preserve the existing
+        // order and leave the live selection alone if preparation fails.
+        if let roundDraft {
+            if itemsById[roundDraft.uniqueId] == nil {
+                selectedUniqueIds.append(roundDraft.uniqueId)
+            }
+            itemsById[roundDraft.uniqueId] = roundDraft.item
         }
         self.selectedUniqueIds = selectedUniqueIds
         self.itemsById = itemsById
@@ -111,9 +121,25 @@ final class MediaPickerChatMediaSendLegacyContext: MediaPickerChatMediaSendSelec
         return chatMediaSendResolvedLivePhotoMode(stored: stored, isLiveAsset: isLiveAsset, forceLivePhotoEnabled: editingContext.isForceLivePhotoEnabled())
     }
 
+    func jgHasGalleryRound(_ uniqueId: String) -> Bool {
+        if self.roundDraft?.uniqueId == uniqueId {
+            return true
+        }
+        guard let item = self.editableItem(for: uniqueId),
+              let edit = self.editingContext?.adjustments(for: item) as? TGVideoEditAdjustments else {
+            return false
+        }
+        return edit.preset == TGMediaVideoConversionPresetVideoMessage
+    }
+
     func source(for uniqueId: String, thumbnail: UIImage?) -> MediaPickerChatMediaSendSource? {
         guard let item = self.itemsById[uniqueId] else {
             return nil
+        }
+        // An older modern-gallery entry can coexist with a later round edit.
+        // Route only this item through the legacy builder, even in a mixed batch.
+        if self.jgHasGalleryRound(uniqueId) {
+            return .unsupported(.legacyAdjustments)
         }
         if let image = item as? UIImage {
             return .image(image)
@@ -161,6 +187,19 @@ func mediaPickerChatMediaSendLegacyMedia(context: AccountContext, legacyContext:
             continue
         }
         selectionContext.setItem(item, selected: true)
+        // The parent context remains authoritative for captions, timers,
+        // spoilers and prices. Substitute only this item's video rendering.
+        let isDraft = legacyContext.roundDraft?.uniqueId == uniqueId
+        if isDraft, let draft = legacyContext.roundDraft {
+            if let timer = draft.owner.timer(for: draft.item) {
+                draft.editingContext.setTimer(timer, for: draft.item)
+            }
+            draft.editingContext.setSpoiler(draft.owner.spoiler(for: draft.item), for: draft.item)
+            if let price = draft.owner.price(for: draft.item) {
+                draft.editingContext.setPrice(price, for: draft.item)
+            }
+        }
+        let editingContext = isDraft ? legacyContext.roundDraft?.editingContext : editingContext
         let resultSignals: [Any]?
         if isPasteboard {
             resultSignals = TGMediaAssetsController.pasteboardResultSignals(for: selectionContext, editingContext: editingContext, intent: TGMediaAssetsControllerSendMediaIntent, currentItem: nil, descriptionGenerator: legacyAssetPickerItemGenerator())
@@ -173,7 +212,11 @@ func mediaPickerChatMediaSendLegacyMedia(context: AccountContext, legacyContext:
         }
         let media: Signal<ChatMediaSendLegacyMedia?, NoError> = legacyAssetPickerEnqueueMessages(context: context, account: context.account, signals: resultSignals)
         |> map { messages -> ChatMediaSendLegacyMedia? in
-            return chatMediaSendLegacyMedia(messages: messages)
+            let result = chatMediaSendLegacyMedia(messages: messages)
+            if isDraft && (result?.media as? TelegramMediaFile)?.isInstantVideo != true {
+                return nil
+            }
+            return result
         }
         |> `catch` { _ -> Signal<ChatMediaSendLegacyMedia?, NoError> in
             return .single(nil)
@@ -224,7 +267,7 @@ func mediaPickerChatMediaSendPrepareThumbnails(context: AccountContext, legacyCo
     var signals: [Signal<(String, UIImage?, Bool), NoError>] = []
     var editedVideoSignals: [Signal<(String, UIImage?, Bool), NoError>] = []
     for uniqueId in legacyContext.selectedUniqueIds {
-        guard let asset = legacyContext.backingAsset(for: uniqueId) else {
+        guard !legacyContext.jgHasGalleryRound(uniqueId), let asset = legacyContext.backingAsset(for: uniqueId) else {
             continue
         }
         let editedValues = mediaPickerChatMediaSendEditedValues(store: store, uniqueId: uniqueId)

@@ -261,7 +261,7 @@ public func translateMessageIds(context: AccountContext, messageIds: [EngineMess
             if let message = transaction.getMessage(messageId) {
                 if let replyAttribute = message.attributes.first(where: { $0 is ReplyMessageAttribute }) as? ReplyMessageAttribute, let replyMessage = message.associatedMessages[replyAttribute.messageId] {
                     if !replyMessage.text.isEmpty {
-                        if let translation = replyMessage.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute, translation.toLang == toLang, !translation.jerkgramUnavailable, translation.isValidForMessage(replyMessage, accountPeerId: context.account.peerId.toInt64()) {
+                        if let translation = replyMessage.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute, translation.toLang == toLang, !translation.jerkgramUnavailable, translation.isValidForMessage(replyMessage, options: context.account.jerkgramOptions) {
                         } else {
                             if !messageIdsSet.contains(replyMessage.id) {
                                 messageIdsToTranslate.append(replyMessage.id)
@@ -273,7 +273,7 @@ public func translateMessageIds(context: AccountContext, messageIds: [EngineMess
                 guard message.author?.id != context.account.peerId else {
                     continue
                 }
-                if let translation = message.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute, translation.toLang == toLang, !translation.jerkgramUnavailable, translation.isValidForMessage(message, accountPeerId: context.account.peerId.toInt64()) {
+                if let translation = message.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute, translation.toLang == toLang, !translation.jerkgramUnavailable, translation.isValidForMessage(message, options: context.account.jerkgramOptions) {
                     continue
                 }
                 

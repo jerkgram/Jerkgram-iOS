@@ -93,25 +93,28 @@ public func setupAccountManager<Types: AccountManagerTypes>(basePath: String, is
     )
 }
 
-/// Opt-in for the actual main-app owner. The normal extension/test setup
-/// above is unchanged; only startup can surface the unavailable-data result.
+/// Main startup can supply a reset for a proven fresh install. Extensions
+/// may only attach to existing metadata and never receive a reset callback.
 @available(macOS 10.15, *)
-public func setupAccountManagerPreservingData<Types: AccountManagerTypes>(basePath: String, useCaches: Bool, resetLocalSecrets: @escaping () throws -> Void) -> AccountManager<Types>? {
-    guard PasscodeEnvironment.shared.isMainApp else { return nil }
-    return AccountManager<Types>.openPreservingData(basePath: basePath, useCaches: useCaches,
+public func setupAccountManagerPreservingData<Types: AccountManagerTypes>(basePath: String, useCaches: Bool, resetLocalSecrets: (() throws -> Void)? = nil) -> AccountManager<Types>? {
+    let owner = PasscodeEnvironment.shared.isMainApp
+    guard owner == (resetLocalSecrets != nil) else { return nil }
+    return AccountManager<Types>.openPreservingData(basePath: basePath, isTemporary: !owner, useCaches: useCaches,
         accessChallenge: AccountManagerAccessChallenge(
             prepare: { isFreshInstallation in
                 let _ = try PasscodeEnvironment.shared.sharedAccessGroup()
                 PasscodeCredentialStore.shared.configureLock(directory: basePath)
-                if isFreshInstallation {
-                    try resetLocalSecrets()
+                if owner && isFreshInstallation {
+                    try resetLocalSecrets?()
                 }
             },
             resolve: { current, allowMigration in
                 return try resolveAccessChallenge(current, allowMigration: allowMigration)
             },
             finishInitialization: {
-                try PasscodeCredentialStore.shared.resumeCleanup()
+                if owner {
+                    try PasscodeCredentialStore.shared.resumeCleanup()
+                }
             }
         )
     )

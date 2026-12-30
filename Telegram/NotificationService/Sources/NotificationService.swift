@@ -23,181 +23,6 @@ import CoreServices
 import ImageIO
 import UniformTypeIdentifiers
 
-
-private func jerkgramResolvedApplicationGroupIdentifier(
-    fallback: String
-) -> String {
-    let bundleURL = Bundle.main.bundleURL
-
-    var profileURLs: [URL] = [
-        bundleURL.appendingPathComponent(
-            "embedded.mobileprovision"
-        )
-    ]
-
-    // For an extension:
-    //
-    // Foo.app/PlugIns/Bar.appex
-    //                 ↓
-    // Foo.app/embedded.mobileprovision
-    //
-    // Some signers embed a profile in every .appex,
-    // others only keep the main-app profile. Support both.
-    let possibleContainingAppURL =
-        bundleURL
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-
-    if possibleContainingAppURL.pathExtension == "app" {
-        profileURLs.append(
-            possibleContainingAppURL
-                .appendingPathComponent(
-                    "embedded.mobileprovision"
-                )
-        )
-    }
-
-    var visited = Set<String>()
-
-    for profileURL in profileURLs {
-        if visited.contains(profileURL.path) {
-            continue
-        }
-
-        visited.insert(profileURL.path)
-
-        guard let profileData =
-            try? Data(contentsOf: profileURL)
-        else {
-            continue
-        }
-
-        // A .mobileprovision is CMS-wrapped, but the plist
-        // payload itself is embedded as XML. We only read
-        // that plist; no private Security API is required.
-        let profileText = String(
-            decoding: profileData,
-            as: UTF8.self
-        )
-
-        guard
-            let plistStart = profileText.range(
-                of: "<plist"
-            ),
-            let plistEnd = profileText.range(
-                of: "</plist>",
-                options: [.backwards]
-            ),
-            plistStart.lowerBound
-                < plistEnd.upperBound
-        else {
-            continue
-        }
-
-        let plistText = String(
-            profileText[
-                plistStart.lowerBound
-                ..< plistEnd.upperBound
-            ]
-        )
-
-        guard
-            let plistData = plistText.data(
-                using: .utf8
-            ),
-            let root = try?
-                PropertyListSerialization
-                    .propertyList(
-                        from: plistData,
-                        options: [],
-                        format: nil
-                    ) as? [String: Any],
-            let entitlements =
-                root["Entitlements"]
-                    as? [String: Any],
-            let groups =
-                entitlements[
-                    "com.apple.security.application-groups"
-                ] as? [String]
-        else {
-            continue
-        }
-
-        //
-        // Never trust entitlement array ordering.
-        //
-        // 1. Prefer the normal Telegram-derived fallback
-        //    when the signer actually grants it.
-        //
-        //    the signer-provided App Group whose role suffix
-        //    is ".1".
-        //
-        // 3. A single granted group is unambiguous.
-        //
-        // 4. For an ambiguous multi-group profile with no
-        //    matching role, do not select an arbitrary first
-        //    entry. Try the containing-app profile and then
-        //    fall back to the normal Telegram derivation.
-        let allowedGroups = groups.filter {
-            !$0.isEmpty
-        }
-
-        if allowedGroups.contains(fallback) {
-            return fallback
-        }
-
-        let roleOneGroups = allowedGroups.filter {
-            $0.hasSuffix(".1")
-        }
-
-        if roleOneGroups.count == 1 {
-            return roleOneGroups[0]
-        }
-
-        if allowedGroups.count == 1 {
-            return allowedGroups[0]
-        }
-    }
-
-    return fallback
-}
-
-private func ghostBaseV10DNSEDefaults() -> UserDefaults? {
-    return UserDefaults(suiteName: "group.ph.telegra.Telegraph")
-}
-
-private func ghostBaseV10DRecordNSE(_ name: String, amount: Int = 1) {
-    guard amount > 0, let defaults = ghostBaseV10DNSEDefaults() else {
-        return
-    }
-    let prefix = "jerkgram.V10D.NSE."
-    let key = prefix + name + ".Count"
-    defaults.set(defaults.integer(forKey: key) + amount, forKey: key)
-    defaults.set(defaults.integer(forKey: prefix + "Total") + amount, forKey: prefix + "Total")
-    defaults.set(name, forKey: prefix + "Last")
-    defaults.set(amount, forKey: prefix + "LastAmount")
-    defaults.set(Int(Date().timeIntervalSince1970), forKey: prefix + "LastTime")
-    defaults.set("group.ph.telegra.Telegraph", forKey: prefix + "AppGroup")
-    defaults.synchronize()
-}
-
-private func ghostBaseV10DSetNSE(_ key: String, _ value: String) {
-    guard let defaults = ghostBaseV10DNSEDefaults() else {
-        return
-    }
-    defaults.set(value, forKey: "jerkgram.V10D.NSE." + key)
-    defaults.synchronize()
-}
-
-private func ghostBaseV10DPreview(_ value: String, limit: Int = 180) -> String {
-    if value.count <= limit {
-        return value
-    }
-    return String(value.prefix(limit))
-}
-
-
-
 private let queue = Queue()
 
 private var installedSharedLogger = false
@@ -218,10 +43,6 @@ private let accountAuxiliaryMethods = AccountAuxiliaryMethods(fetchResource: { a
 }, backgroundUpload: { _, _, _ in
     return .single(nil)
 })
-
-private func rootPathForBasePath(_ appGroupPath: String) -> String {
-    return appGroupPath + "/telegram-data"
-}
 
 private let deviceColorSpace: CGColorSpace = {
     if #available(iOSApplicationExtension 9.3, iOS 9.3, *) {
@@ -956,10 +777,8 @@ private final class NotificationServiceHandler {
         guard let appBundleIdentifier = Bundle.main.bundleIdentifier, let lastDotRange = appBundleIdentifier.range(of: ".", options: [.backwards]) else {
             return nil
         }
-        _ = lastDotRange
 
         let baseAppBundleId = String(appBundleIdentifier[..<lastDotRange.lowerBound])
-
         let buildConfig = BuildConfig(baseAppBundleId: baseAppBundleId)
 
         let apiId: Int32 = buildConfig.apiId
@@ -967,29 +786,15 @@ private final class NotificationServiceHandler {
         let languagesCategory = "ios"
 
         let appGroupName = jerkgramResolvedApplicationGroupIdentifier(fallback: "group.\(baseAppBundleId)")
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "notificationService",
-    stage: "profile",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: nil,
-    detail: "selected app-group identifier"
-)
-
-        let passcodeConfigured = (try? PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))) != nil
-        let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "notificationService",
-    stage: "container",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: maybeAppGroupUrl?.path,
-    detail: "containerURL resolved"
-)
-
-        guard let appGroupUrl = maybeAppGroupUrl, passcodeConfigured else {
-            return nil
-        }
-
-        let rootPath = rootPathForBasePath(appGroupUrl.path)
+        do {
+            try PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension, keychainScope: appGroupName == "group.\(baseAppBundleId)" ? nil : baseAppBundleId))
+        } catch { return nil }
+        guard let appGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName),
+              case let .success(rootPath) = preparedAppGroupRoot(appGroupUrl.path),
+              let parameters = BuildConfig.existingDeviceSpecificEncryptionParameters(rootPath),
+              let key = ValueBoxEncryptionParameters.Key(data: parameters.key),
+              let salt = ValueBoxEncryptionParameters.Salt(data: parameters.salt) else { return nil }
+        self.encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: key, salt: salt)
 
         TempBox.initializeShared(basePath: rootPath, processType: "notification", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
 
@@ -1004,35 +809,9 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
 
         let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
 
-        guard let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId) else {
-            return nil
-        }
+        guard let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManagerPreservingData(basePath: rootPath + "/accounts-metadata", useCaches: false) else { return nil }
+        self.accountManager = accountManager
 
-        self.accountManager = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: true, isReadOnly: false, useCaches: false, removeDatabaseOnError: false)
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "notificationService",
-    stage: "account",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: appGroupUrl.path,
-    detail: "account metadata owner initialized"
-)
-
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "notificationService",
-    stage: "root",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: appGroupUrl.path,
-    detail: "telegram-data root ready"
-)
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "notificationService",
-    stage: "encryption",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: appGroupUrl.path,
-    detail: "encryption parameters ready"
-)
-        self.encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: ValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: ValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
-        
         let semaphore = DispatchSemaphore(value: 0)
         var loggingSettings = LoggingSettings.defaultSettings
         if buildConfig.isInternalBuild {
@@ -1236,20 +1015,6 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                     }
 
                     Logger.shared.log("NotificationService \(episode)", "Decrypted payload: \(payloadJson)")
-                    ghostBaseV10DRecordNSE("decryptedPayload")
-                    ghostBaseV10DSetNSE("LastPayloadKeys", payloadJson.keys.sorted().joined(separator: ","))
-                    if payloadJson["msg_id"] != nil {
-                        ghostBaseV10DRecordNSE("payloadMsgId")
-                    }
-                    if payloadJson["story_id"] != nil {
-                        ghostBaseV10DRecordNSE("payloadStoryId")
-                    }
-                    if payloadJson["from_id"] != nil || payloadJson["chat_id"] != nil || payloadJson["channel_id"] != nil || payloadJson["encryption_id"] != nil {
-                        ghostBaseV10DRecordNSE("payloadPeerId")
-                    }
-                    if let locKey = payloadJson["loc-key"] as? String {
-                        ghostBaseV10DSetNSE("LastLocKey", locKey)
-                    }
 
                     var peerId: PeerId?
                     var messageId: MessageId.Id?
@@ -1262,6 +1027,8 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                     var downloadNotificationSound: (file: TelegramMediaFile, path: String, fileName: String)?
 
                     var interactionAuthorId: PeerId?
+                    var authorMessageId: MessageId?
+                    let mutedByAuthor = Atomic<Bool>(value: false)
                     var topicTitle: String?
 
                     struct CallData {
@@ -1593,7 +1360,19 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                                 // are left out: their category never routes through the search
                                 // intent, and the link would read the reacted-to message as new.
                                 if let messageIdValue, !isReaction {
+                                    authorMessageId = messageIdValue
+                                    // Read the same account preferences before the network wait.
+                                    // A group id, a channel signature or a forward is not a user id.
                                     recordNotificationLink = stateManager.postbox.transaction { transaction -> Void in
+                                        let chatId = messageIdValue.peerId
+                                        let author = transaction.getMessage(messageIdValue)?.author?.id
+                                            ?? (chatId.namespace == Namespaces.Peer.CloudUser ? chatId : nil)
+                                        let muted = JerkgramAuthorRules.snapshot(transaction: transaction, owner: accountPeerId, action: .mute)
+                                        if muted.matches(authorId: author, chatId: chatId) {
+                                            let _ = mutedByAuthor.swap(true)
+                                            queue.async { updateCurrentContent(NotificationContent(isLockedMessage: nil)) }
+                                            return
+                                        }
                                         _internal_setNotificationRequestMessageId(transaction: transaction, requestIdentifier: requestIdentifier, messageId: messageIdValue)
                                     }
                                     |> ignoreValues
@@ -1771,6 +1550,11 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                                             return
                                         }
                                         
+                                        if mutedByAuthor.with({ $0 }) {
+                                            updateCurrentContent(NotificationContent(isLockedMessage: nil))
+                                            completed()
+                                            return
+                                        }
                                         let mediaAttachment = notificationMediaAttachment(payloadMedia: mediaAttachment, message: storedMessage)
 
                                         var fetchMediaSignal: Signal<Data?, NoError> = .single(nil)
@@ -2355,6 +2139,13 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                                             var content = content
                                             
                                             let storedMessage = messageId.flatMap(transaction.getMessage)
+                                            if let message = storedMessage, message.id == authorMessageId,
+                                               JerkgramAuthorRules.snapshot(transaction: transaction, owner: accountPeerId, action: .mute)
+                                                .matches(authorId: message.author?.id, chatId: message.id.peerId) {
+                                                let _ = mutedByAuthor.swap(true)
+                                                queue.async { updateCurrentContent(NotificationContent(isLockedMessage: nil)) }
+                                                return (NotificationContent(isLockedMessage: nil), nil)
+                                            }
                                             if let message = storedMessage, !message.containsSecretMedia, !message.attributes.contains(where: { $0 is MediaSpoilerMessageAttribute }) {
                                                 if enableInlineEmoji, let author = message.author {
                                                     let authorTitle = author.debugDisplayTitle
@@ -2910,94 +2701,68 @@ private final class BoxedNotificationServiceHandler {
 @available(iOSApplicationExtension 10.0, iOS 10.0, *)
 @objc(NotificationService)
 final class NotificationService: UNNotificationServiceExtension {
-    private var impl: QueueLocalObject<BoxedNotificationServiceHandler>?
+    // The system can expire a request during initialization. Keep both the
+    // fallback and any decrypted preview scoped to that specific request.
+    private final class Pending {
+        let initial: UNNotificationContent
+        let handler: (UNNotificationContent) -> Void
+        let content = Atomic<NotificationContent?>(value: nil)
+        var impl: QueueLocalObject<BoxedNotificationServiceHandler>?
 
-    private var initialContent: UNNotificationContent?
-    private let content = Atomic<NotificationContent?>(value: nil)
-    private var contentHandler: ((UNNotificationContent) -> Void)?
-    private var episode: String?
-    
-    override init() {
-        super.init()
-    }
-    
-    override func didReceive(_ request: UNNotificationRequest, withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
-        let episode = String(UInt32.random(in: 0 ..< UInt32.max), radix: 16)
-        ghostBaseV10DRecordNSE("didReceive")
-        ghostBaseV10DSetNSE("LastInitialTitle", ghostBaseV10DPreview(request.content.title))
-        ghostBaseV10DSetNSE("LastInitialBody", ghostBaseV10DPreview(request.content.body))
-        if !request.content.body.isEmpty {
-            ghostBaseV10DRecordNSE(request.content.body == "New Message" ? "initialGenericBody" : "initialBody")
+        init(initial: UNNotificationContent, handler: @escaping (UNNotificationContent) -> Void) {
+            self.initial = initial
+            self.handler = handler
         }
-        self.episode = episode
-        
-        self.initialContent = request.content
-        self.contentHandler = contentHandler
 
-        self.impl = nil
+        func finish() {
+            // Release the poll and connection before handing control back.
+            self.impl = nil
+            self.handler(self.content.with { $0 }?.generate() ?? self.initial)
+        }
+    }
 
-        let content = self.content
+    private let pending = Atomic<Pending?>(value: nil)
 
-        self.impl = QueueLocalObject(queue: queue, generate: { [weak self] in
-            return BoxedNotificationServiceHandler(value: NotificationServiceHandler(
+    private func complete(_ request: Pending) {
+        var removed: Pending?
+        _ = self.pending.modify { current in
+            guard current === request else { return current }
+            removed = current
+            return nil
+        }
+        removed?.finish()
+    }
+
+    override func didReceive(_ request: UNNotificationRequest, withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
+        let pending = Pending(initial: request.content, handler: contentHandler)
+        self.pending.swap(pending)?.finish()
+        let impl = QueueLocalObject<BoxedNotificationServiceHandler>(queue: queue, generate: { [weak self, weak pending] in
+            guard let pending else { return BoxedNotificationServiceHandler(value: nil) }
+            let value = NotificationServiceHandler(
                 queue: queue,
-                episode: episode,
-                updateCurrentContent: { value in
-                    ghostBaseV10DRecordNSE("contentUpdated")
-                    if let title = value.title, !title.isEmpty {
-                        ghostBaseV10DRecordNSE("finalTitle")
-                        ghostBaseV10DSetNSE("LastFinalTitle", ghostBaseV10DPreview(title))
-                    }
-                    if let body = value.body, !body.isEmpty {
-                        ghostBaseV10DRecordNSE(body == "New Message" ? "finalGenericBody" : "finalBody")
-                        ghostBaseV10DSetNSE("LastFinalBody", ghostBaseV10DPreview(body))
-                    }
-                    let _ = content.swap(value)
+                episode: String(UInt32.random(in: 0 ..< UInt32.max), radix: 16),
+                updateCurrentContent: { [weak pending] value in
+                    _ = pending?.content.swap(value)
                 },
-                completed: {
-                    guard let strongSelf = self else {
-                        return
-                    }
-                    strongSelf.impl = nil
-
-                    if let contentHandler = strongSelf.contentHandler {
-                        Logger.shared.log("NotificationService \(episode)", "Complete handling notification")
-                        
-                        strongSelf.contentHandler = nil
-                        
-                        if let content = content.with({ $0 }) {
-                            contentHandler(content.generate())
-                        } else if let initialContent = strongSelf.initialContent {
-                            contentHandler(initialContent)
-                        }
-                    } else {
-                        Logger.shared.log("NotificationService \(episode)", "Attempted to repeatedly complete handling notification")
-                    }
+                completed: { [weak self, weak pending] in
+                    if let pending { self?.complete(pending) }
                 },
                 requestIdentifier: request.identifier,
                 payload: request.content.userInfo
-            ))
-        })
-    }
-    
-    override func serviceExtensionTimeWillExpire() {
-        // Releasing impl deallocates the handler on its queue, which disposes the in-flight
-        // poll (getDifference/state replay) and drops the keep-alive network connection.
-        // Without this, that work keeps running after the system takes back control and
-        // continues to consume CPU for as long as the extension process stays alive.
-        self.impl = nil
-
-        if let contentHandler = self.contentHandler {
-            self.contentHandler = nil
-            
-            Logger.shared.log("NotificationService \(self.episode ?? "???")", "Completing due to serviceExtensionTimeWillExpire")
-            
-            if let content = self.content.with({ $0 }) {
-                contentHandler(content.generate())
-            } else if let initialContent = self.initialContent {
-                contentHandler(initialContent)
+            )
+            if value == nil {
+                self?.complete(pending)
             }
+            return BoxedNotificationServiceHandler(value: value)
+        })
+        _ = self.pending.modify { current in
+            if current === pending { pending.impl = impl }
+            return current
         }
+    }
+
+    override func serviceExtensionTimeWillExpire() {
+        self.pending.swap(nil)?.finish()
     }
 }
 

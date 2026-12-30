@@ -62,6 +62,38 @@ final class ProfileMusicIslandView: UIView, UIGestureRecognizerDelegate {
     private var barVelocities: [CGFloat] = [0.0, 0.0, 0.0]
     private var barsLink: SharedDisplayLinkDriver.Link?
     private var barsTime: Double = 0.0
+    private var pageVisible = false
+    private var inViewport = true
+    private var reduced = UIAccessibility.isReduceMotionEnabled
+
+    private var canPresent: Bool {
+        self.pageVisible && self.inViewport && self.window != nil && !self.isHidden && self.alpha > 0.01
+    }
+
+    func setPageVisible(_ visible: Bool) {
+        let reduced = UIAccessibility.isReduceMotionEnabled
+        if self.pageVisible != visible || self.reduced != reduced {
+            self.pageVisible = visible
+            self.reduced = reduced
+            self.refreshMotion()
+        }
+    }
+
+    func setInViewport(_ visible: Bool) {
+        if self.inViewport != visible {
+            self.inViewport = visible
+            self.refreshMotion()
+        }
+    }
+
+    private func refreshMotion() {
+        self.updateBarsLink()
+        if self.canPresent {
+            self.layoutFill(animated: true)
+        } else {
+            self.fillLayer.removeAnimation(forKey: "progress")
+        }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -102,8 +134,8 @@ final class ProfileMusicIslandView: UIView, UIGestureRecognizerDelegate {
 
     /// The text's attributes: title semibold 12, " - artist" regular 12 at 65 % (system font, standard kerning).
     private static func text(_ content: Content, ink: UIColor) -> NSAttributedString {
-        let string = NSMutableAttributedString(string: content.title, attributes: [.font: UIFont.systemFont(ofSize: ProfileMusicIslandMetrics.fontSize, weight: .semibold), .foregroundColor: ink])
-        string.append(NSAttributedString(string: " - " + content.artist, attributes: [.font: UIFont.systemFont(ofSize: ProfileMusicIslandMetrics.fontSize), .foregroundColor: ink.withAlphaComponent(0.65)]))
+        let string = NSMutableAttributedString(string: content.title, attributes: [.font: Font.jerkgram(ofSize: ProfileMusicIslandMetrics.fontSize, weight: .semibold), .foregroundColor: ink])
+        string.append(NSAttributedString(string: " - " + content.artist, attributes: [.font: Font.jerkgram(ofSize: ProfileMusicIslandMetrics.fontSize), .foregroundColor: ink.withAlphaComponent(0.65)]))
         return string
     }
 
@@ -218,6 +250,7 @@ final class ProfileMusicIslandView: UIView, UIGestureRecognizerDelegate {
 
     /// The island fills with light left to right as the track plays; while playing, one linear animation to the end.
     private func layoutFill(animated: Bool) {
+        guard self.canPresent else { return }
         let size = self.bounds.size
         let fraction = self.currentFraction
         self.fillClipLayer.frame = CGRect(origin: CGPoint(), size: size)
@@ -255,7 +288,14 @@ final class ProfileMusicIslandView: UIView, UIGestureRecognizerDelegate {
 
     /// The bars move while playing and settle back into the ▶ glyph after; a 30 Hz clock only then.
     private func updateBarsLink() {
-        let needsLink = !self.isHidden && self.window != nil && (self.isPlaying || zip(self.barHeights, [12.0, 8.0, 4.0]).contains(where: { abs($0 - $1) > 0.05 }) || self.barVelocities.contains(where: { abs($0) > 0.05 }))
+        let visible = self.canPresent
+        if visible && self.reduced {
+            // One static playing pose, including when Reduce Motion changes mid-song.
+            self.barHeights = profileMusicBarTargets(isPlaying: self.isPlaying, bass: 0.5, beat: 0.5, energy: 0.5, step: 0.5)
+            self.barVelocities = [0, 0, 0]
+            self.layoutBars()
+        }
+        let needsLink = visible && !self.reduced && (self.isPlaying || zip(self.barHeights, [12.0, 8.0, 4.0]).contains(where: { abs($0 - $1) > 0.05 }) || self.barVelocities.contains(where: { abs($0) > 0.05 }))
         if needsLink && self.barsLink == nil {
             self.barsLink = SharedDisplayLinkDriver.shared.add(framesPerSecond: .fps(30), { [weak self] dt in
                 self?.stepBars(dt)
@@ -267,13 +307,11 @@ final class ProfileMusicIslandView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func stepBars(_ dt: Double) {
+        guard self.barsLink != nil, self.canPresent, !self.reduced else { return }
         let dt = min(max(dt, 0.0), 1.0 / 30.0)
         self.barsTime += dt
         let targets: [CGFloat]
-        if UIAccessibility.isReduceMotionEnabled {
-            // Still under Reduce Motion (spec §7): a steady playing pose, apart from the ▶ glyph.
-            targets = profileMusicBarTargets(isPlaying: self.isPlaying, bass: 0.5, beat: 0.5, energy: 0.5, step: 0.5)
-        } else if let pulse = self.pulseProvider?() {
+        if let pulse = self.pulseProvider?() {
             // The analysed music (slice 8c, `Music.swift:705-715`).
             targets = profileMusicBarTargets(isPlaying: self.isPlaying, bass: pulse.bass, beat: pulse.beat, energy: pulse.energy, step: pulse.step)
         } else {
@@ -297,21 +335,19 @@ final class ProfileMusicIslandView: UIView, UIGestureRecognizerDelegate {
 
     override var isHidden: Bool {
         didSet {
-            if self.isHidden != oldValue {
-                self.updateBarsLink()
-            }
+            if self.isHidden != oldValue { self.refreshMotion() }
+        }
+    }
+
+    override var alpha: CGFloat {
+        didSet {
+            if (self.alpha > 0.01) != (oldValue > 0.01) { self.refreshMotion() }
         }
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if self.window == nil {
-            self.barsLink?.invalidate()
-            self.barsLink = nil
-        } else {
-            self.updateBarsLink()
-            self.layoutFill(animated: true)
-        }
+        self.refreshMotion()
     }
 
     // MARK: - Touches

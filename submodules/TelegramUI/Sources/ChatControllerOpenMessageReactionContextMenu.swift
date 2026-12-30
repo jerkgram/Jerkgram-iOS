@@ -36,12 +36,33 @@ extension ChatControllerImpl {
     }
     
     func openMessageReactionContextMenu(message: EngineMessage, sourceView: ContextExtractedContentContainingView, gesture: ContextGesture?, value: MessageReaction.Reaction) {
-        if message.areReactionsTags(accountPeerId: self.context.account.peerId) {
-            if !self.presentationInterfaceState.isPremium {
+        if self.usesLocalSavedTagPicker {
+            guard let emoji = value.localTagSymbol, !self.context.isPremium else { return }
+            let generation = self.context.account.jerkgramOptions.tagsGeneration
+            self.chooseLocalTag(emoji, ids: [message.id], generation: generation, filtering: true) { [weak self] service, id in
+                guard let self, let id else { return }
+                let _ = (service.catalogue() |> deliverOnMainQueue).startStandalone(next: { [weak self] result in
+                    guard let self, self.usesLocalSavedTagPicker,
+                          !self.context.isPremium, generation == self.context.account.jerkgramOptions.tagsGeneration,
+                          case let .success(list) = result, let tag = list.tags.first(where: { $0.id == id }),
+                          LocalSavedTagsService.Tag.reactionKey(tag.name) == LocalSavedTagsService.Tag.reactionKey(emoji) else { return }
+                    self.presentReactionMenu(message: message, sourceView: sourceView, gesture: gesture, value: value, localTag: tag)
+                })
+            }
+            return
+        }
+        self.presentReactionMenu(message: message, sourceView: sourceView, gesture: gesture, value: value, localTag: nil)
+    }
+
+    private func presentReactionMenu(message: EngineMessage, sourceView: ContextExtractedContentContainingView, gesture: ContextGesture?, value: MessageReaction.Reaction, localTag: LocalSavedTagsService.Tag?) {
+        if localTag != nil || message.areReactionsTags(accountPeerId: self.context.account.peerId) {
+            if localTag == nil && !self.presentationInterfaceState.isPremium {
                 self.presentTagPremiumPaywall()
                 return
             }
-            
+            let generation = self.context.account.jerkgramOptions.tagsGeneration
+            let titles: Signal<SavedMessageTags?, NoError> = localTag == nil ? self.context.engine.stickers.savedMessageTagData() : .single(nil)
+            let localTitle = localTag.map { LocalSavedTagsService.Tag.title($0.name) }
             let reactionFile: Signal<TelegramMediaFile?, NoError>
             switch value {
             case .builtin, .stars:
@@ -58,12 +79,12 @@ extension ChatControllerImpl {
             }
             
             let _ = (combineLatest(queue: .mainQueue(),
-                self.context.engine.stickers.savedMessageTagData(),
+                titles,
                 reactionFile
             )
             |> take(1)
             |> deliverOnMainQueue).start(next: { [weak self] savedMessageTags, reactionFile in
-                guard let self, let savedMessageTags else {
+                guard let self, localTag != nil || savedMessageTags != nil else {
                     return
                 }
                 guard let reactionFile else {
@@ -74,8 +95,8 @@ extension ChatControllerImpl {
                 
                 let tag: EngineMessage.CustomTag = ReactionsMessageAttribute.messageTag(reaction: value)
                 
-                var hasTitle = false
-                if let tag = savedMessageTags.tags.first(where: { $0.reaction == value }) {
+                var hasTitle = localTitle?.isEmpty == false
+                if let tag = savedMessageTags?.tags.first(where: { $0.reaction == value }) {
                     if let title = tag.title, !title.isEmpty {
                         hasTitle = true
                     }
@@ -95,7 +116,7 @@ extension ChatControllerImpl {
                             return
                         }
                         
-                        let _ = (self.context.engine.stickers.savedMessageTagData()
+                        let _ = (titles
                         |> take(1)
                         |> deliverOnMainQueue).start(next: { [weak self] savedMessageTags in
                             guard let self else {
@@ -104,12 +125,23 @@ extension ChatControllerImpl {
                             
                             let reaction = value
                             
-                            let promptController = savedTagNameAlertController(context: self.context, updatedPresentationData: nil, text: optionTitle, subtext: self.presentationData.strings.Chat_EditTagTitle_Text, value: savedMessageTags?.tags.first(where: { $0.reaction == reaction })?.title ?? "", reaction: reaction, file: reactionFile, characterLimit: 12, apply: { [weak self] value in
+                            let promptController = savedTagNameAlertController(context: self.context, updatedPresentationData: nil, text: optionTitle, subtext: self.presentationData.strings.Chat_EditTagTitle_Text, value: localTitle ?? savedMessageTags?.tags.first(where: { $0.reaction == reaction })?.title ?? "", reaction: reaction, file: reactionFile, characterLimit: 12, apply: { [weak self] value in
                                 guard let self else {
                                     return
                                 }
                                 
-                                if let value {
+                                if let localTag, let value, let symbol = reaction.localTagSymbol {
+                                    guard self.usesLocalSavedTagPicker, !self.context.isPremium,
+                                          generation == self.context.account.jerkgramOptions.tagsGeneration else { return }
+                                    let service = LocalSavedTagsService(account: self.context.account)
+                                    let _ = (service.rename(tagId: localTag.id, name: value.isEmpty ? symbol : symbol + " " + value,
+                                        expectedName: localTag.name, generation: generation) |> deliverOnMainQueue).startStandalone(next: { [weak self] result in
+                                        guard let self, case let .failure(error) = result else { return }
+                                        let strings = JerkgramSavedTagsStrings(self.presentationData.strings)
+                                        self.present(textAlertController(context: self.context, title: strings.title, text: strings.error(error),
+                                            actions: [TextAlertAction(type: .defaultAction, title: self.presentationData.strings.Common_OK, action: {})]), in: .window(.root))
+                                    })
+                                } else if localTag == nil, let value {
                                     let _ = self.context.engine.stickers.setSavedMessageTagTitle(reaction: reaction, title: value.isEmpty ? nil : value).start()
                                 }
                             })
@@ -120,7 +152,7 @@ extension ChatControllerImpl {
                 
                 if case .pinnedMessages = self.subject {
                 } else {
-                    if self.presentationInterfaceState.historyFilter?.customTag != tag {
+                    if (localTag.map { self.presentationInterfaceState.historyFilter?.localSavedTagId != $0.id } ?? (self.presentationInterfaceState.historyFilter?.customTag != tag)) {
                         items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.Chat_ReactionContextMenu_FilterByTag, icon: { theme in
                             return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/TagFilter"), color: theme.contextMenu.primaryColor)
                         }, action: { [weak self] _, a in
@@ -128,7 +160,14 @@ extension ChatControllerImpl {
                                 a(.default)
                                 return
                             }
-                            self.chatDisplayNode.historyNode.frozenMessageForScrollingReset = message.id
+                            if let localTag {
+                            guard self.usesLocalSavedTagPicker, !self.context.isPremium,
+                                  generation == self.context.account.jerkgramOptions.tagsGeneration else { a(.default); return }
+                            self.interfaceInteraction?.updateHistoryFilter { _ in .init(localSavedTagId: localTag.id) }
+                            a(.default)
+                            return
+                        }
+                        self.chatDisplayNode.historyNode.frozenMessageForScrollingReset = message.id
                             self.interfaceInteraction?.updateHistoryFilter { _ in
                                 return ChatPresentationInterfaceState.HistoryFilter(customTag: tag, isActive: true)
                             }
@@ -145,7 +184,23 @@ extension ChatControllerImpl {
                     guard let self else {
                         return
                     }
-                    self.controllerInteraction?.updateMessageReaction(message._asMessage(), .reaction(value), true, nil)
+                    if let localTag {
+                        guard self.usesLocalSavedTagPicker, !self.context.isPremium,
+                              generation == self.context.account.jerkgramOptions.tagsGeneration else { return }
+                        let service = LocalSavedTagsService(account: self.context.account)
+                        let _ = (service.set(tagId: localTag.id, messageIds: [message.id], assigned: false,
+                                generation: generation, expectedName: localTag.name)
+                            |> deliverOnMainQueue).startStandalone(next: { [weak self] result in
+                                guard let self, self.usesLocalSavedTagPicker,
+                                      self.context.account.jerkgramOptions.permitsSavedTags(generation),
+                                      case let .failure(error) = result else { return }
+                                let strings = JerkgramSavedTagsStrings(self.presentationData.strings)
+                                self.present(textAlertController(context: self.context, title: strings.title, text: strings.error(error),
+                                    actions: [TextAlertAction(type: .defaultAction, title: self.presentationData.strings.Common_OK, action: {})]), in: .window(.root))
+                            })
+                    } else {
+                        self.controllerInteraction?.updateMessageReaction(message._asMessage(), .reaction(value), true, nil)
+                    }
                 })))
                 
                 self.canReadHistory.set(false)

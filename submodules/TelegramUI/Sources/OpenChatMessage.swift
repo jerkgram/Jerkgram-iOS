@@ -42,7 +42,8 @@ func openChatMessageImpl(_ params: OpenChatMessageParams) -> Bool {
         let navigationController = params.navigationController
         let context = params.context
         let storyContent = SingleStoryContentContextImpl(context: params.context, storyId: story.storyId, readGlobally: true)
-        let _ = (storyContent.state
+        let opening = StoryViewerOpening(context: context, content: storyContent)
+        let _ = (opening.state
         |> take(1)
         |> deliverOnMainQueue).startStandalone(next: { [weak navigationController] _ in
             var transitionIn: StoryContainerScreen.TransitionIn? = nil
@@ -66,8 +67,7 @@ func openChatMessageImpl(_ params: OpenChatMessageParams) -> Bool {
             let hiddenMediaSource = params.context.sharedContext.mediaManager.galleryHiddenMediaManager.addSource(.single(GalleryHiddenMediaId.chat(params.context.account.id, params.message.id, story)))
             
             let storyContainerScreen = StoryContainerScreen(
-                context: context,
-                content: storyContent,
+                opening: opening,
                 transitionIn: transitionIn,
                 transitionOut: { _, _ in
                     var transitionOut: StoryContainerScreen.TransitionOut? = nil
@@ -237,7 +237,8 @@ func openChatMessageImpl(_ params: OpenChatMessageParams) -> Bool {
                     params.context.sharedContext.presentExternalShare(context: params.context, subject: .media(.standalone(media: file), nil), shareAsLink: false)
                 } else if let rootController = params.navigationController?.view.window?.rootViewController {
                     let proceed = {
-                        let canShare = !params.message.isCopyProtected() && !params.copyProtected
+                        let canShare = (!params.message.isCopyProtected() && !params.copyProtected)
+                            || JerkgramProtectedContentPolicy.allows(.galleryShare, for: params.message, options: params.context.account.jerkgramOptions)
                         var useBrowserScreen = false
                         if BrowserScreen.supportedDocumentMimeTypes.contains(file.mimeType) {
                             useBrowserScreen = true

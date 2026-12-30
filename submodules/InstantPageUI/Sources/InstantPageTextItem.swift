@@ -1257,7 +1257,7 @@ private func attributedStringForRichTextContent(_ text: RichText, styleStack: In
                 let width: CGFloat
             }
             let attributes = styleStack.textAttributes()
-            let font = (attributes[NSAttributedString.Key.font] as? UIFont) ?? UIFont.systemFont(ofSize: 17.0)
+            let font = (attributes[NSAttributedString.Key.font] as? UIFont) ?? Font.jerkgram(ofSize: 17.0)
             // Size the inline emoji to the font's line height (A + D) plus a 4pt bump at the 17pt
             // body font (scaled proportionally). Must match the V2 layout's emoji cell size
             // (InstantPageV2Layout.swift). The run delegate still reports the font's own

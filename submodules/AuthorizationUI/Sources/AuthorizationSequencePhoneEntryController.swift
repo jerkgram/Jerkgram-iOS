@@ -14,6 +14,32 @@ import DebugSettingsUI
 import MessageUI
 import AuthenticationServices
 
+private func phoneEntryGhostIcon(color: UIColor, selected: Bool) -> UIImage? {
+    return generateImage(CGSize(width: 24.0, height: 24.0), rotatedContext: { size, context in
+        context.clear(CGRect(origin: .zero, size: size))
+        context.setLineWidth(1.45)
+        context.setLineJoin(.round)
+        context.setStrokeColor(color.cgColor)
+        context.setFillColor(color.cgColor)
+        context.move(to: CGPoint(x: 3.5, y: 21.5))
+        context.addLine(to: CGPoint(x: 3.5, y: 10.5))
+        context.addCurve(to: CGPoint(x: 12.0, y: 2.0), control1: CGPoint(x: 3.5, y: 5.8), control2: CGPoint(x: 7.3, y: 2.0))
+        context.addCurve(to: CGPoint(x: 20.5, y: 10.5), control1: CGPoint(x: 16.7, y: 2.0), control2: CGPoint(x: 20.5, y: 5.8))
+        context.addLine(to: CGPoint(x: 20.5, y: 21.5))
+        for index in 0 ..< 3 {
+            let x = 20.5 - CGFloat(index) * 17.0 / 3.0
+            context.addLine(to: CGPoint(x: x - 17.0 / 6.0, y: 19.3))
+            context.addLine(to: CGPoint(x: x - 17.0 / 3.0, y: 21.5))
+        }
+        context.closePath()
+        context.drawPath(using: selected ? .fillStroke : .stroke)
+        if selected { context.setBlendMode(.clear) }
+        for x: CGFloat in [7.6, 14.0] {
+            context.fillEllipse(in: CGRect(x: x, y: 8.6, width: 2.4, height: 3.8))
+        }
+    })?.withRenderingMode(.alwaysOriginal)
+}
+
 public final class AuthorizationSequencePhoneEntryController: ViewController, MFMailComposeViewControllerDelegate, ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding {
     private var controllerNode: AuthorizationSequencePhoneEntryControllerNode {
         return self.displayNode as! AuthorizationSequencePhoneEntryControllerNode
@@ -49,6 +75,7 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
     
     public var inProgress: Bool = false {
         didSet {
+            if self.inProgress { self.cancelPendingPasskey() }
             self.updateNavigationItems()
             self.controllerNode.inProgress = self.inProgress
             self.confirmationController?.inProgress = self.inProgress
@@ -60,17 +87,20 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
     
     weak var confirmationController: PhoneConfirmationController?
     
+    private weak var changeNumberContext: AccountContext?
+    private var changeNumberObservation: Disposable?
     private let termsDisposable = MetaDisposable()
-    private let ghostBaseBotAuthorizationDisposable = MetaDisposable()
+    private let botRequest = MetaDisposable()
+    private var botEntry: UUID?
+    private let passkeyRequest = MetaDisposable()
+    private var passkeyController: ASAuthorizationController?
     
     private let hapticFeedback = HapticFeedback()
-
-    private var ghostBaseBotLoginOpening = false
-    private var ghostBaseBotLoginActive = false
     
-    public init(sharedContext: SharedAccountContext, account: UnauthorizedAccount?, countriesConfiguration: CountriesConfiguration? = nil, apiId: Int32, apiHash: String, isTestingEnvironment: Bool, otherAccountPhoneNumbers: ((String, AccountRecordId, Bool)?, [(String, AccountRecordId, Bool)]), network: Network, presentationData: PresentationData, openUrl: @escaping (String) -> Void, back: @escaping () -> Void) {
+    public init(sharedContext: SharedAccountContext, account: UnauthorizedAccount?, changeNumberContext: AccountContext? = nil, countriesConfiguration: CountriesConfiguration? = nil, apiId: Int32, apiHash: String, isTestingEnvironment: Bool, otherAccountPhoneNumbers: ((String, AccountRecordId, Bool)?, [(String, AccountRecordId, Bool)]), network: Network, presentationData: PresentationData, openUrl: @escaping (String) -> Void, back: @escaping () -> Void) {
         self.sharedContext = sharedContext
         self.account = account
+        self.changeNumberContext = changeNumberContext
         self.apiId = apiId
         self.apiHash = apiHash
         self.isTestingEnvironment = isTestingEnvironment
@@ -108,27 +138,60 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
     }
     
     deinit {
+        self.changeNumberObservation?.dispose()
         self.termsDisposable.dispose()
-        self.ghostBaseBotAuthorizationDisposable.dispose()
+        self.botRequest.dispose()
+        self.passkeyRequest.dispose()
     }
     
     @objc private func cancelPressed() {
         self.back()
     }
     
-    func updateNavigationItems() {
-        guard let layout = self.validLayout, layout.size.width < 360.0 else {
-            return
+    // A native bar item gives the ghost the same glass, touch target and
+    // side-column placement as Close. Reuse it across keyboard layout passes.
+    private var ghostItem: UIBarButtonItem?
+    private var ghostSelection: Bool?
+
+    private func updateNavigationItems() {
+        guard self.isNodeLoaded else { return }
+        let selection = self.controllerNode.ghostModeSelection
+        if self.ghostItem == nil || self.ghostSelection != selection {
+            self.ghostSelection = selection
+            let strings = self.presentationData.strings.jerkgram
+            let theme = self.presentationData.theme
+            let color = selection == true ? theme.list.itemAccentColor : theme.list.itemPrimaryTextColor
+            let icon = phoneEntryGhostIcon(color: selection == nil ? color.withAlphaComponent(0.45) : color, selected: selection == true)
+            let item = UIBarButtonItem(image: icon, style: .plain, target: self, action: #selector(self.ghostPressed))
+            item.accessibilityIdentifier = "Auth.PhoneEntry.GhostModeButton"
+            item.accessibilityLabel = selection.map { strings.authGhostModeLabel(enabled: $0) } ?? strings.ghostMode
+            item.accessibilityHint = strings.authGhostModeHint
+            item.requiresOwnSection = true
+            item.staysInRow = true
+            self.ghostItem = item
         }
-                
-        if self.inProgress {
-            let item = UIBarButtonItem(customDisplayNode: ProgressNavigationButtonNode(color: self.presentationData.theme.rootController.navigationBar.accentTextColor))
-            self.navigationItem.rightBarButtonItem = item
-        } else {
-            self.navigationItem.rightBarButtonItem = UIBarButtonItem(title: self.presentationData.strings.Common_Next, style: .done, target: self, action: #selector(self.nextPressed))
+        guard let ghost = self.ghostItem else { return }
+        ghost.isEnabled = selection != nil && !self.inProgress
+        var items: [UIBarButtonItem] = []
+        if self.controllerNode.usesNavigationNext {
+            if self.inProgress {
+                items.append(UIBarButtonItem(customDisplayNode: ProgressNavigationButtonNode(color: self.presentationData.theme.rootController.navigationBar.accentTextColor)))
+            } else {
+                items.append(UIBarButtonItem(title: self.presentationData.strings.Common_Next, style: .done, target: self, action: #selector(self.nextPressed)))
+            }
+        }
+        items.append(ghost)
+        if self.navigationItem.rightBarButtonItems != items {
+            self.navigationItem.setRightBarButtonItems(items, animated: false)
         }
     }
-    
+
+    @objc private func ghostPressed() {
+        guard !self.inProgress, self.botEntry == nil, self.confirmationController == nil else { return }
+        self.controllerNode.toggleGhostMode()
+        self.updateNavigationItems()
+    }
+
     public func updateData(countryCode: Int32, countryName: String?, number: String) {
         self.currentData = (countryCode, countryName, number)
         if self.isNodeLoaded {
@@ -155,11 +218,27 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
             strongSelf.view.endEditing(true)
             self?.present(debugController(sharedContext: strongSelf.sharedContext, context: nil, modal: true), in: .window(.root), with: ViewControllerPresentationArguments(presentationAnimation: .modalSheet))
         }, hasOtherAccounts: self.otherAccountPhoneNumbers.0 != nil)
+        if self.account == nil, let context = self.changeNumberContext {
+            let node = self.controllerNode
+            self.changeNumberObservation = (self.sharedContext.activeAccountContexts
+            |> map { [weak context] accounts -> Account? in
+                guard let account = context?.account, accounts.primary?.account === account,
+                      accounts.accounts.contains(where: { $0.1.account === account }) else { return nil }
+                return account
+            }
+            |> deliverOnMainQueue).start(next: { [weak self, weak node] account in
+                node?.changeNumberAccount = account
+                self?.updateNavigationItems()
+            })
+        }
+        self.controllerNode.loginAsBot = { [weak self] in self?.openBotEntry() }
         self.controllerNode.accountUpdated = { [weak self] account in
             guard let strongSelf = self else {
                 return
             }
+            strongSelf.cancelPendingPasskey()
             strongSelf.account = account
+            strongSelf.updateNavigationItems()
             strongSelf.accountUpdated?(account)
         }
         self.controllerNode.retryPasskey = { [weak self] in
@@ -167,9 +246,6 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
                 return
             }
             self.loadAndPresentPasskey(force: true)
-        }
-        self.controllerNode.loginAsBot = { [weak self] in
-            self?.openGhostBaseBotLogin()
         }
         
         if let (code, name, number) = self.currentData {
@@ -185,11 +261,11 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
                 controller.completeWithCountryCode = { code, name in
                     if let strongSelf = self, let currentData = strongSelf.currentData {
                         strongSelf.updateData(countryCode: Int32(code), countryName: name, number: currentData.2)
-                        strongSelf.controllerNode.activateInput()
+                        strongSelf.activateInitialInput()
                     }
                 }
                 controller.dismissed = { 
-                    self?.controllerNode.activateInput()
+                    self?.activateInitialInput()
                 }
                 strongSelf.push(controller)
             }
@@ -211,148 +287,98 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
         self.loadAndPresentPasskey(force: false)
     }
     
-    private func openGhostBaseBotLogin() {
-        guard self.account != nil,
-              !self.ghostBaseBotLoginOpening else {
-            return
-        }
-
-        self.ghostBaseBotLoginOpening = true
-        self.ghostBaseBotLoginActive = true
-
+    private func openBotEntry() {
+        guard let account = self.account, self.botEntry == nil, self.confirmationController == nil, !self.inProgress else { return }
+        let ticket = UUID()
+        self.botEntry = ticket
+        self.cancelPendingPasskey()
         self.view.endEditing(true)
-        self.controllerNode.view.endEditing(true)
-
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + 0.2
-        ) { [weak self] in
-            guard let self, let account = self.account else {
-                self?.ghostBaseBotLoginOpening = false
-                self?.ghostBaseBotLoginActive = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self, self.botEntry == ticket else { return }
+            guard self.account === account, !self.inProgress, self.viewIfLoaded?.window != nil,
+                  (self.navigationController as? NavigationController)?.topViewController === self else {
+                self.botEntry = nil
                 return
             }
-
-            let controller =
-                AuthorizationSequencePasswordEntryController(
-                    sharedContext: self.sharedContext,
-                    presentationData: self.presentationData,
-                    back: { [weak self] in
-                        self?.ghostBaseBotLoginActive = false
-                        self?.navigationController?
-                            .popViewController(animated: true)
-                    },
-                    mode: .ghostBaseBotToken
-                )
-
-            controller.loginWithPassword = {
-                [weak self, weak controller] rawToken in
-
-                guard let self, let controller else {
-                    return
+            let entry = AuthorizationSequencePasswordEntryController(sharedContext: self.sharedContext,
+                presentationData: self.presentationData, kind: .bot, back: { [weak self] in
+                    guard let self, self.botEntry == ticket else { return }
+                    self.botEntry = nil
+                    self.botRequest.set(nil)
+                    self.navigationController?.popViewController(animated: true)
+                })
+            entry.loginWithPassword = { [weak self, weak entry] input in
+                guard let self, let entry, !entry.inProgress, self.botEntry == ticket,
+                      let account = self.account else { return }
+                let token = input.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !token.isEmpty else { entry.passwordIsInvalid(); return }
+                entry.inProgress = true
+                let active = self.sharedContext.activeAccountContexts
+                |> map { value -> Set<Int64> in
+                    Set(value.accounts.compactMap { _, context, _ -> Int64? in
+                        guard context.account.testingEnvironment == account.testingEnvironment else { return nil }
+                        return context.account.peerId.id._internalGetInt64Value()
+                    })
                 }
-
-                let token = rawToken.trimmingCharacters(
-                    in: .whitespacesAndNewlines
-                )
-
-                guard !token.isEmpty else {
-                    controller.passwordIsInvalid()
-                    return
-                }
-
-                controller.inProgress = true
-
-                self.ghostBaseBotAuthorizationDisposable.set((
-                    ghostBaseAuthorizeBot(
-                        accountManager:
-                            self.sharedContext.accountManager,
-                        account: account,
-                        apiId: self.apiId,
-                        apiHash: self.apiHash,
-                        botAuthToken: token
-                    )
-                    |> deliverOnMainQueue
-                ).start(
-                    error: {
-                        [weak self, weak controller] error in
-
-                        guard let self, let controller else {
-                            return
-                        }
-
-                        controller.inProgress = false
-
-                        let text: String
-
-                        switch error {
-                        case .alreadyAdded:
-                            text = self.presentationData.strings.jerkgram.botAlreadyAdded
-
-                        case .invalidToken:
-                            controller.passwordIsInvalid()
-                            text = self.presentationData.strings.jerkgram.botInvalidToken
-
-                        case .floodWait:
-                            text = self.presentationData.strings.jerkgram.botFloodWait
-
-                        case .apiIdInvalid:
-                            text =
-                                "Telegram отклонил API ID клиента."
-
-                        case .botMethodInvalid:
-                            text =
-                                "Сервер не разрешил авторизацию бота."
-
-                        case .signUpRequired:
-                            text = self.presentationData.strings.jerkgram.botSignUpRequired
-
-                        case let .rpc(code):
-                            text = self.presentationData.strings.jerkgram.botRpcRejected(code)
-
-                        case .generic:
-                            text =
-                                "Не удалось войти в аккаунт бота."
-                        }
-
-                        controller.present(
-                            textAlertController(
-                                sharedContext: self.sharedContext,
-                                title: self.presentationData.strings.jerkgram.botLoginTitle,
-                                text: text,
-                                actions: [
-                                    TextAlertAction(
-                                        type: .defaultAction,
-                                        title: self.presentationData
-                                            .strings.Common_OK,
-                                        action: {}
-                                    )
-                                ]
-                            ),
-                            in: .window(.root)
-                        )
-                    },
-                    completed: { [weak controller] in
-                        controller?.inProgress = false
+                let request = jerkgramSignInBot(accountManager: self.sharedContext.accountManager, account: account,
+                    apiId: self.apiId, apiHash: self.apiHash, token: token, active: active,
+                    accountUpdated: { [weak self, weak account] next in
+                        guard let self, let account, self.account === account else { return }
+                        self.controllerNode.replaceLoginAccount(next)
+                    })
+                self.botRequest.set((request |> deliverOnMainQueue).start(error: { [weak self, weak entry] error in
+                    guard let self, self.botEntry == ticket, let entry else { return }
+                    entry.inProgress = false
+                    let strings = self.presentationData.strings
+                    let text: String
+                    switch error {
+                    case .invalidToken:
+                        entry.passwordIsInvalid()
+                        text = strings.jerkgram.botInvalidToken
+                    case .alreadyAdded: text = strings.jerkgram.botAlreadyAdded
+                    case .floodWait: text = strings.jerkgram.botFloodWait
+                    case .apiIdInvalid: text = strings.jerkgram.botApiIdInvalid
+                    case .botMethodInvalid: text = strings.jerkgram.botMethodInvalid
+                    case .signUpRequired: text = strings.jerkgram.botSignUpRequired
+                    case let .rpc(code): text = strings.jerkgram.botRpcRejected(code)
+                    case .unavailable: text = strings.jerkgram.botGenericLoginError
                     }
-                ))
+                    entry.present(textAlertController(sharedContext: self.sharedContext, title: strings.jerkgram.botLoginTitle,
+                        text: text, actions: [TextAlertAction(type: .defaultAction, title: strings.Common_OK, action: {})]), in: .window(.root))
+                }, completed: { [weak entry] in
+                    entry?.inProgress = false
+                }))
             }
+            self.push(entry)
+        }
+    }
 
-            self.ghostBaseBotLoginOpening = false
-            self.push(controller)
+    // A round trip through another form can leave us with the same account
+    // and no active bot entry. Cancel the challenge and reject late callbacks
+    // from the previous system sheet even in that case.
+    private func cancelPendingPasskey() {
+        self.passkeyRequest.set(nil)
+        let controller = self.passkeyController
+        self.passkeyController = nil
+        if #available(iOS 16.0, *) {
+            controller?.cancel()
         }
     }
 
     private func loadAndPresentPasskey(force: Bool) {
-        if self.ghostBaseBotLoginActive {
-            return
-        }
-
+        guard self.botEntry == nil, !self.inProgress, let account = self.account else { return }
         if #available(iOS 16.0, *) {
-            Task { @MainActor [weak self] in
-                guard let self, let account = self.account else {
-                    return
-                }
-                
+            self.cancelPendingPasskey()
+            let pending = MetaDisposable()
+            self.passkeyRequest.set(pending)
+            let engine = TelegramEngineUnauthorized(account: account)
+            let request = engine.auth.requestPasskeyLoginData(apiId: self.apiId, apiHash: self.apiHash)
+            |> take(1)
+            |> deliverOnMainQueue
+            pending.set(request.start(next: { [weak self, weak account] passkeyDataString in
+                guard let self, let account, self.account === account, self.botEntry == nil, !self.inProgress,
+                      let passkeyDataString, let passkeyData = passkeyDataString.data(using: .utf8) else { return }
+
                 let decodeBase64: (String) -> Data? = { string in
                     var string = string.replacingOccurrences(of: "-", with: "+")
                         .replacingOccurrences(of: "_", with: "/")
@@ -362,11 +388,6 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
                     return Data(base64Encoded: string)
                 }
                 
-                let engine = TelegramEngineUnauthorized(account: account)
-                let passkeyDataString = await engine.auth.requestPasskeyLoginData(apiId: self.apiId, apiHash: self.apiHash).get()
-                guard let passkeyDataString, let passkeyData = passkeyDataString.data(using: .utf8) else {
-                    return
-                }
                 guard let params = try? JSONSerialization.jsonObject(with: passkeyData) as? [String: Any] else {
                     return
                 }
@@ -385,11 +406,8 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
                 
                 let platformProvider = ASAuthorizationPlatformPublicKeyCredentialProvider(relyingPartyIdentifier: relyingPartyIdentifier)
                 let platformKeyRequest = platformProvider.createCredentialAssertionRequest(challenge: challengeData)
-                guard !self.ghostBaseBotLoginActive else {
-                    return
-                }
-
                 let authController = ASAuthorizationController(authorizationRequests: [platformKeyRequest])
+                self.passkeyController = authController
                 authController.delegate = self
                 authController.presentationContextProvider = self
                 if force {
@@ -397,15 +415,15 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
                 } else {
                     authController.performRequests(options: [.preferImmediatelyAvailableCredentials])
                 }
-            }
+            }))
         }
     }
     
     public func authorizationController(controller: ASAuthorizationController, didCompleteWithAuthorization authorization: ASAuthorization) {
         Task { @MainActor [weak self] in
-            guard let self, let account = self.account else {
-                return
-            }
+            guard let self, self.passkeyController === controller else { return }
+            self.passkeyController = nil
+            guard self.botEntry == nil, !self.inProgress, let account = self.account else { return }
             
             let encodeBase64URL: (Data) -> String = { data in
                 var string = data.base64EncodedString()
@@ -451,6 +469,9 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
     }
 
     public func authorizationController(controller: ASAuthorizationController, didCompleteWithError error: any Error) {
+        guard self.passkeyController === controller else { return }
+        self.passkeyController = nil
+        guard self.botEntry == nil else { return }
         if (error as NSError).domain == "com.apple.AuthenticationServices.AuthorizationError" && (error as NSError).code == 1001 {
             self.controllerNode.updateDisplayPasskeyLoginOption()
             if let validLayout = self.validLayout {
@@ -470,28 +491,42 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
         self.controllerNode.updateCountryCode()
     }
     
+    private func activateInitialInput() {
+        guard self.otherAccountPhoneNumbers.0 == nil, self.otherAccountPhoneNumbers.1.isEmpty else { return }
+        self.controllerNode.activateInput()
+    }
+
     private var animatingIn = false
     override public func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        
+        self.botEntry = nil
+        self.botRequest.set(nil)
+        self.updateNavigationItems()
+
         if self.shouldAnimateIn {
             self.animatingIn = true
             if let (buttonFrame, buttonTitle, animationSnapshot, textSnapshot) = self.transitionInArguments {
                 self.controllerNode.willAnimateIn(buttonFrame: buttonFrame, buttonTitle: buttonTitle, animationSnapshot: animationSnapshot, textSnapshot: textSnapshot)
             }
             Queue.mainQueue().justDispatch {
-                self.controllerNode.activateInput()
+                self.activateInitialInput()
             }
         } else {
-            self.controllerNode.activateInput()
+            self.activateInitialInput()
         }
     }
     
     override public func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         
-        if !self.animatingIn {
-            self.controllerNode.activateInput()
+        if self.animatingIn {
+            // A hardware keyboard may never send a positive input height.
+            if let layout = self.validLayout {
+                self.controllerNode.containerLayoutUpdated(layout, navigationBarHeight: self.navigationLayout(layout: layout).navigationFrame.maxY, transition: .immediate)
+            }
+            self.completeSplashTransition()
+        } else {
+            self.activateInitialInput()
         }
     }
     
@@ -507,29 +542,34 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
         super.containerLayoutUpdated(layout, transition: transition)
         
         let hadLayout = self.validLayout != nil
+        let usedNavigationNext = self.controllerNode.usesNavigationNext
         self.validLayout = layout
-        
-        if !hadLayout {
+        self.controllerNode.containerLayoutUpdated(layout, navigationBarHeight: self.navigationLayout(layout: layout).navigationFrame.maxY, transition: transition)
+        if !hadLayout || usedNavigationNext != self.controllerNode.usesNavigationNext {
             self.updateNavigationItems()
         }
-    
-        self.controllerNode.containerLayoutUpdated(layout, navigationBarHeight: self.navigationLayout(layout: layout).navigationFrame.maxY, transition: transition)
-        
-        if self.shouldAnimateIn, let inputHeight = layout.inputHeight, inputHeight > 0.0 {
-            if let (buttonFrame, buttonTitle, animationSnapshot, textSnapshot) = self.transitionInArguments {
-                self.shouldAnimateIn = false
-                self.controllerNode.animateIn(buttonFrame: buttonFrame, buttonTitle: buttonTitle, animationSnapshot: animationSnapshot, textSnapshot: textSnapshot)
-            }
+        if (layout.inputHeight ?? 0.0) > 0.0 {
+            self.completeSplashTransition()
         }
     }
-    
+
+    private func completeSplashTransition() {
+        guard self.shouldAnimateIn, self.animatingIn else { return }
+        self.shouldAnimateIn = false
+        self.animatingIn = false
+        if let (buttonFrame, buttonTitle, animationSnapshot, textSnapshot) = self.transitionInArguments {
+            self.transitionInArguments = nil
+            self.controllerNode.animateIn(buttonFrame: buttonFrame, buttonTitle: buttonTitle, animationSnapshot: animationSnapshot, textSnapshot: textSnapshot)
+        }
+    }
+
     public func dismissConfirmation() {
         self.confirmationController?.dismissAnimated()
         self.confirmationController = nil
     }
     
     @objc func nextPressed() {
-        guard self.confirmationController == nil else {
+        guard self.confirmationController == nil, !self.inProgress, self.botEntry == nil else {
             return
         }
         let (_, _, number) = self.controllerNode.codeAndNumber

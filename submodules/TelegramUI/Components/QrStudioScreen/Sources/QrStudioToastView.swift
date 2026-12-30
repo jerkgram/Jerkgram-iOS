@@ -153,7 +153,7 @@ final class QrStudioToastView: UIView {
         self.iconView.contentMode = .center
         self.contentView.addSubview(self.iconView)
 
-        self.label.font = UIFont.systemFont(ofSize: 14.0)
+        self.label.font = Font.jerkgram(ofSize: 14.0)
         self.label.numberOfLines = 2
         self.contentView.addSubview(self.label)
 

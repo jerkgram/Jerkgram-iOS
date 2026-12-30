@@ -53,9 +53,9 @@ public enum ChatMessageInstantVideoItemLayoutData {
     case constrained(left: CGFloat, right: CGFloat)
 }
 
-private let textFont = Font.regular(11.0)
-private let nameFont = Font.medium(14.0)
-private let inlineBotPrefixFont = Font.regular(14.0)
+private var textFont: UIFont { Font.regular(11.0) }
+private var nameFont: UIFont { Font.medium(14.0) }
+private var inlineBotPrefixFont: UIFont { Font.regular(14.0) }
 private let inlineBotNameFont = nameFont
 
 public enum ChatMessageInteractiveInstantVideoNodeStatusType {
@@ -161,11 +161,11 @@ public class ChatMessageInteractiveInstantVideoNode: ASDisplayNode {
     public var shouldOpen: () -> Bool = { return true }
     
     public var updateTranscriptionExpanded: ((AudioTranscriptionButtonComponent.TranscriptionState) -> Void)?
-    public var updateTranscriptionText: ((TranscribedText?) -> Void)?
+    public var updateTranscriptionPreview: ((LocalMessageTranscription.Preview?) -> Void)?
     
     public var audioTranscriptionState: AudioTranscriptionButtonComponent.TranscriptionState = .collapsed
-    public var audioTranscriptionText: TranscribedText?
-    private var transcribeDisposable: Disposable?
+    private var transcriptionPreview: LocalMessageTranscription.Preview?
+    private var transcribeDisposable: MetaDisposable?
     public var hasExpandedAudioTranscription: Bool {
         if case .expanded = audioTranscriptionState {
             return true
@@ -276,7 +276,7 @@ public class ChatMessageInteractiveInstantVideoNode: ASDisplayNode {
         let makeDateAndStatusLayout = self.dateAndStatusNode.asyncLayout()
         
         let audioTranscriptionState = self.audioTranscriptionState
-        let audioTranscriptionText = self.audioTranscriptionText
+        let transcriptionPreview = self.transcriptionPreview
         
         let viaBotLayout = TextNode.asyncLayout(self.viaBotNode)
         let makeReplyInfoLayout = ChatMessageReplyInfoNode.asyncLayout(self.replyInfoNode)
@@ -640,7 +640,7 @@ public class ChatMessageInteractiveInstantVideoNode: ASDisplayNode {
             let result = ChatMessageInstantVideoItemLayoutResult(contentSize: contentSize, overflowLeft: 0.0, overflowRight: dateAndStatusOverflow ? 0.0 : (max(0.0, floorToScreenPixels(videoFrame.midX) + 55.0 + dateAndStatusSize.width - videoFrame.width)))
             
             var updatedAudioTranscriptionState: AudioTranscriptionButtonComponent.TranscriptionState?
-            let transcribedText = transcribedText(message: EngineMessage(item.message))
+            let transcribedText = transcribedText(message: EngineMessage(item.message), preview: transcriptionPreview?.textIfCurrent(context: item.context, messageId: item.message.id, stableId: item.message.stableId))
             
             switch audioTranscriptionState {
             case .inProgress:
@@ -649,11 +649,6 @@ public class ChatMessageInteractiveInstantVideoNode: ASDisplayNode {
                 }
             default:
                 break
-            }
-            
-            var updatedTranscriptionText: TranscribedText?
-            if audioTranscriptionText != transcribedText {
-                updatedTranscriptionText = transcribedText
             }
             
             let currentTime = Int32(Date().timeIntervalSince1970)
@@ -668,6 +663,13 @@ public class ChatMessageInteractiveInstantVideoNode: ASDisplayNode {
                         
             return (result, { [weak self] layoutData, animation in
                 if let strongSelf = self {
+                    if let active = strongSelf.transcribeDisposable, let old = strongSelf.item,
+                       old.message.id != item.message.id || old.message.stableId != item.message.stableId || old.context.account.id != item.context.account.id {
+                        strongSelf.transcribeDisposable = nil
+                        strongSelf.transcriptionPreview = nil
+                        strongSelf.updateTranscriptionPreview?(nil)
+                        active.dispose()
+                    }
                     strongSelf.item = item
                     strongSelf.videoFrame = displayVideoFrame
                     strongSelf.appliedForwardInfo = ChatMessageAppliedForwardInfo(messageId: item.message.id, source: forwardSource, authorSignature: forwardAuthorSignature)
@@ -691,10 +693,6 @@ public class ChatMessageInteractiveInstantVideoNode: ASDisplayNode {
                         if previous != updatedAudioTranscriptionState {
                             strongSelf.updateTranscriptionExpanded?(strongSelf.audioTranscriptionState)
                         }
-                    }
-                    if let updatedTranscriptionText = updatedTranscriptionText {
-                        strongSelf.audioTranscriptionText = updatedTranscriptionText
-                        strongSelf.updateTranscriptionText?(strongSelf.audioTranscriptionText)
                     }
                     
                     if let updatedInfoBackgroundImage = updatedInfoBackgroundImage {
@@ -810,7 +808,7 @@ public class ChatMessageInteractiveInstantVideoNode: ASDisplayNode {
                                         }
                                     }
                                 }
-                            }), content: NativeVideoContent(id: .message(item.message.stableId, telegramFile.fileId), userLocation: .peer(item.message.id.peerId), fileReference: .message(message: MessageReference(item.message), media: telegramFile), streamVideo: streamVideo ? .conservative : .none, enableSound: false, fetchAutomatically: false, isAudioVideoMessage: true, captureProtected: item.associatedData.isCopyProtectionEnabled || item.message.isCopyProtected(), storeAfterDownload: nil), priority: item.associatedData.isStandalone ? .overlay : .embedded, autoplay: item.context.sharedContext.energyUsageSettings.autoplayVideo && !isViewOnceMessage)
+                            }), content: NativeVideoContent(id: .message(item.message.stableId, telegramFile.fileId), userLocation: .peer(item.message.id.peerId), fileReference: .message(message: MessageReference(item.message), media: telegramFile), streamVideo: streamVideo ? .conservative : .none, enableSound: false, fetchAutomatically: false, isAudioVideoMessage: true, captureProtected: !(JerkgramProtectedContentPolicy.allowsCapture(options: item.context.account.jerkgramOptions) && JerkgramProtectedContentPolicy.isOrdinaryMessage(item.message)) && (item.associatedData.isCopyProtectionEnabled || item.message.isCopyProtected()), storeAfterDownload: nil), priority: item.associatedData.isStandalone ? .overlay : .embedded, autoplay: item.context.sharedContext.energyUsageSettings.autoplayVideo && !isViewOnceMessage)
                             if let previousVideoNode = previousVideoNode {
                                 videoNode.bounds = previousVideoNode.bounds
                                 videoNode.position = previousVideoNode.position
@@ -1933,77 +1931,82 @@ public class ChatMessageInteractiveInstantVideoNode: ASDisplayNode {
             return
         }
         
-        let transcriptionText = transcribedText(message: EngineMessage(item.message))
-        // On the device (the speech settings, on by default without Premium) no trial is needed; the server's
-        // transcription passes the trial check first (here, or before the device hands a message to the server).
-        if transcriptionText == nil && !LocalMessageTranscription.isEnabled(context: item.context, peerId: item.message.id.peerId) && !self.serverTranscriptionAllowed() {
-            return
-        }
-        
-        var shouldBeginTranscription = false
-        var shouldExpandNow = false
-        
-        if case .expanded = self.audioTranscriptionState {
-            shouldExpandNow = true
-        } else {
-            if let result = transcribedText(message: EngineMessage(item.message)) {
-                shouldExpandNow = true
-                
-                if case let .success(_, isPending) = result {
-                    shouldBeginTranscription = isPending
-                } else {
-                    shouldBeginTranscription = true
-                }
-                // Made the other way than the switch says now: made anew the new way (the guide of 2026-11-24, §8.3). Asked
-                // only when nothing starts anyway (the server's question shows Premium's tooltip).
-                if !shouldBeginTranscription, LocalMessageTranscription.makesAnew(EngineMessage(item.message), context: item.context, serverAllowed: self.serverTranscriptionAllowed()) {
-                    shouldBeginTranscription = true
-                }
-            } else {
-                shouldBeginTranscription = true
-            }
-        }
-        
+        let transcriptionText = transcribedText(message: EngineMessage(item.message), preview: self.transcriptionPreview?.textIfCurrent(context: item.context, messageId: item.message.id, stableId: item.message.stableId))
+        let opening = self.audioTranscriptionState != .expanded
+        let local = opening && LocalMessageTranscription.isEnabled(context: item.context, peerId: item.message.id.peerId)
+        let shouldExpandNow = !opening || transcriptionText != nil
+        let shouldBeginTranscription = opening && (transcriptionText?.requestsTranscription(
+            onDevice: local,
+            remake: LocalMessageTranscription.makesAnew(EngineMessage(item.message), context: item.context, deviceRuns: local, serverAllowed: self.serverTranscriptionAllowed())
+        ) ?? true)
+
         if shouldBeginTranscription {
             if self.transcribeDisposable == nil {
+                if !local {
+                    guard item.message.id.peerId.namespace != Namespaces.Peer.SecretChat else { return }
+                    // A device final or fragment was authorized by makesAnew.
+                    // Failed and pending retries need the same current check
+                    // as a new request, including after a setting change.
+                    switch transcriptionText {
+                    case .success(_, false)?, .interrupted?: break
+                    default: guard self.serverTranscriptionAllowed() else { return }
+                    }
+                }
+                // Install before subscription. A synchronous result may finish
+                // this request and re-enter the node before startStrict returns.
+                let request = MetaDisposable()
+                self.transcribeDisposable = request
                 self.audioTranscriptionState = .inProgress
                 self.requestUpdateLayout(true)
                 
-                if LocalMessageTranscription.isEnabled(context: item.context, peerId: item.message.id.peerId) {
+                if local {
                     // On the device with tinyasr, never the server (the user, 2026-11-24; a secret chat always): a message the device doesn't
                     // write keeps why, which the bubble says. The job outlives this node (the bubble's file node asking
                     // for the same message joins it).
-                    self.transcribeDisposable = (LocalMessageTranscription.shared.transcribe(context: item.context, message: EngineMessage(item.message))
-                    |> deliverOnMainQueue).startStrict(next: { [weak self] outcome in
-                        guard let strongSelf = self else {
+                    request.set((LocalMessageTranscription.shared.transcribe(context: item.context, message: EngineMessage(item.message), preview: { [weak self, weak request] preview in
+                        guard let self, let request, self.transcribeDisposable === request, let item = self.item,
+                              self.transcriptionPreview != preview, preview?.matches(context: item.context, messageId: item.message.id, stableId: item.message.stableId) != false else { return }
+                        self.transcriptionPreview = preview
+                        self.updateTranscriptionPreview?(preview)
+                        self.requestUpdateLayout(true)
+                    }) |> deliverOnMainQueue).startStrict(next: { [weak self, weak request] outcome in
+                        guard let strongSelf = self, let request, strongSelf.transcribeDisposable === request else {
                             return
                         }
-                        strongSelf.transcribeDisposable?.dispose()
                         strongSelf.transcribeDisposable = nil
+                        let hadPreview = strongSelf.transcriptionPreview != nil
+                        strongSelf.transcriptionPreview = nil
+                        strongSelf.updateTranscriptionPreview?(nil)
+                        request.dispose()
                         switch outcome {
                         case .local, .failed:
-                            break
+                            // An error or stale writer may leave the message
+                            // untouched. Its preview still has to disappear.
+                            if hadPreview { strongSelf.requestUpdateLayout(true) }
                         case .cancelled:
                             strongSelf.audioTranscriptionState = .collapsed
+                            strongSelf.updateTranscriptionExpanded?(.collapsed)
                             strongSelf.requestUpdateLayout(true)
                         }
-                    })
+                    }))
                 } else {
-                    LocalMessageTranscription.forgetOnDevice(context: item.context, messageId: item.message.id)
-                    self.transcribeDisposable = (item.context.engine.messages.transcribeAudio(messageId: item.message.id)
-                    |> deliverOnMainQueue).startStrict(next: { [weak self] result in
-                        guard let strongSelf = self else {
+                    request.set((item.context.engine.messages.transcribeAudio(messageId: item.message.id)
+                    |> deliverOnMainQueue).startStrict(next: { [weak self, weak request] result in
+                        guard let strongSelf = self, let request, strongSelf.transcribeDisposable === request else {
                             return
                         }
-                        strongSelf.transcribeDisposable?.dispose()
                         strongSelf.transcribeDisposable = nil
+                        request.dispose()
                         
                         if let item = strongSelf.item, !item.associatedData.isPremium && !item.associatedData.alwaysDisplayTranscribeButton.providedByGroupBoost {
-                            Queue.mainQueue().after(0.1, {
+                            let id = item.message.id
+                            let accountId = item.context.account.id
+                            Queue.mainQueue().after(0.1, { [weak strongSelf] in
+                                guard let strongSelf, strongSelf.item?.message.id == id, strongSelf.item?.context.account.id == accountId else { return }
                                 let _ = strongSelf.presentAudioTranscriptionTooltip(finished: true)
                             })
                         }
-                    })
+                    }))
                 }
             }
         }

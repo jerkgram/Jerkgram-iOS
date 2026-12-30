@@ -4,6 +4,7 @@ import Display
 import SwiftSignalKit
 import TelegramCore
 import AccountContext
+import JerkgramTide
 import UniversalMediaPlayer
 import PeerMessagesMediaPlaylist
 import PeerInfoData
@@ -250,6 +251,15 @@ final class ProfileMusicHandler {
                 return
             }
             self.play(file: first)
+            if let profile = self.location(at: ProfileMusicHandler.playlistId(first)),
+               let window = self.controller?.viewIfLoaded?.window {
+                // Starting inline remains the entire native action when
+                // disabled. A tap never seeds a second playlist.
+                TideHeader.presentMusic(context: self.context, profile: profile, in: window, isCurrent: { [weak self, weak window] in
+                    guard let self, let window else { return false }
+                    return self.controller?.viewIfLoaded?.window === window && self.savedMusicContext === savedMusicContext
+                }, native: {})
+            }
         }))
     }
 
@@ -297,28 +307,44 @@ final class ProfileMusicHandler {
             var initialId: Int32 = listState.files.first.map { ProfileMusicHandler.playlistId($0) } ?? 0
             let canReorder = peerId == context.account.peerId
             var playlistLocation: PeerMessagesPlaylistLocation = .savedMusic(context: savedMusicContext, at: initialId, canReorder: canReorder)
+            var isPlayingProfile = false
             if let (account, stateOrLoading, _) = accountStateAndType, context.account.id == account.id, case let .state(state) = stateOrLoading, let location = state.playlistLocation as? PeerMessagesPlaylistLocation, case let .savedMusic(playingContext, _, _) = location, playingContext.peerId == peerId {
                 if let itemId = state.item.id as? PeerMessagesMediaPlaylistItemId {
                     initialId = itemId.messageId.id
                 }
                 playlistLocation = .savedMusic(context: playingContext, at: initialId, canReorder: canReorder)
+                isPlayingProfile = true
             } else if listState.files.isEmpty {
                 // An answered-empty list has nothing to show (P §5 #3).
                 return
             }
-            Queue.mainQueue().after(0.1) {
-                let musicController = context.sharedContext.makeOverlayAudioPlayerController(
-                    context: context,
-                    chatLocation: .peer(id: peerId),
-                    type: .music,
-                    initialMessageId: EngineMessage.Id(peerId: peerId, namespace: Namespaces.Message.Local, id: initialId),
-                    initialOrder: .regular,
-                    playlistLocation: playlistLocation,
-                    parentNavigationController: controller.navigationController as? NavigationController
-                )
-                musicController.presentsProfilePlaylist = true
-                musicController.navigationPresentation = .flatModal
-                controller.push(musicController)
+            Queue.mainQueue().after(0.1) { [controller] in
+                guard let window = controller.viewIfLoaded?.window else { return }
+                let native = { [weak controller] in
+                    guard let controller, controller.viewIfLoaded?.window === window else { return }
+                    let musicController = context.sharedContext.makeOverlayAudioPlayerController(
+                        context: context,
+                        chatLocation: .peer(id: peerId),
+                        type: .music,
+                        initialMessageId: EngineMessage.Id(peerId: peerId, namespace: Namespaces.Message.Local, id: initialId),
+                        initialOrder: .regular,
+                        playlistLocation: playlistLocation,
+                        parentNavigationController: controller.navigationController as? NavigationController
+                    )
+                    musicController.presentsProfilePlaylist = true
+                    musicController.navigationPresentation = .flatModal
+                    controller.push(musicController)
+                }
+                // A long press on another peer's unplayed list opens its
+                // existing editor. It must not replace the active transport.
+                if isPlayingProfile {
+                    TideHeader.presentMusic(context: context, profile: playlistLocation, in: window, isCurrent: { [weak controller, weak window] in
+                        guard let window else { return false }
+                        return controller?.viewIfLoaded?.window === window
+                    }, native: native)
+                } else if !TideHeader.hasPresentedPlayer {
+                    native()
+                }
             }
         }))
     }

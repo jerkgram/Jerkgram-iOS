@@ -25,6 +25,13 @@ public final class SharedCallAudioContext {
     private var audioOutputStateDisposable: Disposable?
     
     private(set) var audioSessionControl: ManagedAudioSessionControl?
+    private var prefersBuiltInMicrophone: Bool
+
+    func setPrefersBuiltInMicrophone(_ enabled: Bool) {
+        guard !self.isRetired, self.prefersBuiltInMicrophone != enabled else { return }
+        self.prefersBuiltInMicrophone = enabled
+        self.audioSessionControl?.setPrefersBuiltInMicrophone(enabled)
+    }
     
     private let isAudioSessionActivePromise = Promise<Bool>(false)
     private var isAudioSessionActive: Signal<Bool, NoError> {
@@ -66,7 +73,7 @@ public final class SharedCallAudioContext {
         return appConfiguration.data?[self.legacyBehaviorKillswitchKey] != nil
     }
 
-    static func get(audioSession: ManagedAudioSession, callKitIntegration: CallKitIntegration?, defaultToSpeaker: Bool = false, reuseCurrent: Bool = false, enableMicrophone: Bool = true, legacyBehavior: Bool = false) -> SharedCallAudioContext {
+    static func get(audioSession: ManagedAudioSession, callKitIntegration: CallKitIntegration?, defaultToSpeaker: Bool = false, reuseCurrent: Bool = false, enableMicrophone: Bool = true, prefersBuiltInMicrophone: Bool = false, legacyBehavior: Bool = false) -> SharedCallAudioContext {
         // Devices read the switch at creation, so it must be applied before the context is built.
         OngoingCallContext.AudioDevice.setLegacyBehaviorEnabled(legacyBehavior)
         
@@ -79,6 +86,7 @@ public final class SharedCallAudioContext {
         // context activates through ManagedAudioSession. The killswitch restores unconditional
         // reuse.
         if let current = self.current, reuseCurrent, legacyBehavior || current.callKitIntegration === callKitIntegration {
+            current.setPrefersBuiltInMicrophone(enableMicrophone && prefersBuiltInMicrophone)
             // The reused context was configured for the call that created it (a 1:1 audio call
             // defaults to the receiver), so without this the caller's defaultToSpeaker is dropped
             // and a group call silently inherits the earpiece.
@@ -91,7 +99,7 @@ public final class SharedCallAudioContext {
             return current
         }
         let previous = self.current
-        let context = SharedCallAudioContext(audioSession: audioSession, callKitIntegration: callKitIntegration, defaultToSpeaker: defaultToSpeaker, enableMicrophone: enableMicrophone)
+        let context = SharedCallAudioContext(audioSession: audioSession, callKitIntegration: callKitIntegration, defaultToSpeaker: defaultToSpeaker, enableMicrophone: enableMicrophone, prefersBuiltInMicrophone: prefersBuiltInMicrophone)
         self.current = context
         // A finished call's device kept running until its PresentationCallImpl was released and
         // kept following the process-wide CallKit activation signal. A redial inside that window
@@ -133,8 +141,9 @@ public final class SharedCallAudioContext {
         self.audioSessionDisposable = nil
     }
     
-    private init(audioSession: ManagedAudioSession, callKitIntegration: CallKitIntegration?, defaultToSpeaker: Bool = false, enableMicrophone: Bool = true) {
+    private init(audioSession: ManagedAudioSession, callKitIntegration: CallKitIntegration?, defaultToSpeaker: Bool = false, enableMicrophone: Bool = true, prefersBuiltInMicrophone: Bool) {
         self.callKitIntegration = callKitIntegration
+        self.prefersBuiltInMicrophone = enableMicrophone && prefersBuiltInMicrophone
         
         // Align the shared WebRTC audio session configuration with the one ManagedAudioSession
         // installs for .voiceCall. When the two differ, the audio device module calls
@@ -172,13 +181,15 @@ public final class SharedCallAudioContext {
         }
         
         var didReceiveAudioOutputs = false
-        self.audioSessionDisposable = audioSession.push(audioSessionType: enableMicrophone ? .voiceCall : .play(mixWithOthers: true), manualActivate: { [weak self] control in
+        self.audioSessionDisposable = audioSession.push(audioSessionType: enableMicrophone ? .voiceCall : .play(mixWithOthers: true), prefersBuiltInMicrophone: self.prefersBuiltInMicrophone, manualActivate: { [weak self] control in
             Queue.mainQueue().async {
                 guard let self, !self.isRetired else {
                     return
                 }
                 let previousControl = self.audioSessionControl
                 self.audioSessionControl = control
+                // A handoff can precede this callback on the main queue.
+                control.setPrefersBuiltInMicrophone(self.prefersBuiltInMicrophone)
                 
                 if previousControl == nil, let audioSessionControl = self.audioSessionControl {
                     if let callKitIntegration = self.callKitIntegration {

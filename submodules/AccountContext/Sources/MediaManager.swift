@@ -274,6 +274,9 @@ public protocol MediaManager: AnyObject {
     
     func setPlaylist(_ playlist: (AccountContext, SharedMediaPlaylist)?, type: MediaManagerPlayerType, control: SharedMediaPlayerControlAction)
     func playlistControl(_ control: SharedMediaPlayerControlAction, type: MediaManagerPlayerType?)
+    /// Match the exact foreground transport on the main queue before using
+    /// an action that originated on a potentially stale player surface.
+    func isCurrentMusicItem(account: Account, type: MediaManagerPlayerType, state: SharedMediaPlayerItemPlaybackState) -> Bool
     
     func filteredPlaylistState(accountId: AccountRecordId, playlistId: SharedMediaPlaylistId, itemId: SharedMediaPlaylistItemId, type: MediaManagerPlayerType) -> Signal<SharedMediaPlayerItemPlaybackState?, NoError>
     func filteredPlayerAudioLevelEvents(accountId: AccountRecordId, playlistId: SharedMediaPlaylistId, itemId: SharedMediaPlaylistItemId, type: MediaManagerPlayerType) -> Signal<Float, NoError>
@@ -288,6 +291,7 @@ public protocol MediaManager: AnyObject {
         resumeData: AudioRecorderResumeData?,
         beginWithTone: Bool,
         pauseMusicOnRecording: Bool,
+        prefersBuiltInMicrophone: Bool,
         applicationBindings: TelegramApplicationBindings,
         beganWithTone: @escaping (Bool) -> Void
     ) -> Signal<ManagedAudioRecorder?, NoError>

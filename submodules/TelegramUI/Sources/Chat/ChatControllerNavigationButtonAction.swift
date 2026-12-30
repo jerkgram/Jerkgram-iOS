@@ -360,6 +360,12 @@ extension ChatControllerImpl {
                                     }
                                 }))
                             }
+                            if case .user? = canClearForEveryone, strongSelf.chatLocation.threadId == nil,
+                               let action = retainedConversationAction(context: strongSelf.context, peer: EnginePeer(chatPeer), peerName: EnginePeer(mainPeer).compactDisplayTitle, present: { [weak self] screen in
+                                   self?.present(screen, in: .window(.root))
+                               }, finish: {}) {
+                                actions.append(action)
+                            }
                         }
                         
                         if canClearCache {

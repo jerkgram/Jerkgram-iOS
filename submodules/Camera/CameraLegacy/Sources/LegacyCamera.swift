@@ -699,7 +699,7 @@ private final class CameraContext {
         
         let previewOrientation = self.simplePreviewView?.videoPreviewLayer.connection?.videoOrientation ?? .portrait
         if self.initialConfiguration.isRoundVideo {
-            return mainDeviceContext.output.startRecording(mode: .roundVideo, orientation: cameraRecordsRoundVideoInPreviewOrientation ? previewOrientation : .portrait, additionalOutput: self.additionalDeviceContext?.output)
+            return mainDeviceContext.output.startRecording(mode: .roundVideo, position: self.positionValue, orientation: cameraRecordsRoundVideoInPreviewOrientation ? previewOrientation : .portrait, additionalOutput: self.additionalDeviceContext?.output, recordingQueue: self.queue)
         } else {
             let orientation = captureOrientation?.avCaptureVideoOrientation ?? previewOrientation
             if let additionalDeviceContext = self.additionalDeviceContext {
@@ -1012,9 +1012,13 @@ final class LegacyCamera: CameraProtocol {
                 if let context = self.contextRef?.takeUnretainedValue() {
                     disposable.set(context.startRecording(orientation: orientation).start(next: { value in
                         subscriber.putNext(value)
+                    }, error: { error in
+                        subscriber.putError(error)
                     }, completed: {
                         subscriber.putCompletion()
                     }))
+                } else {
+                    subscriber.putError(.videoRecorderInitializationError)
                 }
             }
             return disposable

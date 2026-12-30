@@ -1615,14 +1615,14 @@ func openResolvedUrlImpl(
             |> deliverOnMainQueue).startStandalone(next: { [navigationController] exists in
                 if exists {
                     let storyContent = SingleStoryContentContextImpl(context: context, storyId: EngineStoryId(peerId: peerId, id: id), readGlobally: true)
-                    let _ = (storyContent.state
+                    let opening = StoryViewerOpening(context: context, content: storyContent)
+                    let _ = (opening.state
                     |> take(1)
                     |> deliverOnMainQueue).startStandalone(next: { [weak navigationController] _ in
                         let transitionIn: StoryContainerScreen.TransitionIn? = nil
                         
                         let storyContainerScreen = StoryContainerScreen(
-                            context: context,
-                            content: storyContent,
+                            opening: opening,
                             transitionIn: transitionIn,
                             transitionOut: { _, _ in
                                 let transitionOut: StoryContainerScreen.TransitionOut? = nil
@@ -1631,6 +1631,7 @@ func openResolvedUrlImpl(
                             }
                         )
                         navigationController?.pushViewController(storyContainerScreen)
+                    }, completed: {
                         completion?()
                     })
                 } else {

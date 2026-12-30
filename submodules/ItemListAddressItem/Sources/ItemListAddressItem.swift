@@ -85,12 +85,12 @@ public final class ItemListAddressItem: ListViewItem, ItemListItem {
     }
 }
 
-private let labelFont = Font.regular(14.0)
-private let textFont = Font.regular(17.0)
-private let textBoldFont = Font.medium(17.0)
-private let textItalicFont = Font.italic(17.0)
-private let textBoldItalicFont = Font.semiboldItalic(17.0)
-private let textFixedFont = Font.regular(17.0)
+private var labelFont: UIFont { Font.regular(14.0) }
+private var textFont: UIFont { Font.regular(17.0) }
+private var textBoldFont: UIFont { Font.medium(17.0) }
+private var textItalicFont: UIFont { Font.italic(17.0) }
+private var textBoldItalicFont: UIFont { Font.semiboldItalic(17.0) }
+private var textFixedFont: UIFont { Font.regular(17.0) }
 
 public class ItemListAddressItemNode: ListViewItemNode {
     let labelNode: TextNode

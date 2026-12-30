@@ -20,232 +20,27 @@ import DeviceAccess
 import LibYuvBinding
 import TelegramUIPreferences
 
-private final class GhostBaseCallBackdropView:
-    UIView {
+// The controller survives dismissal to chat and PiP. Its tracing view is
+// UIKit-backed, so use the existing call container's actual window lifetime.
+final class PrivateCallContainerView: UIView {
+    var onBackdropVisibilityChanged: ((Bool) -> Void)?
+    var applicationInForeground = false {
+        didSet {
+            self.updateBackdropVisibility()
+        }
+    }
+    private var backdropVisible = false
 
-    private let imageView =
-        UIImageView()
-
-    private let gradientLayer =
-        CAGradientLayer()
-
-    private let blurView =
-        UIVisualEffectView(effect: nil)
-
-    private let tintView =
-        UIView()
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-
-        self.isUserInteractionEnabled =
-            false
-
-        self.clipsToBounds = true
-
-        self.imageView.contentMode =
-            .scaleAspectFill
-
-        self.imageView.clipsToBounds =
-            true
-
-        self.layer.addSublayer(
-            self.gradientLayer
-        )
-
-        self.addSubview(
-            self.imageView
-        )
-
-        self.addSubview(
-            self.blurView
-        )
-
-        self.addSubview(
-            self.tintView
-        )
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        self.updateBackdropVisibility()
     }
 
-    required init?(coder: NSCoder) {
-        preconditionFailure()
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-
-        self.gradientLayer.frame =
-            self.bounds
-
-        self.imageView.frame =
-            self.bounds
-
-        self.blurView.frame =
-            self.bounds
-
-        self.tintView.frame =
-            self.bounds
-    }
-
-    func update(
-        peer: EnginePeer,
-        avatarImage: UIImage?,
-        context: AccountContext,
-        presentationData:
-            PresentationData
-    ) -> Bool {
-        guard let settings =
-            GhostBaseProfileBlurSettings
-                .loadEnabled()
-        else {
-            self.isHidden = true
-            return false
-        }
-
-        let isDark =
-            presentationData
-                .theme
-                .overallDarkAppearance
-
-        let reduced =
-            settings.reducedBlur
-            || UIAccessibility
-                .isReduceTransparencyEnabled
-            || ProcessInfo
-                .processInfo
-                .isLowPowerModeEnabled
-
-        self.blurView.effect =
-            UIBlurEffect(
-                style:
-                    isDark
-                    ? .systemUltraThinMaterialDark
-                    : .systemUltraThinMaterialLight
-            )
-
-        var colors:
-            (UIColor, UIColor)?
-
-        if !settings.avatarBlurInProfile {
-            if let status =
-                peer.emojiStatus,
-               case let .starGift(
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    innerColor,
-                    outerColor,
-                    _,
-                    _
-               ) = status.content {
-
-                colors = (
-                    UIColor(
-                        rgb:
-                            UInt32(
-                                bitPattern:
-                                    innerColor
-                            )
-                    ),
-                    UIColor(
-                        rgb:
-                            UInt32(
-                                bitPattern:
-                                    outerColor
-                            )
-                    )
-                )
-            } else if let profileColor =
-                peer.effectiveProfileColor {
-
-                let profileColors =
-                    context
-                        .peerNameColors
-                        .getProfile(
-                            profileColor,
-                            dark: isDark
-                        )
-
-                colors = (
-                    profileColors.main,
-                    profileColors.secondary
-                        ?? profileColors.main
-                )
-            }
-        }
-
-        if let colors {
-            self.gradientLayer.isHidden =
-                false
-
-            self.gradientLayer.colors = [
-                colors.0.cgColor,
-                colors.1.cgColor
-            ]
-
-            self.gradientLayer.startPoint =
-                CGPoint(
-                    x: 0.15,
-                    y: 0.0
-                )
-
-            self.gradientLayer.endPoint =
-                CGPoint(
-                    x: 0.85,
-                    y: 1.0
-                )
-
-            self.imageView.image = nil
-
-            self.backgroundColor =
-                colors.0
-
-            self.tintView.backgroundColor =
-                settings.tintEnabled
-                ? colors.0
-                    .withAlphaComponent(
-                        reduced
-                        ? 0.03
-                        : 0.05
-                    )
-                : UIColor.black
-                    .withAlphaComponent(
-                        reduced
-                        ? 0.02
-                        : 0.03
-                    )
-        } else if let avatarImage {
-            self.gradientLayer.isHidden =
-                true
-
-            self.imageView.image =
-                avatarImage
-
-            self.backgroundColor =
-                .black
-
-            self.tintView.backgroundColor =
-                settings.tintEnabled
-                ? UIColor.black
-                    .withAlphaComponent(
-                        reduced
-                        ? 0.03
-                        : 0.06
-                    )
-                : UIColor.black
-                    .withAlphaComponent(
-                        reduced
-                        ? 0.02
-                        : 0.04
-                    )
-        } else {
-            self.isHidden = true
-            return false
-        }
-
-        self.isHidden = false
-        return true
+    private func updateBackdropVisibility() {
+        let visible = self.applicationInForeground && self.window != nil
+        guard visible != self.backdropVisible else { return }
+        self.backdropVisible = visible
+        self.onBackdropVisibilityChanged?(visible)
     }
 }
 
@@ -263,9 +58,7 @@ final class CallControllerNodeV2: ViewControllerTracingNode, CallControllerNodeP
     private let statusBar: StatusBar
     private let call: PresentationCall
     
-    private let containerView: UIView
-    private let ghostBaseBackdropView:
-        GhostBaseCallBackdropView
+    private let containerView: PrivateCallContainerView
     private let callScreen: PrivateCallScreen
     private var callScreenState: PrivateCallScreen.State?
     
@@ -307,8 +100,14 @@ final class CallControllerNodeV2: ViewControllerTracingNode, CallControllerNodeP
     private var deviceOrientation: UIDeviceOrientation?
     private var deviceOrientationObserver: NSObjectProtocol?
     
+    private var backdrop: ProfileCallBackdrop?
+    private var backdropStyle: CallBackgroundStyle?
+    private var backdropObservers: [NSObjectProtocol] = []
+    private var backdropPreference: Disposable?
+    private var backdropTheme: Disposable?
+    private var backdropIsDark = false
     private var currentPeer: EnginePeer?
-    private var peerAvatarDisposable: Disposable?
+    private var peerAvatarDisposable: MetaDisposable?
     
     private var availableAudioOutputs: [AudioSessionOutput]?
     private var currentAudioOutput: AudioSessionOutput?
@@ -348,27 +147,14 @@ final class CallControllerNodeV2: ViewControllerTracingNode, CallControllerNodeP
         self.statusBar = statusBar
         self.call = call
         
-        self.containerView = UIView()
+        self.containerView = PrivateCallContainerView()
         self.containerView.clipsToBounds = true
-
-        self.ghostBaseBackdropView =
-            GhostBaseCallBackdropView(
-                frame: .zero
-            )
-
         self.callScreen = PrivateCallScreen()
         
         super.init()
         
         self.view.addSubview(self.containerView)
-
-        self.containerView.addSubview(
-            self.ghostBaseBackdropView
-        )
-
-        self.containerView.addSubview(
-            self.callScreen
-        )
+        self.containerView.addSubview(self.callScreen)
         
         // UIKit posts orientation changes only while someone generates them; the camera capturer
         // does so only while the local camera is on, and the remote video must follow the phone
@@ -476,6 +262,20 @@ final class CallControllerNodeV2: ViewControllerTracingNode, CallControllerNodeP
             enableVideoSharpening: enableVideoSharpening
         )
         
+        self.containerView.onBackdropVisibilityChanged = { [weak self] visible in
+            guard let self else { return }
+            if visible {
+                self.backdropPreference = (self.call.context.jerkgramGlass.styles
+                |> deliverOnMainQueue).startStrict(next: { [weak self] style in
+                    self?.setProfileBackground(style)
+                })
+            } else {
+                self.backdropPreference?.dispose()
+                self.backdropPreference = nil
+                self.setProfileBackground(nil)
+            }
+        }
+
         self.isMicrophoneMutedDisposable = (call.isMuted
         |> deliverOnMainQueue).startStrict(next: { [weak self] isMuted in
             guard let self, var callScreenState = self.callScreenState else {
@@ -538,11 +338,10 @@ final class CallControllerNodeV2: ViewControllerTracingNode, CallControllerNodeP
         })
         
         self.applicationInForegroundDisposable = (self.sharedContext.applicationBindings.applicationInForeground
-        |> filter { $0 }
-        |> deliverOnMainQueue).startStrict(next: { [weak self] _ in
-            guard let self else {
-                return
-            }
+        |> deliverOnMainQueue).startStrict(next: { [weak self] foreground in
+            guard let self else { return }
+            self.containerView.applicationInForeground = foreground
+            guard foreground else { return }
             if self.callScreen.isPictureInPictureRequested {
                 Queue.mainQueue().after(0.5, { [weak self] in
                     guard let self else {
@@ -570,6 +369,11 @@ final class CallControllerNodeV2: ViewControllerTracingNode, CallControllerNodeP
     }
     
     deinit {
+        self.backdropPreference?.dispose()
+        self.backdropTheme?.dispose()
+        for observer in self.backdropObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
         if let deviceOrientationObserver = self.deviceOrientationObserver {
             NotificationCenter.default.removeObserver(deviceOrientationObserver)
         }
@@ -1015,31 +819,68 @@ final class CallControllerNodeV2: ViewControllerTracingNode, CallControllerNodeP
         }
     }
     
-    private func updateGhostBaseBackdrop(
-        peer: EnginePeer,
-        avatarImage: UIImage?
-    ) {
-        let enabled =
-            self.ghostBaseBackdropView
-                .update(
-                    peer: peer,
-                    avatarImage:
-                        avatarImage,
-                    context:
-                        self.call.context,
-                    presentationData:
-                        self.presentationData
-                )
-
-        self.callScreen
-            .ghostBaseBackdropEnabled =
-            enabled
-    }
-
     func updatePeer(accountPeer: EnginePeer, peer: EnginePeer, hasOther: Bool) {
         self.updatePeer(peer: peer)
     }
     
+    private func setProfileBackground(_ style: CallBackgroundStyle?) {
+        if let style {
+            let wasActive = self.backdropStyle != nil
+            self.backdropStyle = style
+            if wasActive {
+                self.refreshProfileBackground()
+                return
+            }
+            self.backdropIsDark = self.presentationData.theme.overallDarkAppearance
+            for name in [UIAccessibility.reduceTransparencyStatusDidChangeNotification, Notification.Name.NSProcessInfoPowerStateDidChange] {
+                self.backdropObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    self?.refreshProfileBackground()
+                })
+            }
+            self.backdropTheme = (self.sharedContext.presentationData
+            |> map { $0.theme.overallDarkAppearance }
+            |> distinctUntilChanged
+            |> deliverOnMainQueue).startStrict(next: { [weak self] dark in
+                self?.backdropIsDark = dark
+                self?.refreshProfileBackground()
+            })
+        } else if self.backdropStyle != nil {
+            self.backdropStyle = nil
+            self.backdropTheme?.dispose()
+            self.backdropTheme = nil
+            for observer in self.backdropObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            self.backdropObservers.removeAll()
+            self.refreshProfileBackground()
+        }
+    }
+
+    private func refreshProfileBackground() {
+        if let style = self.backdropStyle, let peer = self.currentPeer, !UIAccessibility.isReduceTransparencyEnabled {
+            let colors = style.colors(peer: peer, context: self.call.context, dark: self.backdropIsDark)
+            let avatar = self.callScreenState?.avatarImage
+            if colors != nil || avatar != nil {
+                let view: ProfileCallBackdrop
+                if let existing = self.backdrop {
+                    view = existing
+                } else {
+                    view = ProfileCallBackdrop(frame: self.containerView.bounds)
+                    self.containerView.insertSubview(view, belowSubview: self.callScreen)
+                    self.backdrop = view
+                    self.callScreen.setProfileBackgroundVisible(true)
+                }
+                view.update(avatar: avatar, colors: colors, dark: self.backdropIsDark, style: style)
+                return
+            }
+        }
+        if let backdrop = self.backdrop {
+            backdrop.removeFromSuperview()
+            self.backdrop = nil
+            self.callScreen.setProfileBackgroundVisible(false)
+        }
+    }
+
     private func updatePeer(peer: EnginePeer) {
         guard var callScreenState = self.callScreenState else {
             return
@@ -1047,56 +888,58 @@ final class CallControllerNodeV2: ViewControllerTracingNode, CallControllerNodeP
         callScreenState.name = peer.displayTitle(strings: self.presentationData.strings, displayOrder: self.presentationData.nameDisplayOrder)
         callScreenState.shortName = peer.compactDisplayTitle
         
-        if (self.currentPeer?.smallProfileImage != peer.smallProfileImage) || self.callScreenState?.avatarImage == nil {
-            self.peerAvatarDisposable?.dispose()
-            
-            let size = CGSize(width: 128.0, height: 128.0)
-            if let representation = peer.largeProfileImage, let signal = peerAvatarImage(account: self.call.context.account, peerReference: PeerReference(peer), authorOfMessage: nil, representation: representation, displayDimensions: size, synchronousLoad: self.callScreenState?.avatarImage == nil) {
-                self.peerAvatarDisposable = (signal
-                |> deliverOnMainQueue).startStrict(next: { [weak self] imageVersions in
-                    guard let self else {
-                        return
-                    }
-                    let image = imageVersions?.0
-                    if let image {
-                        callScreenState.avatarImage =
-                            image
-
-                        self.callScreenState =
-                            callScreenState
-
-                        self.updateGhostBaseBackdrop(
-                            peer: peer,
-                            avatarImage: image
-                        )
-
-                        self.update(
-                            transition: .immediate
-                        )
-                    }
-                })
-            } else {
-                let image = generateImage(size, rotatedContext: { size, context in
-                    context.clear(CGRect(origin: CGPoint(), size: size))
-                    drawPeerAvatarLetters(context: context, size: size, font: avatarPlaceholderFont(size: 50.0), letters: peer.displayLetters, peerId: peer.id, nameColor: peer.nameColor)
-                })!
-                callScreenState.avatarImage = image
-                self.callScreenState = callScreenState
-                self.update(transition: .immediate)
-            }
-        }
+        let loadSynchronously = callScreenState.avatarImage == nil
+        let representation = peer.largeProfileImage
+        let avatarChanged = self.currentPeer?.id != peer.id || self.currentPeer?.largeProfileImage != representation ||
+            (representation == nil && (self.currentPeer?.displayLetters != peer.displayLetters || self.currentPeer?.nameColor != peer.nameColor))
         self.currentPeer = peer
-
-        self.updateGhostBaseBackdrop(
-            peer: peer,
-            avatarImage:
-                callScreenState.avatarImage
-        )
-        
+        if avatarChanged {
+            self.peerAvatarDisposable?.dispose()
+            self.peerAvatarDisposable = nil
+            callScreenState.avatarImage = nil
+        }
         if callScreenState != self.callScreenState {
             self.callScreenState = callScreenState
             self.update(transition: .immediate)
         }
+        if self.backdropStyle != nil {
+            self.refreshProfileBackground()
+        }
+        guard callScreenState.avatarImage == nil, self.peerAvatarDisposable == nil else { return }
+        let size = CGSize(width: 128.0, height: 128.0)
+        if let representation, let signal = peerAvatarImage(account: self.call.context.account, peerReference: PeerReference(peer), authorOfMessage: nil, representation: representation, displayDimensions: size, synchronousLoad: loadSynchronously) {
+            // Reserve the slot before starting. A cache hit can complete inline,
+            // and a second peer update can arrive while a remote image is pending.
+            let request = MetaDisposable()
+            self.peerAvatarDisposable = request
+            request.set((signal
+            |> deliverOnMainQueue).startStrict(next: { [weak self, weak request] imageVersions in
+                guard let self, let request, self.peerAvatarDisposable === request, let image = imageVersions?.0 else {
+                    return
+                }
+                self.applyPeerAvatar(image)
+            }, completed: { [weak self, weak request] in
+                guard let self, let request, self.peerAvatarDisposable === request else { return }
+                self.peerAvatarDisposable = nil
+                request.dispose()
+            }))
+        } else if let image = generateImage(size, rotatedContext: { size, context in
+            context.clear(CGRect(origin: CGPoint(), size: size))
+            drawPeerAvatarLetters(context: context, size: size, font: avatarPlaceholderFont(size: 50.0), letters: peer.displayLetters, peerId: peer.id, nameColor: peer.nameColor)
+        }) {
+            self.applyPeerAvatar(image)
+        }
+    }
+
+    private func applyPeerAvatar(_ image: UIImage) {
+        // Merge only the image. Mute, video and lifecycle can change during delivery.
+        guard var state = self.callScreenState, state.avatarImage !== image else { return }
+        state.avatarImage = image
+        self.callScreenState = state
+        if self.backdropStyle != nil {
+            self.refreshProfileBackground()
+        }
+        self.update(transition: .immediate)
     }
 
     func animateIn() {
@@ -1142,6 +985,21 @@ final class CallControllerNodeV2: ViewControllerTracingNode, CallControllerNodeP
     }
     
     func animateOutToGroupChat(completion: @escaping () -> Void) -> CallController.AnimateOutToGroupChat {
+        // VideoChatScreen reparents this container during the native fade.
+        // Never restart the private call's backdrop in the receiving window.
+        self.containerView.onBackdropVisibilityChanged = nil
+        self.backdropPreference?.dispose()
+        self.backdropPreference = nil
+        self.backdropTheme?.dispose()
+        self.backdropTheme = nil
+        self.backdropStyle = nil
+        for observer in self.backdropObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        self.backdropObservers.removeAll()
+        if let backdrop = self.backdrop {
+            UIView.animate(withDuration: 0.25) { backdrop.alpha = 0.0 }
+        }
         self.callScreen.animateOutToGroupChat(completion: completion)
         
         let takeSource = self.callScreen.takeIncomingVideoLayer()
@@ -1232,16 +1090,6 @@ final class CallControllerNodeV2: ViewControllerTracingNode, CallControllerNodeP
                 self.dismissedInteractively?()
             }
         })
-        transition.updateFrame(
-            view:
-                self.ghostBaseBackdropView,
-            frame:
-                CGRect(
-                    origin: CGPoint(),
-                    size: layout.size
-                )
-        )
-
         transition.updateFrame(view: self.callScreen, frame: CGRect(origin: CGPoint(), size: layout.size))
         
         if var callScreenState = self.callScreenState {

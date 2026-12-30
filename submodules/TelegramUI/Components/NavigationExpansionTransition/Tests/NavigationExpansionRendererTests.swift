@@ -64,6 +64,7 @@ private final class FakeDestination: NavigationExpansionDestinationProviding {
     let titleView = UIView(frame: CGRect(x: 0.0, y: 0.0, width: 158.0, height: 34.0))
     let statusView = UIView(frame: CGRect(x: 0.0, y: 0.0, width: 130.0, height: 20.0))
     let avatarView = UIView()
+    var decoration: UIView?
     let buttons = (0 ..< 4).map { _ in UIView() }
     /// Each button's platter, drawn elsewhere (the profile's are shapes in a blur's mask).
     let platters = (0 ..< 4).map { _ in UIView() }
@@ -132,7 +133,7 @@ private final class FakeDestination: NavigationExpansionDestinationProviding {
             NavigationExpansionLabel(view: self.titleView, textCenter: CGPoint(x: 79.0, y: 17.0), textSize: CGSize(width: 158.0, height: 34.0), screenCenter: g.labels[0].destinationCenter, coloring: .multiply([self.titleView.layer], .white)),
             NavigationExpansionLabel(view: self.statusView, textCenter: CGPoint(x: 65.0, y: 10.0), textSize: CGSize(width: 130.0, height: 20.0), screenCenter: g.labels[1].destinationCenter, coloring: .multiply([self.statusView.layer], .white), followers: self.statusFollowers, fadingFollowers: self.statusFadingFollowers)
         ].prefix(self.lentLabelCount)
-        return NavigationExpansionDestinationLoan(avatar: g.avatar, photo: g.photo, avatarView: self.avatarView, avatarRestFrame: self.path == .photo ? g.photo! : g.avatar!, labels: Array(labels), labelColors: labels.map { _ in .white }, carriedEdge: g.carriedEdge, appearingViews: self.buttons, appearingCompanions: self.platters.map { [$0] }, overlayViews: self.overlays, frontViews: self.fronts, backgroundViews: [self.background], listViews: [self.list], pageViews: self.pageViews, pageEdgeViews: self.pageEdgeViews, landingViews: self.landingViews, patternViews: [], glassTint: .purple, screenCornerRadii: self.screenCornerRadii, backButtonFrame: CGRect(x: 16.0, y: 64.0, width: 44.0, height: 44.0), avatarCornerFraction: self.avatarCornerFraction, photoTailLayers: self.photoTailLayers, photoShapeLayers: self.photoShapeLayers, photoTailExtent: self.photoTailExtent, holdsHeader: self.holdsHeader)
+        return NavigationExpansionDestinationLoan(avatar: g.avatar, photo: g.photo, avatarView: self.avatarView, avatarRestFrame: self.path == .photo ? g.photo! : g.avatar!, avatarDecorationView: self.decoration, labels: Array(labels), labelColors: labels.map { _ in .white }, carriedEdge: g.carriedEdge, appearingViews: self.buttons, appearingCompanions: self.platters.map { [$0] }, overlayViews: self.overlays, frontViews: self.fronts, backgroundViews: [self.background], listViews: [self.list], pageViews: self.pageViews, pageEdgeViews: self.pageEdgeViews, landingViews: self.landingViews, patternViews: [], glassTint: .purple, screenCornerRadii: self.screenCornerRadii, backButtonFrame: CGRect(x: 16.0, y: 64.0, width: 44.0, height: 44.0), avatarCornerFraction: self.avatarCornerFraction, photoTailLayers: self.photoTailLayers, photoShapeLayers: self.photoShapeLayers, photoTailExtent: self.photoTailExtent, holdsHeader: self.holdsHeader)
     }
 
     func returnExpansionDestination() {
@@ -1287,6 +1288,42 @@ final class NavigationExpansionRendererTests: XCTestCase {
             renderer.end(atTop: atTop)
             XCTAssertEqual(landing.transform, CGAffineTransform(scaleX: 0.9, y: 0.9))
             XCTAssertNil(landing.layer.animation(forKey: "navigationExpansion.transform"))
+        }
+    }
+
+    func test_decoration_sharesAvatarMotionOutsideTheMaskAndLeavesOnEnd() {
+        for opening in [true, false] {
+            for atTop in [true, false] {
+                let decoration = UIView(frame: makeExpansionGeometry().avatar!)
+                decoration.bounds.origin = CGPoint(x: 60, y: 120)
+                let (renderer, _, _, source, destination) = self.make(opening: opening, configure: {
+                    $0.decoration = decoration
+                })
+                let wrapper = renderer.photoMaskForTesting.wrapper
+                XCTAssertNotNil(decoration.superview)
+                XCTAssertTrue(decoration.layer.superlayer === wrapper.superlayer)
+                XCTAssertNil(decoration.layer.mask)
+                for time: CGFloat in [0.0, 0.2, 0.7, 1.0] {
+                    renderer.update(time: time, isOpening: opening, pose: .none)
+                    XCTAssertEqual(decoration.layer.position, wrapper.position)
+                    XCTAssertTrue(CATransform3DEqualToTransform(decoration.layer.transform, wrapper.transform))
+                    XCTAssertEqual(decoration.alpha + source.avatarView.alpha, 1.0, accuracy: 0.001)
+                }
+                renderer.animate(timeline: self.timeline(from: opening ? 0 : 1, to: opening ? 1 : 0, opening: opening))
+                for key in ["navigationExpansion.position", "navigationExpansion.transform"] {
+                    let motion = wrapper.animation(forKey: key) as? CAKeyframeAnimation
+                    let attached = decoration.layer.animation(forKey: key) as? CAKeyframeAnimation
+                    XCTAssertNotNil(motion?.values)
+                    XCTAssertEqual(motion?.values as? [NSValue], attached?.values as? [NSValue])
+                    XCTAssertEqual(motion?.keyTimes, attached?.keyTimes)
+                }
+                renderer.end(atTop: atTop)
+                XCTAssertNil(decoration.superview)
+                XCTAssertEqual(destination.returns, 1)
+                for key in ["navigationExpansion.position", "navigationExpansion.transform", "navigationExpansion.opacity"] {
+                    XCTAssertNil(decoration.layer.animation(forKey: key))
+                }
+            }
         }
     }
 

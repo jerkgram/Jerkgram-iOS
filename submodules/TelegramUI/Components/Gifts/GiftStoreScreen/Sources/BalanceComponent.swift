@@ -41,8 +41,8 @@ final class BalanceComponent: Component {
         private var component: BalanceComponent?
         private var componentState: EmptyComponentState?
         
-        private var starsBalance: Int64 = 0
-        private var tonBalance: Int64 = 0
+        private var starsBalance = JerkgramLocalStarsBalance.Presentation(native: .zero)
+        private var tonBalance = JerkgramLocalGramBalance.Presentation(native: 0)
         private var balanceDisposable: Disposable?
                         
         override public init(frame: CGRect) {
@@ -72,19 +72,25 @@ final class BalanceComponent: Component {
             defer {
                 self.isUpdating = false
             }
+            if self.component?.context !== component.context {
+                self.balanceDisposable?.dispose()
+                self.balanceDisposable = nil
+                self.starsBalance = .init(native: .zero)
+                self.tonBalance = .init(native: 0)
+            }
             self.component = component
             self.componentState = state
             
             if self.balanceDisposable == nil {
                 if let starsContext = component.context.starsContext {
                     self.balanceDisposable = combineLatest(queue: Queue.mainQueue(),
-                        starsContext.state,
-                        JerkgramLocalGramBalance.displayedBalance(accountPeerId: component.context.account.peerId.toInt64(), native: giftGramsBalance(context: component.context))
+                        JerkgramLocalStarsBalance.amounts(accountPeerId: component.context.account.jerkgramPreferenceId, native: starsContext.state |> map { $0?.balance ?? .zero }),
+                        JerkgramLocalGramBalance.presentation(accountPeerId: component.context.account.jerkgramPreferenceId, native: giftGramsBalance(context: component.context))
                     ).start(next: { [weak self] starsState, gramsBalance in
                         guard let self else {
                             return
                         }
-                        self.starsBalance = starsState?.balance.value ?? 0
+                        self.starsBalance = starsState
                         self.tonBalance = gramsBalance
                         if !self.isUpdating {
                             self.componentState?.updated()
@@ -96,9 +102,12 @@ final class BalanceComponent: Component {
             let presentationData = component.context.sharedContext.currentPresentationData.with { $0 }
 
             var rawString: String = ""
-            let starsBalanceString = "**⭐️\(presentationStringsFormattedNumber(Int32(clamping: self.starsBalance), presentationData.dateTimeFormat.groupingSeparator))**"
-            if self.tonBalance > 0 {
-                let tonBalanceString = "**💎\(formatTonAmountText(self.tonBalance, dateTimeFormat: presentationData.dateTimeFormat))**"
+            let balance = self.starsBalance.local.map {
+                formatStarsAmountText($0, dateTimeFormat: presentationData.dateTimeFormat, exact: true)
+            } ?? presentationStringsFormattedNumber(self.starsBalance.native.value, presentationData.dateTimeFormat.groupingSeparator)
+            let starsBalanceString = "**⭐️\(balance)**"
+            if self.tonBalance.displayed > 0 {
+                let tonBalanceString = "**💎\(formatTonAmountText(self.tonBalance.displayed, dateTimeFormat: presentationData.dateTimeFormat, maxDecimalPositions: self.tonBalance.local == nil ? 2 : nil))**"
                 rawString = starsBalanceString + "\n" + tonBalanceString
             } else {
                 rawString = presentationData.strings.Stars_Purchase_Balance + "\n" + starsBalanceString
@@ -173,4 +182,3 @@ final class BalanceComponent: Component {
         return view.update(component: self, availableSize: availableSize, state: state, environment: environment, transition: transition)
     }
 }
-

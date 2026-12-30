@@ -525,7 +525,7 @@ public final class MediaEditorVideoExport {
         switch self.subject {
         case let .video(asset, isStoryValue):
             mainAsset = asset
-            mainInput = .video(asset: asset, rect: mainRect, scale: mainScale, offset: mainOffset, rotation: textureRotatonForAVAsset(asset), duration: asset.duration.seconds, trimRange: nil, trimOffset: nil, volume: nil)
+            mainInput = .video(asset: asset, rect: mainRect, scale: mainScale, offset: mainOffset, rotation: self.configuration.values.jgRoundTrack?.rotation ?? textureRotatonForAVAsset(asset), duration: asset.duration.seconds, trimRange: nil, trimOffset: nil, volume: nil)
             isStory = isStoryValue
         case let .image(image):
             mainInput = .image(image: image, rect: nil, scale: 1.0, offset: .zero)

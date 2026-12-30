@@ -35,10 +35,10 @@ private final class JerkgramSettingsPreviewExtractedSource: ContextExtractedCont
               item.content.contains(where: { $0.0.stableId == self.stableId }),
               let content = node.getMessageContextSourceNode(stableId: self.selectAll ? nil : self.stableId),
               let area = self.visibleArea() else {
-            NSLog("[JerkgramPreviewHold] extraction rejected")
+
             return nil
         }
-        NSLog("[JerkgramPreviewHold] extracted native bubble")
+
         return ContextControllerTakeViewInfo(containingItem: .node(content), contentAreaInScreenSpace: area, sourceTransitionSurface: nil)
     }
     func putBack() -> ContextControllerPutBackViewInfo? {
@@ -58,7 +58,7 @@ func jerkgramBuildSettingsPreviewContextController(presentationData: Presentatio
         generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Copy"), color: theme.actionSheet.primaryTextColor)
     }, action: { controller, _ in
         controller?.dismiss(completion: {
-            NSLog("[JerkgramPreviewHold] context dismissed; presenting history")
+
             openHistory()
         })
     })

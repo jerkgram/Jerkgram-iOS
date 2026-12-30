@@ -2263,7 +2263,7 @@ final class RichTextAttachmentScreenComponent: Component {
                                                 mode: .edit(
                                                     saveRestoreStateId: nil,
                                                     completion: { [weak self] result in
-                                                        guard let self else {
+                                                        guard let self, self.editor.document == doc else {
                                                             return
                                                         }
                                                         let content: ChatInputContent

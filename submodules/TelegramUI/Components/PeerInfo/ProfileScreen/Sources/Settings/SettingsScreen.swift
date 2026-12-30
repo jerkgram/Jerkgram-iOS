@@ -1,4 +1,5 @@
 import Foundation
+import ItemListUI
 import UIKit
 import Display
 import SwiftSignalKit
@@ -27,7 +28,11 @@ import LegacyComponents
 /// and `ios_killswitch_disable_settings_v2` (`SettingsV2Switch`, latched at launch). Built synchronously at launch by
 /// `TelegramRootController`; its data (`peerInfoScreenSettingsData`, with the inputs today's Settings gives it) arrives
 /// later, and the page shows the header until then.
-public final class SettingsScreen: ViewControllerComponentContainer, PeerInfoScreen, KeyShortcutResponder {
+public final class SettingsScreen: ViewControllerComponentContainer, PeerInfoScreen, KeyShortcutResponder, JerkgramAmbientProviding {
+    public var jerkgramAmbientPlane: JerkgramAmbientPlane? {
+        return pageView.map { .below($0.core.pageScroller) }
+    }
+
     let context: AccountContext
     public let peerId: EnginePeer.Id
     public let chatLocation: ChatLocation
@@ -147,10 +152,10 @@ public final class SettingsScreen: ViewControllerComponentContainer, PeerInfoScr
             updatedPresentationData: nil
         )
 
-        self.jerkgramSettingsHasOwnBackdrop = true
-        self.jerkgramSettingsScope = true
-        self.jerkgramSettingsBackdropProvider = { [weak self] existing in
-            return self?.pageView?.core.makeJerkgramSettingsBackdropView(existing: existing)
+        self.jerkgramSettingsList = { [weak self] child in
+            guard let self, let list = child.jerkgramSettingsSurface else { return false }
+            self.configureSettingsBackground(list)
+            return true
         }
 
         // The image stays nil until the tab item's signal sets it (today's): the tab bar waits for it, so the primary
@@ -310,16 +315,12 @@ public final class SettingsScreen: ViewControllerComponentContainer, PeerInfoScr
         }
     }
 
-    private(set) var jerkgramBackdropVisible = false
-
-    override public func jerkgramSettingsVisualStateUpdated() {
-        self.pageView?.pageCoreNeedsUpdate(transition: .immediate)
-    }
+    private(set) var presentsProfileMaterial = false
 
     override public func viewWillAppear(_ animated: Bool) {
-        self.jerkgramBackdropVisible = true
+        self.presentsProfileMaterial = true
         super.viewWillAppear(animated)
-        self.pageView?.pageCoreNeedsUpdate(transition: .immediate)
+        self.pageView?.updateSettingsMaterial()
     }
 
     override public func viewDidAppear(_ animated: Bool) {
@@ -360,9 +361,9 @@ public final class SettingsScreen: ViewControllerComponentContainer, PeerInfoScr
     }
 
     override public func viewDidDisappear(_ animated: Bool) {
+        self.presentsProfileMaterial = false
         super.viewDidDisappear(animated)
-        self.jerkgramBackdropVisible = false
-        self.pageView?.core.suspendJerkgramBackdrop()
+        self.pageView?.updateSettingsMaterial()
         if self.collapsesPhotoOnDisappear {
             self.collapsesPhotoOnDisappear = false
             if self.parent == nil {

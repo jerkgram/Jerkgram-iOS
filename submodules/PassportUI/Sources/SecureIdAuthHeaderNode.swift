@@ -11,8 +11,8 @@ import AppBundle
 import AccountContext
 
 private let avatarFont = avatarPlaceholderFont(size: 26.0)
-private let titleFont = Font.semibold(14.0)
-private let textFont = Font.regular(14.0)
+private var titleFont: UIFont { Font.semibold(14.0) }
+private var textFont: UIFont { Font.regular(14.0) }
 
 final class SecureIdAuthHeaderNode: ASDisplayNode {
     private let context: AccountContext

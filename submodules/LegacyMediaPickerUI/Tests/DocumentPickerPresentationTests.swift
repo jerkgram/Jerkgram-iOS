@@ -84,68 +84,118 @@ final class DocumentPickerPresentationTests: XCTestCase {
         XCTAssertTrue(presentation.finish())
         XCTAssertFalse(presentation.finish())
     }
-}
 
-
-/// Actual native export owner tests. No network, user account, or system
-/// provider is required; use disposable synthetic documents.
-@MainActor
-final class NativeFileExportPickerTests: XCTestCase {
-    private func makeSource() throws -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("export-test-\(UUID().uuidString).json")
-        try Data("{}".utf8).write(to: url)
-        return url
-    }
-
-    func testDisappearanceDoesNotReleaseSourceBeforeLateResult() throws {
-        let url = try self.makeSource()
-        defer { try? FileManager.default.removeItem(at: url) }
+    @MainActor
+    func testNativeCopyOutOwnsLeaseAndRejectsDetachedOrigin() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
         var released = 0
-        var results: [[URL]] = []
-        autoreleasepool {
-            let picker = NativeFileExportPicker(forExporting: [url], asCopy: true)
-            picker.exportLifetime = DocumentExportLifetime(releaseSource: {
+        try autoreleasepool {
+            var source = PreparedDocumentExport(directory: directory, fileExtension: "m4a", expectedSize: 1, releaseDirectory: {
                 released += 1
-                try? FileManager.default.removeItem(at: url)
-            }, receiveResult: { results.append($0) })
-            picker.viewDidDisappear(false)
-            XCTAssertEqual(released, 0)
-            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
-            let savedCopy = url.appendingPathExtension("saved")
-            picker.documentPicker(picker, didPickDocumentsAt: [savedCopy])
+            }, write: { url in
+                return (try? Data([1]).write(to: url)) != nil
+            }, suggestedName: { _ in nil })
+            XCTAssertFalse(try XCTUnwrap(source).requestPresentation(from: UIViewController(), dark: false))
+            var received: [[URL]] = []
+            let picker = try XCTUnwrap(PreparedExportPicker.make(source: try XCTUnwrap(source), dark: true, completion: { urls in
+                received.append(urls)
+            }))
+            XCTAssertNil(PreparedExportPicker.make(source: try XCTUnwrap(source), dark: false))
+            source = nil
+            XCTAssertEqual(picker.overrideUserInterfaceStyle, .dark)
+            XCTAssertTrue(picker.delegate === picker)
             picker.documentPickerWasCancelled(picker)
-            XCTAssertEqual(results, [[savedCopy]])
-            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+            picker.documentPicker(picker, didPickDocumentsAt: [directory])
+            XCTAssertEqual(received, [[]])
+            withExtendedLifetime(picker) { XCTAssertEqual(released, 0) }
         }
         XCTAssertEqual(released, 1)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
-    func testCancelAndRelease() throws {
-        let url = try self.makeSource()
-        defer { try? FileManager.default.removeItem(at: url) }
+    @MainActor
+    func testDisappearanceDoesNotReleaseSourceBeforeLateResult() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        var released = 0
         var results: [[URL]] = []
-        var released = 0
-        autoreleasepool {
-            let picker = NativeFileExportPicker(forExporting: [url], asCopy: true)
-            picker.exportLifetime = DocumentExportLifetime(releaseSource: { released += 1 },
-                receiveResult: { results.append($0) })
-            picker.documentPickerWasCancelled(picker)
-            picker.documentPickerWasCancelled(picker)
-            XCTAssertEqual(results, [[]])
+        let destination = directory.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        try autoreleasepool {
+            var source = PreparedDocumentExport(directory: directory, fileExtension: "m4a", expectedSize: 3, releaseDirectory: {
+                released += 1
+                try? manager.removeItem(at: directory)
+            }, write: { url in
+                return (try? Data([1, 2, 3]).write(to: url)) != nil
+            }, suggestedName: { _ in nil })
+            let url = try XCTUnwrap(source?.url)
+            let picker = try XCTUnwrap(PreparedExportPicker.make(source: try XCTUnwrap(source), dark: false) {
+                results.append($0)
+            })
+            source = nil
+            picker.viewDidDisappear(false)
+            XCTAssertTrue(results.isEmpty)
             XCTAssertEqual(released, 0)
+            XCTAssertEqual(try Data(contentsOf: url), Data([1, 2, 3]))
+            picker.documentPicker(picker, didPickDocumentsAt: [destination])
+            picker.documentPickerWasCancelled(picker)
+            XCTAssertEqual(results, [[destination]])
+            try withExtendedLifetime(picker) {
+                XCTAssertEqual(released, 0)
+                let bytes = try Data(contentsOf: url)
+                XCTAssertEqual(bytes, Data([1, 2, 3]))
+            }
         }
         XCTAssertEqual(released, 1)
+        XCTAssertFalse(manager.fileExists(atPath: directory.path))
     }
 
-    func testDetachedPresenterReturnsOwnershipToCaller() throws {
-        let url = try self.makeSource()
-        defer { try? FileManager.default.removeItem(at: url) }
-        var released = 0
-        let accepted = presentNativeFileExport(from: UIViewController(), url: url, forceDarkTheme: false,
-            releaseSource: { released += 1 })
-        XCTAssertFalse(accepted)
-        XCTAssertEqual(released, 0)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    @MainActor
+    func testOutstandingExportWithdrawnAfterPermissionChange() throws {
+        // A live restriction may arrive while Files is still presented.
+        // Neither a late success nor a late cancel can supersede withdrawal.
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        var pendingSource = PreparedDocumentExport(directory: scratch, fileExtension: "zip", expectedSize: 1,
+            releaseDirectory: { try? FileManager.default.removeItem(at: scratch) },
+            write: { (try? Data([1]).write(to: $0)) != nil }, suggestedName: { _ in nil })
+        let pending = PreparedExportPresentation()
+        let revoked = try XCTUnwrap(PreparedExportPicker.make(source: try XCTUnwrap(pendingSource), dark: false, presentation: pending) { _ in
+            XCTFail("Delivered after permission was withdrawn")
+        })
+        pendingSource = nil
+        pending.revoke()
+        pending.revoke()
+        XCTAssertTrue(revoked.revoked)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scratch.path))
+        revoked.documentPicker(revoked, didPickDocumentsAt: [scratch])
+        revoked.documentPickerWasCancelled(revoked)
+    }
+
+    @MainActor
+    func testNativeResultCanReenterWithoutDoubleDelivery() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        let source = try XCTUnwrap(PreparedDocumentExport(directory: directory, fileExtension: "m4a", expectedSize: 1, releaseDirectory: {}, write: {
+            (try? Data([1]).write(to: $0)) != nil
+        }, suggestedName: { _ in nil }))
+        var received: [[URL]] = []
+        weak var activePicker: PreparedExportPicker?
+        let picker = try XCTUnwrap(PreparedExportPicker.make(source: source, dark: false, completion: { urls in
+            received.append(urls)
+            if let activePicker { activePicker.documentPickerWasCancelled(activePicker) }
+        }))
+        activePicker = picker
+        let destination = directory.appendingPathComponent("copy.m4a")
+        picker.documentPicker(picker, didPickDocumentsAt: [destination])
+        picker.documentPickerWasCancelled(picker)
+        XCTAssertEqual(received, [[destination]])
+        XCTAssertTrue(manager.fileExists(atPath: source.url.path))
     }
 }

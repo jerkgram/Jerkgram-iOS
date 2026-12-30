@@ -63,144 +63,6 @@ import ChatMediaSend
 import AlertComponent
 #endif
 
-private func jerkgramResolvedApplicationGroupIdentifier(
-    fallback: String
-) -> String {
-    let bundleURL = Bundle.main.bundleURL
-
-    var profileURLs: [URL] = [
-        bundleURL.appendingPathComponent(
-            "embedded.mobileprovision"
-        )
-    ]
-
-    // For an extension:
-    //
-    // Foo.app/PlugIns/Bar.appex
-    //                 ↓
-    // Foo.app/embedded.mobileprovision
-    //
-    // Some signers embed a profile in every .appex,
-    // others only keep the main-app profile. Support both.
-    let possibleContainingAppURL =
-        bundleURL
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-
-    if possibleContainingAppURL.pathExtension == "app" {
-        profileURLs.append(
-            possibleContainingAppURL
-                .appendingPathComponent(
-                    "embedded.mobileprovision"
-                )
-        )
-    }
-
-    var visited = Set<String>()
-
-    for profileURL in profileURLs {
-        if visited.contains(profileURL.path) {
-            continue
-        }
-
-        visited.insert(profileURL.path)
-
-        guard let profileData =
-            try? Data(contentsOf: profileURL)
-        else {
-            continue
-        }
-
-        // A .mobileprovision is CMS-wrapped, but the plist
-        // payload itself is embedded as XML. We only read
-        // that plist; no private Security API is required.
-        let profileText = String(
-            decoding: profileData,
-            as: UTF8.self
-        )
-
-        guard
-            let plistStart = profileText.range(
-                of: "<plist"
-            ),
-            let plistEnd = profileText.range(
-                of: "</plist>",
-                options: [.backwards]
-            ),
-            plistStart.lowerBound
-                < plistEnd.upperBound
-        else {
-            continue
-        }
-
-        let plistText = String(
-            profileText[
-                plistStart.lowerBound
-                ..< plistEnd.upperBound
-            ]
-        )
-
-        guard
-            let plistData = plistText.data(
-                using: .utf8
-            ),
-            let root = try?
-                PropertyListSerialization
-                    .propertyList(
-                        from: plistData,
-                        options: [],
-                        format: nil
-                    ) as? [String: Any],
-            let entitlements =
-                root["Entitlements"]
-                    as? [String: Any],
-            let groups =
-                entitlements[
-                    "com.apple.security.application-groups"
-                ] as? [String]
-        else {
-            continue
-        }
-
-        //
-        // Never trust entitlement array ordering.
-        //
-        // 1. Prefer the normal Telegram-derived fallback
-        //    when the signer actually grants it.
-        //
-        //    the signer-provided App Group whose role suffix
-        //    is ".1".
-        //
-        // 3. A single granted group is unambiguous.
-        //
-        // 4. For an ambiguous multi-group profile with no
-        //    matching role, do not select an arbitrary first
-        //    entry. Try the containing-app profile and then
-        //    fall back to the normal Telegram derivation.
-        let allowedGroups = groups.filter {
-            !$0.isEmpty
-        }
-
-        if allowedGroups.contains(fallback) {
-            return fallback
-        }
-
-        let roleOneGroups = allowedGroups.filter {
-            $0.hasSuffix(".1")
-        }
-
-        if roleOneGroups.count == 1 {
-            return roleOneGroups[0]
-        }
-
-        if allowedGroups.count == 1 {
-            return allowedGroups[0]
-        }
-    }
-
-    return fallback
-}
-
 private let handleVoipNotifications = false
 
 private func isTonTransferUrl(_ url: URL) -> Bool {
@@ -366,182 +228,38 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     )
 }
 
-// JERKGRAM_LEGACY_NAMESPACE_BEGIN
-//
-//
-// UserDefaults.set(...) calls at the very beginning
-// of didFinishLaunching.
-//
-//
-//   1. reads one persistent domain;
-//   2. converts legacy keys in memory;
-//   3. writes the domain once;
-//   4. stores a one-shot migration marker.
-//
-// Canonical namespace remains jerkgram.*.
-// Legacy values are copied, never deleted.
-// Existing jerkgram.* values always win.
-//
-private enum JerkGramLegacyDefaultsMigration {
-    private static let canonicalPrefix = "jerkgram."
-
-    private static let migrationMarker =
-        "jerkgram.runtime.namespaceMigration.v1"
-
-    private static func legacyPrefixLength(
-        _ key: String
-    ) -> Int? {
-        let lower = key.lowercased()
-
-        if lower.hasPrefix("ghostbase.") {
-            return "ghostbase.".count
-        }
-
-        if lower.hasPrefix("gb.") {
-            return "gb.".count
-        }
-
-        return nil
-    }
-
-    private static func migrateDomain(
-        defaults: UserDefaults,
-        domainName: String
-    ) {
-        var domain =
-            defaults.persistentDomain(
-                forName: domainName
-            ) ?? [:]
-
-        if let completed =
-            domain[self.migrationMarker] as? Bool,
-           completed {
-            return
-        }
-
-        let legacyKeys = domain.keys.filter { key in
-            self.legacyPrefixLength(key) != nil
-        }.sorted { lhs, rhs in
-            let lhsLower = lhs.lowercased()
-            let rhsLower = rhs.lowercased()
-
-            let lhsRank =
-                lhsLower.hasPrefix("ghostbase.") ? 0 : 1
-
-            let rhsRank =
-                rhsLower.hasPrefix("ghostbase.") ? 0 : 1
-
-            if lhsRank != rhsRank {
-                return lhsRank < rhsRank
-            }
-
-            return lhs < rhs
-        }
-
-        var migratedCount = 0
-
-        for legacyKey in legacyKeys {
-            guard
-                let prefixLength =
-                    self.legacyPrefixLength(legacyKey),
-                let value = domain[legacyKey]
-            else {
-                continue
-            }
-
-            let suffix = String(
-                legacyKey.dropFirst(prefixLength)
-            )
-
-            let canonicalKey =
-                self.canonicalPrefix + suffix
-
-            if domain[canonicalKey] == nil {
-                domain[canonicalKey] = value
-                migratedCount += 1
-            }
-        }
-
-        domain[self.migrationMarker] = true
-
-        defaults.setPersistentDomain(
-            domain,
-            forName: domainName
-        )
-
-        print(
-            "[Jerkgram] migrated \\(migratedCount) legacy defaults in \\(domainName)"
-        )
-    }
-
-    static func run() {
-        if let bundleId =
-            Bundle.main.bundleIdentifier {
-            self.migrateDomain(
-                defaults: UserDefaults.standard,
-                domainName: bundleId
-            )
-        }
-
-        if let sharedDefaults =
-            UserDefaults(
-                suiteName: "group.com.jerkgram.ios"
-            ) {
-            self.migrateDomain(
-                defaults: sharedDefaults,
-                domainName: "group.com.jerkgram.ios"
-            )
-        }
-    }
-}
-// JERKGRAM_LEGACY_NAMESPACE_END
-
-
-
-final class JerkgramMemorySampler {
-    static let shared = JerkgramMemorySampler()
-
-    private let queue = DispatchQueue(label: "jerkgram.memory.sampler", qos: .utility)
-    private let lock = NSLock()
-    private var isSampling = false
-    private var completions: [String: (Int) -> Void] = [:]
-
-    func sample(consumer: String, _ completion: @escaping (Int) -> Void) {
-        self.lock.lock()
-        self.completions[consumer] = completion
-        if self.isSampling {
-            self.lock.unlock()
-            return
-        }
-        self.isSampling = true
-        self.lock.unlock()
-
-        self.queue.async { [weak self] in
-            let value = getMemoryConsumption()
-            guard let self else { return }
-            self.lock.lock()
-            let completions = Array(self.completions.values)
-            self.completions.removeAll(keepingCapacity: true)
-            self.isSampling = false
-            self.lock.unlock()
-            Queue.mainQueue().async {
-                for completion in completions {
-                    completion(value)
-                }
-            }
-        }
-    }
-}
-
 @objc(AppDelegate) class AppDelegate: UIResponder, UIApplicationDelegate, PKPushRegistryDelegate, UNUserNotificationCenterDelegate, URLSessionDelegate, URLSessionTaskDelegate {
     @objc var window: UIWindow?
     var nativeWindow: (UIWindow & WindowHost)?
     var mainWindow: Window1!
     private var statusBarHost: ApplicationStatusBarHost?
-    private var launchStorageAlert: UIAlertController?
     private var dataImportSplash: LegacyDataImportSplash?
     private var memoryUsageOverlayView: UILabel?
-    
+    private var memoryPreferenceDisposable: Disposable?
+    private var memoryOverlayEnabled = false
+
+    deinit {
+        self.memoryPreferenceDisposable?.dispose()
+    }
+
+    private func observeMemoryPreference(_ memory: JerkgramMemoryPreference) {
+        self.memoryPreferenceDisposable = memory.changes.startStrict(next: { [weak self] enabled in
+            guard let self, self.memoryOverlayEnabled != enabled else { return }
+            self.memoryOverlayEnabled = enabled
+            self.refreshMemoryOverlay()
+        })
+    }
+
+    // Only the installed root owns a visible label. Transitional roots do not subscribe.
+    private func refreshMemoryOverlay() {
+        guard let root = self.mainWindow?.viewController as? TelegramRootController else { return }
+        if self.memoryOverlayEnabled && self.isActiveValue {
+            root.displayMemoryFootprint(getMemoryConsumption())
+        } else {
+            root.hideMemoryFootprint()
+        }
+    }
+
     private let crashReportPromptDisposable = MetaDisposable()
     private var buildConfig: BuildConfig?
     let episodeId = arc4random()
@@ -549,7 +267,13 @@ final class JerkgramMemorySampler {
     private let isInForegroundPromise = ValuePromise<Bool>(false, ignoreRepeated: true)
     private var isInForegroundValue = false
     private let isActivePromise = ValuePromise<Bool>(false, ignoreRepeated: true)
-    private var isActiveValue = false
+    private var isActiveValue = false {
+        didSet {
+            if self.memoryOverlayEnabled && self.isActiveValue != oldValue {
+                self.refreshMemoryOverlay()
+            }
+        }
+    }
     private let chatReadHold = ApplicationChatReadHold()
     let hasActiveAudioSession = Promise<Bool>(false)
     
@@ -611,18 +335,10 @@ final class JerkgramMemorySampler {
         }
         
         let baseAppBundleId = Bundle.main.bundleIdentifier!
-        
         let appGroupName = jerkgramResolvedApplicationGroupIdentifier(fallback: "group.\(baseAppBundleId)")
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "app",
-    stage: "profile",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: nil,
-    detail: "selected app-group identifier"
-)
 
         let configuration = URLSessionConfiguration.background(withIdentifier: identifier)
-        configuration.sharedContainerIdentifier = appGroupName
+        configuration.sharedContainerIdentifier = appGroupName.isEmpty ? nil : appGroupName
         configuration.isDiscretionary = false
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
         self.urlSessions.append(session)
@@ -643,6 +359,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     }
     
     private var clearNotificationsManager: ClearNotificationsManager?
+    private var launchStorageAlert: UIAlertController?
     
     private let idleTimerExtensionSubscribers = Bag<Void>()
     
@@ -654,17 +371,17 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     private var recaptchaClientsBySiteKey: [String: Promise<RecaptchaClient>] = [:]
         
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        // MARK: Jerkgram ANALYTICS_V3_LIFECYCLE
-        JerkgramAnalyticsV3Bridge.shared.bootstrap(appGroupURL: FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: jerkgramResolvedApplicationGroupIdentifier(
-                fallback: "group.\(Bundle.main.bundleIdentifier ?? "")"
-            )
-        ))
-        JerkGramLegacyDefaultsMigration.run()
-        JerkgramAnalyticsV3Bridge.shared.synchronizeConsent()
-        jerkgramScheduleArchiveStagingMaintenance()
         precondition(!testIsLaunched)
         testIsLaunched = true
+        let startupGroupName = Bundle.main.bundleIdentifier.map { jerkgramResolvedApplicationGroupIdentifier(fallback: "group.\($0)") }
+        let maybeAppGroupUrl = startupGroupName.flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
+        let installation = JerkgramInstallationProbe.atLaunch(appGroupURL: maybeAppGroupUrl,
+            protectedDataAvailable: application.isProtectedDataAvailable, domain: Bundle.main.bundleIdentifier)
+        if JerkgramInstallationProbe.beginInitialDefaults(installation, domain: Bundle.main.bundleIdentifier) {
+            JerkgramMusicPlayer.initializeNewInstallation()
+            WinterSettings.initializeNewInstallation()
+        }
+        JerkgramAnalyticsV3Bridge.shared.bootstrap(evidence: installation)
         CrashReportCollector.shared.start()
         // Before any account asks for the speech model list: the library's version and this build.
         ChatInputDictationModels.registerClient()
@@ -880,30 +597,51 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         })
         self.clearNotificationsManager = clearNotificationsManager
         
+        // Register once within didFinishLaunching, even if protected data
+        // becomes available only after launch. Schedule work after open.
+        if #available(iOS 13.0, *), let baseAppBundleId = Bundle.main.bundleIdentifier {
+            let cleanupTaskId = "\(baseAppBundleId).cleanup"
+            BGTaskScheduler.shared.register(forTaskWithIdentifier: cleanupTaskId, using: DispatchQueue.main) { task in
+                guard self.accountManager != nil else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                Logger.shared.log("App \(self.episodeId)", "Executing cleanup task")
+
+                let disposable = self.runCacheReindexTasks(lowImpact: true, completion: {
+                    Logger.shared.log("App \(self.episodeId)", "Completed cleanup task")
+
+                    task.setTaskCompleted(success: true)
+                })
+
+                task.expirationHandler = {
+                    disposable.dispose()
+                    task.setTaskCompleted(success: false)
+                }
+            }
+        }
+
+        func unavailable(_ russianMessage: String, _ englishMessage: String) -> Bool {
+            let russian = Locale.preferredLanguages.first?.hasPrefix("ru") == true
+            let alert = UIAlertController(title: russian ? "Хранилище недоступно" : "Storage unavailable",
+                                          message: russian ? russianMessage : englishMessage, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            self.launchStorageAlert = alert
+            return true
+        }
+
+        func containerUnavailable() -> Bool {
+            return unavailable("Групповой контейнер приложения недоступен с текущей подписью. Данные не сброшены. Не удаляйте приложение; проверьте совместимость подписи и App Groups.", "The shared app container is unavailable with this signature. No data reset was performed. Do not delete the app; verify compatible signing and App Groups.")
+        }
+
         let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
-        
-        let baseAppBundleId = Bundle.main.bundleIdentifier!
-        
-        let appGroupName = jerkgramResolvedApplicationGroupIdentifier(fallback: "group.\(baseAppBundleId)")
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "app",
-    stage: "profile",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: nil,
-    detail: "selected app-group identifier"
-)
-        let passcodeConfigured = (try? PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .mainApp, biometricKeychainService: walletBiometricKeychainService), privateAccessGroup: {
+        guard let baseAppBundleId = Bundle.main.bundleIdentifier, let appGroupName = startupGroupName else {
+            return containerUnavailable()
+        }
+        let passcodeConfigured = (try? PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .mainApp, biometricKeychainService: walletBiometricKeychainService, keychainScope: appGroupName == "group.\(baseAppBundleId)" ? nil : baseAppBundleId), privateAccessGroup: {
             BuildConfig.keychainAccessGroup(baseAppBundleId: baseAppBundleId)
         })) != nil
-        let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "app",
-    stage: "container",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: maybeAppGroupUrl?.path,
-    detail: "containerURL resolved"
-)
-        
+
         let buildConfig = BuildConfig(baseAppBundleId: baseAppBundleId)
         self.buildConfig = buildConfig
         let signatureDict = BuildConfigExtra.signatureDict()
@@ -969,7 +707,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                         Recaptcha.fetchClient(withSiteKey: siteKey) { client, error in
                             Queue.mainQueue().async {
                                 guard let client else {
-                                    Logger.shared.log("App \(self.episodeId)", "RecaptchaClient creation failed")
+                                    Logger.shared.log("App \(self.episodeId)", "RecaptchaClient creation error: \(String(describing: error)).")
                                     return
                                 }
                                 recaptchaClient.set(.single(client))
@@ -1001,7 +739,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                                     Logger.shared.log("App \(self.episodeId)", "RecaptchaClient executed successfully")
                                 } else {
                                     subscriber.putNext(nil)
-                                    Logger.shared.log("App \(self.episodeId)", "RecaptchaClient execution failed")
+                                    Logger.shared.log("App \(self.episodeId)", "RecaptchaClient execute error: \(String(describing: error))")
                                 }
                                 subscriber.putCompletion()
                             }
@@ -1026,17 +764,9 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         )
         
         guard let appGroupUrl = maybeAppGroupUrl, passcodeConfigured else {
-            let russian = Locale.preferredLanguages.first?.hasPrefix("ru") == true
-            let alert = UIAlertController(title: russian ? "Хранилище недоступно" : "Storage unavailable",
-                message: russian ? "Групповой контейнер приложения недоступен с текущей подписью. Данные не сброшены. Не удаляйте приложение; проверьте совместимость подписи и App Groups." : "The shared app container is unavailable with this signature. No data reset was performed. Do not delete the app; verify compatible signing and App Groups.",
-                preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "OK", style: .default))
-            // The scene is not attached yet. Present on its first active
-            // callback, not on the detached startup window.
-            self.launchStorageAlert = alert
-            return true
+            return containerUnavailable()
         }
-        
+
         var isDebugConfiguration = false
         #if DEBUG
         isDebugConfiguration = true
@@ -1053,53 +783,37 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         }
         
         let isUITest = CommandLine.arguments.contains("--ui-test")
-
-        let rootPath: String
+        var base = appGroupUrl.path
         if isUITest {
-            let testDataPath = appGroupUrl.path + "/telegram-ui-tests-data"
-            let _ = try? FileManager.default.removeItem(atPath: testDataPath)
-            rootPath = rootPathForBasePath(testDataPath)
-        } else {
-            rootPath = rootPathForBasePath(appGroupUrl.path)
+            base += "/telegram-ui-tests-data"
+            if FileManager.default.fileExists(atPath: base) {
+                do {
+                    try FileManager.default.removeItem(atPath: base)
+                } catch {
+                    return containerUnavailable()
+                }
+            }
         }
-        if !isUITest {
-            performAppGroupUpgrades(appGroupPath: appGroupUrl.path, rootPath: rootPath)
+        guard case let .success(rootPath) = preparedAppGroupRoot(base, createIfMissing: true) else {
+            return containerUnavailable()
         }
-        
-        guard let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId) else {
-            let russian = Locale.preferredLanguages.first?.hasPrefix("ru") == true
-            let alert = UIAlertController(title: russian ? "Хранилище недоступно" : "Storage unavailable",
-                message: russian ? "Не удалось безопасно открыть локальный ключ аккаунта. Существующие данные не сброшены. Разблокируйте устройство и повторно откройте приложение." : "The local account key could not be opened safely. Existing data was not reset. Unlock the device and reopen the app.",
-                preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "OK", style: .default))
-            // The scene is not attached yet. Present on its first active
-            // callback, not on the detached startup window.
-            self.launchStorageAlert = alert
-            return true
+        guard let parameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId),
+              let key = ValueBoxEncryptionParameters.Key(data: parameters.key),
+              let salt = ValueBoxEncryptionParameters.Salt(data: parameters.salt) else {
+            return unavailable("Не удалось безопасно открыть локальный ключ аккаунта. Существующие данные не сброшены. Разблокируйте устройство и повторно откройте приложение.", "The local account key could not be opened safely. Existing data was not reset. Unlock the device and reopen the app.")
         }
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "app",
-    stage: "root",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: appGroupUrl.path,
-    detail: "telegram-data root ready"
-)
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "app",
-    stage: "encryption",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: appGroupUrl.path,
-    detail: "encryption parameters ready"
-)
-        let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: ValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: ValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
-        
+        let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: key, salt: salt)
+
         TempBox.initializeShared(basePath: rootPath, processType: "app", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
-        
         let writeAbilityTestFile = TempBox.shared.tempFile(fileName: "test.bin")
         var writeAbilityTestSuccess = true
         if let testFile = ManagedFile(queue: nil, path: writeAbilityTestFile.path, mode: .readwrite) {
             let bufferSize = 128 * 1024
-            let randomBuffer = malloc(bufferSize)!
+            guard let randomBuffer = malloc(bufferSize) else {
+                testFile._unsafeClose()
+                TempBox.shared.dispose(writeAbilityTestFile)
+                return unavailable("Недостаточно памяти.", "Insufficient memory.")
+            }
             defer {
                 free(randomBuffer)
             }
@@ -1114,21 +828,14 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 }
             }
             testFile._unsafeClose()
-            TempBox.shared.dispose(writeAbilityTestFile)
         } else {
             writeAbilityTestSuccess = false
         }
-        
+        TempBox.shared.dispose(writeAbilityTestFile)
         if !writeAbilityTestSuccess {
-            let alertController = UIAlertController(title: nil, message: "The device does not have sufficient free space.", preferredStyle: .alert)
-            alertController.addAction(UIAlertAction(title: "OK", style: .default, handler: { _ in
-                preconditionFailure()
-            }))
-            self.mainWindow?.presentNative(alertController)
-            
-            return true
+            return unavailable("Недостаточно свободного места.", "The device does not have sufficient free space.")
         }
-        
+
         let legacyLogs: [String] = [
             "broadcast-logs",
             "siri-logs",
@@ -1149,15 +856,28 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             Logger.shared.shortLog("ManagedAudioSession", s)
         })
         setKeyboardFrameLogger({ f in
-            if Logger.shared.logToFile || Logger.shared.logToConsole {
-                Logger.shared.log("Keyboard", f())
-            }
+            Logger.shared.log("Keyboard", f())
         })
         
-        // Avoid enumerating or logging account/container paths at startup.
-        // Storage diagnostics are categorical; private account paths are not
-        // needed for normal launch or for diagnosing signing availability.
-
+        if let contents = try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: rootPath + "/accounts-metadata"), includingPropertiesForKeys: nil, options: [.skipsSubdirectoryDescendants]) {
+            for url in contents {
+                Logger.shared.log("App \(self.episodeId)", "metadata: \(url.path)")
+            }
+        }
+        
+        if let contents = try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: rootPath), includingPropertiesForKeys: nil, options: [.skipsSubdirectoryDescendants]) {
+            for url in contents {
+                Logger.shared.log("App \(self.episodeId)", "root: \(url.path)")
+                if url.lastPathComponent.hasPrefix("account-") {
+                    if let subcontents = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsSubdirectoryDescendants]) {
+                        for suburl in subcontents {
+                            Logger.shared.log("App \(self.episodeId)", "account \(url.lastPathComponent): \(suburl.path)")
+                        }
+                    }
+                }
+            }
+        }
+        
         //ASDisableLogging()
         
         initializeLegacyComponents(application: application, currentSizeClassGetter: {
@@ -1313,9 +1033,36 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 }
             })
         }, requestSiriAuthorization: { completion in
-            completion(false)
+            if #available(iOS 10, *) {
+                INPreferences.requestSiriAuthorization { status in
+                    if case .authorized = status {
+                        completion(true)
+                    } else {
+                        completion(false)
+                    }
+                }
+            } else {
+                completion(false)
+            }
         }, siriAuthorization: {
-            return .denied
+            if buildConfig.isSiriEnabled {
+                if #available(iOS 10, *) {
+                    switch INPreferences.siriAuthorizationStatus() {
+                    case .authorized:
+                        return .allowed
+                    case .denied, .restricted:
+                        return .denied
+                    case .notDetermined:
+                        return .notDetermined
+                    @unknown default:
+                        return .notDetermined
+                    }
+                } else {
+                    return .denied
+                }
+            } else {
+                return .denied
+            }
         }, getWindowHost: {
             return self.nativeWindow
         }, presentNativeController: { controller in
@@ -1395,29 +1142,13 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             }
         }, chatReadsHeld: self.chatReadHold.isHeld)
         
-        // The preserving open is synchronous; register native decoders first.
         telegramUIDeclareEncodables()
         initializeAccountManagement()
         guard let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManagerPreservingData(basePath: rootPath + "/accounts-metadata", useCaches: true, resetLocalSecrets: {
             try resetWalletLocalSecrets()
         }) else {
-            let russian = Locale.preferredLanguages.first?.hasPrefix("ru") == true
-            let alert = UIAlertController(title: russian ? "Хранилище недоступно" : "Storage unavailable",
-                message: russian ? "Не удалось безопасно открыть данные аккаунта. Существующие файлы не сбрасываются. Разблокируйте устройство, проверьте подпись и повторно откройте приложение." : "Account data could not be opened safely. Existing files are not reset. Unlock the device, verify compatible signing and reopen the app.",
-                preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "OK", style: .default))
-            // The scene is not attached yet. Present on its first active
-            // callback, not on the detached startup window.
-            self.launchStorageAlert = alert
-            return true
+            return unavailable("Не удалось безопасно открыть данные аккаунта. Существующие файлы не сбрасываются. Разблокируйте устройство, проверьте подпись и повторно откройте приложение.", "Account data could not be opened safely. Existing files are not reset. Unlock the device, verify compatible signing and reopen the app.")
         }
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "app",
-    stage: "account",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: appGroupUrl.path,
-    detail: "account metadata owner initialized"
-)
         self.accountManager = accountManager
 
         if isUITest,
@@ -1855,8 +1586,22 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                 contextValue.context.account.shouldKeepBackgroundDownloadConnections.set(.single(false))
             }
             self.crashReportPromptDisposable.set(nil)
+            self.memoryPreferenceDisposable?.dispose()
+            self.memoryPreferenceDisposable = nil
+            if self.memoryOverlayEnabled {
+                self.memoryOverlayEnabled = false
+                self.refreshMemoryOverlay()
+            }
             self.contextValue = context
             if let context = context {
+                JerkgramPreferenceMigration.activate(accountId: context.context.account.jerkgramPreferenceId)
+                let memory = context.context.jerkgramMemory
+                memory.refresh()
+                context.context.jerkgramOwnPhone.refresh()
+                context.context.jerkgramGlass.refresh()
+                context.context.jerkgramSendStyle.refresh()
+                context.context.jerkgramMessageSeconds.refresh()
+                context.context.jerkgramGroupVisibility.refresh()
                 setupLegacyComponents(context: context.context)
                 let isReady = context.isReady.get()
                 contextReadyDisposable.set((isReady
@@ -1871,6 +1616,9 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
 
                     self.mainWindow.debugAction = nil
                     self.mainWindow.viewController = context.rootController
+                    // Subscribe only after installing this account's root. The first
+                    // emission includes any change made while it was getting ready.
+                    self.observeMemoryPreference(memory)
                     
                     #if DEBUG
                     if firstTime {
@@ -2088,21 +1836,6 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         if #available(iOS 13.0, *) {
             let cleanupTaskId = "\(baseAppBundleId).cleanup"
             
-            BGTaskScheduler.shared.register(forTaskWithIdentifier: cleanupTaskId, using: DispatchQueue.main) { task in
-                Logger.shared.log("App \(self.episodeId)", "Executing cleanup task")
-                
-                let disposable = self.runCacheReindexTasks(lowImpact: true, completion: {
-                    Logger.shared.log("App \(self.episodeId)", "Completed cleanup task")
-                    
-                    task.setTaskCompleted(success: true)
-                })
-                
-                task.expirationHandler = {
-                    disposable.dispose()
-                    task.setTaskCompleted(success: false)
-                }
-            }
-            
             BGTaskScheduler.shared.getPendingTaskRequests(completionHandler: { tasks in
                 if tasks.contains(where: { $0.identifier == cleanupTaskId }) {
                     Logger.shared.log("App \(self.episodeId)", "Already have a cleanup task pending")
@@ -2139,8 +1872,11 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         let _ = self.urlSession(identifier: "\(baseAppBundleId).backroundSession")
         
         var previousReportedMemoryConsumption = 0
-        let jerkgramMemoryTimer = Foundation.Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true, block: { _ in
-            JerkgramMemorySampler.shared.sample(consumer: "appDelegate") { value in
+        let _ = Foundation.Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true, block: { _ in
+            let value = getMemoryConsumption()
+            if self.memoryOverlayEnabled && self.isActiveValue {
+                (self.mainWindow?.viewController as? TelegramRootController)?.displayMemoryFootprint(value)
+            }
             if abs(value - previousReportedMemoryConsumption) > 1 * 1024 * 1024 {
                 previousReportedMemoryConsumption = value
                 Logger.shared.log("App \(self.episodeId)", "Memory consumption: \(value / (1024 * 1024)) MB")
@@ -2180,9 +1916,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                     }
                 }
             }
-            }
         })
-        jerkgramMemoryTimer.tolerance = 0.25
         
         //self.addBackgroundDownloadTask()
         
@@ -2432,7 +2166,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     }
     
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        Logger.shared.log("App \(self.episodeId)", "Download task completed; failed: \(error != nil)")
+        Logger.shared.log("App \(self.episodeId)", "completed download task \(String(describing: task.originalRequest?.url)) error: \(String(describing: error))")
         if let response = task.response as? HTTPURLResponse {
             if let originalRequest = task.originalRequest {
                 if let requestResourceId = originalRequest.value(forHTTPHeaderField: "tresource") {
@@ -2521,6 +2255,8 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
 
     func handleDidEnterBackground() {
         JerkgramAnalyticsV3Bridge.shared.didEnterBackground()
+        guard self.accountManager != nil else { return }
+        self.currentCheckForUpdatesDisposable.set(nil)
         let _ = (self.sharedContextPromise.get()
         |> take(1)
         |> deliverOnMainQueue).start(next: { sharedApplicationContext in
@@ -2569,6 +2305,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     }
 
     func handleWillEnterForeground() {
+        guard self.accountManager != nil else { return }
         self.chatReadHold.willEnterForeground()
         
         if self.isActiveValue {
@@ -2604,16 +2341,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
 
     func handleDidBecomeActive() {
         JerkgramAnalyticsV3Bridge.shared.didBecomeActive()
-        jerkgramScheduleArchiveStagingMaintenance()
-        self.isInForegroundValue = true
-        self.isInForegroundPromise.set(true)
-        self.isActiveValue = true
-        self.isActivePromise.set(true)
-        self.chatReadHold.didBecomeActive()
-
         if let alert = self.launchStorageAlert {
-            // A genuinely unavailable native owner remains fail-closed, but
-            // the user can now see the original error after scene attachment.
             if let root = self.window?.rootViewController,
                root.viewIfLoaded?.window != nil, root.presentedViewController == nil {
                 self.launchStorageAlert = nil
@@ -2621,6 +2349,12 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             }
             return
         }
+        guard self.accountManager != nil else { return }
+        self.isInForegroundValue = true
+        self.isInForegroundPromise.set(true)
+        self.isActiveValue = true
+        self.isActivePromise.set(true)
+        self.chatReadHold.didBecomeActive()
 
         self.resetBadge()
         
@@ -2650,27 +2384,16 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     }
     
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
-        GhostBaseV10EPushProbe.record("didRegisterDeviceToken")
-        GhostBaseV10EPushProbe.set("LastDeviceTokenLength", "\(deviceToken.count)")
         Logger.shared.log("App \(self.episodeId)", "register for notifications: didRegisterForRemoteNotificationsWithDeviceToken (deviceToken: \(hexString(deviceToken)))")
         self.notificationTokenPromise.set(.single(deviceToken))
     }
     
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
-        GhostBaseV10EPushProbe.record("didFailRegisterDeviceToken")
-        GhostBaseV10EPushProbe.set("LastRegisterFail", GhostBaseV10EPushProbe.preview(String(describing: error)))
         Logger.shared.log("App \(self.episodeId)", "register for notifications: didFailToRegisterForRemoteNotificationsWithError (error: \(error))")
     }
     
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable : Any], fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
-        GhostBaseV10EPushProbe.record("didReceiveRemoteNotification")
-        GhostBaseV10EPushProbe.set("LastUserInfoKeys", userInfo.keys.map { "\($0)" }.sorted().joined(separator: ","))
-        if userInfo["p"] != nil {
-            GhostBaseV10EPushProbe.record("remoteEncryptedPayload")
-        }
-        if let aps = userInfo["aps"] as? [AnyHashable: Any] {
-            GhostBaseV10EPushProbe.set("LastAPSKeys", aps.keys.map { "\($0)" }.sorted().joined(separator: ","))
-        }
+        guard self.accountManager != nil else { completionHandler(.noData); return }
         let _ = (self.sharedContextPromise.get()
         |> take(1)
         |> deliverOnMainQueue).start(next: { sharedApplicationContext in
@@ -2767,32 +2490,25 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             decryptedPayloadAndAccountId = (payload.dictionaryPayload, AccountRecordId(rawValue: accountId))
         } else {
             guard var encryptedPayload = payload.dictionaryPayload["p"] as? String else {
-                GhostBaseV10EPushProbe.record("pushRegistryEncryptedPayloadNil")
-                GhostBaseV10EPushProbe.set("LastPushRegistryKeys", payload.dictionaryPayload.keys.map { "\($0)" }.sorted().joined(separator: ","))
                 Logger.shared.log("App \(self.episodeId) PushRegistry", "encryptedPayload is nil")
                 completion()
                 return
             }
-            GhostBaseV10EPushProbe.record("pushRegistryEncryptedPayload")
-            GhostBaseV10EPushProbe.set("LastPushRegistryKeys", payload.dictionaryPayload.keys.map { "\($0)" }.sorted().joined(separator: ","))
             encryptedPayload = encryptedPayload.replacingOccurrences(of: "-", with: "+")
             encryptedPayload = encryptedPayload.replacingOccurrences(of: "_", with: "/")
             while encryptedPayload.count % 4 != 0 {
                 encryptedPayload.append("=")
             }
             guard let payloadData = Data(base64Encoded: encryptedPayload) else {
-                GhostBaseV10EPushProbe.record("pushRegistryBase64Failed")
                 Logger.shared.log("App \(self.episodeId) PushRegistry", "Couldn't decode encryptedPayload")
                 completion()
                 return
             }
             guard let keyId = notificationPayloadKeyId(data: payloadData) else {
-                GhostBaseV10EPushProbe.record("pushRegistryKeyIdFailed")
                 Logger.shared.log("App \(self.episodeId) PushRegistry", "Couldn't parse payload key id")
                 completion()
                 return
             }
-            GhostBaseV10EPushProbe.record("pushRegistryKeyId")
             guard let accountManagerState = self.accountManagerState else {
                 Logger.shared.log("App \(self.episodeId) PushRegistry", "accountManagerState is nil")
                 completion()
@@ -2811,29 +2527,19 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             }
 
             guard let accountId = maybeAccountId, let notificationKey = maybeNotificationKey else {
-                GhostBaseV10EPushProbe.record("pushRegistryNotificationKeyMissing")
                 Logger.shared.log("App \(self.episodeId) PushRegistry", "accountId or notificationKey is nil")
                 completion()
                 return
             }
-            GhostBaseV10EPushProbe.record("pushRegistryNotificationKeyFound")
             guard let decryptedPayload = decryptedNotificationPayload(key: notificationKey, data: payloadData) else {
-                GhostBaseV10EPushProbe.record("pushRegistryDecryptFailed")
                 Logger.shared.log("App \(self.episodeId) PushRegistry", "Couldn't decrypt payload")
                 completion()
                 return
             }
-            GhostBaseV10EPushProbe.record("pushRegistryDecryptedPayload")
             guard let payloadJson = try? JSONSerialization.jsonObject(with: decryptedPayload, options: []) as? [AnyHashable: Any] else {
-                GhostBaseV10EPushProbe.record("pushRegistryJsonFailed")
                 Logger.shared.log("App \(self.episodeId) PushRegistry", "Couldn't decode payload json")
                 completion()
                 return
-            }
-            GhostBaseV10EPushProbe.record("pushRegistryJson")
-            GhostBaseV10EPushProbe.set("LastPushRegistryPayloadKeys", payloadJson.keys.map { "\($0)" }.sorted().joined(separator: ","))
-            if payloadJson["msg_id"] != nil {
-                GhostBaseV10EPushProbe.record("pushRegistryMsgId")
             }
             
             decryptedPayloadAndAccountId = (payloadJson, accountId)
@@ -3777,10 +3483,8 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
     }
     
     func requestNotificationTokenInvalidation() {
-        GhostBaseV10EPushProbe.record("requestNotificationTokenInvalidation")
         UIApplication.shared.unregisterForRemoteNotifications()
         DispatchQueue.main.asyncAfter(deadline: DispatchTime.now() + 1.0, execute: {
-            GhostBaseV10EPushProbe.record("invalidationRegisterForRemoteNotifications")
             UIApplication.shared.registerForRemoteNotifications()
         })
     }
@@ -3801,10 +3505,6 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         Logger.shared.log("App \(self.episodeId)", "register for notifications: get settings (authorize: \(authorize))")
         notificationCenter.getNotificationSettings(completionHandler: { settings in
             Logger.shared.log("App \(self.episodeId)", "register for notifications: received settings: \(settings.authorizationStatus)")
-            GhostBaseV10EPushProbe.record("notificationSettingsRead")
-            let ghostBaseRuntimeRegistered = UIApplication.shared.isRegisteredForRemoteNotifications ? "true" : "false"
-            let ghostBaseRuntimeBundleId = Bundle.main.bundleIdentifier ?? "unknown"
-            GhostBaseV10EPushProbe.set("LastAuthorizationStatus", "\(settings.authorizationStatus); registered=\(ghostBaseRuntimeRegistered); bundle=\(ghostBaseRuntimeBundleId)")
             
             switch (settings.authorizationStatus, authorize) {
                 case (.authorized, _), (.notDetermined, true):
@@ -3814,7 +3514,6 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                     }
                     Logger.shared.log("App \(self.episodeId)", "register for notifications: request authorization")
                     notificationCenter.requestAuthorization(options: authorizationOptions, completionHandler: { result, _ in
-                        GhostBaseV10EPushProbe.record(result ? "requestAuthorizationTrue" : "requestAuthorizationFalse")
                         Logger.shared.log("App \(self.episodeId)", "register for notifications: received authorization: \(result)")
                         completion(result)
                         if result {
@@ -3865,7 +3564,6 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
                                     callUnlockVideoCategory
                                 ])
                                 
-                                GhostBaseV10EPushProbe.record("authorizedRegisterForRemoteNotifications")
                                 Logger.shared.log("App \(self.episodeId)", "register for notifications: invoke registerForRemoteNotifications")
                                 UIApplication.shared.registerForRemoteNotifications()
                             }
@@ -3904,72 +3602,72 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
         completionHandler()
     }
     
-    private var lastCheckForUpdatesTimestamp: Double?
+    private var lastCheckForUpdatesTimestamp: TimeInterval?
     private let currentCheckForUpdatesDisposable = MetaDisposable()
-    
+
     private func maybeCheckForUpdates() {
-        #if targetEnvironment(simulator)
-        #else
-        guard let buildConfig = self.buildConfig else {
-            return
-        }
-        let timestamp = CFAbsoluteTimeGetCurrent()
-        if self.lastCheckForUpdatesTimestamp == nil || self.lastCheckForUpdatesTimestamp! < timestamp - 10.0 * 60.0 {
-            self.lastCheckForUpdatesTimestamp = timestamp
-            
-            let _ = (self.sharedContextPromise.get()
+        #if !targetEnvironment(simulator)
+        guard self.isInForegroundValue, let buildConfig = self.buildConfig,
+              let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+              let current = Int(version) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = self.lastCheckForUpdatesTimestamp, now - last < 600.0 { return }
+
+        // Own both the pending settings read and the transport. A second
+        // foreground before the first read completes replaces that read.
+        let check = self.sharedContextPromise.get()
+        |> take(1)
+        |> deliverOnMainQueue
+        |> mapToSignal { [weak self] shared -> Signal<(SharedApplicationContext, URL), NoError> in
+            guard let self, self.isInForegroundValue,
+                  buildConfig.isInternalBuild || shared.sharedContext.immediateExperimentalUISettings.enableUpdates else {
+                return .complete()
+            }
+            return shared.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.updateSettings])
             |> take(1)
-            |> mapToSignal { sharedContext in
-                return sharedContext.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.updateSettings])
-                |> map { sharedData in
-                    return (sharedContext, sharedData.entries[ApplicationSpecificSharedDataKeys.updateSettings]?.get(UpdateSettings.self)?.url)
+            |> deliverOnMainQueue
+            |> mapToSignal { [weak self] settings -> Signal<(SharedApplicationContext, URL), NoError> in
+                guard let self, self.isInForegroundValue,
+                      buildConfig.isInternalBuild || shared.sharedContext.immediateExperimentalUISettings.enableUpdates,
+                      let raw = settings.entries[ApplicationSpecificSharedDataKeys.updateSettings]?.get(UpdateSettings.self)?.url,
+                      let url = URL(string: raw), JerkgramUpdateMetadata.allows(url) else {
+                    return .complete()
+                }
+                self.lastCheckForUpdatesTimestamp = ProcessInfo.processInfo.systemUptime
+                return Signal { subscriber in
+                    let request = JerkgramUpdateMetadataDownload(url: url) { data in
+                        if let data, let notes = JerkgramUpdateMetadata.releaseNotes(data: data, current: current) {
+                            subscriber.putNext((shared, notes))
+                        }
+                        subscriber.putCompletion()
+                    }
+                    request.start()
+                    return ActionDisposable { request.cancel() }
                 }
             }
-            |> deliverOnMainQueue).start(next: { sharedContext, urlString in
-                guard buildConfig.isInternalBuild || sharedContext.sharedContext.immediateExperimentalUISettings.enableUpdates else {
-                    return
-                }
-                guard let url = urlString.flatMap({ URL(string: $0) }), JerkgramHTTPSPolicy.allows(url) else {
-                    return
-                }
-                self.currentCheckForUpdatesDisposable.set((downloadHTTPData(url: url)
-                |> deliverOnMainQueue).start(next: { data in
-                    guard let json = try? JSONSerialization.jsonObject(with: data, options: []) else {
-                        return
-                    }
-                    guard let dict = json as? [String: Any] else {
-                        return
-                    }
-                    guard let versionString = dict["version"] as? String, let version = Int(versionString) else {
-                        return
-                    }
-                    guard let releaseNotesUrl = dict["url"] as? String, let notesURL = URL(string: releaseNotesUrl), JerkgramHTTPSPolicy.allows(notesURL) else {
-                        return
-                    }
-                    guard let currentVersionString = Bundle.main.infoDictionary?["CFBundleVersion"] as? String, let currentVersion = Int(currentVersionString) else {
-                        return
-                    }
-                    if currentVersion < version {
-                        let presentationData = sharedContext.sharedContext.currentPresentationData.with { $0 }
-                        let alertController = textAlertController(
-                            sharedContext: sharedContext.sharedContext,
-                            title: "A new build is available",
-                            text: "",
-                            actions: [
-                                TextAlertAction(type: .genericAction, title: presentationData.strings.Common_Cancel, action: {}),
-                                TextAlertAction(type: .defaultAction, title: "Show", action: {
-                                    sharedContext.sharedContext.applicationBindings.openUrl(releaseNotesUrl)
-                                })
-                            ]
-                        )
-                        sharedContext.sharedContext.mainWindow?.present(alertController, on: .root, blockInteraction: false, completion: {})
-                    }
-                }))
-            })
         }
+        self.currentCheckForUpdatesDisposable.set((check
+        |> deliverOnMainQueue).start(next: { [weak self] shared, notes in
+            guard let self, self.isInForegroundValue,
+                  buildConfig.isInternalBuild || shared.sharedContext.immediateExperimentalUISettings.enableUpdates else { return }
+            let data = shared.sharedContext.currentPresentationData.with { $0 }
+            let russian = data.strings.baseLanguageCode.prefix { $0 != "-" && $0 != "_" }.lowercased() == "ru"
+            let alert = textAlertController(
+                sharedContext: shared.sharedContext,
+                title: russian ? "Доступна новая сборка" : "A new build is available",
+                text: "",
+                actions: [
+                    TextAlertAction(type: .genericAction, title: data.strings.Common_Cancel, action: {}),
+                    TextAlertAction(type: .defaultAction, title: russian ? "Показать" : "Show", action: {
+                        shared.sharedContext.applicationBindings.openUrl(notes.absoluteString)
+                    })
+                ]
+            )
+            shared.sharedContext.mainWindow?.present(alert, on: .root, blockInteraction: false, completion: {})
+        }))
         #endif
     }
-    
+
     override var next: UIResponder? {
         if let context = self.contextValue, let controller = context.context.keyShortcutsController {
             return controller
@@ -4129,25 +3827,6 @@ private func storyIdFromNotification(peerId: PeerId, notification: UNNotificatio
         return StoryId(peerId: peerId, id: Int32(storyIdValue.intValue))
     }
     return nil
-}
-
-private enum DownloadFileError {
-    case network
-}
-
-private func downloadHTTPData(url: URL) -> Signal<Data, DownloadFileError> {
-    return Signal { subscriber in
-        let operation = JerkgramUpdateMetadataDownload(url: url, completion: { data in
-            if let data {
-                subscriber.putNext(data)
-                subscriber.putCompletion()
-            } else {
-                subscriber.putError(.network)
-            }
-        })
-        operation.start()
-        return ActionDisposable { operation.cancel() }
-    }
 }
 
 private func getMemoryConsumption() -> Int {

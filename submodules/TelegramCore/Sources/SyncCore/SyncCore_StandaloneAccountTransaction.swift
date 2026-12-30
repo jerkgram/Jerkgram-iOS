@@ -146,10 +146,18 @@ public let telegramPostboxSeedConfiguration: SeedConfiguration = {
                 }
             }
             
+            if previousDerivedData != nil, let removal = updated.last as? LocalAudioTranscriptionMetadata.Removal {
+                updated.removeLast()
+                if !removal.data.isEmpty { updated.append(DerivedDataMessageAttribute(data: removal.data)) }
+                previousDerivedData = nil
+                if audioTranscription?.id == 0 { audioTranscription = nil }
+            }
+            var incomingTranscription: AudioTranscriptionMessageAttribute?
             if let audioTranscription {
                 var found = false
                 for i in 0 ..< updated.count {
                     if let attribute = updated[i] as? AudioTranscriptionMessageAttribute {
+                        incomingTranscription = attribute
                         updated[i] = attribute.merge(withPrevious: audioTranscription)
                         found = true
                         break
@@ -167,8 +175,8 @@ public let telegramPostboxSeedConfiguration: SeedConfiguration = {
                         break
                     }
                 }
-                if !found {
-                    updated.append(previousDerivedData)
+                if !found, let retained = LocalAudioTranscriptionMetadata.retainedAfterMerge(previousDerivedData, replacement: incomingTranscription) {
+                    updated.append(retained)
                 }
             }
             if let previousRichText, previousRichText.fullInstantPage != nil {
@@ -187,6 +195,7 @@ public let telegramPostboxSeedConfiguration: SeedConfiguration = {
                 updated.append(previousEphemeralReplacement)
             }
         },
+        mergeUnchangedMediaAttributes: AutoclearTimeoutMessageAttribute.mergeConfirmedBurn,
         decodeMessageThreadInfo: { entry in
             guard let data = entry.get(MessageHistoryThreadData.self) else {
                 return nil

@@ -107,15 +107,15 @@ func _internal_refreshLiveLocationMessages(postbox: Postbox, network: Network, a
     guard let peerId = messageIds.first?.peerId else {
         return .complete()
     }
-    return postbox.transaction { transaction -> (Peer, [MessageId: UInt32])? in
+    return postbox.transaction { transaction -> (Peer, [MessageId: StoredMessageRevision])? in
         guard let peer = transaction.getPeer(peerId) else {
             Logger.shared.log("LiveLocation", "not refetching \(messageIds): \(peerId) is not stored")
             return nil
         }
-        var versions: [MessageId: UInt32] = [:]
+        var versions: [MessageId: StoredMessageRevision] = [:]
         for id in messageIds {
             if let message = transaction.getMessage(id) {
-                versions[id] = message.stableVersion
+                versions[id] = StoredMessageRevision(message)
             }
         }
         return (peer, versions)

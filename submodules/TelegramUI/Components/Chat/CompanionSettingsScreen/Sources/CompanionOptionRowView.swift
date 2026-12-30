@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import Display
 import ChatCompanion
 
 /// A horizontal row of option cards (a thumbnail and a name), one of them selected.
@@ -20,7 +21,7 @@ final class CompanionOptionRowView: UIView {
             self.layer.borderWidth = 2.0
             self.imageView.contentMode = .scaleAspectFit
             self.imageView.isUserInteractionEnabled = false
-            self.label.font = UIFont.systemFont(ofSize: 11.0, weight: .medium)
+            self.label.font = Font.jerkgram(ofSize: 11.0, weight: .medium)
             self.label.textAlignment = .center
             self.label.isUserInteractionEnabled = false
             self.addSubview(self.imageView)

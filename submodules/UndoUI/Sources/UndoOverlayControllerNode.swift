@@ -295,10 +295,13 @@ final class UndoOverlayControllerNode: ViewControllerTracingNode {
                 } else {
                     displayUndo = false
                 }
-                if let timeout {
-                    self.originalRemainingSeconds = timeout
+                if timeout == .infinity {
+                    // This panel belongs to an in-flight operation. Keep
+                    // the label value finite and do not schedule a timer.
+                    self.originalRemainingSeconds = 5
+                    self.isTimeoutDisabled = true
                 } else {
-                    self.originalRemainingSeconds = Double(max(5, min(8, text.count / 14)))
+                    self.originalRemainingSeconds = timeout ?? Double(max(5, min(8, text.count / 14)))
                 }
             
                 if text.contains("](") {
@@ -1746,6 +1749,22 @@ final class UndoOverlayControllerNode: ViewControllerTracingNode {
         self.dismiss()
     }
     
+    // A touch that began before expiry belongs to the user. A covering
+    // view must not turn an unreachable Undo button into confirmation.
+    var canFinishCountdown: Bool {
+        guard !self.undoButtonNode.isTracking, !self.undoButtonNode.isHighlighted else { return false }
+        let button = self.undoButtonNode.view
+        guard let window = button.window, !button.bounds.isEmpty else { return false }
+        // The large touch target can extend beyond the panel into a
+        // display cutout or a split-view gutter. Test the visible label.
+        let frame = self.undoButtonNode.frame
+        let label = self.undoButtonTextNode.frame.intersection(frame)
+        guard !label.isEmpty else { return false }
+        let center = button.convert(CGPoint(x: label.midX - frame.minX, y: label.midY - frame.minY), to: window)
+        guard let hit = window.hitTest(center, with: nil) else { return false }
+        return hit === button || hit.isDescendant(of: button)
+    }
+
     private func checkTimer() {
         let previousRemainingSeconds = Int(self.remainingSeconds)
         if self.timer != nil {

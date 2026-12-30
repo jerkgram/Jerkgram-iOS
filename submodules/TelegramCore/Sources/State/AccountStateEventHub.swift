@@ -66,10 +66,6 @@ final class AccountStateEventHub {
     }
 
     private let displayAlertsPipe = ValuePipe<[(text: String, isDropAuth: Bool)]>()
-    func jerkgramDisplayPortableCopyFailure(text: String) {
-        self.displayAlertsPipe.putNext([(text: text, isDropAuth: false)])
-    }
-
     var displayAlerts: Signal<[(text: String, isDropAuth: Bool)], NoError> {
         return self.displayAlertsPipe.signal()
     }
@@ -82,12 +78,6 @@ final class AccountStateEventHub {
     private let joinChatWebViewDecisionsPipe = ValuePipe<[JoinChatWebViewDecision]>()
     var joinChatWebViewDecisions: Signal<[JoinChatWebViewDecision], NoError> {
         return self.joinChatWebViewDecisionsPipe.signal()
-    }
-
-    // MARK: Jerkgram PROFILE_OBSERVER_INVALIDATION_PIPE_V1
-    private let jerkgramObserverInvalidatedPeerIdsPipe = ValuePipe<[PeerId]>()
-    var jerkgramProfileObserverInvalidatedPeerIds: Signal<[PeerId], NoError> {
-        return self.jerkgramObserverInvalidatedPeerIdsPipe.signal()
     }
 
     private let externallyUpdatedPeerIdsPipe = ValuePipe<[PeerId]>()
@@ -241,10 +231,19 @@ final class AccountStateEventHub {
         let signal = self.postbox.transaction { transaction -> [([Message], PeerGroupId, Bool, MessageHistoryThreadData?)] in
             var messageList: [([Message], PeerGroupId, Bool, MessageHistoryThreadData?)] = []
 
+            let mutedAuthors: JerkgramAuthorRules.Snapshot?
+            if !events.addedIncomingMessageIds.isEmpty, let state = transaction.getState() as? AuthorizedAccountState {
+                mutedAuthors = JerkgramAuthorRules.snapshot(transaction: transaction, owner: state.peerId, action: .mute)
+            } else {
+                mutedAuthors = nil
+            }
             for id in events.addedIncomingMessageIds {
                 let (messages, notify, _, _, threadData) = messagesForNotification(transaction: transaction, id: id, alwaysReturnMessage: false)
-                if !messages.isEmpty {
-                    messageList.append((messages, .root, notify, threadData))
+                let visible = messages.filter { message in
+                    return mutedAuthors?.matches(authorId: message.author?.id, chatId: message.id.peerId) != true
+                }
+                if !visible.isEmpty {
+                    messageList.append((visible, .root, notify, threadData))
                 }
             }
             var wasScheduledMessages: [Message] = []
@@ -298,10 +297,6 @@ final class AccountStateEventHub {
 
         if !events.joinChatWebViewDecisions.isEmpty {
             self.joinChatWebViewDecisionsPipe.putNext(events.joinChatWebViewDecisions)
-        }
-
-        if !events.jerkgramObserverInvalidatedPeerIds.isEmpty {
-            self.jerkgramObserverInvalidatedPeerIdsPipe.putNext(Array(events.jerkgramObserverInvalidatedPeerIds))
         }
 
         if !events.externallyUpdatedPeerId.isEmpty {

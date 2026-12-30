@@ -30,9 +30,33 @@ extension NSAttributedString.Key {
     /// must read it because the engine marks bold with its OWN key (`IDInlineTextBold`) and otherwise
     /// recovers bold from the rendered font — which this mapper flattens for code runs.
     public static let rtBold = NSAttributedString.Key("RTBold")
+    /// A fitted face can have a different size from its paragraph or run.
+    /// The two storage backends share these keys, never the serialized model.
+    public static let rtLogicalFontSize = NSAttributedString.Key("RTLogicalFontSize")
+    public static let rtItalic = NSAttributedString.Key("RTItalic")
     /// Marks a formula run. With a host renderer the visible storage is one `U+FFFC` attachment; without
     /// one it falls back to raw LaTeX text. In both cases read-back restores `CharacterAttributes.formula`.
     static let rtFormula = NSAttributedString.Key("RTFormula")
+}
+
+@available(iOS 13.0, *)
+extension Dictionary where Key == NSAttributedString.Key, Value == Any {
+    /// External attributed strings, including RTF, have only their source face.
+    func logicalFontSize(_ font: UIFont) -> CGFloat {
+        if let size = self[.rtLogicalFontSize] as? NSNumber, size.doubleValue.isFinite, size.doubleValue > 0 {
+            return CGFloat(size.doubleValue)
+        }
+        return font.pointSize
+    }
+
+    mutating func setEditorFont(_ font: UIFont, size: CGFloat) {
+        self[.font] = font
+        if size != font.pointSize {
+            self[.rtLogicalFontSize] = NSNumber(value: Double(size))
+        } else {
+            self.removeValue(forKey: .rtLogicalFontSize)
+        }
+    }
 }
 
 /// Converts between the Core model and `NSAttributedString` for one paragraph block.
@@ -129,7 +153,7 @@ public struct AttributedStringMapper {
         let textColor = (attributes[.foregroundColor] as? UIColor) ?? theme.primaryText
         guard let result = formulaRenderer(RichTextFormulaRenderContext(
             latex: latex,
-            fontSize: font.pointSize,
+            fontSize: attributes.logicalFontSize(font),
             textColor: textColor
         )) else {
             return nil
@@ -173,7 +197,7 @@ public struct AttributedStringMapper {
             label.append(NSAttributedString(string: run.text, attributes: attrs))
         }
         if label.length > 0 {
-            label.addAttribute(.font, value: UIFont.systemFont(ofSize: fontSize, weight: .semibold),
+            label.addAttribute(.font, value: FontResolver.interfaceFont(ofSize: fontSize, weight: .semibold),
                                range: NSRange(location: 0, length: label.length))
         }
         let colors = theme.resolvedButtonColors(color: button.color, isDisabled: button.action == .disabled,
@@ -200,7 +224,7 @@ public struct AttributedStringMapper {
             inkWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
         } else {
             // An empty label still needs a real box, or the pill collapses and cannot be tapped.
-            let font = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
+            let font = FontResolver.interfaceFont(ofSize: fontSize, weight: .semibold)
             ascent = font.ascender
             descent = -font.descender
         }
@@ -280,7 +304,12 @@ public struct AttributedStringMapper {
             return dict
         }
         var dict: [NSAttributedString.Key: Any] = [:]
-        dict[.font] = styleSheet.font(for: style, attributes: ca)
+        let size = styleSheet.fontSpec(for: style, attributes: ca).size
+        let face = styleSheet.font(for: style, attributes: ca)
+        dict.setEditorFont(face, size: size)
+        if ca.italic && !face.fontDescriptor.symbolicTraits.contains(.traitItalic) {
+            dict[.rtItalic] = true
+        }
         if let formula = ca.formula {
             dict[.rtFormula] = formula
             dict[.foregroundColor] = ca.foreground?.uiColor ?? (style == .caption ? theme.secondaryText : theme.primaryText)
@@ -311,19 +340,14 @@ public struct AttributedStringMapper {
         }
         if let b = ca.baselineOffset { dict[.baselineOffset] = b }
         if ca.inlineCode {
-            let size = styleSheet.font(for: style, attributes: ca).pointSize
             var codeFont = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
-            // ITALIC SURVIVES INLINE CODE. The face is the only carrier of italic (bold has `.rtBold`,
-            // italic has no marker), and the read-back below derives `ca.italic` from it — so a
-            // monospace face without the trait dropped the user's italic from the model on the next
-            // read. Measured on the engine editor (composer harness, 2026-09-23,
-            // `HarnessMonospaceItalicTests`): `[i,m] "st pa"` came back `[m]` after typing anywhere.
+            // Keep the visible trait on monospaced text too.
             if ca.italic,
                let descriptor = codeFont.fontDescriptor.withSymbolicTraits(
                    codeFont.fontDescriptor.symbolicTraits.union(.traitItalic)) {
                 codeFont = UIFont(descriptor: descriptor, size: size)
             }
-            dict[.font] = codeFont
+            dict.setEditorFont(codeFont, size: size)
             dict[.backgroundColor] = theme.inlineCodeBackground
             dict[.rtInlineCode] = true
         }
@@ -385,7 +409,7 @@ public struct AttributedStringMapper {
             let traits = font.fontDescriptor.symbolicTraits
             // Pull quotes force italic at render time (ambient); strip it on read-back so it never
             // persists into the model. Other styles round-trip italic normally.
-            ca.italic = (style == .pullQuote) ? false : traits.contains(.traitItalic)
+            ca.italic = style != .pullQuote && ((dict[.rtItalic] as? Bool) ?? traits.contains(.traitItalic))
             // Bold comes from the user-intent marker when present (decoupled from the rendered `.traitBold`,
             // which system "Bold Text" forces onto substituted scripts). Storage built/edited by this editor
             // always carries the marker (forward path + toggle; TextKit font-fixing rewrites only `.font`).
@@ -400,14 +424,14 @@ public struct AttributedStringMapper {
                 }
             }
             if !isCode {
-                // Font SIZE is pinned on read-back so a run keeps its rendered size when moved across
+                // Pin the nominal size. A rebuild, including undo, must fit a custom face only once across
                 // contexts (e.g. a 15pt table cell — see TableBlockBoxTests). Font FAMILY is NOT captured:
                 // it is purely display. TextKit's automatic font substitution for scripts the style font
                 // can't render (Arabic, Hebrew, CJK, …) rewrites `.font` in storage to a script-specific
                 // family; capturing that would bake a display artifact into the model and visibly change
                 // the font on the next rebuild (e.g. the paragraph merge on backspace). The model's
                 // fontFamily is only ever an explicit, user-/import-set value (forward-applied by `font(for:)`).
-                ca.fontSize = Double(font.pointSize)
+                ca.fontSize = Double(dict.logicalFontSize(font))
             }
         }
         if isCode { ca.inlineCode = true }

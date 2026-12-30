@@ -74,26 +74,72 @@ private enum PollStatus: CustomStringConvertible {
     }
 }
 
+// Let each renderer own the sample's attachments. CoreMedia retains the
+// underlying media data. Never copy or stall for an output that is not ready.
+func enqueueAvatarFrame(_ sample: CMSampleBuffer, on layer: AVSampleBufferDisplayLayer) {
+    guard layer.isReadyForMoreMediaData else { return }
+    var copy: CMSampleBuffer?
+    if CMSampleBufferCreateCopy(allocator: kCFAllocatorDefault, sampleBuffer: sample, sampleBufferOut: &copy) == noErr, let copy {
+        layer.enqueue(copy)
+    }
+}
+
 public final class MediaPlayerNode: ASDisplayNode {
     public var videoInHierarchy: Bool = false
     var canPlaybackWithoutHierarchy: Bool = false
     public var updateVideoInHierarchy: ((Bool) -> Void)?
     
-    private var secondaryVideoLayers: [ObjectIdentifier: AVSampleBufferDisplayLayer] = [:]
-    private var secondaryVideoLayerBoundsObservers: [ObjectIdentifier: NSKeyValueObservation] = [:]
-    var secondaryVideoLayersUpdated: (([AVSampleBufferDisplayLayer]) -> Void)?
-    // V2's AVSampleBufferRenderSynchronizer owns its outputs' timebases.
-    // This ownership lasts for the node; async renderer removal is not a
-    // license for the UI detach path to set controlTimebase directly.
-    var secondaryVideoLayersUseRenderSynchronizer = false
-    private let captureProtected: Bool
-
-    var currentSecondaryVideoLayers: [AVSampleBufferDisplayLayer] {
-        return Array(self.secondaryVideoLayers.values)
-    }
-    
     private var videoNode: MediaPlayerNodeDisplayNode
     
+    private let captureProtected: Bool
+    // A compact avatar and its background may be visible together. The
+    // main queue owns membership. Only attached, authorized views have a slot.
+    private var avatarOutputs: [AVSampleBufferDisplayLayer] = []
+
+    // Legacy players already deliver their frames to the primary layer on
+    // main. Never change its pacing or wait for the optional second surface.
+    func attachAvatarOutput(_ layer: AVSampleBufferDisplayLayer) -> Disposable? {
+        precondition(Thread.isMainThread)
+        guard !self.captureProtected, let primary = self.videoLayer, primary !== layer else { return nil }
+        if #available(iOS 13.0, *), primary.preventsCapture { return nil }
+        guard !self.avatarOutputs.contains(where: { $0 === layer }) else { return nil }
+        self.avatarOutputs.append(layer)
+        layer.controlTimebase = primary.controlTimebase
+        layer.setAffineTransform(primary.affineTransform())
+        return ActionDisposable { [weak self, weak layer] in
+            Queue.mainQueue().async {
+                guard let self, let layer, let index = self.avatarOutputs.firstIndex(where: { $0 === layer }) else { return }
+                self.avatarOutputs.remove(at: index)
+                layer.flushAndRemoveImage()
+                layer.controlTimebase = nil
+            }
+        }
+    }
+
+    func detachAvatarOutput() {
+        for output in self.avatarOutputs {
+            output.flushAndRemoveImage()
+            output.controlTimebase = nil
+        }
+        self.avatarOutputs.removeAll()
+    }
+
+    private func displayAvatarFrame(_ sample: CMSampleBuffer, primary: AVSampleBufferDisplayLayer) {
+        guard !self.avatarOutputs.isEmpty else { return }
+        if #available(iOS 13.0, *), primary.preventsCapture {
+            self.detachAvatarOutput()
+            return
+        }
+        guard let timebase = primary.controlTimebase else { return }
+        for output in self.avatarOutputs {
+            if output.controlTimebase !== timebase || output.status == .failed {
+                output.flushAndRemoveImage()
+                output.controlTimebase = timebase
+            }
+            enqueueAvatarFrame(sample, on: output)
+        }
+    }
+
     public private(set) var videoLayer: AVSampleBufferDisplayLayer?
     private var videoLayerReadyForDisplayObserver: NSObjectProtocol?
     private var didNotifyVideoLayerReadyForDisplay: Bool = false
@@ -146,31 +192,17 @@ public final class MediaPlayerNode: ASDisplayNode {
                     }
                 }
                 
-                var transform = CGAffineTransform(rotationAngle: CGFloat(rotationAngle))
-                if abs(rotationAngle).remainder(dividingBy: Double.pi) > 0.1 {
-                    transform = transform.scaledBy(x: CGFloat(aspect), y: CGFloat(1.0 / aspect))
-                }
-
                 if self.externalVideoRotationAngle != nil || !self.currentRotationAngle.isEqual(to: rotationAngle) || !self.currentAspect.isEqual(to: aspect) {
                     self.externalVideoRotationAngle = nil
                     self.currentRotationAngle = rotationAngle
                     self.currentAspect = aspect
+                    var transform = CGAffineTransform(rotationAngle: CGFloat(rotationAngle))
+                    if abs(rotationAngle).remainder(dividingBy: Double.pi) > 0.1 {
+                        transform = transform.scaledBy(x: CGFloat(aspect), y: CGFloat(1.0 / aspect))
+                    }
                     if videoLayer.affineTransform() != transform {
                         videoLayer.setAffineTransform(transform)
-                    }
-                }
-
-                for secondaryLayer in self.secondaryVideoLayers.values {
-                    if !self.secondaryVideoLayersUseRenderSynchronizer {
-                        videoQueue.async {
-                            if secondaryLayer.controlTimebase !== timebase || secondaryLayer.status == .failed {
-                                secondaryLayer.flush()
-                                secondaryLayer.controlTimebase = timebase
-                            }
-                        }
-                    }
-                    if secondaryLayer.affineTransform() != transform {
-                        secondaryLayer.setAffineTransform(transform)
+                        for output in self.avatarOutputs { output.setAffineTransform(transform) }
                     }
                 }
                 
@@ -179,69 +211,6 @@ public final class MediaPlayerNode: ASDisplayNode {
                         self.startPolling()
                     }
                 }
-            }
-        }
-    }
-    
-    private func updateSecondaryVideoLayerRotation(_ layer: AVSampleBufferDisplayLayer) {
-        assert(Queue.mainQueue().isCurrent())
-        guard self.secondaryVideoLayers[ObjectIdentifier(layer)] === layer,
-              let rotationAngle = self.externalVideoRotationAngle else {
-            return
-        }
-        // Mirrors can have a different aspect ratio and can be attached after
-        // Chunk has supplied rotation without ever setting the ordinary state.
-        layer.setAffineTransform(mediaPlayerVideoRotationTransform(size: layer.bounds.size, rotationAngle: rotationAngle))
-    }
-
-    public func addSecondaryVideoLayer(_ layer: AVSampleBufferDisplayLayer) {
-        assert(Queue.mainQueue().isCurrent())
-        let key = ObjectIdentifier(layer)
-        guard self.secondaryVideoLayers[key] == nil else {
-            return
-        }
-        // The primary Telegram renderer remains responsible for capture
-        // protection. Setting preventsCapture on the mirrored display layer
-        // can synchronously deadlock AVFoundation during scene resume.
-        layer.videoGravity = .resizeAspectFill
-        self.secondaryVideoLayers[key] = layer
-        self.secondaryVideoLayerBoundsObservers[key] = layer.observe(\.bounds, options: [.new]) { [weak self, weak layer] _, _ in
-            guard let self, let layer else {
-                return
-            }
-            self.updateSecondaryVideoLayerRotation(layer)
-        }
-        self.updateState()
-        self.updateSecondaryVideoLayerRotation(layer)
-        self.secondaryVideoLayersUpdated?(self.currentSecondaryVideoLayers)
-    }
-
-    public func removeSecondaryVideoLayer(_ layer: AVSampleBufferDisplayLayer) {
-        assert(Queue.mainQueue().isCurrent())
-        let key = ObjectIdentifier(layer)
-        guard self.secondaryVideoLayers.removeValue(forKey: key) != nil else {
-            return
-        }
-        self.secondaryVideoLayerBoundsObservers.removeValue(forKey: key)?.invalidate()
-        layer.flushAndRemoveImage()
-        if !self.secondaryVideoLayersUseRenderSynchronizer {
-            layer.controlTimebase = nil
-        }
-        self.secondaryVideoLayersUpdated?(self.currentSecondaryVideoLayers)
-    }
-
-    private static func enqueueSecondaryCopies(
-        _ sampleBuffer: CMSampleBuffer,
-        layers: [AVSampleBufferDisplayLayer]
-    ) {
-        for layer in layers where layer.isReadyForMoreMediaData {
-            var copy: CMSampleBuffer?
-            if CMSampleBufferCreateCopy(
-                allocator: kCFAllocatorDefault,
-                sampleBuffer: sampleBuffer,
-                sampleBufferOut: &copy
-            ) == noErr, let copy {
-                layer.enqueue(copy)
             }
         }
     }
@@ -305,9 +274,7 @@ public final class MediaPlayerNode: ASDisplayNode {
                             return
                         }
                         videoLayer.flush()
-                        for secondaryLayer in strongSelf.currentSecondaryVideoLayers {
-                            secondaryLayer.flush()
-                        }
+                        for output in strongSelf.avatarOutputs { output.flush() }
                     }
                 }
                 for i in 0 ..< frames.count {
@@ -333,7 +300,7 @@ public final class MediaPlayerNode: ASDisplayNode {
                             return
                         }
                         videoLayer.enqueue(frame.sampleBuffer)
-                        MediaPlayerNode.enqueueSecondaryCopies(frame.sampleBuffer, layers: strongSelf.currentSecondaryVideoLayers)
+                        strongSelf.displayAvatarFrame(frame.sampleBuffer, primary: videoLayer)
                         if #available(iOS 17.4, *) {
                         } else {
                             if !strongSelf.didNotifyVideoLayerReadyForDisplay {
@@ -358,9 +325,7 @@ public final class MediaPlayerNode: ASDisplayNode {
                             return
                         }
                         videoLayer.flush()
-                        for secondaryLayer in strongSelf.currentSecondaryVideoLayers {
-                            secondaryLayer.flush()
-                        }
+                        for output in strongSelf.avatarOutputs { output.flush() }
                     }
                 }
                 
@@ -378,7 +343,7 @@ public final class MediaPlayerNode: ASDisplayNode {
                             return
                         }
                         videoLayer.enqueue(frame.sampleBuffer)
-                        MediaPlayerNode.enqueueSecondaryCopies(frame.sampleBuffer, layers: strongSelf.currentSecondaryVideoLayers)
+                        strongSelf.displayAvatarFrame(frame.sampleBuffer, primary: videoLayer)
                         if !strongSelf.didNotifyVideoLayerReadyForDisplay {
                             strongSelf.didNotifyVideoLayerReadyForDisplay = true
                             strongSelf.hasSentFramesToDisplay?()
@@ -523,9 +488,6 @@ public final class MediaPlayerNode: ASDisplayNode {
     }
     
     public func updateLayout() {
-        for layer in self.secondaryVideoLayers.values {
-            self.updateSecondaryVideoLayerRotation(layer)
-        }
         let bounds = self.bounds
         if bounds.isEmpty {
             return
@@ -558,10 +520,8 @@ public final class MediaPlayerNode: ASDisplayNode {
     }
     
     public func reset() {
+        for output in self.avatarOutputs { output.flushAndRemoveImage() }
         self.videoLayer?.flush()
-        for layer in self.secondaryVideoLayers.values {
-            layer.flush()
-        }
     }
 
     public func setCanPlaybackWithoutHierarchy(_ canPlaybackWithoutHierarchy: Bool) {

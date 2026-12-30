@@ -139,7 +139,7 @@ public final class MediaPreviewPanelComponent: Component {
         override init(frame: CGRect) {
             self.trackingLayer = HierarchyTrackingLayer()
             
-            self.timerFont = Font.with(size: 15.0, design: .camera, traits: .monospacedNumbers)
+            self.timerFont = Font.cameraLabel(size: 15.0, traits: .monospacedNumbers)
             
             self.vibrancyContainer = UIView()
             

@@ -6,7 +6,7 @@ import ComponentFlow
 private let labelWidth: CGFloat = 16.0
 private let labelHeight: CGFloat = 36.0
 private let labelSize = CGSize(width: labelWidth, height: labelHeight)
-private let font = Font.with(size: 24.0, design: .round, weight: .semibold, traits: [])
+private var font: UIFont { Font.with(size: 24.0, design: .round, weight: .semibold, traits: []) }
 
 final class BadgeLabelView: UIView {
     private class StackView: UIView {

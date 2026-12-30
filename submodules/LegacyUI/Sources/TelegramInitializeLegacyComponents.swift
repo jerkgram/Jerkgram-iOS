@@ -182,7 +182,7 @@ private final class LegacyComponentsGlobalsProviderImpl: NSObject, LegacyCompone
         if let legacyContext = legacyContext {
             let convertedType: ManagedAudioSessionType
             switch type {
-                case TGAudioSessionTypePlayAndRecord, TGAudioSessionTypePlayAndRecordHeadphones:
+                case TGAudioSessionTypePlayAndRecord, TGAudioSessionTypePlayAndRecordHeadphones, TGAudioSessionTypePlayAndRecordBuiltInMicrophone:
                     if legacyContext.sharedContext.currentMediaInputSettings.with({ $0 }).pauseMusicOnRecording {
                         convertedType = .record(speaker: false, video: true, withOthers: false)
                     } else {
@@ -191,7 +191,10 @@ private final class LegacyComponentsGlobalsProviderImpl: NSObject, LegacyCompone
                 default:
                     convertedType = .play(mixWithOthers: false)
             }
-            let disposable = legacyContext.sharedContext.mediaManager.audioSession.push(audioSessionType: convertedType, once: true, activate: { _ in
+            // The camera owner read the account setting before crossing the
+            // legacy queue. Its global presentation context can change later.
+            let disposable = legacyContext.sharedContext.mediaManager.audioSession.push(audioSessionType: convertedType, once: true,
+                prefersBuiltInMicrophone: type == TGAudioSessionTypePlayAndRecordBuiltInMicrophone, activate: { _ in
                 activated?()
             }, deactivate: { _ in
                 interrupted?()

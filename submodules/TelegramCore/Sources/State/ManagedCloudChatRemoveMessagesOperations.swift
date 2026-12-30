@@ -67,7 +67,7 @@ private func withTakenOperation(postbox: Postbox, peerId: PeerId, tagLocalIndex:
 
 /// On the core path (the Lean sync core on, in the main app: `mainApp`; the share extension and Siri keep this loop, A5)
 /// the entries go to the outbox's machine, each of a peer in order (append, M6b); otherwise each runs here.
-func managedCloudChatRemoveMessagesOperations(postbox: Postbox, network: Network, stateManager: AccountStateManager, mainApp: Bool = true) -> Signal<Void, NoError> {
+func managedCloudChatRemoveMessagesOperations(postbox: Postbox, network: Network, stateManager: AccountStateManager, mainApp: Bool = true, retainedAccount: @escaping () -> Account? = { nil }) -> Signal<Void, NoError> {
     if mainApp && stateManager.usesLeanSyncCore {
         return syncCoreOutboxLoop(postbox: postbox, stateManager: stateManager, tag: .cloudRemove, runner: SyncCoreOutboxRunner(pick: .oldest, run: { transaction, entries, _, attempt in
             guard let entry = entries.first, let peer = transaction.getPeer(entry.peerId) else {
@@ -78,7 +78,7 @@ func managedCloudChatRemoveMessagesOperations(postbox: Postbox, network: Network
             } else if let operation = entry.contents as? CloudChatRemoveChatOperation {
                 return removeChat(transaction: transaction, postbox: postbox, network: network, stateManager: stateManager, peer: peer, operation: operation, once: attempt)
             } else if let operation = entry.contents as? CloudChatClearHistoryOperation {
-                return _internal_clearHistory(transaction: transaction, postbox: postbox, network: network, stateManager: stateManager, peer: peer, operation: operation, once: attempt)
+                return _internal_clearHistory(transaction: transaction, postbox: postbox, network: network, stateManager: stateManager, peer: peer, operation: operation, entryIndex: entry.tagLocalIndex, retainedAccount: retainedAccount, once: attempt)
             }
             return .complete()
         }))
@@ -112,7 +112,7 @@ func managedCloudChatRemoveMessagesOperations(postbox: Postbox, network: Network
                             }
                         } else if let operation = entry.contents as? CloudChatClearHistoryOperation {
                             if let peer = transaction.getPeer(entry.peerId) {
-                                return _internal_clearHistory(transaction: transaction, postbox: postbox, network: network, stateManager: stateManager, peer: peer, operation: operation)
+                                return _internal_clearHistory(transaction: transaction, postbox: postbox, network: network, stateManager: stateManager, peer: peer, operation: operation, entryIndex: entry.tagLocalIndex, retainedAccount: retainedAccount)
                             } else {
                                 return .complete()
                             }
@@ -434,7 +434,16 @@ private func requestClearHistory(postbox: Postbox, network: Network, stateManage
     }
 }
 
-private func _internal_clearHistory(transaction: Transaction, postbox: Postbox, network: Network, stateManager: AccountStateManager, peer: Peer, operation: CloudChatClearHistoryOperation, once: SyncCoreOutboxAttempt? = nil) -> Signal<Void, NoError> {
+private func _internal_clearHistory(transaction: Transaction, postbox: Postbox, network: Network, stateManager: AccountStateManager, peer: Peer, operation: CloudChatClearHistoryOperation, entryIndex: Int32, retainedAccount: @escaping () -> Account?, once: SyncCoreOutboxAttempt? = nil) -> Signal<Void, NoError> {
+    // All tagged jobs, plus 217's untagged retained top row. Never let a
+    // malformed ticket fall through to Telegram's unguarded retry loop.
+    if operation.retainedIds != nil || operation.retainedOwner != nil ||
+        (operation.type == .forEveryone && operation.threadId == nil &&
+         operation.minTimestamp == nil && operation.maxTimestamp == nil &&
+         jerkgramKeepsLocalHistoryCopy(transaction, operation.topMessageId)) {
+        guard peer.id == operation.peerId, operation.topMessageId.peerId == peer.id else { return .complete() }
+        return jerkgramDeliverRetainedHistory(operation, index: entryIndex, network: network, account: retainedAccount)
+    }
     if peer.id.namespace == Namespaces.Peer.CloudGroup || peer.id.namespace == Namespaces.Peer.CloudUser {
         if case .quickReplyMessages = operation.type {
             guard let threadId = operation.threadId else {

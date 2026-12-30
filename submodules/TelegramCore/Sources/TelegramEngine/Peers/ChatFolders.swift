@@ -3,6 +3,16 @@ import SwiftSignalKit
 import Postbox
 internal import TelegramApi
 
+public extension ChatListFilter {
+    /// Both tab menus use the same eligibility rule. Per-peer permissions
+    /// and server limits are still checked when an invitation is created.
+    var canShareFolderLink: Bool {
+        guard case let .filter(id, _, _, data) = self, id >= 0 else { return false }
+        return !data.includePeers.peers.isEmpty && data.categories.isEmpty && !data.excludeRead
+            && !data.excludeMuted && !data.excludeArchived && data.excludePeers.isEmpty
+    }
+}
+
 public func canShareLinkToPeer(peer: EnginePeer) -> Bool {
     var isEnabled = false
     switch peer {
@@ -156,7 +166,7 @@ func _internal_exportChatFolder(account: Account, filterId: Int32, title: String
 }
 
 func _internal_getExportedChatFolderLinks(account: Account, id: Int32) -> Signal<[ExportedChatFolderLink]?, NoError> {
-    guard id >= 0 else { return .single([]) }
+    guard id >= 0 else { return .single(nil) }
     let accountPeerId = account.peerId
     return account.network.request(Api.functions.chatlists.getExportedInvites(chatlist: .inputChatlistDialogFilter(.init(filterId: id))))
     |> map(Optional.init)
@@ -199,6 +209,7 @@ public enum EditChatFolderLinkError {
 }
 
 func _internal_editChatFolderLink(account: Account, filterId: Int32, link: ExportedChatFolderLink, title: String?, peerIds: [EnginePeer.Id]?, revoke: Bool) -> Signal<ExportedChatFolderLink, EditChatFolderLinkError> {
+    guard filterId >= 0 else { return .fail(.generic) }
     return account.postbox.transaction { transaction -> Signal<ExportedChatFolderLink, EditChatFolderLinkError> in
         var flags: Int32 = 0
         if revoke {
@@ -238,6 +249,7 @@ public enum RevokeChatFolderLinkError {
 }
 
 func _internal_deleteChatFolderLink(account: Account, filterId: Int32, link: ExportedChatFolderLink) -> Signal<Never, RevokeChatFolderLinkError> {
+    guard filterId >= 0 else { return .fail(.generic) }
     return account.network.request(Api.functions.chatlists.deleteExportedInvite(chatlist: .inputChatlistDialogFilter(.init(filterId: filterId)), slug: link.slug))
     |> mapError { error -> RevokeChatFolderLinkError in
         return .generic
@@ -568,6 +580,7 @@ private struct FirstTimeFolderUpdatesKey: Hashable {
 private var firstTimeFolderUpdates = Set<FirstTimeFolderUpdatesKey>()
 
 func _internal_pollChatFolderUpdatesOnce(account: Account, folderId: Int32) -> Signal<Never, NoError> {
+    guard folderId >= 0 else { return .complete() }
     let accountPeerId = account.peerId
     return account.postbox.transaction { transaction -> (ChatListFiltersState, AppConfiguration) in
         return (_internal_currentChatListFiltersState(transaction: transaction), currentAppConfiguration(transaction: transaction))
@@ -652,6 +665,7 @@ func _internal_pollChatFolderUpdatesOnce(account: Account, folderId: Int32) -> S
 }
 
 func _internal_subscribedChatFolderUpdates(account: Account, folderId: Int32) -> Signal<ChatFolderUpdates?, NoError> {
+    guard folderId >= 0 else { return .single(nil) }
     struct InternalData: Equatable {
         var title: ChatFolderTitle
         var peerIds: [EnginePeer.Id]
@@ -697,6 +711,7 @@ func _internal_subscribedChatFolderUpdates(account: Account, folderId: Int32) ->
 }
 
 func _internal_joinAvailableChatsInFolder(account: Account, updates: ChatFolderUpdates, peerIds: [EnginePeer.Id]) -> Signal<Never, JoinChatFolderLinkError> {
+    guard updates.folderId >= 0 else { return .fail(.generic) }
     return account.postbox.transaction { transaction -> [Api.InputPeer] in
         return peerIds.compactMap(transaction.getPeer).compactMap(apiInputPeer)
     }
@@ -747,6 +762,7 @@ func _internal_joinAvailableChatsInFolder(account: Account, updates: ChatFolderU
 }
 
 func _internal_hideChatFolderUpdates(account: Account, folderId: Int32) -> Signal<Never, NoError> {
+    guard folderId >= 0 else { return .complete() }
     return account.postbox.transaction { transaction -> Void in
         let _ = updateChatListFiltersState(transaction: transaction, { state in
             var state = state
@@ -766,6 +782,7 @@ func _internal_hideChatFolderUpdates(account: Account, folderId: Int32) -> Signa
 }
 
 func _internal_leaveChatFolder(account: Account, folderId: Int32, removePeerIds: [EnginePeer.Id]) -> Signal<Never, NoError> {
+    guard folderId >= 0 else { return .complete() }
     return account.postbox.transaction { transaction -> [Api.InputPeer] in
         return removePeerIds.compactMap(transaction.getPeer).compactMap(apiInputPeer)
     }
@@ -787,6 +804,7 @@ func _internal_leaveChatFolder(account: Account, folderId: Int32, removePeerIds:
 }
 
 func _internal_requestLeaveChatFolderSuggestions(account: Account, folderId: Int32) -> Signal<[EnginePeer.Id], NoError> {
+    guard folderId >= 0 else { return .single([]) }
     return account.network.request(Api.functions.chatlists.getLeaveChatlistSuggestions(chatlist: .inputChatlistDialogFilter(.init(filterId: folderId))))
     |> map { result -> [EnginePeer.Id] in
         return result.map(\.peerId)

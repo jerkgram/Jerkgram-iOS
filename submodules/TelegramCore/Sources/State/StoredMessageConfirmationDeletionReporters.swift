@@ -17,10 +17,12 @@ import SwiftSignalKit
 final class StoredMessageConfirmationDeletionReporters {
     private final class Entry {
         weak var mediaBox: MediaBox?
+        let historyOptions: () -> JerkgramOptions?
         let report: ([MessageId], Transaction) -> Void
 
-        init(mediaBox: MediaBox, report: @escaping ([MessageId], Transaction) -> Void) {
+        init(mediaBox: MediaBox, historyOptions: @escaping () -> JerkgramOptions?, report: @escaping ([MessageId], Transaction) -> Void) {
             self.mediaBox = mediaBox
+            self.historyOptions = historyOptions
             self.report = report
         }
     }
@@ -34,8 +36,8 @@ final class StoredMessageConfirmationDeletionReporters {
     /// deletes them, until the returned disposable is disposed. `report` runs inside that transaction, on the
     /// Postbox queue, so it must not wait for that Postbox; what must not be seen before the deletion is committed
     /// it defers with `transaction.afterCommit`.
-    func register(mediaBox: MediaBox, report: @escaping ([MessageId], Transaction) -> Void) -> Disposable {
-        let entry = Entry(mediaBox: mediaBox, report: report)
+    func register(mediaBox: MediaBox, historyOptions: @escaping () -> JerkgramOptions? = { nil }, report: @escaping ([MessageId], Transaction) -> Void) -> Disposable {
+        let entry = Entry(mediaBox: mediaBox, historyOptions: historyOptions, report: report)
         self.lock.lock()
         // An entry whose media box is gone is never reported to again.
         self.entries.removeAll(where: { $0.mediaBox == nil })
@@ -49,6 +51,23 @@ final class StoredMessageConfirmationDeletionReporters {
             strongSelf.entries.removeAll(where: { $0 === entry })
             strongSelf.lock.unlock()
         }
+    }
+
+    // Resolve only at commit time, never from the currently displayed account.
+    // Replacing a manager can briefly leave two registrations. In that case
+    // preserve prior observations but admit no new ones. Never call out locked.
+    func historyOptions(for mediaBox: MediaBox) -> JerkgramOptions? {
+        var resolve: (() -> JerkgramOptions?)?
+        self.lock.lock()
+        for entry in self.entries where entry.mediaBox === mediaBox {
+            if resolve != nil {
+                self.lock.unlock()
+                return nil
+            }
+            resolve = entry.historyOptions
+        }
+        self.lock.unlock()
+        return resolve?()
     }
 
     /// Hands `ids`, which a deletion made with `mediaBox` removed in `transaction`, to every registration

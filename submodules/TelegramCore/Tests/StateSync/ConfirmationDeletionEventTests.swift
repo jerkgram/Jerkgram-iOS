@@ -132,10 +132,10 @@ final class ConfirmationDeletionEventTests: StateSyncTestCase {
         self.makeStateManager()
         let deleted = self.observeDeletedMessages()
         let deletedId = self.messageId(user, 11)
-        let versions = self.fixture.transaction { transaction -> [MessageId: UInt32] in
-            var result: [MessageId: UInt32] = [:]
+        let versions = self.fixture.transaction { transaction -> [MessageId: StoredMessageRevision] in
+            var result: [MessageId: StoredMessageRevision] = [:]
             if let message = transaction.getMessage(deletedId) {
-                result[deletedId] = message.stableVersion
+                result[deletedId] = StoredMessageRevision(message)
             }
             return result
         } ?? [:]
@@ -186,10 +186,10 @@ final class ConfirmationDeletionEventTests: StateSyncTestCase {
         let _ = otherFixture.wait(otherManager.isUpdating |> take(1))
 
         let deletedId = self.messageId(user, 11)
-        let versions = self.fixture.transaction { transaction -> [MessageId: UInt32] in
-            var result: [MessageId: UInt32] = [:]
+        let versions = self.fixture.transaction { transaction -> [MessageId: StoredMessageRevision] in
+            var result: [MessageId: StoredMessageRevision] = [:]
             if let message = transaction.getMessage(deletedId) {
-                result[deletedId] = message.stableVersion
+                result[deletedId] = StoredMessageRevision(message)
             }
             return result
         } ?? [:]

@@ -4,9 +4,39 @@ import SwiftSignalKit
 internal import TelegramApi
 import MtProtoKit
 
+// A reinsert starts at version zero again, even if it replaced the same
+// cloud id. This pair lives only for the lifetime of the outstanding RPC.
+struct StoredMessageRevision: Equatable {
+    let stableId: UInt32
+    let version: UInt32
+
+    init(_ message: Message) {
+        self.stableId = message.stableId
+        self.version = message.stableVersion
+    }
+}
+
 /// What the server said about stored Cloud messages a regular-chat history fill did not get back, which it
 /// suspects are gone.
 struct StoredMessageConfirmation {
+    // Only by-id requests may infer absence from an omitted id, and only on
+    // a complete answer. A messageEmpty placeholder can be present without
+    // contributing to the server's count of real messages.
+    static func completePage(flags: Int32, count: Int32, messages: [Api.Message]) -> Bool {
+        guard (flags & (1 << 1)) == 0, count >= 0, Int(count) <= messages.count else { return false }
+        var excess = messages.count - Int(count)
+        if excess == 0 { return true }
+        for message in messages {
+            if case .messageEmpty = message {
+                excess -= 1
+                if excess == 0 { return true }
+            }
+        }
+        // A count below the number of real answers cannot prove that
+        // other ids were omitted. Keep the entire batch for revalidation.
+        return false
+    }
+
     /// Fresh copies of the candidates the server still has, each a real message of its own chat.
     var existing: [StoreMessage]
     /// The peers and users the answers carried, each chat merged with its stored copy when its answer was read
@@ -76,11 +106,17 @@ func parseStoredMessageConfirmation(transaction: Transaction, _ result: Api.mess
         apiMessages = messagesSliceData.messages
         apiChats = messagesSliceData.chats
         apiUsers = messagesSliceData.users
+        guard StoredMessageConfirmation.completePage(flags: messagesSliceData.flags, count: messagesSliceData.count, messages: apiMessages) else {
+            return StoredMessageConfirmation(existing: [], peers: AccumulatedPeers(), missing: [])
+        }
     case let .channelMessages(channelMessagesData):
         // Only `channels.getMessages` answers so: a live location's refetch in a channel. Read as any other answer.
         apiMessages = channelMessagesData.messages
         apiChats = channelMessagesData.chats
         apiUsers = channelMessagesData.users
+        guard StoredMessageConfirmation.completePage(flags: channelMessagesData.flags, count: channelMessagesData.count, messages: apiMessages) else {
+            return StoredMessageConfirmation(existing: [], peers: AccumulatedPeers(), missing: [])
+        }
     case .messagesNotModified:
         // Only a hashed request can get this, and these requests carry no hash. It confirms nothing, so it
         // deletes nothing.
@@ -88,17 +124,36 @@ func parseStoredMessageConfirmation(transaction: Transaction, _ result: Api.mess
         return StoredMessageConfirmation(existing: [], peers: AccumulatedPeers(), missing: Set())
     }
 
-    let peers = AccumulatedPeers(transaction: transaction, chats: apiChats, users: apiUsers)
     let requestedIds = Set(requested)
+    if let channel = requestedIds.first(where: { $0.peerId.namespace == Namespaces.Peer.CloudChannel }),
+       !requestedIds.allSatisfy({ $0.peerId == channel.peerId && $0.namespace == channel.namespace }) {
+        return StoredMessageConfirmation(existing: [], peers: AccumulatedPeers(), missing: [])
+    }
+    let peers = AccumulatedPeers(transaction: transaction, chats: apiChats, users: apiUsers)
     var requestedByNumber: [MessageId.Id: [MessageId]] = [:]
-    for id in requested {
+    for id in requestedIds {
         requestedByNumber[id.id, default: []].append(id)
     }
 
     var existing: [StoreMessage] = []
     var existingIds = Set<MessageId>()
-    var answeredInAnotherChat = Set<MessageId>()
+    var unresolved = Set<MessageId>()
+    var answered = Set<MessageId.Id>()
     for apiMessage in apiMessages {
+        guard let candidates = requestedByNumber[apiMessage.rawId], answered.insert(apiMessage.rawId).inserted else {
+            return StoredMessageConfirmation(existing: [], peers: AccumulatedPeers(), missing: [])
+        }
+        if case .messageEmpty = apiMessage {
+            if let peerId = apiMessage.peerId {
+                guard candidates.contains(where: { $0.peerId == peerId }) else {
+                    return StoredMessageConfirmation(existing: [], peers: AccumulatedPeers(), missing: [])
+                }
+                unresolved.formUnion(candidates.filter { $0.peerId != peerId })
+            } else if candidates.count > 1 {
+                unresolved.formUnion(candidates)
+            }
+            continue
+        }
         var peerIsForum = false
         if let peerId = apiMessage.peerId {
             if let peer = peers.get(peerId) {
@@ -107,16 +162,18 @@ func parseStoredMessageConfirmation(transaction: Transaction, _ result: Api.mess
                 peerIsForum = knownForumPeerIds.contains(peerId)
             }
         }
-        // `messageEmpty` does not parse: its id stays out of `existing`, so it is missing.
-        guard let storeMessage = StoreMessage(apiMessage: apiMessage, accountPeerId: accountPeerId, peerIsForum: peerIsForum), case let .Id(id) = storeMessage.id else {
-            continue
+        // A malformed element undermines the omission proof for its siblings.
+        // Regular dialogs share a numeric space, but channel ids are scoped.
+        guard let storeMessage = StoreMessage(apiMessage: apiMessage, accountPeerId: accountPeerId, peerIsForum: peerIsForum),
+              case let .Id(id) = storeMessage.id, id.id == apiMessage.rawId,
+              requestedIds.contains(id) || (id.peerId.namespace != Namespaces.Peer.CloudChannel &&
+                candidates.allSatisfy({ $0.peerId.namespace != Namespaces.Peer.CloudChannel })) else {
+            return StoredMessageConfirmation(existing: [], peers: AccumulatedPeers(), missing: [])
         }
-        if let sameNumber = requestedByNumber[id.id] {
-            let otherChats = sameNumber.filter { $0 != id }
-            if !otherChats.isEmpty {
-                Logger.shared.log("State", "confirmStoredMessages: \(otherChats) answered as \(id), leaving them untouched")
-                answeredInAnotherChat.formUnion(otherChats)
-            }
+        let otherChats = candidates.filter { $0 != id }
+        if !otherChats.isEmpty {
+            Logger.shared.log("State", "confirmStoredMessages: \(otherChats) answered as \(id), leaving them untouched")
+            unresolved.formUnion(otherChats)
         }
         if requestedIds.contains(id) && !existingIds.contains(id) {
             existingIds.insert(id)
@@ -124,7 +181,7 @@ func parseStoredMessageConfirmation(transaction: Transaction, _ result: Api.mess
         }
     }
 
-    let missing = requestedIds.subtracting(existingIds).subtracting(answeredInAnotherChat)
+    let missing = requestedIds.subtracting(existingIds).subtracting(unresolved)
     return StoredMessageConfirmation(existing: existing, peers: peers, missing: missing)
 }
 
@@ -256,6 +313,96 @@ func confirmStoredMessagesOnce(accountPeerId: PeerId, postbox: Postbox, source: 
     }
 }
 
+// An explicit local copy is the user's primary history in this dialog.
+// A cloud "missing" answer is expected for it, including after relaunch.
+func jerkgramIsLocalHistoryCopy(_ row: Message) -> Bool {
+    guard row.id.peerId.namespace == Namespaces.Peer.CloudUser, row.id.namespace == Namespaces.Message.Cloud else { return false }
+    return row.attributes.contains { attribute in
+        guard let marker = attribute as? JerkgramMessageAttribute else { return false }
+        return marker.isDeleted && marker.isLocalHistoryCopy
+    }
+}
+
+func jerkgramKeepsLocalHistoryCopy(_ transaction: Transaction, _ id: MessageId) -> Bool {
+    guard id.peerId.namespace == Namespaces.Peer.CloudUser, id.namespace == Namespaces.Message.Cloud,
+          let row = transaction.getMessage(id) else { return false }
+    return jerkgramIsLocalHistoryCopy(row)
+}
+
+
+func jerkgramCanCopyFromUser(_ data: CachedPeerData?) -> Bool {
+    guard let data = data as? CachedUserData else { return false }
+    return !data.flags.contains(.copyProtectionEnabled) && !data.flags.contains(.myCopyProtectionEnabled)
+}
+
+func jerkgramCanCopyFromGroup(_ peer: Peer?) -> Bool {
+    guard let peer, peer is TelegramGroup || peer is TelegramChannel else { return false }
+    return !peer.isCopyProtectionEnabled
+}
+
+func jerkgramPermitsConversationCopy(transaction: Transaction, peer: PeerId, owner: PeerId) -> Bool {
+    if peer.namespace == Namespaces.Peer.CloudUser {
+        if peer != owner {
+            return jerkgramCanCopyFromUser(transaction.getPeerCachedData(peerId: peer))
+        }
+    } else {
+        guard peer.namespace == Namespaces.Peer.CloudGroup || peer.namespace == Namespaces.Peer.CloudChannel else { return false }
+        return jerkgramCanCopyFromGroup(transaction.getPeer(peer))
+    }
+    return true
+}
+
+// This is admission to native capture only. A complete permanent copy
+// has additional media, server, ownership and delivery checks.
+func jerkgramPermitsNativeHistory(transaction: Transaction, row: Message, owner: PeerId) -> Bool {
+    let peer = row.id.peerId
+    guard row.id.namespace == Namespaces.Message.Cloud, row.id.id > 0 else { return false }
+    guard jerkgramPermitsConversationCopy(transaction: transaction, peer: peer, owner: owner) else { return false }
+    guard jerkgramConversationContentIssue(row, readingStoredCopy: true) == nil else { return false }
+    // A reply attachment, poll or invoice can lose its own TTL when
+    // rendered. Auto-capture has no wire proof for those nested slots.
+    let full = jerkgramConversationInventory(row)
+    if full.bindings.isEmpty { return true }
+    let native = jerkgramConversationInventory(row, nativeCapture: true)
+    return native.valid && full.bindings == native.bindings
+}
+
+// Only cloud reconciliation uses this predicate. A native deleted row
+// does not prove a complete copy, authorize a revoke, or bypass expiry.
+func jerkgramIsSavedHistoryDeletion(_ row: Message) -> Bool {
+    guard row.id.namespace == Namespaces.Message.Cloud else { return false }
+    let ns = row.id.peerId.namespace
+    guard ns == Namespaces.Peer.CloudUser || ns == Namespaces.Peer.CloudGroup || ns == Namespaces.Peer.CloudChannel else { return false }
+    return row.attributes.contains { ($0 as? JerkgramMessageAttribute)?.isDeleted == true }
+}
+
+func jerkgramKeepsSynchronizedHistory(_ transaction: Transaction, _ id: MessageId) -> Bool {
+    guard id.namespace == Namespaces.Message.Cloud, let row = transaction.getMessage(id) else { return false }
+    return jerkgramIsSavedHistoryDeletion(row)
+}
+
+// MinAvailableMessage affects even unseen ids. Preserve the native range
+// bookkeeping and media callbacks for the gaps between saved rows.
+func jerkgramDeleteSynchronizedRange(transaction: Transaction, peerId: PeerId, namespace: MessageId.Namespace,
+                                     minId: Int32, maxId: Int32, forEachMedia: ((Media) -> Void)?) {
+    guard minId > 0, minId <= maxId else { return }
+    var low = minId
+    var cursor = minId
+    while true {
+        let page = transaction.messageIdsInRange(peerId: peerId, namespace: namespace, range: cursor ... maxId, limit: 128)
+        for id in page where jerkgramKeepsSynchronizedHistory(transaction, id) {
+            if low < id.id {
+                transaction.deleteMessagesInRange(peerId: peerId, namespace: namespace, minId: low, maxId: id.id - 1, forEachMedia: forEachMedia)
+            }
+            if id.id == maxId { return }
+            low = id.id + 1
+        }
+        guard page.count == 128, let last = page.last, last.id < maxId else { break }
+        cursor = last.id + 1
+    }
+    transaction.deleteMessagesInRange(peerId: peerId, namespace: namespace, minId: low, maxId: maxId, forEachMedia: forEachMedia)
+}
+
 /// Deletes `ids`, stored Cloud messages, inside a write transaction exactly as a received deletion deletes them: a
 /// private-chat or basic-group message as `updateDeleteMessages` (`.DeleteMessagesWithGlobalIds`, whose case calls
 /// `applyDeleteMessagesWithGlobalIds` in StateReplay+Messages.swift, cached media included), a channel message as
@@ -266,12 +413,13 @@ func confirmStoredMessagesOnce(accountPeerId: PeerId, postbox: Postbox, source: 
 /// `mediaBox`, only the storage changes. The account reset deletes its ghost tail with it, and
 /// `applyStoredMessageConfirmation` what a history fill's confirmation or a live location's refetch found missing.
 ///
-/// Returns the ids it deleted: the private-chat and basic-group ones, then the channel ones, each in the order given.
+/// Returns the logical server deletions, including observations saved locally.
+/// A reset's tail is not an exact confirmation and cannot create an observation.
 @discardableResult
-func deleteStoredMessagesAsReceivedDeletion(transaction: Transaction, mediaBox: MediaBox, ids: [MessageId]) -> [MessageId] {
+func deleteStoredMessagesAsReceivedDeletion(transaction: Transaction, mediaBox: MediaBox, ids: [MessageId], confirmedWith peers: AccumulatedPeers? = nil) -> [MessageId] {
     var regularIds: [MessageId] = []
     var channelIds: [MessageId] = []
-    for id in ids {
+    for id in ids where !jerkgramKeepsSynchronizedHistory(transaction, id) {
         if id.peerId.namespace == Namespaces.Peer.CloudChannel {
             channelIds.append(id)
         } else {
@@ -279,20 +427,32 @@ func deleteStoredMessagesAsReceivedDeletion(transaction: Transaction, mediaBox: 
         }
     }
 
-    if !regularIds.isEmpty {
+    let deletedIds = regularIds + channelIds
+    guard !deletedIds.isEmpty else { return [] }
+    var retained = Set<MessageId>()
+    var preserved = Set<MediaResourceId>()
+    if let peers, let options = StoredMessageConfirmationDeletionReporters.shared.historyOptions(for: mediaBox),
+       options.current.contains(.saveDeleted) {
+        // Require both stored and freshly returned permissions. Do not
+        // install a potentially stale peer to relax the stored restrictions.
+        let eligible = deletedIds.filter { peers.get($0.peerId)?.isCopyProtectionEnabled != true }
+        let history = JerkgramMessageHistory(transaction: transaction, historyOptions: options, mediaBox: mediaBox)
+        retained = history.retainedMessageIds(eligible, preserving: { preserved.formUnion($0) })
+    }
+    let removeRegular = retained.isEmpty ? regularIds : regularIds.filter { !retained.contains($0) }
+    let removeChannels = retained.isEmpty ? channelIds : channelIds.filter { !retained.contains($0) }
+    if !removeRegular.isEmpty {
         var resourceIds: [MediaResourceId] = []
-        transaction.deleteMessages(regularIds, forEachMedia: { media in
+        transaction.deleteMessages(removeRegular, forEachMedia: { media in
             addMessageMediaResourceIdsToRemove(media: media, resourceIds: &resourceIds)
         })
-        if !resourceIds.isEmpty {
-            let _ = mediaBox.removeCachedResources(Array(Set(resourceIds)), force: true).start()
-        }
+        jerkgramRemoveSynchronizedMediaAfterCommit(transaction: transaction, mediaBox: mediaBox, resources: Set(resourceIds).subtracting(preserved), force: true)
     }
-    if !channelIds.isEmpty {
-        _internal_deleteMessages(transaction: transaction, mediaBox: mediaBox, ids: channelIds)
+    if !removeChannels.isEmpty {
+        _internal_deleteMessages(transaction: transaction, mediaBox: mediaBox, ids: removeChannels)
     }
 
-    let deletedIds = regularIds + channelIds
+    pruneDeletedSavedMessageLinks(transaction: transaction, ids: regularIds)
     // The received-deletion events (owner decision D1): reported inside this transaction, as the replay reports
     // its deletions inside its own; the deletedMessages pipe fires once it has committed.
     StoredMessageConfirmationDeletionReporters.shared.report(deletedIds, mediaBox: mediaBox, transaction: transaction)
@@ -300,7 +460,7 @@ func deleteStoredMessagesAsReceivedDeletion(transaction: Transaction, mediaBox: 
 }
 
 /// Applies `confirmation` inside a write transaction. A candidate is touched only while it is still stored
-/// with the `stableVersion` recorded in `versions` when it was read, so a write made while the
+/// with the `StoredMessageRevision` recorded in `versions` when it was read, so a write made while the
 /// confirmation was in flight (an edit, a deletion, a fresh store) wins.
 ///
 /// - A missing candidate is deleted exactly as a received deletion deletes it, deletion events included
@@ -310,12 +470,12 @@ func deleteStoredMessagesAsReceivedDeletion(transaction: Transaction, mediaBox: 
 ///
 /// Returns the ids it deleted.
 @discardableResult
-func applyStoredMessageConfirmation(transaction: Transaction, accountPeerId: PeerId, mediaBox: MediaBox, confirmation: StoredMessageConfirmation, versions: [MessageId: UInt32]) -> [MessageId] {
+func applyStoredMessageConfirmation(transaction: Transaction, accountPeerId: PeerId, mediaBox: MediaBox, confirmation: StoredMessageConfirmation, versions: [MessageId: StoredMessageRevision]) -> [MessageId] {
     func isUnchanged(_ id: MessageId) -> Bool {
         guard let version = versions[id], let message = transaction.getMessage(id) else {
             return false
         }
-        return message.stableVersion == version
+        return StoredMessageRevision(message) == version && !jerkgramIsSavedHistoryDeletion(message)
     }
 
     let missingIds = confirmation.missing.sorted().filter(isUnchanged)
@@ -326,7 +486,7 @@ func applyStoredMessageConfirmation(transaction: Transaction, accountPeerId: Pee
         }
     }
 
-    let deletedIds = deleteStoredMessagesAsReceivedDeletion(transaction: transaction, mediaBox: mediaBox, ids: missingIds)
+    let deletedIds = deleteStoredMessagesAsReceivedDeletion(transaction: transaction, mediaBox: mediaBox, ids: missingIds, confirmedWith: confirmation.peers)
     if !refreshed.isEmpty {
         updatePeers(transaction: transaction, accountPeerId: accountPeerId, peers: confirmation.peers)
         let _ = transaction.addMessages(refreshed, location: .Random)

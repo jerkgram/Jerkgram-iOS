@@ -171,6 +171,14 @@ public final class GlobalControlPanelsContext {
         var tempVoicePlaylistCurrentItem: SharedMediaPlaylistItem?
         
         var playlistStateAndType: (SharedMediaPlaylistItem, SharedMediaPlaylistItem?, SharedMediaPlaylistItem?, MusicPlaybackSettingsOrder, MediaManagerPlayerType, Account, SharedMediaPlaylistLocation, Int)?
+        private var playerIndex: Int32?
+
+        private static func hidesPanel(_ location: SharedMediaPlaylistLocation?) -> Bool {
+            if let peer = location as? PeerMessagesPlaylistLocation, case let .custom(_, _, _, _, hide) = peer {
+                return hide
+            }
+            return false
+        }
         var mediaStatusDisposable: Disposable?
         
         var liveLocationState: (mode: LiveLocationMode, peers: [EnginePeer], messages: [EngineMessage.Id: EngineMessage], canClose: Bool, version: Int)?
@@ -206,7 +214,20 @@ public final class GlobalControlPanelsContext {
                     guard let strongSelf = self else {
                         return
                     }
-                    if !arePlaylistItemsEqual(strongSelf.playlistStateAndType?.0, playlistStateAndType?.1.item) ||
+                    // Stable ids are local to a playlist. A different
+                    // account, engine or visibility policy can play the
+                    // same item without changing its display metadata.
+                    let changedSource: Bool
+                    if let previous = strongSelf.playlistStateAndType, let (account, state, kind) = playlistStateAndType,
+                       kind != .voice, state.playlistLocation is PeerMessagesPlaylistLocation {
+                        changedSource = previous.5 !== account || strongSelf.playerIndex != state.playerIndex
+                            || !previous.0.id.isEqual(to: state.item.id)
+                            || !previous.6.isEqual(to: state.playlistLocation)
+                            || Self.hidesPanel(previous.6) != Self.hidesPanel(state.playlistLocation)
+                    } else {
+                        changedSource = false
+                    }
+                    if changedSource || !arePlaylistItemsEqual(strongSelf.playlistStateAndType?.0, playlistStateAndType?.1.item) ||
                         !arePlaylistItemsEqual(strongSelf.playlistStateAndType?.1, playlistStateAndType?.1.previousItem) ||
                         !arePlaylistItemsEqual(strongSelf.playlistStateAndType?.2, playlistStateAndType?.1.nextItem) ||
                         strongSelf.playlistStateAndType?.3 != playlistStateAndType?.1.order || strongSelf.playlistStateAndType?.4 != playlistStateAndType?.2 {
@@ -234,6 +255,7 @@ public final class GlobalControlPanelsContext {
                                 strongSelf.tempVoicePlaylistEnded?()
                             }
                         }
+                        strongSelf.playerIndex = playlistStateAndType?.1.playerIndex
                         strongSelf.playlistStateAndType?.7 = strongSelf.nextVersion
                         strongSelf.nextVersion += 1
                         strongSelf.notifyStateUpdated()

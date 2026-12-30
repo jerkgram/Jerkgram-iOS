@@ -95,7 +95,6 @@ public enum JerkgramStringKey: String, CaseIterable {
     case copyBackdropReport
     case shareBackdropReport
     case keepCurrentPhoneNumber
-    case presenceHistoryEmpty
     case knownUsersNoData
     case recentEvents
     case eventsEmpty
@@ -146,11 +145,6 @@ public enum JerkgramStringKey: String, CaseIterable {
     case communityLoading
     case communityUnavailable
     case communityNoPosts
-    case profileHistoryTab
-    case presenceHistoryTab
-    case giftHistoryTab
-    case personalChannelTab
-    case profileReportLoading
 }
 
 public struct JerkgramStrings {
@@ -276,7 +270,6 @@ public struct JerkgramStrings {
     public var copyBackdropReport: String { self.text(.copyBackdropReport) }
     public var shareBackdropReport: String { self.text(.shareBackdropReport) }
     public var keepCurrentPhoneNumber: String { self.text(.keepCurrentPhoneNumber) }
-    public var presenceHistoryEmpty: String { self.text(.presenceHistoryEmpty) }
     public var knownUsersNoData: String { self.text(.knownUsersNoData) }
     public var recentEvents: String { self.text(.recentEvents) }
     public var eventsEmpty: String { self.text(.eventsEmpty) }
@@ -327,89 +320,6 @@ public struct JerkgramStrings {
     public var communityLoading: String { self.text(.communityLoading) }
     public var communityUnavailable: String { self.text(.communityUnavailable) }
     public var communityNoPosts: String { self.text(.communityNoPosts) }
-    public var profileHistoryTab: String { self.text(.profileHistoryTab) }
-    public var presenceHistoryTab: String { self.text(.presenceHistoryTab) }
-    public var giftHistoryTab: String { self.text(.giftHistoryTab) }
-    public var personalChannelTab: String { self.text(.personalChannelTab) }
-    public var profileReportLoading: String { self.text(.profileReportLoading) }
-
-    public func localizedProfileReport(_ raw: String) -> String {
-        guard self.languageCode != "ru" else {
-            return raw
-        }
-
-        let exact: [String: String] = [
-            "История изменений профиля": "Profile change history",
-            "Изменений после первого наблюдения пока нет.": "No changes since first observation.",
-            "История личного канала": "Personal channel history",
-            "История подарков пока пуста.": "Gift history is empty.",
-            "История подарков": "Gift history",
-            "История присутствия пока пуста.": "Presence history is empty.",
-            "История профиля пока пуста.": "Profile history is empty.",
-            "Личный канал": "Personal channel",
-            "Личный канал не найден.": "Personal channel was not found.",
-            "онлайн": "online",
-            "был недавно": "last seen recently",
-            "был на этой неделе": "last seen within a week",
-            "был в этом месяце": "last seen within a month",
-            "скрытый статус": "hidden status",
-            "видимый": "visible",
-            "исчез из публичного профиля": "removed from public profile",
-            "скрытый владельцем": "hidden by owner",
-            "анонимно": "anonymous",
-            "Мишка": "Teddy Bear"
-        ]
-        let prefixes: [(String, String)] = [
-            ("История присутствия:", "Presence history:"),
-            ("Зафиксировано изменений:", "Recorded changes:"),
-            ("Первое наблюдение:", "First observed:"),
-            ("Последнее наблюдение:", "Last observed:"),
-            ("Последние сообщения:", "Latest messages:"),
-            ("Имя:", "Name:"),
-            ("Юзернейм:", "Username:"),
-            ("Описание:", "Bio:"),
-            ("Эмодзи-статус:", "Emoji status:"),
-            ("Аватар: установлен", "Avatar: set"),
-            ("Аватар: удалён", "Avatar: removed"),
-            ("Аватар: изменён", "Avatar: changed"),
-            ("Личный канал: откреплён", "Personal channel: detached"),
-            ("Личный канал: прикреплён", "Personal channel: attached"),
-            ("Канал ID:", "Channel ID:"),
-            ("Название:", "Title:"),
-            ("Ссылка:", "Link:"),
-            ("Подписчики:", "Subscribers:"),
-            ("Последний message ID:", "Latest message ID:"),
-            ("Записей:", "Entries:"),
-            ("ID подарка:", "Gift ID:"),
-            ("Уникальный ID:", "Unique ID:"),
-            ("Номер:", "Number:"),
-            ("Отправитель:", "Sender:"),
-            ("ID отправителя:", "Sender ID:"),
-            ("Сообщение:", "Message:"),
-            ("Статус: видимый", "Status: visible"),
-            ("Подарок ", "Gift "),
-            ("до ", "until ")
-        ]
-
-        func translateSegment(_ segment: String) -> String {
-            if let value = exact[segment] {
-                return value
-            }
-            for (source, target) in prefixes where segment.hasPrefix(source) {
-                return target + String(segment.dropFirst(source.count))
-            }
-            return segment
-        }
-
-        return raw.components(separatedBy: "\n").map { line in
-            let bullet = line.hasPrefix("• ") ? "• " : ""
-            let content = bullet.isEmpty ? line : String(line.dropFirst(2))
-            let translated = content.components(separatedBy: " · ")
-                .map(translateSegment)
-                .joined(separator: " · ")
-            return bullet + translated
-        }.joined(separator: "\n")
-    }
 
     private static let english: [JerkgramStringKey: String] = [
         .settingsTitle: "Jerkgram",
@@ -501,7 +411,6 @@ public struct JerkgramStrings {
         .hideMyPhone: "Hide My Phone Number",
         .showRamUnderClock: "Show RAM Under Clock",
         .hidePhoneHint: "Hides your number on this device only. This does not change who can see it in Telegram; use Telegram’s Privacy and Security settings for that. Profile editing and number changing remain available.",
-        .presenceHistoryEmpty: "Presence history is empty",
         .knownUsersNoData: "Known users: no data",
         .recentEvents: "Recent Events",
         .eventsEmpty: "No events yet",
@@ -552,11 +461,6 @@ public struct JerkgramStrings {
         .communityLoading: "Loading channel…",
         .communityUnavailable: "Channel information is temporarily unavailable",
         .communityNoPosts: "No posts yet",
-        .profileHistoryTab: "History",
-        .presenceHistoryTab: "Presence",
-        .giftHistoryTab: "Gift History",
-        .personalChannelTab: "Channel",
-        .profileReportLoading: "Loading…"
     ]
 
     private static let russian: [JerkgramStringKey: String] = [
@@ -649,7 +553,6 @@ public struct JerkgramStrings {
         .hideMyPhone: "Скрывать мой номер",
         .showRamUnderClock: "Показывать RAM под часами",
         .hidePhoneHint: "Номер скрывается только на этом устройстве. Это не изменяет его видимость для других пользователей Telegram; она настраивается в разделе «Конфиденциальность». Изменение профиля и номера остаётся доступно.",
-        .presenceHistoryEmpty: "История присутствия пока пуста",
         .knownUsersNoData: "Известные пользователи: нет данных",
         .recentEvents: "Последние события",
         .eventsEmpty: "Событий пока нет",
@@ -700,11 +603,6 @@ public struct JerkgramStrings {
         .communityLoading: "Загрузка канала…",
         .communityUnavailable: "Информация о канале временно недоступна",
         .communityNoPosts: "Публикаций пока нет",
-        .profileHistoryTab: "История",
-        .presenceHistoryTab: "Присутствие",
-        .giftHistoryTab: "Подарки · история",
-        .personalChannelTab: "Канал",
-        .profileReportLoading: "Загрузка…"
     ]
 }
 
@@ -854,10 +752,6 @@ public extension JerkgramStrings {
         }
     }
 
-    var build124AboutSummary: String {
-        return JerkgramReleaseIdentity.aboutText
-    }
-
     func build124DataSummary(_ duration: String, _ mediaLimit: String, _ accountPeerId: Int64) -> String {
         if self.languageCode == "ru" {
             return "\(duration) · \(mediaLimit) · аккаунт \(accountPeerId)"
@@ -875,10 +769,14 @@ public extension JerkgramStrings {
     private var authGhostIsRussian: Bool { self.languageCode == "ru" }
 
     func authGhostModeStatus(enabled: Bool) -> String {
+        return "👻 " + self.authGhostModeLabel(enabled: enabled)
+    }
+
+    func authGhostModeLabel(enabled: Bool) -> String {
         if self.authGhostIsRussian {
-            return enabled ? "👻 Режим призрака: ВКЛ" : "👻 Режим призрака: ВЫКЛ"
+            return enabled ? "Режим призрака: ВКЛ" : "Режим призрака: ВЫКЛ"
         } else {
-            return enabled ? "👻 Ghost Mode: ON" : "👻 Ghost Mode: OFF"
+            return enabled ? "Ghost Mode: ON" : "Ghost Mode: OFF"
         }
     }
 
@@ -980,18 +878,6 @@ public extension JerkgramStrings {
     }
 }
 
-public enum JerkgramReleaseIdentity {
-    public static let displayVersion = Bundle.main.object(forInfoDictionaryKey: "JerkgramProductDisplayVersion") as? String ?? "1.3.0"
-    public static let technicalVersion = Bundle.main.object(forInfoDictionaryKey: "JerkgramProductTechnicalVersion") as? String ?? "1.3.0"
-    public static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
-    public static let telegramBase = "13.5"
-
-    public static var aboutText: String {
-        return "Jerkgram Version \(displayVersion)\nBuild \(build)\nTelegram Base \(telegramBase)"
-    }
-}
-
-
 // These labels follow Telegram's selected interface language through
 // PresentationStrings.baseLanguageCode. English remains the fallback.
 public extension JerkgramStrings {
@@ -1046,4 +932,16 @@ public extension JerkgramStrings {
 
 public extension JerkgramStrings {
     var localProfileAppearance: String { languageCode.hasPrefix("ru") ? "Оформление профиля" : "Profile Appearance" }
+}
+
+public extension JerkgramStrings {
+    var profileInformation: String {
+        self.languageCode == "ru" ? "Сведения профиля" : "Profile Information"
+    }
+    var showProfileInformation: String {
+        self.languageCode == "ru" ? "Показывать сведения" : "Show Profile Information"
+    }
+    var avatarDc: String {
+        self.languageCode == "ru" ? "DC аватара" : "Avatar DC"
+    }
 }

@@ -19,13 +19,26 @@ import TelegramUIPreferences
 import SearchUI
 import TooltipUI
 import GlobalControlPanelsContext
+import protocol MediaPlaybackHeaderPanelComponent.MusicTabListHost
 import ArchiveInfoScreen
 
 /// The chat list on ComponentFlow and CoreList (docs/superpowers/specs/2026-11-18-chat-list-v2-design.md). The factory
 /// (`SharedAccountContextImpl.makeChatListController`) returns it instead of `ChatListControllerImpl` when
 /// `ChatListV2Switch` decides so. Its behaviour is split by subject into `ChatListV2Screen*.swift` (see this module's
 /// CLAUDE.md).
-public final class ChatListV2Screen: ViewControllerComponentContainer, ChatListController, ChatListMenuHost, KeyShortcutResponder {
+public final class ChatListV2Screen: ViewControllerComponentContainer, ChatListController, ChatListMenuHost, KeyShortcutResponder, MusicTabListHost {
+    private(set) var hasMusicTabPlayer = false
+
+    public func setMusicTabPlaying(_ playing: Bool) {
+        guard self.hasMusicTabPlayer != playing else { return }
+        self.hasMusicTabPlayer = playing
+        guard self.globalControlPanelsContextState?.mediaPlayback != nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.hasMusicTabPlayer == playing else { return }
+            self.headerContentUpdated(transition: .immediate)
+        }
+    }
+
     public let context: AccountContext
     public let location: ChatListControllerLocation
     public let previewing: Bool
@@ -783,5 +796,11 @@ final class ChatListV2HeaderContextReferenceContentSource: ContextReferenceConte
 
     func transitionInfo() -> ContextControllerReferenceViewInfo? {
         return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: mainWindowScreenBounds)
+    }
+}
+
+extension ChatListV2Screen: JerkgramAmbientProviding {
+    public var jerkgramAmbientPlane: JerkgramAmbientPlane? {
+        return componentView?.jerkgramListCanvas.map { .canvas($0) }
     }
 }

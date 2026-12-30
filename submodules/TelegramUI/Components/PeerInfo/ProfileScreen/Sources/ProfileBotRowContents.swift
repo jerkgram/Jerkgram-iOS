@@ -31,6 +31,7 @@ final class ProfileSwitchRowContent: ProfileInfoRowCustomContent {
         var isLocked: Bool = false
         /// Its lock (today's `TextLockIcon` in the secondary colour, over the switch's thumb).
         var lockIcon: UIImage? = nil
+        var wrapsTitle = false
     }
 
     var state: State?
@@ -98,7 +99,6 @@ final class ProfileSwitchRowContent: ProfileInfoRowCustomContent {
             return 0.0
         }
         let font = Font.regular(17.0)
-        let height = profileActionRowHeight(lineHeight: font.lineHeight, defaultLineHeight: font.lineHeight)
 
         self.switchView.tintColor = state.frameColor
         self.switchView.onTintColor = state.contentColor
@@ -107,6 +107,15 @@ final class ProfileSwitchRowContent: ProfileInfoRowCustomContent {
         }
         self.switchView.sizeToFit()
         let switchSize = self.switchView.bounds.size
+        let titleText = NSAttributedString(string: state.title, font: font, textColor: state.titleColor)
+        let titleX = state.icon == nil ? ProfileInfoCardView.horizontalInset : ProfileInfoRowView.wideIconTextX
+        let reserved = state.wrapsTitle ? switchSize.width + 23.0 : 56.0
+        let titleWidth = max(1.0, width - titleX - reserved)
+        let lines = state.wrapsTitle ? 0 : 1
+        self.titleLabel.update(text: titleText, color: state.titleColor, transition: transition, maxWidth: titleWidth, maximumNumberOfLines: lines)
+        let titleSize = ProfileTintText.labelSize(titleText, width: titleWidth, maximumNumberOfLines: lines)
+        let height = profileActionRowHeight(lineHeight: font.lineHeight, defaultLineHeight: font.lineHeight)
+            + (state.wrapsTitle ? max(0, titleSize.height - ceil(font.lineHeight)) : 0)
         self.switchView.frame = CGRect(x: width - switchSize.width - 15.0, y: floor((height - switchSize.height) / 2.0), width: switchSize.width, height: switchSize.height)
         // Today's lock: 16 pt into the switch, 8 pt down (`PeerInfoScreenSwitchItem.swift:213-214`).
         self.lockView.image = state.isLocked ? state.lockIcon : nil
@@ -119,11 +128,6 @@ final class ProfileSwitchRowContent: ProfileInfoRowCustomContent {
         if let icon = state.icon {
             self.iconView.frame = CGRect(x: ProfileInfoCardView.horizontalInset, y: floorToScreenPixels((height - icon.size.height) / 2.0), width: icon.size.width, height: icon.size.height)
         }
-        let titleText = NSAttributedString(string: state.title, font: font, textColor: state.titleColor)
-        let titleX = state.icon == nil ? ProfileInfoCardView.horizontalInset : ProfileInfoRowView.wideIconTextX
-        let titleWidth = max(1.0, width - titleX - 56.0)
-        self.titleLabel.update(text: titleText, color: state.titleColor, transition: transition, maxWidth: titleWidth)
-        let titleSize = ProfileTintText.labelSize(titleText, width: titleWidth)
         self.titleLabel.frame = CGRect(x: titleX, y: floor((height - ceil(titleSize.height)) / 2.0), width: min(titleWidth, ceil(titleSize.width)), height: ceil(titleSize.height))
         self.didLayOut = true
         return height

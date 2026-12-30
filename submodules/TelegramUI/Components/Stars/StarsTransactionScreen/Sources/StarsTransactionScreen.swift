@@ -1785,8 +1785,8 @@ private final class StarsTransactionSheetComponent: CombinedComponent {
         return { context in
             let environment = context.environment[EnvironmentType.self]
             let controller = environment.controller
-            let usesTranslucentSettingsMaterial = controller()?.jerkgramSettingsSurfaceActive == true && GhostBaseGlassStyle.allowsMaterial
-            
+            let usesTranslucentSettingsMaterial = (controller() as? StarsTransactionScreen)?.usesTranslucentSettingsMaterial == true
+
             let sheet = sheet.update(
                 component: SheetComponent<EnvironmentType>(
                     content: AnyComponent<EnvironmentType>(StarsTransactionSheetContent(
@@ -1887,6 +1887,9 @@ private final class StarsTransactionSheetComponent: CombinedComponent {
 }
 
 public class StarsTransactionScreen: ViewControllerComponentContainer {
+    // The sheet borrows the navigation underlay and owns its material.
+    public override var jerkgramSettingsSurface: JerkgramSettingsSurface? { nil }
+
     enum SubscriptionAction {
         case cancel
         case renew
@@ -1959,9 +1962,6 @@ public class StarsTransactionScreen: ViewControllerComponentContainer {
         )
         
         self.navigationPresentation = .flatModal
-        // The navigation underlay is the backdrop for this sheet. Keep the inherited
-        // Settings material policy without inserting a full-screen Settings wallpaper.
-        self.jerkgramSettingsHasOwnBackdrop = true
         self.automaticallyControlPresentationContextLayout = false
         
         openPeerImpl = { [weak self] peer, isProfile in
@@ -2141,7 +2141,55 @@ public class StarsTransactionScreen: ViewControllerComponentContainer {
         fatalError("init(coder:) has not been implemented")
     }
     
+    private var materialDisposable: Disposable?
+    private var materialObservers: [NSObjectProtocol] = []
+
+    fileprivate var usesTranslucentSettingsMaterial: Bool {
+        return self.jerkgramSettingsList != nil && self.context.jerkgramGlass.settingsEnabled
+            && !ProcessInfo.processInfo.isLowPowerModeEnabled && !UIAccessibility.isReduceTransparencyEnabled
+    }
+
+    private func stopObservingMaterial() {
+        for observer in self.materialObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        self.materialObservers.removeAll()
+    }
+
+    private func updateMaterial() {
+        self.requestLayout(forceUpdate: true, transition: ComponentTransition.immediate)
+    }
+
+    public override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        guard self.jerkgramSettingsList != nil, self.materialDisposable == nil else { return }
+        self.materialDisposable = (self.context.jerkgramGlass.settingsStyles
+        |> map { $0 != nil }
+        |> distinctUntilChanged
+        |> deliverOnMainQueue).start(next: { [weak self] enabled in
+            guard let self else { return }
+            self.stopObservingMaterial()
+            if enabled {
+                for name in [UIAccessibility.reduceTransparencyStatusDidChangeNotification, Notification.Name.NSProcessInfoPowerStateDidChange] {
+                    self.materialObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                        self?.updateMaterial()
+                    })
+                }
+            }
+            self.updateMaterial()
+        })
+    }
+
+    public override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        self.materialDisposable?.dispose()
+        self.materialDisposable = nil
+        self.stopObservingMaterial()
+    }
+
     deinit {
+        self.materialDisposable?.dispose()
+        self.stopObservingMaterial()
         self.disposed()
     }
     

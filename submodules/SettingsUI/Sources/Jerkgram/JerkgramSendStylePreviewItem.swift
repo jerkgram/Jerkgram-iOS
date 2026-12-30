@@ -12,7 +12,7 @@ import QuickReactionSetupController
 // The original Quick Reaction item owns wallpaper, neighbours, clipping and
 // message layout; the real message node handles formatting and spoiler taps.
 final class JerkgramSendStylePreviewItem: ListViewItem, ItemListItem {
-    private static let sampleTimestamp = Int32(Date().timeIntervalSince1970) - 60
+    private static let sampleTimestamp = Int32(clamping: Int64(Date().timeIntervalSince1970) - 60)
 
     let context: AccountContext
     let presentationData: PresentationData
@@ -39,19 +39,9 @@ final class JerkgramSendStylePreviewItem: ListViewItem, ItemListItem {
         let strings = self.presentationData.strings.jerkgram
         let prefix = strings.sendStyleExamplePrefix
         let body = strings.sendStyleExampleBody
-        let range = (prefix as NSString).length ..< ((prefix as NSString).length + (body as NSString).length)
-        let type: MessageTextEntityType?
-        let version: UInt32
-        switch self.style {
-        case "bold": type = .Bold; version = 1
-        case "italic": type = .Italic; version = 2
-        case "monospace": type = .Code; version = 3
-        case "strikethrough": type = .Strikethrough; version = 4
-        case "underline": type = .Underline; version = 5
-        case "spoiler": type = .Spoiler; version = 6
-        default: type = nil; version = 0
-        }
-        let entities = type.map { [MessageTextEntity(range: range, type: $0)] } ?? []
+        let style = JerkgramSendStyle(rawValue: self.style) ?? .normal
+        let version = UInt32(JerkgramSendStyle.allCases.firstIndex(of: style) ?? 0)
+        let entities = style.sample(prefix: prefix, body: body)
         let attributes: [EngineMessage.Attribute] = entities.isEmpty ? [] : [TextEntitiesMessageAttribute(entities: entities)]
         return EngineMessage(EngineRawMessage(stableId: 901, stableVersion: version,
             id: EngineMessage.Id(peerId: peerId, namespace: 0, id: 901), globallyUniqueId: nil,

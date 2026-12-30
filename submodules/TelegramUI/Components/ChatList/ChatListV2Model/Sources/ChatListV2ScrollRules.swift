@@ -137,13 +137,16 @@ public struct ChatListV2StoriesPull: Equatable {
     /// Stories vanished (CLC:2092-2094, `scrollToTopIfStoriesAreExpanded` CLCN:2666-2671): with the strip open (the list
     /// above its top) the pull ends and the list is to scroll to its top, which the result says. The next drag starts as a
     /// fresh one, as the old list's `startedScrollingAtUpperBound` is recomputed at every drag's start (CLN:3288-3297).
-    public mutating func storiesVanished(offset: ChatListV2ScrollOffset) -> Bool {
-        guard case let .known(value) = offset, value < 0.0 else {
-            return false
+    /// Hiding stories also drops the pull at a folded or unknown offset, without moving the rows.
+    public mutating func storiesVanished(offset: ChatListV2ScrollOffset, hidden: Bool = false) -> Bool {
+        if case let .known(value) = offset, value < 0.0 {
+            self = ChatListV2StoriesPull()
+            return true
         }
-        self.inset = 0.0
-        self.startedAtTop = false
-        return true
+        if hidden {
+            self = ChatListV2StoriesPull()
+        }
+        return false
     }
 
     /// At every offset change (`contentOffsetChanged`).

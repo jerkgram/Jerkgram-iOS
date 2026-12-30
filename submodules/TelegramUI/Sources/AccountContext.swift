@@ -1,3 +1,5 @@
+import SettingsUI
+import JerkgramTide
 import PasscodeCore
 import PasscodeUI
 import LocalAuthentication
@@ -125,7 +127,7 @@ private func messageWidgetSwitches(_ data: JSON?) -> MessageWidgetAppConfigurati
     return MessageWidgetAppConfiguration.Switches(lookup: { data?[$0] })
 }
 
-public final class AccountContextImpl: AccountContext {
+public final class AccountContextImpl: AccountContext, JerkgramGroupVisibilityProviding, JerkgramMessageSecondsProviding, JerkgramSendStyleProviding, JerkgramMemoryProviding, TideMemoryProviding, JerkgramOwnPhoneProviding {
     /// This context's entry in the process-wide widget switches (`MessageWidgetAppConfiguration`).
     private let messageWidgetSwitchesOwner = AnyHashable(UUID())
 
@@ -134,10 +136,20 @@ public final class AccountContextImpl: AccountContext {
         return self.sharedContextImpl
     }
     public let account: Account
-    public let engine: TelegramEngine
+    public let jerkgramSendStyle: JerkgramSendStylePreference
+    public let jerkgramGroupVisibility: JerkgramGroupVisibility
+    public let jerkgramMessageSeconds: JerkgramMessageSecondsPreference
     public let jerkgramLocalAppearance: JerkgramLocalAppearanceStore
     private var jerkgramAppearanceActiveDisposable: Disposable?
-    private let jerkgramBlockedPeersObserver: JerkgramBlockedPeersObserver?
+    private var outgoingCallConfirmation: MetaDisposable?
+    public private(set) lazy var jerkgramOwnPhone = JerkgramOwnPhonePreference(accountPeerId: self.account.jerkgramPreferenceId)
+    // Used and populated on the main queue by the active root only.
+    lazy var jerkgramMemoryText = ValuePromise<String?>(nil, ignoreRepeated: true)
+    public var tideMemoryText: Signal<String?, NoError> { self.jerkgramMemoryText.get() }
+
+    public private(set) lazy var jerkgramMemory = JerkgramMemoryPreference(accountPeerId: self.account.jerkgramPreferenceId)
+    public private(set) lazy var jerkgramGlass = JerkgramGlassPreference(accountPeerId: self.account.jerkgramPreferenceId)
+    public let engine: TelegramEngine
     
     public let fetchManager: FetchManager
     public let prefetchManager: PrefetchManager?
@@ -318,8 +330,6 @@ public final class AccountContextImpl: AccountContext {
     public private(set) var isPremium: Bool
     
     private var isFrozenDisposable: Disposable?
-    // MARK: Jerkgram PROFILE_OBSERVER_ACCOUNT_REQUESTS_V1
-    private var jerkgramProfileObserverRequestsDisposable: Disposable?
     public private(set) var isFrozen: Bool
     
     public let imageCache: AnyObject?
@@ -330,17 +340,11 @@ public final class AccountContextImpl: AccountContext {
     {
         self.sharedContextImpl = sharedContext
         self.account = account
-        self.engine = TelegramEngine(account: account)
-        if !temp {
-            self.jerkgramProfileObserverRequestsDisposable = jerkgramProfileObserverManage(
-                account: account,
-                inForeground: sharedContext.applicationBindings.applicationInForeground
-            )
-        }
         self.jerkgramLocalAppearance = JerkgramLocalAppearanceStore(account: account)
-        self.jerkgramBlockedPeersObserver = sharedContext.applicationBindings.isMainApp && !temp
-            ? JerkgramBlockedPeersObserver(account: account)
-            : nil
+        self.jerkgramSendStyle = JerkgramSendStylePreference(accountPeerId: account.jerkgramPreferenceId)
+        self.jerkgramGroupVisibility = JerkgramGroupVisibility(accountPeerId: account.jerkgramPreferenceId)
+        self.jerkgramMessageSeconds = JerkgramMessageSecondsPreference(accountPeerId: account.jerkgramPreferenceId)
+        self.engine = TelegramEngine(account: account)
         
         self.imageCache = DirectMediaImageCache(account: account)
         
@@ -749,17 +753,23 @@ public final class AccountContextImpl: AccountContext {
             }
         }
         if sharedContext.applicationBindings.isMainApp && !temp {
+            let appearance = self.jerkgramLocalAppearance
             self.jerkgramAppearanceActiveDisposable = (sharedContext.activeAccountContexts
-            |> deliverOnMainQueue).start(next: { [weak self] primary, _, _ in
-                guard let self else { return }
-                self.jerkgramLocalAppearance.setActive(primary === self)
+            |> map { [weak self] primary, _, _ in
+                guard let self else { return false }
+                return primary === self
+            }
+            |> distinctUntilChanged
+            |> deliverOnMainQueue).start(next: { [weak appearance] active in
+                appearance?.setActive(active)
             })
         }
     }
 
     deinit {
-        MessageWidgetAppConfiguration.set(nil, owner: self.messageWidgetSwitchesOwner)
+        self.outgoingCallConfirmation?.dispose()
         self.jerkgramAppearanceActiveDisposable?.dispose()
+        MessageWidgetAppConfiguration.set(nil, owner: self.messageWidgetSwitchesOwner)
         if self.walletContext != nil {
             self.account.walletTransferTasksRunning.set(.single(false))
         }
@@ -781,7 +791,6 @@ public final class AccountContextImpl: AccountContext {
         self.userLimitsConfigurationDisposable?.dispose()
         self.peerNameColorsConfigurationDisposable?.dispose()
         self.isFrozenDisposable?.dispose()
-        self.jerkgramProfileObserverRequestsDisposable?.dispose()
     }
     
     public func storeSecureIdPassword(password: String) {
@@ -1087,6 +1096,33 @@ public final class AccountContextImpl: AccountContext {
     }
     
     public func requestCall(peerId: EnginePeer.Id, isVideo: Bool, completion: @escaping () -> Void) {
+        guard self.outgoingCallConfirmation == nil else { return }
+        // An existing call already has a native confirmation before switching.
+        if self.account.jerkgramOptions.current.contains(.confirmOutgoingCall), self.sharedContext.callManager?.hasActiveCall == false {
+            let pending = MetaDisposable()
+            self.outgoingCallConfirmation = pending
+            pending.set((self.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId))
+            |> take(1)
+            |> deliverOnMainQueue
+            |> mapToSignal { [weak self] peer -> Signal<Bool, NoError> in
+                guard let self, let peer, peer.id == peerId else { return .single(false) }
+                return JerkgramActionConfirmation.call(isVideo: isVideo).request(context: self, peer: peer)
+            }).start(next: { [weak self, weak pending] approved in
+                guard let self, let pending, self.outgoingCallConfirmation === pending else { return }
+                self.outgoingCallConfirmation = nil
+                guard approved, self.sharedContext.callManager?.hasActiveCall == false else { return }
+                self.performRequestedCall(peerId: peerId, isVideo: isVideo, completion: completion)
+            }, completed: { [weak self, weak pending] in
+                if let self, let pending, self.outgoingCallConfirmation === pending {
+                    self.outgoingCallConfirmation = nil
+                }
+            }))
+            return
+        }
+        self.performRequestedCall(peerId: peerId, isVideo: isVideo, completion: completion)
+    }
+
+    private func performRequestedCall(peerId: EnginePeer.Id, isVideo: Bool, completion: @escaping () -> Void) {
         guard let callResult = self.sharedContext.callManager?.requestCall(context: self, peerId: peerId, isVideo: isVideo, endCurrentIfAny: false) else {
             return
         }

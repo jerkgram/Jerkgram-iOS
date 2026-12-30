@@ -409,22 +409,8 @@ final class ChatListV2PageInteractionHost {
                 groupSelected(groupId)
             }
         }, addContact: { _ in
-        }, setPeerIdWithRevealedOptions: { [weak self] peerId, fromPeerId in
-            if let strongSelf = self {
-                strongSelf.updateState { state in
-                    if (peerId == nil && fromPeerId == state.peerIdWithRevealedOptions?.peerId) || (peerId != nil && fromPeerId == nil) || (peerId == nil && fromPeerId == nil) {
-                        var state = state
-                        if let peerId = peerId {
-                            state.peerIdWithRevealedOptions = ChatListNodeState.ItemId(peerId: peerId, threadId: nil)
-                        } else {
-                            state.peerIdWithRevealedOptions = nil
-                        }
-                        return state
-                    } else {
-                        return state
-                    }
-                }
-            }
+        }, setPeerIdWithRevealedOptions: { [weak self] item, previous in
+            self?.updateState { $0.withRevealedOptions(item, from: previous) }
         }, setItemPinned: { [weak self] itemId, _ in
             if case let .savedMessagesChats(peerId) = location {
                 if case let .peer(itemPeerId) = itemId {
@@ -523,22 +509,14 @@ final class ChatListV2PageInteractionHost {
             strongSelf.setCurrentRemovingItemId(ChatListNodeState.ItemId(peerId: peerId, threadId: nil))
             let _ = (context.engine.peers.togglePeerMuted(peerId: peerId, threadId: nil)
             |> deliverOnMainQueue).startStandalone(completed: {
-                self?.updateState { state in
-                    var state = state
-                    state.peerIdWithRevealedOptions = nil
-                    return state
-                }
+                self?.updateState { $0.withRevealedOptions(nil, from: .init(peerId: peerId, threadId: nil)) }
                 self?.setCurrentRemovingItemId(nil)
             })
         }, setPeerThreadMuted: { [weak self] peerId, threadId, value in
             self?.setCurrentRemovingItemId(ChatListNodeState.ItemId(peerId: peerId, threadId: threadId))
             let _ = (context.engine.peers.updatePeerMuteSetting(peerId: peerId, threadId: threadId, muteInterval: value ? Int32.max : 0)
             |> deliverOnMainQueue).startStandalone(completed: {
-                self?.updateState { state in
-                    var state = state
-                    state.peerIdWithRevealedOptions = nil
-                    return state
-                }
+                self?.updateState { $0.withRevealedOptions(nil, from: .init(peerId: peerId, threadId: threadId)) }
                 self?.setCurrentRemovingItemId(nil)
             })
         }, deletePeer: { [weak self] peerId, joined in
@@ -567,11 +545,7 @@ final class ChatListV2PageInteractionHost {
             }
             let _ = (signal
             |> deliverOnMainQueue).startStandalone(completed: {
-                self?.updateState { state in
-                    var state = state
-                    state.peerIdWithRevealedOptions = nil
-                    return state
-                }
+                self?.updateState { $0.withRevealedOptions(nil, from: .init(peerId: peerId, threadId: nil)) }
                 self?.setCurrentRemovingItemId(nil)
             })
         }, toggleArchivedFolderHiddenByDefault: { [weak self] in
@@ -794,6 +768,7 @@ final class ChatListV2PageInteractionHost {
             context.sharedContext.openExternalUrl(context: self.context, urlContext: .generic, url: url, forceExternal: false, presentationData: presentationData, navigationController: self.context.sharedContext.mainWindow?.viewController as? NavigationController, dismissInput: {})
         })
         nodeInteraction.isInlineMode = isInlineMode
+        nodeInteraction.currentRevealedItem = { [weak self] in self?.currentState.peerIdWithRevealedOptions }
         nodeInteraction.isSideListMode = isSideList
         nodeInteraction.openSideListAllThreads = { [weak self] in
             self?.sideListAllThreadsSelected?()

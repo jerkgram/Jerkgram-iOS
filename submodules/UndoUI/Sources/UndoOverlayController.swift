@@ -117,6 +117,45 @@ public final class UndoOverlayController: ViewController {
     private var dismissed = false
     
     public var keepOnParentDismissal = false
+
+    // For destructive work that must never be accelerated by another
+    // overlay replacing this one. Normal Telegram overlays keep their
+    // existing commit-on-replacement behaviour.
+    public var cancelOnInterruption = false
+    public var countdownInterrupted: (() -> Void)?
+    private var countdownResolved = false
+    // A window can stack another toast without dismissing the previous
+    // controller. Only opt-in panels occupy a slot. UIKit calls this on
+    // the main thread, and neither the window nor the panel is retained.
+    private static let countdowns = NSMapTable<UIWindow, UndoOverlayController>(keyOptions: .weakMemory, valueOptions: .weakMemory)
+    private weak var countdownWindow: UIWindow?
+
+    private func registerPresentation() {
+        guard let window = self.viewIfLoaded?.window else { return }
+        let previous = Self.countdowns.object(forKey: window)
+        if self.cancelOnInterruption && !self.countdownResolved {
+            self.countdownWindow = window
+            Self.countdowns.setObject(self, forKey: window)
+        }
+        if let previous, previous !== self { previous.dismiss() }
+    }
+
+    private func reportAction(_ value: UndoOverlayAction, fromNode: Bool = false) -> Bool {
+        guard self.cancelOnInterruption, value != .info else { return self.action(value) }
+        guard !self.countdownResolved else { return false }
+        self.countdownResolved = true
+        let userCancelled = value == .undo && fromNode
+        guard let window = self.countdownWindow, Self.countdowns.object(forKey: window) === self else {
+            if !userCancelled { self.countdownInterrupted?() }
+            return self.action(.undo)
+        }
+        Self.countdowns.removeObject(forKey: window)
+        let expired = value == .commit && fromNode && self.didPlayPresentationAnimation
+            && !self.dismissed && self.viewIfLoaded?.window === window
+            && (self.displayNode as? UndoOverlayControllerNode)?.canFinishCountdown == true
+        if !userCancelled && !expired { self.countdownInterrupted?() }
+        return self.action(expired ? .commit : .undo)
+    }
     
     public var tag: Any?
     
@@ -141,7 +180,7 @@ public final class UndoOverlayController: ViewController {
     
     override public func loadDisplayNode() {
         self.displayNode = UndoOverlayControllerNode(presentationData: self.presentationData, content: self.content, elevatedLayout: self.elevatedLayout, placementPosition: self.position, appearance: self.appearance, additionalView: self.additionalView, action: { [weak self] value in
-            return self?.action(value) ?? false
+            return self?.reportAction(value, fromNode: true) ?? false
         }, dismiss: { [weak self] in
             self?.dismiss()
         })
@@ -149,12 +188,12 @@ public final class UndoOverlayController: ViewController {
     }
     
     public func dismissWithCommitAction() {
-        let _ = self.action(.commit)
+        let _ = self.reportAction(.commit)
         self.dismiss()
     }
     
     public func dismissWithCommitActionAndReplacementAnimation() {
-        let _ = self.action(.commit)
+        let _ = self.reportAction(.commit)
         (self.displayNode as! UndoOverlayControllerNode).animateOutWithReplacement(completion: { [weak self] in
             self?.presentingViewController?.dismiss(animated: false, completion: nil)
         })
@@ -165,10 +204,16 @@ public final class UndoOverlayController: ViewController {
         
         if !self.didPlayPresentationAnimation {
             self.didPlayPresentationAnimation = true
+            self.registerPresentation()
             (self.displayNode as! UndoOverlayControllerNode).animateIn(asReplacement: self.animateInAsReplacement)
         }
     }
     
+    override public func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if self.cancelOnInterruption { _ = self.reportAction(.undo) }
+    }
+
     override public func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
         super.containerLayoutUpdated(layout, transition: transition)
         
@@ -180,6 +225,7 @@ public final class UndoOverlayController: ViewController {
             return
         }
         self.dismissed = true
+        if self.cancelOnInterruption { _ = self.reportAction(.undo) }
         (self.displayNode as! UndoOverlayControllerNode).animateOut(completion: { [weak self] in
             self?.presentingViewController?.dismiss(animated: false, completion: nil)
             completion?()

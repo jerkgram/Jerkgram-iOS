@@ -180,8 +180,8 @@ public class ThemeCarouselThemeIconItem: ListViewItem {
     }
 }
 
-private let textFont = Font.regular(12.0)
-private let selectedTextFont = Font.bold(12.0)
+private var textFont: UIFont { Font.regular(12.0) }
+private var selectedTextFont: UIFont { Font.bold(12.0) }
 
 private var cachedBorderImages: [String: UIImage] = [:]
 private func generateBorderImage(theme: PresentationTheme, bordered: Bool, selected: Bool) -> UIImage? {
@@ -885,7 +885,7 @@ public class ThemeCarouselThemeItemNode: ListViewItemNode, ItemListItemNode {
                         
                         strongSelf.bottomStripeNode.isHidden = true
                         
-                        strongSelf.maskNode.image = hasCorners ? PresentationResourcesItemList.cornersImage(item.theme, top: hasTopCorners, bottom: hasBottomCorners, glass: item.theme.list.blocksBackgroundColor.cgColor.alpha == 0.0) : nil
+                        strongSelf.maskNode.image = hasCorners ? PresentationResourcesItemList.cornersImage(item.theme, top: hasTopCorners, bottom: hasBottomCorners, glass: item.theme.jerkgramTranslucentList) : nil
                         
                         strongSelf.topStripeNode.frame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: layoutSize.width, height: separatorHeight))
                         strongSelf.bottomStripeNode.frame = CGRect(origin: CGPoint(x: bottomStripeInset, y: contentSize.height + bottomStripeOffset), size: CGSize(width: layoutSize.width - bottomStripeInset, height: separatorHeight))

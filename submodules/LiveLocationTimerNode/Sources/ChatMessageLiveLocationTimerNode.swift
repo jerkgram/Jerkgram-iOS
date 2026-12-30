@@ -4,13 +4,13 @@ import AsyncDisplayKit
 import Display
 import TelegramPresentationData
 
-private let compactInfinityFont = Font.with(size: 14.0, design: .round, weight: .bold)
-private let compactTextFont = Font.with(size: 12.0, design: .round, weight: .bold)
-private let compactSmallTextFont = Font.with(size: 10.0, design: .round, weight: .bold)
+private var compactInfinityFont: UIFont { Font.with(size: 14.0, design: .round, weight: .bold) }
+private var compactTextFont: UIFont { Font.with(size: 12.0, design: .round, weight: .bold) }
+private var compactSmallTextFont: UIFont { Font.with(size: 10.0, design: .round, weight: .bold) }
 
-private let infinityFont = Font.with(size: 15.0, design: .round, weight: .bold)
-private let textFont = Font.with(size: 13.0, design: .round, weight: .bold)
-private let smallTextFont = Font.with(size: 11.0, design: .round, weight: .bold)
+private var infinityFont: UIFont { Font.with(size: 15.0, design: .round, weight: .bold) }
+private var textFont: UIFont { Font.with(size: 13.0, design: .round, weight: .bold) }
+private var smallTextFont: UIFont { Font.with(size: 11.0, design: .round, weight: .bold) }
 
 private class ChatMessageLiveLocationTimerNodeParams: NSObject {
     let backgroundColor: UIColor

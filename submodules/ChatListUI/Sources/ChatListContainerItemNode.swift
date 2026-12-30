@@ -95,6 +95,7 @@ final class ChatListContainerItemNode: ASDisplayNode {
         self.edgeEffectView = EdgeEffectView()
         
         super.init()
+        self.listNode.clipsToBounds = true
         
         self.addSubnode(self.listNode)
         self.view.addSubview(self.edgeEffectView)

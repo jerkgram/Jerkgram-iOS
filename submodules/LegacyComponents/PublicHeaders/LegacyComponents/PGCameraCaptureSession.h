@@ -8,6 +8,7 @@
 
 @interface PGCameraCaptureSession : AVCaptureSession
 
+@property (nonatomic, assign) bool prefersBuiltInMicrophone;
 @property (nonatomic, readonly) AVCaptureDevice *videoDevice;
 
 @property (nonatomic, readonly) AVCapturePhotoOutput *imageOutput;

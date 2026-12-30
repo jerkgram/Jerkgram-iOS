@@ -15,8 +15,22 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
     private let context: AccountContext
     
     private var presentationData: PresentationData
-    // Retain the unprojected owner feed so OFF restores the exact original theme.
-    private var jerkgramBasePresentationData: PresentationData
+    private var settingsNode: JerkgramSettingsNodeSurface?
+
+    public override var jerkgramSettingsSurface: JerkgramSettingsSurface? {
+        if let settingsNode { return settingsNode }
+        let surface = JerkgramSettingsNodeSurface(container: { [weak self] in
+            guard let self, self.isNodeLoaded else { return nil }
+            return self.peerSelectionNode.view
+        }, updateContent: { [weak self] in
+            guard let self, let settingsNode = self.settingsNode else { return }
+            self.presentationData = settingsNode.reproject(self.presentationData)
+            if self.isNodeLoaded { self.updateThemeAndStrings() }
+        })
+        self.settingsNode = surface
+        return surface
+    }
+
     private var presentationDataDisposable: Disposable?
     
     private var customTitle: String?
@@ -111,9 +125,7 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         self.hasChatListSelector = params.hasChatListSelector
         self.hasContactSelector = params.hasContactSelector
         self.hasGlobalSearch = params.hasGlobalSearch
-        let initialPresentationData = params.updatedPresentationData?.initial ?? params.context.sharedContext.currentPresentationData.with { $0 }
-        self.jerkgramBasePresentationData = initialPresentationData
-        self.presentationData = initialPresentationData
+        self.presentationData = params.updatedPresentationData?.initial ?? params.context.sharedContext.currentPresentationData.with { $0 }
         self.attemptSelection = params.attemptSelection
         self.createNewGroup = params.createNewGroup
         self.pretendPresentedInModal = params.pretendPresentedInModal
@@ -188,11 +200,10 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         self.presentationDataDisposable = ((params.updatedPresentationData?.signal ?? self.context.sharedContext.presentationData)
         |> deliverOnMainQueue).start(next: { [weak self] presentationData in
             if let strongSelf = self {
-                strongSelf.jerkgramBasePresentationData = presentationData
-                let presentationData = presentationData.withUpdated(theme: presentationData.theme.jerkgramSettingsSurfaceTheme(enabled: strongSelf.jerkgramSettingsSurfaceActive))
                 let previousTheme = strongSelf.presentationData.theme
                 let previousStrings = strongSelf.presentationData.strings
                 
+                let presentationData = strongSelf.settingsNode?.received(presentationData) ?? presentationData
                 strongSelf.presentationData = presentationData
                 
                 if previousTheme !== presentationData.theme || previousStrings !== presentationData.strings {
@@ -272,15 +283,6 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         self.filterDisposable.dispose()
     }
     
-    // Reuse Display.ViewController's existing scoped revision/visibility reconciliation.
-    // No picker observer, backdrop renderer or process-wide theme override is added.
-    override public func jerkgramSettingsVisualStateUpdated() {
-        super.jerkgramSettingsVisualStateUpdated()
-        let base = self.jerkgramBasePresentationData
-        self.presentationData = base.withUpdated(theme: base.theme.jerkgramSettingsSurfaceTheme(enabled: self.jerkgramSettingsSurfaceActive))
-        if self.isNodeLoaded { self.updateThemeAndStrings() }
-    }
-
     private func updateThemeAndStrings() {
         self.statusBar.statusBarStyle = self.presentationData.theme.rootController.statusBarStyle.style
         self.updateNavigationBarPresentationData(force: true, transition: .immediate)
@@ -494,8 +496,14 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         }
     }
     
+    public override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        self.settingsNode?.willAppear()
+    }
+
     public override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        self.settingsNode?.didDisappear()
         
         self.didDisappear?()
     }
@@ -572,7 +580,7 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
             
             let isPremium = peerView.peers[peerView.peerId]?.isPremium
             
-            let (items, filtersLimit) = jerkgramChatFolderTabs(countAndFilterItems.1, cloudLimit: isPremium == false ? limits.maxFoldersCount : nil)
+            let (items, filtersLimit) = personalFolderTabs(countAndFilterItems.1, cloudLimit: isPremium == false ? limits.maxFoldersCount : nil)
             var filterItems: [ChatListFilterTabEntry] = []
             
             for (filter, unreadCount, hasUnmutedUnread) in items {
@@ -597,28 +605,10 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
                 wasEmpty = true
             }
    
-            var selectedEntryId = !strongSelf.initializedFilters ? .all : (strongSelf.peerSelectionNode.mainContainerNode?.currentItemFilter ?? .all)
-            var resetCurrentEntry = false
-            if !resolvedItems.contains(where: { $0.id == selectedEntryId }) {
-                resetCurrentEntry = true
-                if let tabContainerData = strongSelf.tabContainerData {
-                    var found = false
-                    if let index = tabContainerData.0.firstIndex(where: { $0.id == selectedEntryId }) {
-                        for i in (0 ..< index - 1).reversed() {
-                            if resolvedItems.contains(where: { $0.id == tabContainerData.0[i].id }) {
-                                selectedEntryId = tabContainerData.0[i].id
-                                found = true
-                                break
-                            }
-                        }
-                    }
-                    if !found {
-                        selectedEntryId = .all
-                    }
-                } else {
-                    selectedEntryId = .all
-                }
-            }
+            // The pager switches to All when its current folder disappears.
+            // Keep the highlighted tab on that same destination during reload.
+            let previous: ChatListFilterTabEntryId = strongSelf.initializedFilters ? (strongSelf.peerSelectionNode.mainContainerNode?.currentItemFilter ?? .all) : .all
+            let selectedEntryId: ChatListFilterTabEntryId = resolvedItems.contains(where: { $0.id == previous }) ? previous : .all
             strongSelf.tabContainerData = (resolvedItems, false, filtersLimit)
             var availableFilters: [ChatListContainerNodeFilter] = []
             var hasAllChats = false
@@ -675,10 +665,6 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
             if !notifiedFirstUpdate {
                 notifiedFirstUpdate = true
                 firstUpdate?()
-            }
-            
-            if resetCurrentEntry {
-                //strongSelf.selectTab(id: selectedEntryId)
             }
         }))
     }

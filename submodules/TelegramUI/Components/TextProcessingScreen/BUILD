@@ -66,6 +66,8 @@ swift_library(
     ]),
     deps = [
         ":TextProcessingScreen",
+        "//submodules/TelegramCore",
+        "//submodules/SSignalKit/SwiftSignalKit",
     ],
 )
 

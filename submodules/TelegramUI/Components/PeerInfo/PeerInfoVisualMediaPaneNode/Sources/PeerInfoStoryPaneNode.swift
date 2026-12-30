@@ -165,13 +165,9 @@ private struct Month: Equatable {
     }
 }
 
-private let durationFont: UIFont = {
-    Font.semibold(11.0)
-}()
+private var durationFont: UIFont { Font.semibold(11.0) }
 
-private let avatarFont: UIFont = {
-    avatarPlaceholderFont(size: 10.0)
-}()
+private var avatarFont: UIFont { avatarPlaceholderFont(size: 10.0) }
 
 private let minDurationImage: UIImage = {
     let image = generateImage(CGSize(width: 20.0, height: 20.0), rotatedContext: { size, context in
@@ -1160,7 +1156,7 @@ private final class SparseItemGridBindingImpl: SparseItemGridBinding {
     }
 
     func createLayer(item: SparseItemGrid.Item) -> SparseItemGridLayer? {
-        if let item = item as? VisualMediaItem, item.story.isForwardingDisabled && !(((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.AllowScreenshots") as? Bool) ?? true) && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.AllowScreenRecording") as? Bool) ?? true)) {
+        if let item = item as? VisualMediaItem, item.story.isForwardingDisabled {
             let layer = ItemLayer()
             setLayerDisableScreenshots(layer, true)
             return layer
@@ -1928,7 +1924,8 @@ public final class PeerInfoStoryPaneNode: ASDisplayNode, PeerInfoPaneNode, ASScr
             self.pendingOpenListContext = listContext
             self.itemGrid.isUserInteractionEnabled = false
             
-            let _ = (listContext.state
+            let opening = StoryViewerOpening(context: self.context, content: listContext)
+            let _ = (opening.state
             |> take(1)
             |> deliverOnMainQueue).start(next: { [weak self] _ in
                 guard let self, let navigationController = self.navigationController() else {
@@ -1971,8 +1968,7 @@ public final class PeerInfoStoryPaneNode: ASDisplayNode, PeerInfoPaneNode, ASScr
                 }
                 
                 let storyContainerScreen = StoryContainerScreen(
-                    context: self.context,
-                    content: listContext,
+                    opening: opening,
                     transitionIn: transitionIn,
                     transitionOut: { [weak self] _, itemId in
                         guard let self else {
@@ -2065,6 +2061,10 @@ public final class PeerInfoStoryPaneNode: ASDisplayNode, PeerInfoPaneNode, ASScr
                 })
                 
                 navigationController.pushViewController(storyContainerScreen)
+            }, completed: { [weak self] in
+                guard let self, self.pendingOpenListContext === listContext else { return }
+                self.pendingOpenListContext = nil
+                self.itemGrid.isUserInteractionEnabled = true
             })
         }
 

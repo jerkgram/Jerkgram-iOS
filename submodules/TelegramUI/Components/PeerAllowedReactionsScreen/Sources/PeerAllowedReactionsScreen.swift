@@ -1260,8 +1260,8 @@ final class PeerAllowedReactionsScreenComponent: Component {
                     self.reactionsInfoText = reactionsInfoText
                 }
                 
-                let body = MarkdownAttributeSet(font: UIFont.systemFont(ofSize: 13.0), textColor: environment.theme.list.freeTextColor)
-                let link = MarkdownAttributeSet(font: UIFont.systemFont(ofSize: 13.0), textColor: environment.theme.list.itemAccentColor, additionalAttributes: [:])
+                let body = MarkdownAttributeSet(font: Font.jerkgram(ofSize: 13.0), textColor: environment.theme.list.freeTextColor)
+                let link = MarkdownAttributeSet(font: Font.jerkgram(ofSize: 13.0), textColor: environment.theme.list.itemAccentColor, additionalAttributes: [:])
                 let attributes = MarkdownAttributes(body: body, bold: body, link: link, linkAttribute: { contents in
                     return (TelegramTextAttributes.URL, contents)
                 })

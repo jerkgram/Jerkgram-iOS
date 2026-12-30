@@ -23,6 +23,7 @@ private final class HolderRecord {
     let availableOutputsChanged: ([AudioSessionOutput], AudioSessionOutput?) -> Void
     let once: Bool
     var outputMode: AudioSessionOutputMode
+    var prefersBuiltInMicrophone = false
     var active: Bool = false
     var deactivatingDisposable: Disposable? = nil
     
@@ -59,6 +60,14 @@ public struct AudioSessionActivationState {
 }
 
 public class ManagedAudioSessionControl {
+    var updateMicrophonePreference: ((Bool) -> Void)?
+
+    /// A shared call device can be handed to the next call without
+    /// deactivating the session or replacing its output selection.
+    public func setPrefersBuiltInMicrophone(_ enabled: Bool) {
+        self.updateMicrophonePreference?(enabled)
+    }
+
     private let setupImpl: (Bool) -> Void
     private let activateImpl: (ManagedAudioSessionControlActivate) -> Void
     private let setupAndActivateImpl: (Bool, ManagedAudioSessionControlActivate) -> Void
@@ -123,6 +132,7 @@ public final class ManagedAudioSessionClientParams {
     /// it next to a call instead of making it wait (the call mutes itself meanwhile, `isRecordingDuringCall`).
     /// A video message pushes the same type and does not set it.
     public let recordsDuringCalls: Bool
+    public let prefersBuiltInMicrophone: Bool
     public let manualActivate: (ManagedAudioSessionControl) -> Void
     public let deactivate: (Bool) -> Signal<Void, NoError>
     public let headsetConnectionStatusChanged: (Bool) -> Void
@@ -135,6 +145,7 @@ public final class ManagedAudioSessionClientParams {
         activateImmediately: Bool = false,
         restartsAudioOnActivation: Bool = false,
         recordsDuringCalls: Bool = false,
+        prefersBuiltInMicrophone: Bool = false,
         manualActivate: @escaping (ManagedAudioSessionControl) -> Void,
         deactivate: @escaping (Bool) -> Signal<Void, NoError>,
         headsetConnectionStatusChanged: @escaping (Bool) -> Void,
@@ -146,6 +157,7 @@ public final class ManagedAudioSessionClientParams {
         self.activateImmediately = activateImmediately
         self.restartsAudioOnActivation = restartsAudioOnActivation
         self.recordsDuringCalls = recordsDuringCalls
+        self.prefersBuiltInMicrophone = prefersBuiltInMicrophone
         self.manualActivate = manualActivate
         self.deactivate = deactivate
         self.headsetConnectionStatusChanged = headsetConnectionStatusChanged
@@ -192,10 +204,11 @@ public extension ManagedAudioSession {
         outputMode: AudioSessionOutputMode = .system,
         once: Bool = false,
         recordsDuringCalls: Bool = false,
+        prefersBuiltInMicrophone: Bool = false,
         activate: @escaping (AudioSessionActivationState) -> Void,
         deactivate: @escaping (Bool) -> Signal<Void, NoError>
     ) -> Disposable {
-        return self.push(audioSessionType: audioSessionType, once: once, recordsDuringCalls: recordsDuringCalls, manualActivate: { control in
+        return self.push(audioSessionType: audioSessionType, once: once, recordsDuringCalls: recordsDuringCalls, prefersBuiltInMicrophone: prefersBuiltInMicrophone, manualActivate: { control in
             control.setupAndActivate(synchronous: false, { state in
                 activate(state)
             })
@@ -207,6 +220,7 @@ public extension ManagedAudioSession {
         outputMode: AudioSessionOutputMode = .system,
         once: Bool = false,
         recordsDuringCalls: Bool = false,
+        prefersBuiltInMicrophone: Bool = false,
         activateImmediately: Bool = false,
         restartsAudioOnActivation: Bool = false,
         manualActivate: @escaping (ManagedAudioSessionControl) -> Void,
@@ -221,6 +235,7 @@ public extension ManagedAudioSession {
             activateImmediately: activateImmediately,
             restartsAudioOnActivation: restartsAudioOnActivation,
             recordsDuringCalls: recordsDuringCalls,
+            prefersBuiltInMicrophone: prefersBuiltInMicrophone,
             manualActivate: manualActivate,
             deactivate: deactivate,
             headsetConnectionStatusChanged: headsetConnectionStatusChanged,
@@ -235,16 +250,25 @@ public var sharedManagedAudioSession: ManagedAudioSession? {
 }
 
 public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
+    // Written by the account context on main, read by both audio queues.
+    private static let systemRecordingInput = Atomic<Bool>(value: false)
+
     /// When enabled, recording sessions (voice messages, video messages, the story camera) never pin
     /// a preferred input port and instead follow the system-wide microphone selection
     /// (Settings ▸ Sounds & Haptics ▸ Input, or the iOS 26 Control Center input picker).
     /// Set from Debug Settings ▸ "Recording: respect system microphone".
-    public static var respectsSystemRecordingInput: Bool = false
+    public static var respectsSystemRecordingInput: Bool {
+        get { Self.systemRecordingInput.with { $0 } }
+        set { _ = Self.systemRecordingInput.swap(newValue) }
+    }
 
     private var nextId: Int32 = 0
     private let queue: Queue
     private let hasLoudspeaker: Bool
     private var holders: [HolderRecord] = []
+    private let microphonePreference = AudioSessionMicrophonePreference()
+    private var appliedStereoPreference = false
+    private var activatedHolderId: Int32?
     private let isRecordingActiveSync = Atomic<Bool>(value: false)
     private var currentTypeAndOutputMode: (ManagedAudioSessionType, AudioSessionOutputMode)? {
         didSet {
@@ -304,6 +328,7 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
                 if let reason {
                     managedAudioSessionLog("ManagedAudioSession route change: \(audioSessionRouteChangeReasonDescription(reason))")
                 }
+                self?.microphonePreference.routeChanged(reason)
                 self?.updateCurrentAudioRouteInfo()
             }
         })
@@ -356,6 +381,8 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
             queue.async {
                 if let strongSelf = self {
                     if type == .began {
+                        strongSelf.activatedHolderId = nil
+                        strongSelf.microphonePreference.suspend()
                         strongSelf.updateHolders(interruption: true)
                     }
                 }
@@ -364,10 +391,12 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
 
         NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereLostNotification, object: AVAudioSession.sharedInstance(), queue: nil, using: { [weak self] _ in
             managedAudioSessionLog("Media Services were lost")
+            queue.async { self?.microphonePreference.suspend() }
             queue.after(1.0, {
                 if let strongSelf = self {
                     if let (type, outputMode) = strongSelf.currentTypeAndOutputMode {
-                        strongSelf.setup(type: type, outputMode: outputMode, activateNow: true)
+                        if strongSelf.microphonePreference.requested && strongSelf.callKitAudioSessionIsActive { return }
+                        strongSelf.setup(type: type, outputMode: outputMode, activateNow: true, forceConfiguration: strongSelf.microphonePreference.requested)
                     }
                 }
             })
@@ -507,7 +536,7 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
         let id = OSAtomicIncrement32(&self.nextId)
         let queue = self.queue
         queue.async { [self] in
-            self.holders.append(HolderRecord(id: id, audioSessionType: audioSessionType, control: ManagedAudioSessionControl(setupImpl: { [weak self] synchronous in
+            let record = HolderRecord(id: id, audioSessionType: audioSessionType, control: ManagedAudioSessionControl(setupImpl: { [weak self] synchronous in
                 let f: () -> Void = {
                     if let strongSelf = self {
                         for holder in strongSelf.holders {
@@ -529,7 +558,7 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
                     strongSelf.queue.async {
                         for holder in strongSelf.holders {
                             if holder.id == id && holder.active {
-                                if strongSelf.currentTypeAndOutputMode?.0 != holder.audioSessionType || strongSelf.currentTypeAndOutputMode?.1 != holder.outputMode {
+                                if strongSelf.currentTypeAndOutputMode?.0 != holder.audioSessionType || strongSelf.currentTypeAndOutputMode?.1 != holder.outputMode || holder.prefersBuiltInMicrophone || strongSelf.appliedStereoPreference {
                                     strongSelf.setup(type: holder.audioSessionType, outputMode: holder.outputMode, activateNow: true)
                                 } else {
                                     strongSelf.activate()
@@ -602,7 +631,16 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
                         availableOutputsChanged(strongSelf.availableOutputsValue, strongSelf.currentOutputValue)
                     }
                 }
-            }, deactivate: deactivate, headsetConnectionStatusChanged: headsetConnectionStatusChanged, availableOutputsChanged: availableOutputsChanged, once: once, outputMode: outputMode))
+            }, deactivate: deactivate, headsetConnectionStatusChanged: headsetConnectionStatusChanged, availableOutputsChanged: availableOutputsChanged, once: once, outputMode: outputMode)
+            record.prefersBuiltInMicrophone = params.prefersBuiltInMicrophone
+            record.control.updateMicrophonePreference = { [weak self, weak record] enabled in
+                queue.async {
+                    guard let self, let record, record.prefersBuiltInMicrophone != enabled else { return }
+                    record.prefersBuiltInMicrophone = enabled
+                    if record.active { self.refreshCallMicrophone(record) }
+                }
+            }
+            self.holders.append(record)
             self.updateHolders()
         }
         return ActionDisposable { [weak self] in
@@ -625,6 +663,7 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
         
         for i in 0 ..< self.holders.count {
             if self.holders[i].id == id {
+                self.microphonePreference.end(id: id)
                 self.holders[i].deactivatingDisposable?.dispose()
                 self.holders.remove(at: i)
                 self.updateHolders()
@@ -688,6 +727,7 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
                     if deactivate {
                         let record = self.holders[activeIndex]
                         record.active = false
+                        self.microphonePreference.end(id: record.id)
                         let id = record.id
                         // Bookkept before the client's signal starts: `deliverOn(self.queue)` runs
                         // inline on this queue, so a `.complete()` / `.single(Void())` deactivation
@@ -722,6 +762,9 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
                     self.deactivateTimer = nil
                     
                     self.holders[lastIndex].active = true
+                    if self.callKitAudioSessionIsActive {
+                        self.refreshCallMicrophone(self.holders[lastIndex])
+                    }
                     self.holders[lastIndex].activate(self.holders[lastIndex].control)
                 }
             }
@@ -768,6 +811,8 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
         
         let wasPlaybackActive = self.currentTypeAndOutputMode?.0.isPlay ?? false
         self.currentTypeAndOutputMode = nil
+        self.appliedStereoPreference = false
+        self.microphonePreference.end()
         
         managedAudioSessionLog("ManagedAudioSession setting active false")
         do {
@@ -799,17 +844,22 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
         }
     }
     
-    private func setup(type: ManagedAudioSessionType, outputMode: AudioSessionOutputMode, activateNow: Bool) {
+    private func setup(type: ManagedAudioSessionType, outputMode: AudioSessionOutputMode, activateNow: Bool, forceConfiguration: Bool = false) {
         self.deactivateTimer?.invalidate()
         self.deactivateTimer = nil
         
         let wasPlaybackActive = self.currentTypeAndOutputMode?.0.isPlay ?? false
         
-        if self.currentTypeAndOutputMode == nil || self.currentTypeAndOutputMode! != (type, outputMode) {
+        if let record = self.holders.first(where: { $0.active }) {
+            self.microphonePreference.prepare(id: record.id, enabled: record.prefersBuiltInMicrophone, type: type, outputMode: outputMode)
+        }
+        if forceConfiguration || self.currentTypeAndOutputMode == nil || self.currentTypeAndOutputMode! != (type, outputMode) || self.appliedStereoPreference != self.microphonePreference.preserveStereo {
             self.currentTypeAndOutputMode = (type, outputMode)
+            self.activatedHolderId = nil
+            self.appliedStereoPreference = self.microphonePreference.preserveStereo
             
             do {
-                let configuration = audioSessionConfiguration(for: type, outputMode: outputMode, headphones: self.isHeadsetPluggedInValue)
+                let configuration = self.microphonePreference.configuration(audioSessionConfiguration(for: type, outputMode: outputMode, headphones: self.isHeadsetPluggedInValue))
                 let nativeCategory = nativeAudioSessionCategory(configuration.category)
                 
                 managedAudioSessionLog("ManagedAudioSession setting category for \(type) (native: \(nativeCategory)) activateNow: \(activateNow)")
@@ -858,7 +908,9 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
     }
     
     private func setupOutputMode(_ outputMode: AudioSessionOutputMode, type: ManagedAudioSessionType) throws {
-        try applyAudioSessionOutputMode(outputMode, type: type, isHeadsetPluggedIn: self.isHeadsetPluggedInValue)
+        try applyAudioSessionOutputMode(outputMode, type: type, isHeadsetPluggedIn: self.isHeadsetPluggedInValue,
+            prefersBuiltInMicrophone: self.microphonePreference.requested)
+        self.microphonePreference.activate()
     }
     
     private func activate() {
@@ -867,6 +919,7 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
                 let startTime = CFAbsoluteTimeGetCurrent()
                 
                 try AVAudioSession.sharedInstance().setActive(true, options: [.notifyOthersOnDeactivation])
+                self.activatedHolderId = self.holders.first(where: { $0.active })?.id
                 
                 managedAudioSessionLog("\(CFAbsoluteTimeGetCurrent()) AudioSession activate: \((CFAbsoluteTimeGetCurrent() - startTime) * 1000.0) ms")
                 
@@ -915,11 +968,20 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
         }
     }
     
+    private func refreshCallMicrophone(_ record: HolderRecord) {
+        guard record.audioSessionType == .voiceCall || record.audioSessionType == .videoCall,
+              self.callKitAudioSessionIsActive || self.activatedHolderId == record.id else { return }
+        self.microphonePreference.prepare(id: record.id, enabled: record.prefersBuiltInMicrophone,
+            type: record.audioSessionType, outputMode: record.outputMode)
+        self.microphonePreference.activate()
+    }
+
     public func callKitActivatedAudioSession() {
         self.queue.async {
             managedAudioSessionLog("ManagedAudioSession callKitActivatedAudioSession")
             self.callKitAudioSessionIsActive = true
             self.updateHolders()
+            if let record = self.holders.first(where: { $0.active }) { self.refreshCallMicrophone(record) }
             
             for subscriber in self.isActiveSubscribers.copyItems() {
                 subscriber(self.isActiveValue || self.callKitAudioSessionIsActive)
@@ -931,6 +993,8 @@ public final class ManagedAudioSessionImpl: NSObject, ManagedAudioSession {
         self.queue.async {
             managedAudioSessionLog("ManagedAudioSession callKitDeactivatedAudioSession")
             self.callKitAudioSessionIsActive = false
+            self.activatedHolderId = nil
+            self.microphonePreference.end()
             self.updateHolders()
             
             for subscriber in self.isActiveSubscribers.copyItems() {

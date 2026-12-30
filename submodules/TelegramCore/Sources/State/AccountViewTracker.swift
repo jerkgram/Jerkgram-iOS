@@ -365,6 +365,43 @@ private struct ViewCountContextState {
     }
 }
 
+// Account-local, on the tracker's queue. A deadline permits another visible-range
+// submission. It never schedules a request on its own.
+struct UnsupportedMediaRefreshState {
+    private var nextRefresh: [MessageAndThreadId: Double] = [:]
+    private var nextCleanup: Double = 0.0
+
+    static func canRetrySoon(_ error: MTRpcError) -> Bool {
+        // Flood waits belong to the network layer. Never shorten one here.
+        return !historyFillRequestErrorIsDefinite(error) && error.errorDescription?.hasPrefix("FLOOD_") != true
+    }
+
+    mutating func begin(_ ids: Set<MessageAndThreadId>, now: Double) -> [MessageAndThreadId] {
+        if now >= self.nextCleanup {
+            self.nextRefresh = self.nextRefresh.filter { $0.value > now }
+            self.nextCleanup = now + 3600.0
+        }
+        var added: [MessageAndThreadId] = []
+        for id in ids where (self.nextRefresh[id] ?? 0.0) <= now {
+            self.nextRefresh[id] = .infinity
+            added.append(id)
+        }
+        return added
+    }
+
+    mutating func finish(_ ids: [MessageId], threadId: Int64?, retry: Set<MessageId>?, now: Double) {
+        for id in ids {
+            let key = MessageAndThreadId(messageId: id, threadId: threadId)
+            // A signal that completed without an answer must release its in-flight slot.
+            guard let retry else {
+                self.nextRefresh.removeValue(forKey: key)
+                continue
+            }
+            self.nextRefresh[key] = now + (retry.contains(id) ? 60.0 : 10.0 * 3600.0)
+        }
+    }
+}
+
 public final class AccountViewTracker {
     weak var account: Account?
     private let accountPeerId: PeerId
@@ -398,7 +435,9 @@ public final class AccountViewTracker {
     private var nextUpdatedExtendedMediaDisposableId: Int32 = 0
     private var updatedExtendedMediaDisposables = DisposableDict<Int32>()
     
-    private var updatedUnsupportedMediaMessageIdsAndTimestamps: [MessageAndThreadId: Int32] = [:]
+    private var unsupportedMediaRefresh = UnsupportedMediaRefreshState()
+    private let unsupportedMediaRefreshDisposables = DisposableSet()
+    private var refreshInlineGroupCallsForMessageIdsAndTimestamps: [MessageId: Int32] = [:]
     private var refreshSecretChatMediaMessageIdsAndTimestamps: [MessageId: Int32] = [:]
     private var refreshStoriesForMessageIdsAndTimestamps: [MessageId: Int32] = [:]
     private var nextUpdatedUnsupportedMediaDisposableId: Int32 = 0
@@ -518,6 +557,7 @@ public final class AccountViewTracker {
     deinit {
         self.updatedViewCountDisposables.dispose()
         self.updatedReactionsDisposables.dispose()
+        self.unsupportedMediaRefreshDisposables.dispose()
         self.externallyUpdatedPeerIdDisposable.dispose()
         self.messageCounterScreensDisposable.dispose()
         self.quickRepliesUpdateDisposable?.dispose()
@@ -1114,102 +1154,156 @@ public final class AccountViewTracker {
         }
     }
     
+    /// Revalidate only messages reported by the history. A transient failure allows
+    /// another display of an unsupported cloud attachment to try again sooner.
     public func updateUnsupportedMediaForMessageIds(messageIds: Set<MessageAndThreadId>) {
         self.queue.async { [self] in
-            var addedMessageIds: [MessageAndThreadId] = []
-            let timestamp = Int32(CFAbsoluteTimeGetCurrent())
-            for messageId in messageIds {
-                let messageTimestamp = self.updatedUnsupportedMediaMessageIdsAndTimestamps[messageId]
-                if messageTimestamp == nil || messageTimestamp! < timestamp - 10 * 60 * 60 {
-                    self.updatedUnsupportedMediaMessageIdsAndTimestamps[messageId] = timestamp
-                    addedMessageIds.append(messageId)
-                }
+            guard let account = self.account else {
+                return
             }
-            if !addedMessageIds.isEmpty {
-                for (peerIdAndThreadId, messageIds) in messagesIdsGroupedByPeerId(Set(addedMessageIds)) {
-                    let disposableId = self.nextUpdatedUnsupportedMediaDisposableId
-                    self.nextUpdatedUnsupportedMediaDisposableId += 1
-                    
-                    if let account = self.account {
-                        let accountPeerId = account.peerId
-                        let signal = account.postbox.transaction { transaction -> Peer? in
-                            if let peer = transaction.getPeer(peerIdAndThreadId.peerId) {
-                                return peer
-                            } else {
-                                return nil
-                            }
+            let postbox = account.postbox
+            let network = account.network
+            let accountPeerId = account.peerId
+            let testingEnvironment = account.testingEnvironment
+            let added = self.unsupportedMediaRefresh.begin(messageIds, now: CFAbsoluteTimeGetCurrent())
+            for (namespace, ids) in Dictionary(grouping: added, by: { $0.messageId.namespace }) {
+                for (peerIdAndThreadId, messageIds) in messagesIdsGroupedByPeerId(ids) {
+                    let signal = postbox.transaction { transaction -> (Peer, [MessageId: StoredMessageRevision])? in
+                        guard let owner = transaction.getState() as? AuthorizedAccountState,
+                              owner.peerId == accountPeerId, owner.isTestingEnvironment == testingEnvironment,
+                              let peer = transaction.getPeer(peerIdAndThreadId.peerId) else {
+                            return nil
                         }
-                        |> mapToSignal { peer -> Signal<Void, NoError> in
-                            guard let peer = peer else {
-                                return .complete()
+                        var versions: [MessageId: StoredMessageRevision] = [:]
+                        for id in messageIds {
+                            guard let row = transaction.getMessage(id), row.threadId == peerIdAndThreadId.threadId,
+                                  !jerkgramIsSavedHistoryDeletion(row) else {
+                                continue
                             }
-                            var fetchSignal: Signal<Api.messages.Messages, MTRpcError>?
-                            if let messageId = messageIds.first, messageId.namespace == Namespaces.Message.ScheduledCloud {
-                                if let inputPeer = apiInputPeer(peer) {
-                                    fetchSignal = account.network.request(Api.functions.messages.getScheduledMessages(peer: inputPeer, id: messageIds.map { $0.id }))
+                            // The same UI batch can also contain an old invoice or a message marked for validation.
+                            let media = row.effectiveMedia
+                            if !media.contains(where: { $0 is TelegramMediaUnsupported }),
+                               !row.attributes.contains(where: { $0 is ContentRequiresValidationMessageAttribute }) {
+                                let oldInvoice = media.contains { item in
+                                    guard let invoice = item as? TelegramMediaInvoice, case .preview? = invoice.extendedMedia else { return false }
+                                    return invoice.version != TelegramMediaInvoice.lastVersion
                                 }
-                            } else if let messageId = messageIds.first, messageId.namespace == Namespaces.Message.QuickReplyCloud {
-                                if let threadId = peerIdAndThreadId.threadId {
-                                    fetchSignal = account.network.request(Api.functions.messages.getQuickReplyMessages(flags: 1 << 0, shortcutId: Int32(clamping: threadId), id: messageIds.map { $0.id }, hash: 0))
-                                } else {
-                                    fetchSignal = .never()
-                                }
-                            } else if peerIdAndThreadId.peerId.namespace == Namespaces.Peer.CloudUser || peerIdAndThreadId.peerId.namespace == Namespaces.Peer.CloudGroup {
-                                fetchSignal = account.network.request(Api.functions.messages.getMessages(id: messageIds.map { Api.InputMessage.inputMessageID(.init(id: $0.id)) }))
-                            } else if peerIdAndThreadId.peerId.namespace == Namespaces.Peer.CloudChannel {
-                                if let inputChannel = apiInputChannel(peer) {
-                                    fetchSignal = account.network.request(Api.functions.channels.getMessages(channel: inputChannel, id: messageIds.map { Api.InputMessage.inputMessageID(.init(id: $0.id)) }))
-                                }
+                                if !oldInvoice { continue }
                             }
-                            guard let signal = fetchSignal else {
-                                return .complete()
-                            }
-                            
-                            return signal
-                            |> map { result -> (Peer, [Api.Message], [Api.Chat], [Api.User]) in
-                                switch result {
-                                    case let .messages(messagesData):
-                                        let (messages, chats, users) = (messagesData.messages, messagesData.chats, messagesData.users)
-                                        return (peer, messages, chats, users)
-                                    case let .messagesSlice(messagesSliceData):
-                                        let (messages, chats, users) = (messagesSliceData.messages, messagesSliceData.chats, messagesSliceData.users)
-                                        return (peer, messages, chats, users)
-                                    case let .channelMessages(channelMessagesData):
-                                        let (messages, chats, users) = (channelMessagesData.messages, channelMessagesData.chats, channelMessagesData.users)
-                                        return (peer, messages, chats, users)
-                                    case .messagesNotModified:
-                                        return (peer, [], [], [])
-                                }
-                            }
-                            |> `catch` { _ in
-                                return Signal<(Peer, [Api.Message], [Api.Chat], [Api.User]), NoError>.single((peer, [], [], []))
-                            }
-                            |> mapToSignal { topPeer, messages, chats, users -> Signal<Void, NoError> in
-                                return account.postbox.transaction { transaction -> Void in
-                                    let parsedPeers = AccumulatedPeers(transaction: transaction, chats: chats, users: users)
-                                    updatePeers(transaction: transaction, accountPeerId: accountPeerId, peers: parsedPeers)
-                                    
-                                    for message in messages {
-                                        guard let storeMessage = StoreMessage(apiMessage: message, accountPeerId: accountPeerId, peerIsForum: topPeer.isForumOrMonoForum) else {
-                                            continue
-                                        }
-                                        guard case let .Id(id) = storeMessage.id else {
-                                            continue
-                                        }
-                                        transaction.updateMessage(id, update: { _ in
-                                            return .update(storeMessage)
-                                        })
-                                    }
-                                }
-                            }
+                            versions[id] = StoredMessageRevision(row)
                         }
-                        |> afterDisposed { [weak self] in
-                            self?.queue.async {
-                                self?.updatedUnsupportedMediaDisposables.set(nil, forKey: disposableId)
-                            }
-                        }
-                        self.updatedUnsupportedMediaDisposables.set(signal.start(), forKey: disposableId)
+                        return (peer, versions)
                     }
+                    |> mapToSignal { batch -> Signal<Set<MessageId>, NoError> in
+                        guard let (peer, versions) = batch, !versions.isEmpty else {
+                            return .single([])
+                        }
+                        let ids = versions.keys.map { $0.id }
+                        let request: Signal<Api.messages.Messages, MTRpcError>
+                        if namespace == Namespaces.Message.ScheduledCloud, let inputPeer = apiInputPeer(peer) {
+                            request = network.request(Api.functions.messages.getScheduledMessages(peer: inputPeer, id: ids))
+                        } else if namespace == Namespaces.Message.QuickReplyCloud, let threadId = peerIdAndThreadId.threadId, let shortcutId = Int32(exactly: threadId) {
+                            request = network.request(Api.functions.messages.getQuickReplyMessages(flags: 1 << 0, shortcutId: shortcutId, id: ids, hash: 0))
+                        } else if namespace == Namespaces.Message.Cloud, peer.id.namespace == Namespaces.Peer.CloudUser || peer.id.namespace == Namespaces.Peer.CloudGroup {
+                            request = network.request(Api.functions.messages.getMessages(id: ids.map { Api.InputMessage.inputMessageID(.init(id: $0)) }))
+                        } else if namespace == Namespaces.Message.Cloud, peer.id.namespace == Namespaces.Peer.CloudChannel, let inputChannel = apiInputChannel(peer) {
+                            request = network.request(Api.functions.channels.getMessages(channel: inputChannel, id: ids.map { Api.InputMessage.inputMessageID(.init(id: $0)) }))
+                        } else {
+                            return .single([])
+                        }
+
+                        return request
+                        |> mapToSignal { result -> Signal<Set<MessageId>, MTRpcError> in
+                            let messages: [Api.Message]
+                            let chats: [Api.Chat]
+                            let users: [Api.User]
+                            switch result {
+                            case let .messages(data):
+                                (messages, chats, users) = (data.messages, data.chats, data.users)
+                            case let .messagesSlice(data):
+                                (messages, chats, users) = (data.messages, data.chats, data.users)
+                            case let .channelMessages(data):
+                                (messages, chats, users) = (data.messages, data.chats, data.users)
+                            case .messagesNotModified:
+                                return .single([])
+                            }
+                            return postbox.transaction { transaction -> Set<MessageId> in
+                                guard let owner = transaction.getState() as? AuthorizedAccountState,
+                                      owner.peerId == accountPeerId, owner.isTestingEnvironment == testingEnvironment else {
+                                    return []
+                                }
+                                var updated = false
+                                var changed = Set<MessageId>()
+                                for message in messages {
+                                    guard let answer = StoreMessage(apiMessage: message, accountPeerId: accountPeerId, peerIsForum: peer.isForumOrMonoForum, namespace: namespace),
+                                          case let .Id(id) = answer.id, let version = versions[id], answer.threadId == peerIdAndThreadId.threadId else {
+                                        continue
+                                    }
+                                    transaction.updateMessage(id, update: { current in
+                                        guard !jerkgramIsSavedHistoryDeletion(current) else { return .skip }
+                                        guard StoredMessageRevision(current) == version else {
+                                            // Discard the stale answer. Validation may have turned a pending
+                                            // row into a placeholder while this request was in flight.
+                                            if namespace == Namespaces.Message.Cloud, current.threadId == peerIdAndThreadId.threadId,
+                                               current.effectiveMedia.contains(where: { $0 is TelegramMediaUnsupported }) {
+                                                changed.insert(id)
+                                            }
+                                            return .skip
+                                        }
+                                        if let edit = current.attributes.first(where: { $0 is EditedMessageAttribute }) as? EditedMessageAttribute {
+                                            guard let incoming = answer.attributes.first(where: { $0 is EditedMessageAttribute }) as? EditedMessageAttribute,
+                                                  incoming.date >= edit.date else { return .skip }
+                                        }
+                                        updated = true
+                                        return .update(mergedServerMessageUpdate(previous: current, updated: answer))
+                                    })
+                                }
+                                if updated {
+                                    let peers = AccumulatedPeers(transaction: transaction, chats: chats, users: users)
+                                    updatePeers(transaction: transaction, accountPeerId: accountPeerId, peers: peers)
+                                }
+                                return changed
+                            }
+                            |> castError(MTRpcError.self)
+                        }
+                        |> `catch` { error -> Signal<Set<MessageId>, NoError> in
+                            guard namespace == Namespaces.Message.Cloud, UnsupportedMediaRefreshState.canRetrySoon(error) else {
+                                return .single([])
+                            }
+                            // Classify the current rows on a transient failure as well. A resolved
+                            // placeholder or a row in another topic must not get a short retry.
+                            return postbox.transaction { transaction -> Set<MessageId> in
+                                guard let owner = transaction.getState() as? AuthorizedAccountState,
+                                      owner.peerId == accountPeerId, owner.isTestingEnvironment == testingEnvironment else {
+                                    return []
+                                }
+                                var retry = Set<MessageId>()
+                                for id in versions.keys {
+                                    guard let current = transaction.getMessage(id), current.threadId == peerIdAndThreadId.threadId,
+                                          !jerkgramIsSavedHistoryDeletion(current),
+                                          current.effectiveMedia.contains(where: { $0 is TelegramMediaUnsupported }) else {
+                                        continue
+                                    }
+                                    retry.insert(id)
+                                }
+                                return retry
+                            }
+                        }
+                    }
+                    |> take(1)
+                    |> deliverOn(self.queue)
+
+                    let disposable = MetaDisposable()
+                    self.unsupportedMediaRefreshDisposables.add(disposable)
+                    var retry: Set<MessageId>?
+                    disposable.set(signal.start(next: { result in
+                        retry = result
+                    }, completed: { [weak self, weak disposable] in
+                        self?.unsupportedMediaRefresh.finish(messageIds, threadId: peerIdAndThreadId.threadId, retry: retry, now: CFAbsoluteTimeGetCurrent())
+                        if let disposable {
+                            self?.unsupportedMediaRefreshDisposables.remove(disposable)
+                        }
+                    }))
                 }
             }
         }
@@ -1393,7 +1487,7 @@ public final class AccountViewTracker {
             var addedMessageIds: [MessageId] = []
             let timestamp = Int32(CFAbsoluteTimeGetCurrent())
             for messageId in messageIds {
-                let messageTimestamp = self.updatedUnsupportedMediaMessageIdsAndTimestamps[MessageAndThreadId(messageId: messageId, threadId: nil)]
+                let messageTimestamp = self.refreshInlineGroupCallsForMessageIdsAndTimestamps[messageId]
                 var refresh = false
                 if let messageTimestamp = messageTimestamp {
                     refresh = messageTimestamp < timestamp - 60
@@ -1402,7 +1496,7 @@ public final class AccountViewTracker {
                 }
                 
                 if refresh {
-                    self.updatedUnsupportedMediaMessageIdsAndTimestamps[MessageAndThreadId(messageId: messageId, threadId: nil)] = timestamp
+                    self.refreshInlineGroupCallsForMessageIdsAndTimestamps[messageId] = timestamp
                     addedMessageIds.append(messageId)
                 }
             }
@@ -2181,23 +2275,28 @@ public final class AccountViewTracker {
         return account.postbox.aroundMessageHistoryViewForLocation(chatLocation, anchor: .upperBound, ignoreMessagesInTimestampRange: nil, ignoreMessageIds: Set(), count: 20, fixedCombinedReadStates: nil, topTaggedMessageIdNamespaces: [], tag: nil, appendMessagesFromTheSameGroup: false, namespaces: .just(Namespaces.Message.allWelcomeMessages), orderStatistics: [], additionalData: [])
     }
     
-    // Decide from this account's stored self peer, never a global bot flag or
-    // the destination's botInfo. The normal signal is retained for user accounts.
-    private func jerkgramBotHistoryView(_ chatLocation: ChatLocationInput, anchor: HistoryViewInputAnchor, ignoreMessagesInTimestampRange: ClosedRange<Int32>?, ignoreMessageIds: Set<MessageId>, count: Int, ignoreRelatedChats: Bool, fixedCombinedReadStates: MessageHistoryViewReadState?, tag: HistoryViewInputTag?, appendMessagesFromTheSameGroup: Bool, orderStatistics: MessageHistoryViewOrderStatistics, additionalData: [AdditionalMessageHistoryViewData], useRootInterfaceStateForThread: Bool, native: Signal<(MessageHistoryView, ViewUpdateType, InitialMessageHistoryData?), NoError>) -> Signal<(MessageHistoryView, ViewUpdateType, InitialMessageHistoryData?), NoError> {
-        guard let account = self.account else { return .never() }
-        return account.postbox.transaction { transaction -> Bool in
-            guard let user = transaction.getPeer(account.peerId) as? TelegramUser else { return false }
-            return user.botInfo != nil
-        }
-        |> mapToSignal { isBot -> Signal<(MessageHistoryView, ViewUpdateType, InitialMessageHistoryData?), NoError> in
-            guard isBot else { return native }
-            let local = account.postbox.aroundMessageHistoryViewForLocation(chatLocation, anchor: anchor, ignoreMessagesInTimestampRange: ignoreMessagesInTimestampRange, ignoreMessageIds: ignoreMessageIds, count: count, trackHoles: false, ignoreRelatedChats: ignoreRelatedChats, fixedCombinedReadStates: fixedCombinedReadStates, topTaggedMessageIdNamespaces: [Namespaces.Message.Cloud], tag: tag, appendMessagesFromTheSameGroup: appendMessagesFromTheSameGroup, namespaces: .not(Namespaces.Message.allNonRegular), orderStatistics: orderStatistics, additionalData: wrappedHistoryViewAdditionalData(chatLocation: chatLocation, additionalData: additionalData), useRootInterfaceStateForThread: useRootInterfaceStateForThread, locallyAvailableOnly: true)
-            return self.wrappedMessageHistorySignal(chatLocation: chatLocation, signal: local, fixedCombinedReadStates: fixedCombinedReadStates, addHoleIfNeeded: false)
-        }
+    private func localBotHistory(_ account: Account, location: ChatLocationInput, anchor: HistoryViewInputAnchor,
+                                 ignoring range: ClosedRange<Int32>?, ids: Set<MessageId>, count: Int, ignoreRelated: Bool,
+                                 readStates: MessageHistoryViewReadState?, tag: HistoryViewInputTag?, appendGroup: Bool,
+                                 statistics: MessageHistoryViewOrderStatistics, additional: [AdditionalMessageHistoryViewData],
+                                 rootForThread: Bool) -> Signal<(MessageHistoryView, ViewUpdateType, InitialMessageHistoryData?), NoError> {
+        let local = account.postbox.aroundMessageHistoryViewForLocation(location, anchor: anchor,
+            ignoreMessagesInTimestampRange: range, ignoreMessageIds: ids, count: count, trackHoles: false,
+            ignoreRelatedChats: ignoreRelated, fixedCombinedReadStates: readStates, topTaggedMessageIdNamespaces: [Namespaces.Message.Cloud],
+            tag: tag, appendMessagesFromTheSameGroup: appendGroup, namespaces: .not(Namespaces.Message.allNonRegular),
+            orderStatistics: statistics, additionalData: wrappedHistoryViewAdditionalData(chatLocation: location, additionalData: additional),
+            useRootInterfaceStateForThread: rootForThread, locallyAvailableOnly: true)
+        return self.wrappedMessageHistorySignal(chatLocation: location, signal: local, fixedCombinedReadStates: readStates, addHoleIfNeeded: false)
     }
 
     public func aroundMessageOfInterestHistoryViewForLocation(_ chatLocation: ChatLocationInput, ignoreMessagesInTimestampRange: ClosedRange<Int32>? = nil, ignoreMessageIds: Set<MessageId> = Set(), count: Int, trackHoles: Bool = true, tag: HistoryViewInputTag? = nil, appendMessagesFromTheSameGroup: Bool = false, orderStatistics: MessageHistoryViewOrderStatistics = [], additionalData: [AdditionalMessageHistoryViewData] = [], useRootInterfaceStateForThread: Bool = false) -> Signal<(MessageHistoryView, ViewUpdateType, InitialMessageHistoryData?), NoError> {
         if let account = self.account {
+            if account.jerkgramIsBotAccount {
+                return self.localBotHistory(account, location: chatLocation, anchor: .upperBound,
+                    ignoring: ignoreMessagesInTimestampRange, ids: ignoreMessageIds, count: count, ignoreRelated: false,
+                    readStates: nil, tag: tag, appendGroup: appendMessagesFromTheSameGroup, statistics: orderStatistics,
+                    additional: additionalData, rootForThread: useRootInterfaceStateForThread)
+            }
             let signal: Signal<(MessageHistoryView, ViewUpdateType, InitialMessageHistoryData?), NoError>
             if let peerId = chatLocation.peerId, let threadId = chatLocation.threadId, tag == nil {
                 signal = account.postbox.transaction { transaction -> (Peer?, MessageHistoryThreadData?, MessageIndex?) in
@@ -2277,7 +2376,7 @@ public final class AccountViewTracker {
             } else {
                 signal = account.postbox.aroundMessageOfInterestHistoryViewForChatLocation(chatLocation, ignoreMessagesInTimestampRange: ignoreMessagesInTimestampRange, ignoreMessageIds: ignoreMessageIds, count: count, trackHoles: trackHoles, topTaggedMessageIdNamespaces: [Namespaces.Message.Cloud], tag: tag, appendMessagesFromTheSameGroup: appendMessagesFromTheSameGroup, namespaces: .not(Namespaces.Message.allNonRegular), orderStatistics: orderStatistics, customUnreadMessageId: nil, additionalData: wrappedHistoryViewAdditionalData(chatLocation: chatLocation, additionalData: additionalData), useRootInterfaceStateForThread: useRootInterfaceStateForThread)
             }
-            return self.jerkgramBotHistoryView(chatLocation, anchor: .upperBound, ignoreMessagesInTimestampRange: ignoreMessagesInTimestampRange, ignoreMessageIds: ignoreMessageIds, count: count, ignoreRelatedChats: false, fixedCombinedReadStates: nil, tag: tag, appendMessagesFromTheSameGroup: appendMessagesFromTheSameGroup, orderStatistics: orderStatistics, additionalData: additionalData, useRootInterfaceStateForThread: useRootInterfaceStateForThread, native: wrappedMessageHistorySignal(chatLocation: chatLocation, signal: signal, fixedCombinedReadStates: nil, addHoleIfNeeded: true))
+            return wrappedMessageHistorySignal(chatLocation: chatLocation, signal: signal, fixedCombinedReadStates: nil, addHoleIfNeeded: true)
         } else {
             return .never()
         }
@@ -2285,8 +2384,14 @@ public final class AccountViewTracker {
     
     public func aroundIdMessageHistoryViewForLocation(_ chatLocation: ChatLocationInput, ignoreMessagesInTimestampRange: ClosedRange<Int32>? = nil, ignoreMessageIds: Set<MessageId> = Set(), count: Int, trackHoles: Bool = true, ignoreRelatedChats: Bool, messageId: MessageId, tag: HistoryViewInputTag? = nil, appendMessagesFromTheSameGroup: Bool = false, orderStatistics: MessageHistoryViewOrderStatistics = [], additionalData: [AdditionalMessageHistoryViewData] = [], useRootInterfaceStateForThread: Bool = false, includeAnchorWhileLoading: Bool = false) -> Signal<(MessageHistoryView, ViewUpdateType, InitialMessageHistoryData?), NoError> {
         if let account = self.account {
+            if account.jerkgramIsBotAccount {
+                return self.localBotHistory(account, location: chatLocation, anchor: .message(messageId),
+                    ignoring: ignoreMessagesInTimestampRange, ids: ignoreMessageIds, count: count, ignoreRelated: ignoreRelatedChats,
+                    readStates: nil, tag: tag, appendGroup: appendMessagesFromTheSameGroup, statistics: orderStatistics,
+                    additional: additionalData, rootForThread: useRootInterfaceStateForThread)
+            }
             let signal = account.postbox.aroundIdMessageHistoryViewForLocation(chatLocation, ignoreMessagesInTimestampRange: ignoreMessagesInTimestampRange, ignoreMessageIds: ignoreMessageIds, count: count, trackHoles: trackHoles, ignoreRelatedChats: ignoreRelatedChats, messageId: messageId, topTaggedMessageIdNamespaces: [Namespaces.Message.Cloud], tag: tag, appendMessagesFromTheSameGroup: appendMessagesFromTheSameGroup, namespaces: .not(Namespaces.Message.allNonRegular), orderStatistics: orderStatistics, additionalData: wrappedHistoryViewAdditionalData(chatLocation: chatLocation, additionalData: additionalData), useRootInterfaceStateForThread: useRootInterfaceStateForThread, includeAnchorWhileLoading: includeAnchorWhileLoading)
-            return self.jerkgramBotHistoryView(chatLocation, anchor: .message(messageId), ignoreMessagesInTimestampRange: ignoreMessagesInTimestampRange, ignoreMessageIds: ignoreMessageIds, count: count, ignoreRelatedChats: ignoreRelatedChats, fixedCombinedReadStates: nil, tag: tag, appendMessagesFromTheSameGroup: appendMessagesFromTheSameGroup, orderStatistics: orderStatistics, additionalData: additionalData, useRootInterfaceStateForThread: useRootInterfaceStateForThread, native: wrappedMessageHistorySignal(chatLocation: chatLocation, signal: signal, fixedCombinedReadStates: nil, addHoleIfNeeded: false))
+            return wrappedMessageHistorySignal(chatLocation: chatLocation, signal: signal, fixedCombinedReadStates: nil, addHoleIfNeeded: false)
         } else {
             return .never()
         }
@@ -2303,8 +2408,14 @@ public final class AccountViewTracker {
                 case let .message(index):
                     inputAnchor = .index(index)
             }
+            if account.jerkgramIsBotAccount {
+                return self.localBotHistory(account, location: chatLocation, anchor: inputAnchor,
+                    ignoring: ignoreMessagesInTimestampRange, ids: ignoreMessageIds, count: count, ignoreRelated: ignoreRelatedChats,
+                    readStates: fixedCombinedReadStates, tag: tag, appendGroup: appendMessagesFromTheSameGroup, statistics: orderStatistics,
+                    additional: additionalData, rootForThread: useRootInterfaceStateForThread)
+            }
             let signal = account.postbox.aroundMessageHistoryViewForLocation(chatLocation, anchor: inputAnchor, ignoreMessagesInTimestampRange: ignoreMessagesInTimestampRange, ignoreMessageIds: ignoreMessageIds, count: count, clipHoles: clipHoles, ignoreRelatedChats: ignoreRelatedChats, fixedCombinedReadStates: fixedCombinedReadStates, topTaggedMessageIdNamespaces: [Namespaces.Message.Cloud], tag: tag, appendMessagesFromTheSameGroup: appendMessagesFromTheSameGroup, namespaces: .not(Namespaces.Message.allNonRegular), orderStatistics: orderStatistics, additionalData: wrappedHistoryViewAdditionalData(chatLocation: chatLocation, additionalData: additionalData), useRootInterfaceStateForThread: useRootInterfaceStateForThread, keepingMessageIdsUnderHoles: keepingMessageIdsUnderHoles)
-            return self.jerkgramBotHistoryView(chatLocation, anchor: inputAnchor, ignoreMessagesInTimestampRange: ignoreMessagesInTimestampRange, ignoreMessageIds: ignoreMessageIds, count: count, ignoreRelatedChats: ignoreRelatedChats, fixedCombinedReadStates: fixedCombinedReadStates, tag: tag, appendMessagesFromTheSameGroup: appendMessagesFromTheSameGroup, orderStatistics: orderStatistics, additionalData: additionalData, useRootInterfaceStateForThread: useRootInterfaceStateForThread, native: wrappedMessageHistorySignal(chatLocation: chatLocation, signal: signal, fixedCombinedReadStates: fixedCombinedReadStates, addHoleIfNeeded: false))
+            return wrappedMessageHistorySignal(chatLocation: chatLocation, signal: signal, fixedCombinedReadStates: fixedCombinedReadStates, addHoleIfNeeded: false)
         } else {
             return .never()
         }

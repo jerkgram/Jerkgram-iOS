@@ -135,24 +135,40 @@ public enum MediaBoxContent {
 
     @discardableResult
     public static func export(path: String, to destinationPath: String) -> Bool {
-        guard let reader = MediaBoxContent.reader(path: path) else {
-            return false
-        }
-        return MediaBoxContent.write(reader, to: destinationPath)
+        return self.export(path: path, to: destinationPath, isCancelled: { false })
     }
 
-    static func write(_ reader: MediaBoxFileReader, to destinationPath: String) -> Bool {
+    @discardableResult
+    public static func export(path: String, to destinationPath: String, isCancelled: () -> Bool) -> Bool {
+        guard !isCancelled(), let reader = MediaBoxContent.reader(path: path) else {
+            return false
+        }
+        return MediaBoxContent.write(reader, to: destinationPath, isCancelled: isCancelled)
+    }
+
+    static func write(_ reader: MediaBoxFileReader, to destinationPath: String, isCancelled: () -> Bool = { false }) -> Bool {
         let directory = (destinationPath as NSString).deletingLastPathComponent
         let temporaryPath = (directory as NSString).appendingPathComponent(".\(UUID().uuidString).tgexport")
         let destination = Darwin.open(temporaryPath, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
         if destination < 0 {
             return false
         }
+        // A private sibling lets rename replace the destination atomically.
+        // Never unlink the previous result, including on cancellation or failure.
         var success = true
         let chunkSize = 1024 * 1024
-        let buffer = malloc(chunkSize)!
+        guard let buffer = malloc(chunkSize) else {
+            close(destination)
+            unlink(temporaryPath)
+            return false
+        }
+        defer { free(buffer) }
         var offset: Int64 = 0
         while offset < reader.contentSize {
+            guard !isCancelled() else {
+                success = false
+                break
+            }
             let count = min(chunkSize, Int(reader.contentSize - offset))
             let readCount = reader.read(buffer, count: count, at: offset)
             if readCount != count || !mediaBoxWriteFully(destination, buffer, count) {
@@ -161,15 +177,11 @@ public enum MediaBoxContent {
             }
             offset += Int64(count)
         }
-        free(buffer)
         if close(destination) != 0 {
             success = false
         }
         if success {
-            unlink(destinationPath)
-            if rename(temporaryPath, destinationPath) != 0 {
-                success = false
-            }
+            success = !isCancelled() && rename(temporaryPath, destinationPath) == 0
         }
         if !success {
             unlink(temporaryPath)

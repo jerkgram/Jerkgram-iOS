@@ -93,6 +93,28 @@ public func instantPageGalleryMedia(webpageId: EngineMedia.Id, page: InstantPage
     return result
 }
 
+// Some older documents predate Telegram's Audio attribute. The peer
+// playlist already handles audio/* as music on its .file transport. Only
+// use that path for direct, unambiguous music files, never a generic file
+// identified by extension alone, or a voice/Instant Page/expiring item.
+private func jerkgramLegacyAudio(_ file: TelegramMediaFile, in message: EngineRawMessage) -> Bool {
+    guard file.mimeType.hasPrefix("audio/"), !file.isVideo, !file.isVoice, !file.isAnimated,
+          message.id.namespace == Namespaces.Message.Cloud, message.id.peerId.namespace != Namespaces.Peer.SecretChat,
+          !message.isCopyProtected(), message.minAutoremoveOrClearTimeout == nil,
+          message.media.count == 1, let direct = message.media.first as? TelegramMediaFile, direct === file,
+          JerkgramMusicPlayer.isEnabled else { return false }
+    let ext = ((file.fileName ?? "") as NSString).pathExtension.lowercased()
+    switch file.mimeType.lowercased() {
+    case "audio/ogg", "audio/opus": return ext.isEmpty || ext == "ogg" || ext == "oga" || ext == "opus"
+    case "audio/wav", "audio/x-wav": return ext.isEmpty || ext == "wav"
+    case "audio/mpeg", "audio/mp3", "audio/x-mp3": return ext.isEmpty || ext == "mp3"
+    case "audio/flac", "audio/x-flac": return ext.isEmpty || ext == "flac"
+    case "audio/mp4", "audio/m4a", "audio/x-m4a": return ext == "m4a"
+    case "audio/aac", "audio/x-aac": return ext == "aac" || ext == "m4a"
+    default: return false
+    }
+}
+
 public func chatMessageGalleryControllerData(
     context: AccountContext,
     chatLocation: ChatLocation?,
@@ -285,6 +307,9 @@ public func chatMessageGalleryControllerData(
             return .pass(file)
         } else {
             if let file = galleryMedia as? TelegramMediaFile {
+                if jerkgramLegacyAudio(file, in: message) {
+                    return .audio(file)
+                }
                 if let fileName = file.fileName {
                     let ext = (fileName as NSString).pathExtension.lowercased()
                     if ext == "tgios-theme" {

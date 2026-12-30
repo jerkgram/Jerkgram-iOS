@@ -72,18 +72,6 @@ extension PeerInfoScreenNode {
         }
     }
     
-    func jerkgramCanForwardFromProfile(message: EngineRawMessage, actions: ChatAvailableMessageActions, isScreenCopyProtected: Bool) -> Bool {
-        guard actions.options.contains(.forward), message.id.peerId.namespace != Namespaces.Peer.SecretChat,
-              !message.containsSecretMedia, message.minAutoremoveOrClearTimeout == nil,
-              !message.media.contains(where: { $0 is TelegramMediaPaidContent || $0 is TelegramMediaAction || $0 is TelegramMediaExpiredContent }) else {
-            return false
-        }
-        let sourceProtected = actions.isCopyProtected || message.isCopyProtected() || isScreenCopyProtected
-            || message.peers[message.id.peerId]?.isCopyProtectionEnabled == true
-        return !sourceProtected || (((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true)
-            && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.ChatForward") as? Bool) ?? true))
-    }
-
     func forwardMessages(messageIds: Set<EngineMessage.Id>?, options: ChatInterfaceForwardOptionsState? = nil) {
         if let messageIds = messageIds ?? self.state.selectedMessageIds, !messageIds.isEmpty {
             let peerSelectionController = self.context.sharedContext.makePeerSelectionController(PeerSelectionControllerParams(context: self.context, updatedPresentationData: self.controller?.updatedPresentationData, filter: [.onlyWriteable, .excludeDisabled, .displaySearchPeerDetails, .displayChatListRows], hasFilters: true, multipleSelection: true, forwardedMessageIds: options == nil ? [] : Array(messageIds), selectForumThreads: true))
@@ -95,7 +83,7 @@ extension PeerInfoScreenNode {
 
                 var result: [EnqueueMessage] = []
                 if messageText.string.count > 0 {
-                    let inputText = convertMarkdownToAttributes(messageText)
+                    let inputText = convertMarkdownToAttributes(messageText, enabled: strongSelf.context.account.jerkgramOptions.parsesMarkdown)
                     for text in breakChatInputText(trimChatInputText(inputText)) {
                         if text.length != 0 {
                             var attributes: [EngineMessage.Attribute] = []
@@ -109,7 +97,7 @@ extension PeerInfoScreenNode {
                 }
                 
                 var attributes: [EngineMessage.Attribute] = []
-                attributes.append(ForwardOptionsMessageAttribute(hideNames: options?.hideNames == true || forwardOptions?.hideNames == true, hideCaptions: options?.hideCaptions == true || forwardOptions?.hideCaptions == true))
+                attributes.append(ChatInterfaceForwardOptionsState.forwardAttribute(requested: options, recipient: forwardOptions))
                 
                 result.append(contentsOf: messageIds.map { messageId -> EnqueueMessage in
                     return .forward(source: messageId, threadId: nil, grouping: .auto, attributes: attributes, correlationId: nil)
@@ -222,7 +210,7 @@ extension PeerInfoScreenNode {
                         strongSelf.performNavigationButtonAction?(.selectionDone, nil, nil)
                         
                         let _ = (enqueueMessages(account: strongSelf.context.account, peerId: peerId, messages: messageIds.map { id -> EnqueueMessage in
-                            return .forward(source: id, threadId: nil, grouping: .auto, attributes: options.map { [ForwardOptionsMessageAttribute(hideNames: $0.hideNames, hideCaptions: $0.hideCaptions)] as [EngineMessage.Attribute] } ?? [], correlationId: nil)
+                            return .forward(source: id, threadId: nil, grouping: .auto, attributes: options.map { [ChatInterfaceForwardOptionsState.forwardAttribute(requested: $0)] } ?? [], correlationId: nil)
                         })
                         |> deliverOnMainQueue).startStandalone(next: { [weak self] messageIds in
                             if let strongSelf = self {
@@ -249,7 +237,8 @@ extension PeerInfoScreenNode {
                         }
                     } else {
                         let _ = (ChatInterfaceState.update(engine: strongSelf.context.engine, peerId: peerId, threadId: threadId, { currentState in
-                            return currentState.withUpdatedForwardMessageIds(Array(messageIds)).withUpdatedForwardOptionsState(options ?? currentState.forwardOptionsState)
+                            let draft = currentState.withUpdatedForwardMessageIds(Array(messageIds))
+                            return options.map { draft.withUpdatedForwardOptionsState($0) } ?? draft
                         })
                         |> deliverOnMainQueue).startStandalone(completed: {
                             if let strongSelf = self {

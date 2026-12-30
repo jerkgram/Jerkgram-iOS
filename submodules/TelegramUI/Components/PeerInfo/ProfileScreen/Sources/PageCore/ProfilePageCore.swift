@@ -1,3 +1,5 @@
+import PeerInfoScreen
+import JerkgramTide
 import Foundation
 import UIKit
 import Display
@@ -9,8 +11,7 @@ import ComponentFlow
 import CoreList
 import EdgeEffect
 import PeerInfoPaneNode
-import PeerInfoAvatarListNode
-import PeerInfoScreen
+import PeerInfoCommon
 import ProfileModel
 import ProfileMotion
 import TelegramPresentationData
@@ -100,13 +101,8 @@ final class ProfilePageCore {
     /// The bar's glass for the look, and the one over the photo.
     var ownGlass: PeerInfoNavigationGlass = .plain
     let backdropView: ProfileBackdropView
-    private var jerkgramBackdrop: JerkgramProfileBackdrop?
-    private var jerkgramBackdropIsSettings = false
-    private var jerkgramBackdropCachedData: EngineCachedPeerData?
-    private var jerkgramBackdropVisible = false
-    private weak var jerkgramCompactAvatarOwner: PeerInfoAvatarListItemNode?
-    private let jerkgramCompactAvatarSubscription = MetaDisposable()
     let headerView: ProfileHeaderView
+    var winterTrio: WinterTrioView?
     /// The peer's active stories (slice 2c, today's `PeerInfoScreen.swift:2657-2730`): the ring, the avatar's tap and
     /// the expanded photo's story-set indicator read them.
     var storyListContext: PeerExpiringStoryListContext?
@@ -131,6 +127,7 @@ final class ProfilePageCore {
     /// The same profile's colours and their edge, while it is coloured in its header only: the pattern's overlay and the
     /// bar's colour as they scroll away.
     var headerColorGradient: ProfileGradient?
+    var headerPatternGradient: ProfileGradient?
     var headerColorFade: ProfileHeaderColorFade?
     /// The pocket's colour while the header keeps its colours: the profile's top colour, opaque, over the pocket's page
     /// colour, as much as the colours are left as the header collapses (`profileHeaderColorPresence`, in
@@ -156,6 +153,78 @@ final class ProfilePageCore {
     /// The club's night as the cards' and the islands' colours took it (`profileClubDimmed`), boxed for the stored
     /// sampler; the scroll their colours were last sampled at.
     let clubCardNight = ProfileClubNightBox()
+    private var material: ProfilePrimaryMaterial?
+    private weak var materialContext: AccountContext?
+    private(set) var mountedAtLayout = false
+    private(set) var paneBlurAtLayout = false
+    private var pendingMaterialLayout = false
+
+    // The material is needed during the push, while playback metadata
+    // follows the component's ordinary viewDidAppear visibility.
+    func updateMaterial(presenting: Bool, visible: Bool, settings: Bool, cachedData: @escaping () -> EngineCachedPeerData?) {
+        self.musicDetails.setVisible(visible)
+        guard presenting, let context = self.context else {
+            self.material?.onMountedChanged = nil
+            self.material = nil
+            self.materialContext = nil
+            self.mountedAtLayout = false
+            self.paneBlurAtLayout = false
+            self.photoView.onPrimaryStillChanged = nil
+            return
+        }
+        if self.materialContext !== context {
+            self.material?.onMountedChanged = nil
+            self.materialContext = context
+            self.photoView.onPrimaryStillChanged = { [weak self] in self?.material?.pageChanged() }
+            self.material = ProfilePrimaryMaterial(context: context, settings: settings) { [weak self] material in
+                guard let self, let theme = self.presentationData?.theme else { return }
+                material.update(host: self.backdropView, peer: self.peer, cachedData: cachedData(), theme: theme, avatar: self.photoView.materialStill(for: self.peer, context: context, material: material))
+                material.updateCompactVideo(in: self.headerView.avatarView, peer: self.peer, source: self.photoView.compactAvatarVideo(for: self.peer, context: context, material: material))
+            }
+            self.material?.onMountedChanged = { [weak self] in self?.checkMaterialLayout() }
+            self.checkMaterialLayout()
+        } else {
+            self.material?.refreshIfNeeded()
+        }
+    }
+
+    // A changed still or tint does not require measuring all sections.
+    // Power changes must drop active blur even when the background stays.
+    private var paneMaterialChanged: Bool {
+        guard let material, material.isMounted else { return self.mountedAtLayout }
+        return !self.mountedAtLayout || self.paneBlurAtLayout != material.allowsPaneBlur
+    }
+
+    // Window attachment can mount the material in the same main-queue
+    // turn as the loan. The queued update would be ignored while lent.
+    func prepareMaterialForExpansion() {
+        guard self.material != nil, self.paneMaterialChanged else { return }
+        self.host?.pageCoreNeedsUpdate(transition: .immediate)
+    }
+
+    private func checkMaterialLayout() {
+        guard !self.pendingMaterialLayout, self.paneMaterialChanged else { return }
+        self.pendingMaterialLayout = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingMaterialLayout = false
+            self.prepareMaterialForExpansion()
+        }
+    }
+
+    // Resolve the header, pattern, edge effects and cards from one mount
+    // state, even in a layout with no cards or a colored native header.
+    func materialForLayout() -> Bool {
+        self.mountedAtLayout = self.material?.isMounted == true
+        self.paneBlurAtLayout = self.mountedAtLayout && self.material?.allowsPaneBlur == true
+        return self.mountedAtLayout
+    }
+
+    func cardFill(theme: PresentationTheme, pinnedChat: Bool) -> UIColor {
+        guard self.mountedAtLayout && !pinnedChat else { return theme.list.itemBlocksBackgroundColor }
+        return theme.overallDarkAppearance ? UIColor(white: 0.0, alpha: 0.26) : UIColor(white: 1.0, alpha: 0.18)
+    }
+
     /// The cards' colours, one object per colour: each stop below the gradient's edge (and above the screen's top) asks
     /// for the same one again, at every vertex of a recording.
     let cardColorCache = ProfileCardColorCache()
@@ -183,6 +252,8 @@ final class ProfilePageCore {
     var isPhotoExpanded = false
     /// A contact's avatar upload (slice 3b, `ProfileAvatarSetup`): it outlives edit mode (Decision 4).
     var avatarUpload: (image: UIImage, mode: ProfileAvatarEditMode, progress: ProfileAvatarUploadProgress?)?
+    let musicLabel = JerkgramMusicLabel()
+    let musicDetails = TideProfileMusicLabels()
     var musicIslandView: ProfileMusicIslandView?
     /// The wallet's balance in the music island's row, the page's (`updateBalancePill`).
     var balancePillView: ProfileHeaderPillView?
@@ -208,7 +279,6 @@ final class ProfilePageCore {
     /// The pattern behind the avatar (`ProfileHeaderPatternView`) and what it shows; nil on a standard page.
     var headerPattern: ProfileHeaderPatternView?
     var headerPatternSpec: ProfileHeaderPatternView.Pattern?
-    var headerPatternGradient: ProfileGradient?
     /// The gifts' recognizer's target (`wireGifts(on:)`): a recognizer holds its target weakly.
     var giftsGestureTarget: AnyObject?
     var giftOrbitsVisible = true
@@ -225,76 +295,12 @@ final class ProfilePageCore {
             return UIAccessibility.isReduceMotionEnabled
         })
         self.motionDriver = ProfileMotionDriver(motion: self.motion)
-    }
-
-    func updateJerkgramBackdrop(size: CGSize, cachedData: EngineCachedPeerData?, isSettings: Bool, visible: Bool) -> Bool {
-        guard GhostBaseGlassStyle.allowsTransparentSurfaces, let settings = GhostBaseProfileBlurSettings.loadEnabled(), let context = self.context, self.presentationData != nil else {
-            self.jerkgramBackdrop?.setVisible(false)
-            self.jerkgramBackdrop?.view.removeFromSuperview()
-            self.jerkgramBackdrop = nil
-            self.suspendJerkgramBackdrop()
-            return false
+        self.musicDetails.onChange = { [weak self] in
+            self?.host?.pageCoreNeedsUpdate(transition: .immediate)
         }
-        self.jerkgramBackdropVisible = visible
-        self.jerkgramBackdropIsSettings = isSettings
-        self.jerkgramBackdropCachedData = cachedData
-        if self.jerkgramBackdrop == nil, visible {
-            let backdrop = JerkgramProfileBackdrop(context: context, settings: settings, requestUpdate: { [weak self] in
-                DispatchQueue.main.async { [weak self] in
-                    self?.host?.pageCoreNeedsUpdate(transition: .immediate)
-                }
-            })
-            self.jerkgramBackdrop = backdrop
-            self.backdropView.addSubview(backdrop.view)
-        }
-        if !visible {
-            self.suspendJerkgramBackdrop()
-        }
-        if let backdrop = self.jerkgramBackdrop {
-            backdrop.setVisible(visible)
-            backdrop.view.frame = CGRect(origin: .zero, size: size)
-            self.updateJerkgramBackdropSource()
-        }
-        // A pre-layout preceding viewWillAppear should already choose the neutral
-        // palette, but only a visible owner should start loading the scene.
-        return self.jerkgramBackdrop?.usesCustomBackground == true || (!visible && self.peer != nil)
-    }
-
-    func updateJerkgramBackdropSource() {
-        guard self.jerkgramBackdropVisible, let backdrop = self.jerkgramBackdrop, let presentationData = self.presentationData else { return }
-        let list = self.photoView.listContainer
-        let page = list?.currentItemNode
-        let isExpandedProfile = self.isPhotoExpanded && !self.jerkgramBackdropIsSettings
-        let pageForBackdrop = isExpandedProfile || self.jerkgramBackdropIsSettings || list?.currentIndex == 0 ? page : nil
-        backdrop.update(peer: self.peer, cachedData: self.jerkgramBackdropCachedData, presentationData: presentationData,
-            isSettings: self.jerkgramBackdropIsSettings, avatarNode: pageForBackdrop, isAvatarExpanded: isExpandedProfile)
-        let compactOwner = !self.isPhotoExpanded && list?.currentIndex == 0 ? page : nil
-        if self.jerkgramCompactAvatarOwner !== compactOwner {
-            self.jerkgramCompactAvatarOwner = compactOwner
-            self.jerkgramCompactAvatarSubscription.set(compactOwner.flatMap { owner in
-                return (owner.jerkgramBackdropVideo |> deliverOnMainQueue).start(next: { [weak self, weak owner] source in
-                    guard let self, let owner, self.jerkgramCompactAvatarOwner === owner else { return }
-                    self.headerView.updateAvatarVideoSource(source)
-                })
-            })
-        }
-        self.headerView.updateAvatarVideoSource(compactOwner?.jerkgramBackdropVideoNode)
-    }
-
-    func suspendJerkgramBackdrop() {
-        self.jerkgramBackdropVisible = false
-        self.jerkgramCompactAvatarOwner = nil
-        self.jerkgramCompactAvatarSubscription.set(nil)
-        self.headerView.updateAvatarVideoSource(nil)
-        self.jerkgramBackdrop?.setVisible(false)
-    }
-
-    func makeJerkgramSettingsBackdropView(existing: UIView?) -> UIView? {
-        return self.jerkgramBackdrop?.makeSettingsBackdropView(existing: existing)
     }
 
     deinit {
-        self.jerkgramCompactAvatarSubscription.dispose()
         self.storyListDisposable?.dispose()
     }
 
@@ -338,9 +344,6 @@ final class ProfilePageCore {
         }
         self.photoView.onListChanged = { [weak self] in
             self?.updateAvatarHasMenu()
-            DispatchQueue.main.async { [weak self] in
-                self?.updateJerkgramBackdropSource()
-            }
         }
         self.headerView.onAvatarLongPress = { [weak self] sourceView, gesture in
             guard let self, self.snapshot?.isMediaOnly != true else {

@@ -173,8 +173,6 @@ public struct Namespaces {
         public static let cachedUniqueStarGifts: Int8 = 62
         public static let cachedAgent: Int8 = 63
         public static let transcriptionModels: Int8 = 64
-        // Exact13.2 agent cache uses one-byte keys0/1; retained members use eight-byte PeerId keys.
-        public static let jerkgramRetainedChatMembers: Int8 = 63
     }
     
     public struct UnorderedItemList {
@@ -379,11 +377,6 @@ public func applicationSpecificSharedDataKey(_ value: Int32) -> ValueBoxKey {
 }
 
 public struct PreferencesKeys {
-    public static let jerkgramDefaultFolderOrder: ValueBoxKey = {
-        let key = ValueBoxKey(length: 4)
-        key.setInt32(0, value: 0x4A470001)
-        return key
-    }()
     public static let globalNotifications: ValueBoxKey = {
         let key = ValueBoxKey(length: 4)
         key.setInt32(0, value: PreferencesKeyValues.globalNotifications.rawValue)

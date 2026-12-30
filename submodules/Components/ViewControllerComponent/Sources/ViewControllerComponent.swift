@@ -283,7 +283,7 @@ open class ViewControllerComponentContainer: ViewController {
                 screenCornerRadii: layout.screenCornerRadii,
                 orientation: layout.metrics.orientation,
                 isVisible: self.currentIsVisible,
-                theme: self.resolvedTheme.jerkgramSettingsSurfaceTheme(enabled: self.controller?.jerkgramSettingsSurfaceActive ?? false),
+                theme: self.controller?.inheritedSettingsSurface?.mountedTheme(for: self.resolvedTheme) ?? self.resolvedTheme,
                 strings: self.presentationData.strings,
                 dateTimeFormat: self.presentationData.dateTimeFormat,
                 controller: { [weak self] in
@@ -494,6 +494,36 @@ open class ViewControllerComponentContainer: ViewController {
         self.displayNodeDidLoad()
     }
     
+    // Only a settings navigation path asks for this surface. Resolve its
+    // theme at the same boundary as the native environment, including first
+    // appearance and updates to components that compare theme identity.
+    private var inheritedSettingsSurface: JerkgramSettingsNodeSurface?
+
+    open override var jerkgramSettingsSurface: JerkgramSettingsSurface? {
+        if let current = self.inheritedSettingsSurface { return current }
+        let surface = JerkgramSettingsNodeSurface(container: { [weak self] in
+            self?.viewIfLoaded
+        }, updateContent: { [weak self] in
+            self?.requestLayout(forceUpdate: true, transition: ComponentTransition.immediate)
+        })
+        self.inheritedSettingsSurface = surface
+        return surface
+    }
+
+    open override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        guard let surface = self.inheritedSettingsSurface else { return }
+        // Flat overlays such as AlertScreen must reveal the page underneath.
+        // Preserve the route for subsequent full pages and decide only here,
+        // since a presenter can still change its mode after configuration.
+        switch self.navigationPresentation {
+        case .flatModal, .standaloneFlatModal:
+            surface.didDisappear()
+        default:
+            surface.willAppear()
+        }
+    }
+
     private var didDismiss = false
     open override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
@@ -513,6 +543,7 @@ open class ViewControllerComponentContainer: ViewController {
         super.viewDidDisappear(animated)
         
         self.node.updateIsVisible(isVisible: false, animated: animated)
+        self.inheritedSettingsSurface?.didDisappear()
     }
     
     open override func dismiss(animated flag: Bool, completion: (() -> Void)? = nil) {

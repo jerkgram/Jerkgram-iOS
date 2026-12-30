@@ -4,7 +4,7 @@ import AsyncDisplayKit
 import Display
 import TelegramPresentationData
 
-private let textFont = Font.regular(17.0)
+private var textFont: UIFont { Font.regular(17.0) }
 
 enum FormControllerActionType {
     case accent

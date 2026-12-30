@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 import SwiftSignalKit
 import MtProtoKit
@@ -1011,8 +1012,17 @@ final class NetworkTelemetryTests: XCTestCase {
         try! "garbage".write(toFile: directory + "/state.json", atomically: true, encoding: .utf8)
 
         let reloaded = NetworkTelemetry(directory: directory, layer: 214, app: "a", system: "s", variant: nil)
-        XCTAssertEqual(reloaded.pendingFailures.map(\.error), ["A"])
+        // A readable prefix of an unknown file cannot be durably committed.
+        // Never adopt or erase it, including on the next launch.
+        let path = directory + "/failures.jsonl"
+        let before = try! Data(contentsOf: URL(fileURLWithPath: path))
+        XCTAssertTrue(reloaded.pendingFailures.isEmpty)
         XCTAssertEqual(reloaded.makeReport(maxFailures: 0).current.requests, 0)
+        reloaded.commit(report: reloaded.takeReport(maxFailures: 1))
+        reloaded.waitForStore()
+        XCTAssertEqual(try! Data(contentsOf: URL(fileURLWithPath: path)), before)
+        let next = NetworkTelemetry(directory: directory, layer: 214, app: "a", system: "s", variant: nil)
+        XCTAssertTrue(next.pendingFailures.isEmpty)
     }
 
     // MARK: - Reporting
@@ -1760,7 +1770,7 @@ final class NetworkTelemetryTests: XCTestCase {
         }
         let time = CFAbsoluteTimeGetCurrent() - start
         let overhead = (time - bareTime) / Double(count) * 1_000_000.0
-        print("NetworkTelemetry overhead: \(String(format: "%.2f", overhead)) us per request (bare \(String(format: "%.2f", bareTime / Double(count) * 1_000_000.0)) us)")
+        FileHandle.standardError.write(Data("NetworkTelemetry overhead: \(String(format: "%.2f", overhead)) us per request (bare \(String(format: "%.2f", bareTime / Double(count) * 1_000_000.0)) us)\n".utf8))
         XCTAssertEqual(h.telemetry.makeReport(maxFailures: 0).current.requests, Int32(count))
     }
 }

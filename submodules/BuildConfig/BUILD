@@ -12,14 +12,17 @@ load(
     "telegram_enable_siri",
 )
 
+config_setting(
+    name = "alpha_packaged_configuration",
+    define_values = {"jerkgram_alpha_packaged_configuration": "1"},
+)
+
 objc_library(
     name = "BuildConfig",
     module_name = "BuildConfig",
     enable_modules = True,
     srcs = glob([
         "Sources/*.m",
-        "Sources/JerkgramNativeKeyFile.c",
-        "Sources/JerkgramNativeKeyFile.h",
     ]),
     copts = [
         "-Werror",
@@ -31,7 +34,10 @@ objc_library(
         "-DAPP_SPECIFIC_URL_SCHEME=\\\"{}\\\"".format(telegram_app_specific_url_scheme),
         "-DAPP_CONFIG_IS_ICLOUD_ENABLED={}".format("true" if telegram_enable_icloud else "false"),
         "-DAPP_CONFIG_IS_SIRI_ENABLED={}".format("true" if telegram_enable_siri else "false"),
-    ],
+    ] + select({
+        ":alpha_packaged_configuration": ["-DJERKGRAM_ALPHA_PACKAGED_CONFIGURATION=1"],
+        "//conditions:default": [],
+    }),
     hdrs = glob([
         "PublicHeaders/**/*.h",
     ]),

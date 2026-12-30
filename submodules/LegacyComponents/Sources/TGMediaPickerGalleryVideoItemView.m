@@ -1,5 +1,6 @@
 #import <LegacyComponents/LegacyComponents.h>
 #import <LegacyComponents/TGMediaPickerGalleryVideoItemView.h>
+#import <LegacyComponents/TGMediaEditingContext.h>
 
 #import "LegacyComponentsInternal.h"
 #import <LegacyComponents/TGFont.h>
@@ -43,8 +44,81 @@
 #import "PGPhotoEditor.h"
 #import "TGPaintFaceDetector.h"
 
-@interface TGMediaPickerGalleryVideoItemView() <TGMediaPickerGalleryVideoScrubberDataSource, TGMediaPickerGalleryVideoScrubberDelegate>
+// JG round geometry. Rectangles are upright asset pixels, before user rotation and mirroring.
+static CGRect JGRoundSquare(CGRect crop, CGSize size) {
+    CGRect full = (CGRect){CGPointZero, size};
+    if (CGRectIsEmpty(crop))
+        crop = full;
+    CGFloat side = MIN(MAX(16.0, MIN(crop.size.width, crop.size.height)), MIN(size.width, size.height));
+    CGFloat x = MIN(size.width - side, MAX(0, CGRectGetMidX(crop) - side * 0.5));
+    CGFloat y = MIN(size.height - side, MAX(0, CGRectGetMidY(crop) - side * 0.5));
+    return CGRectMake(x, y, side, side);
+}
+
+// Pin the asset point under the pinch centroid. Input is in the unrotated
+// player view's coordinates, so UIKit has already undone rotation and mirror.
+static CGRect JGRoundMove(CGRect crop, CGSize size, CGFloat minimumSide, CGFloat factor, CGPoint focus, CGPoint delta) {
+    if (!isfinite(factor) || factor <= 0 || !isfinite(focus.x) || !isfinite(focus.y) || !isfinite(delta.x) || !isfinite(delta.y))
+        return crop;
+    CGFloat old = crop.size.width;
+    CGFloat side = MIN(MIN(size.width, size.height), MAX(minimumSide, old / factor));
+    CGFloat x = crop.origin.x + focus.x * (old - side) - delta.x * old;
+    CGFloat y = crop.origin.y + focus.y * (old - side) - delta.y * old;
+    return CGRectMake(MIN(size.width - side, MAX(0, x)), MIN(size.height - side, MAX(0, y)), side, side);
+}
+
+typedef struct {
+    CGRect bounds;
+    CGFloat radius;
+    CGPoint position;
+    CGFloat scale;
+} JGRoundLayout;
+
+static JGRoundLayout JGRoundFrame(CGRect reference, CGSize fitted, CGSize viewport, bool sideways, CGRect crop) {
+    CGFloat diameter = MIN(viewport.width, viewport.height);
+    CGFloat ratio = diameter / crop.size.width;
+    CGFloat width = sideways ? fitted.height : fitted.width;
+    CGFloat height = sideways ? fitted.width : fitted.height;
+    CGFloat nativeScale = fitted.width / (sideways ? reference.size.height : reference.size.width);
+    // The container's local origin coincides with the top left of reference.
+    CGPoint position = CGPointMake(width * 0.5 + (width * 0.5 / nativeScale + reference.origin.x - CGRectGetMidX(crop)) * ratio,
+                                   height * 0.5 + (height * 0.5 / nativeScale + reference.origin.y - CGRectGetMidY(crop)) * ratio);
+    return (JGRoundLayout){CGRectMake((fitted.width - diameter) * 0.5, (fitted.height - diameter) * 0.5, diameter, diameter),
+                            diameter * 0.5, position, ratio / nativeScale};
+}
+
+static void JGRoundTimeRange(NSTimeInterval duration, NSTimeInterval position, NSTimeInterval *start, NSTimeInterval *end) {
+    if (*end <= *start || *end > duration)
+        *end = duration;
+    if (*end - *start > 60.0) {
+        if (position >= *start + 60.0 && position <= *end)
+            *start = MIN(*end - 60.0, position - 30.0);
+        *end = *start + 60.0;
+    }
+}
+// End JG round geometry.
+
+static void JGRoundAnimate(CALayer *layer, NSString *path, id from) {
+    CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:path];
+    animation.fromValue = from;
+    animation.toValue = [layer valueForKeyPath:path];
+    animation.duration = 0.3;
+    animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [layer addAnimation:animation forKey:[@"jg.round." stringByAppendingString:path]];
+}
+
+@interface TGMediaPickerGalleryVideoItemView() <TGMediaPickerGalleryVideoScrubberDataSource, TGMediaPickerGalleryVideoScrubberDelegate, UIGestureRecognizerDelegate>
 {
+    UIPanGestureRecognizer *_jgPan;
+    UIPinchGestureRecognizer *_jgPinch;
+    UITapGestureRecognizer *_jgReset;
+    CGRect _jgReference;
+    CGRect _jgCrop;
+    CGSize _jgFitted;
+    bool _jgSideways;
+    bool _jgTracking;
+    bool _jgRound;
+    bool _jgCommitting;
     TGMediaPickerGalleryFetchResultItem *_fetchItem;
     
     UIView *_containerView;
@@ -304,7 +378,9 @@
 
 - (void)prepareForRecycle
 {
+    [self jgResetRoundView];
     [super prepareForRecycle];
+    _playerWrapperView.layer.mask = nil;
     
     [_videoDurationVar set:[SSignal single:nil]];
     [_videoDurationDisposable setDisposable:nil];
@@ -417,6 +493,8 @@
     bool itemChanged = ![item isEqual:self.item];
     bool itemIdChanged = item.uniqueId != self.item.uniqueId;
     
+    if (itemChanged)
+        [self jgResetRoundView];
     _fetchItem = fetchItem;
     
     [super setItem:item synchronously:synchronously];
@@ -426,6 +504,7 @@
     }
     
     if (itemChanged) {
+        _playerWrapperView.layer.mask = nil;
         [self _playerCleanup];
     }
     
@@ -508,6 +587,9 @@
             if (strongSelf == nil)
                 return;
             
+            if (strongSelf->_jgCommitting)
+                return;
+            strongSelf->_scrubberView.maximumLength = [adjustments isKindOfClass:[TGVideoEditAdjustments class]] && ((TGVideoEditAdjustments *)adjustments).preset == TGMediaVideoConversionPresetVideoMessage ? 60.0 : 0;
             [strongSelf _layoutPlayerView];
             strongSelf->_paintingImageView.image = adjustments.paintingData.image;
             
@@ -723,6 +805,8 @@
 
 - (void)prepareForEditing
 {
+    [self jgCommitRoundCrop];
+    [self jgStopRoundAnimations];
     [self setScrubbingPanelHidden:true animated:true];
     [self setScrubbingPanelApperanceLocked:true];
     [self setPlayButtonHidden:true animated:true];
@@ -762,6 +846,8 @@
 
 - (void)prepareForCoverEditing
 {
+    [self jgCommitRoundCrop];
+    [self jgStopRoundAnimations];
     _isCoverEditing = true;
     [self setPlayButtonHidden:true animated:true];
     [self stop];
@@ -785,6 +871,10 @@
 {
     bool frameChanged = !CGRectEqualToRect(frame, self.frame);
     
+    if (frameChanged && _jgRound) {
+        [self jgCommitRoundCrop];
+        [self jgStopRoundAnimations];
+    }
     [super setFrame:frame];
     
     if (_appeared && frameChanged)
@@ -840,11 +930,31 @@
         mirrored = adjustments.cropMirrored;
     }
     
-    [self _layoutPlayerViewWithCropRect:cropRect videoFrameSize:videoFrameSize orientation:orientation mirrored:mirrored];
+    bool round = adjustments.preset == TGMediaVideoConversionPresetVideoMessage;
+    if (round) {
+        if (!_jgTracking)
+            _jgCrop = JGRoundSquare(cropRect, _videoDimensions);
+        cropRect = [self.item.editingContext jgOriginalCropForItem:self.item.editableMediaItem];
+        if (CGRectIsEmpty(cropRect))
+            cropRect = (CGRect){CGPointZero, _videoDimensions};
+        videoFrameSize = cropRect.size;
+    }
+    [self _layoutPlayerViewWithCropRect:cropRect videoFrameSize:videoFrameSize orientation:orientation mirrored:mirrored roundVideo:round];
 }
 
-- (void)_layoutPlayerViewWithCropRect:(CGRect)cropRect videoFrameSize:(CGSize)videoFrameSize orientation:(UIImageOrientation)orientation mirrored:(bool)mirrored
+- (void)_layoutPlayerViewWithCropRect:(CGRect)cropRect videoFrameSize:(CGSize)videoFrameSize orientation:(UIImageOrientation)orientation mirrored:(bool)mirrored roundVideo:(bool)roundVideo
 {
+    // Keep the native gallery layout as the reference for the whole stack.
+    // Only the outer clip and one uniform content transform change during a gesture.
+    if (_jgRound != roundVideo)
+        [self jgSetRoundEnabled:roundVideo];
+    if (_jgPan != nil) {
+        _playerContainerView.transform = CGAffineTransformIdentity;
+        _playerWrapperView.bounds = (CGRect){CGPointZero, _playerWrapperView.bounds.size};
+        _playerWrapperView.layer.cornerRadius = 0;
+        _playerWrapperView.clipsToBounds = true;
+        _playerView.clipsToBounds = false;
+    }
     CGAffineTransform transform = CGAffineTransformMakeRotation(TGRotationForOrientation(orientation));
     if (mirrored)
         transform = CGAffineTransformScale(transform, -1.0f, 1.0f);
@@ -860,7 +970,6 @@
     _playerWrapperView.frame = CGRectMake((_containerView.frame.size.width - fittedVideoSize.width) / 2, (_containerView.frame.size.height - fittedVideoSize.height) / 2, fittedVideoSize.width, fittedVideoSize.height);
     _playerView.frame = _playerWrapperView.bounds;
     _playerContainerView.frame = _playerView.bounds;
-    
     CGFloat ratio = fittedVideoSize.width / videoFrameSize.width;
     _imageView.frame = CGRectMake(-cropRect.origin.x * ratio, -cropRect.origin.y * ratio, _videoDimensions.width * ratio, _videoDimensions.height * ratio);
     _paintingImageView.frame = _imageView.frame;
@@ -892,6 +1001,13 @@
     CGSize fittedOriginalSize = TGScaleToSize(originalSize, [TGPhotoDrawingController maximumPaintingSize]);
     CGSize rotatedSize = TGRotatedContentSize(fittedOriginalSize, 0.0);
     __unused CGPoint centerPoint = CGPointMake(rotatedSize.width / 2.0f, rotatedSize.height / 2.0f);
+
+    if (roundVideo && MIN(fittedVideoSize.width, fittedVideoSize.height) > 0) {
+        _jgReference = cropRect;
+        _jgFitted = fittedVideoSize;
+        _jgSideways = orientation == UIImageOrientationLeft || orientation == UIImageOrientationRight;
+        [self jgApplyRoundCrop];
+    }
 }
 
 - (UIView<TGPhotoDrawingEntitiesView> *)entitiesView {
@@ -907,6 +1023,10 @@
 - (void)setIsVisible:(bool)isVisible
 {
     [super setIsVisible:isVisible];
+    if (!isVisible) {
+        [self jgCommitRoundCrop];
+        [self jgStopRoundAnimations];
+    }
     
     if (!isVisible && _player != nil) {
         [self stopPlayer];
@@ -1485,6 +1605,7 @@
 
 - (void)videoScrubberDidBeginEditing:(TGMediaPickerGalleryVideoScrubber *)__unused videoScrubber
 {
+    [self jgCommitRoundCrop];
     if (_player == nil)
         [self preparePlayerAndPlay:false];
     
@@ -1538,6 +1659,271 @@
     } else {
         return self.item.editableMediaItem;
     }
+}
+
+- (void)jgStopRoundAnimations
+{
+    [_playerWrapperView.layer removeAnimationForKey:@"jg.round.bounds"];
+    [_playerWrapperView.layer removeAnimationForKey:@"jg.round.cornerRadius"];
+    [_playerContainerView.layer removeAnimationForKey:@"jg.round.position"];
+    [_playerContainerView.layer removeAnimationForKey:@"jg.round.transform"];
+}
+
+- (void)jgResetRoundView
+{
+    _jgTracking = false;
+    _jgRound = false;
+    _jgPan.enabled = _jgPinch.enabled = _jgReset.enabled = false;
+    [self jgStopRoundAnimations];
+    _playerContainerView.transform = CGAffineTransformIdentity;
+    _playerWrapperView.bounds = (CGRect){CGPointZero, _playerWrapperView.bounds.size};
+    _playerWrapperView.layer.cornerRadius = 0;
+    _playerWrapperView.clipsToBounds = false;
+    _playerView.clipsToBounds = true;
+}
+
+- (void)jgSetRoundEnabled:(bool)enabled
+{
+    if (enabled && _jgPan == nil) {
+        _jgPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(jgMoveRound:)];
+        _jgPinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(jgMoveRound:)];
+        _jgReset = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(jgResetCrop:)];
+        _jgReset.numberOfTapsRequired = 2;
+        _jgPan.delegate = _jgPinch.delegate = _jgReset.delegate = self;
+        [_videoContentView addGestureRecognizer:_jgPan];
+        [_videoContentView addGestureRecognizer:_jgPinch];
+        [_videoContentView addGestureRecognizer:_jgReset];
+        [_tapGestureRecognizer requireGestureRecognizerToFail:_jgReset];
+    }
+    _jgRound = enabled;
+    if (!enabled)
+        _jgTracking = false;
+    _jgPan.enabled = _jgPinch.enabled = _jgReset.enabled = enabled;
+}
+
+- (bool)jgInsideCircle:(CGPoint)point
+{
+    if (!_jgRound || _isCoverEditing || [_playerWrapperView.layer animationForKey:@"jg.round.bounds"] != nil)
+        return false;
+    CGRect bounds = _playerWrapperView.bounds;
+    return hypot(point.x - CGRectGetMidX(bounds), point.y - CGRectGetMidY(bounds)) <= bounds.size.width * 0.5;
+}
+
+- (bool)allowsScrollingAtPoint:(CGPoint)point
+{
+    if (_jgTracking || [self jgInsideCircle:[_playerWrapperView convertPoint:point fromView:self]])
+        return false;
+    return [super allowsScrollingAtPoint:point];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch
+{
+    if (gesture == _jgReset && [touch.view isDescendantOfView:_actionButton])
+        return false;
+    return _jgTracking || [self jgInsideCircle:[touch locationInView:_playerWrapperView]];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other
+{
+    return (gesture == _jgPan && other == _jgPinch) || (gesture == _jgPinch && other == _jgPan);
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other
+{
+    // The gallery's vertical dismissal and horizontal paging both use ancestor pans.
+    return (gesture == _jgPan || gesture == _jgPinch) && [other isKindOfClass:[UIPanGestureRecognizer class]]
+        && other.view != _videoContentView && [_videoContentView isDescendantOfView:other.view];
+}
+
+- (void)jgApplyRoundCrop
+{
+    JGRoundLayout layout = JGRoundFrame(_jgReference, _jgFitted, _containerView.bounds.size, _jgSideways, _jgCrop);
+    _playerWrapperView.bounds = layout.bounds;
+    _playerWrapperView.layer.cornerRadius = layout.radius;
+    _playerContainerView.center = layout.position;
+    _playerContainerView.transform = CGAffineTransformMakeScale(layout.scale, layout.scale);
+}
+
+- (void)jgMoveRound:(UIGestureRecognizer *)gesture
+{
+    if (!_jgRound)
+        return;
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        _jgTracking = true;
+        [self jgStopRoundAnimations];
+    }
+    if (!_jgTracking)
+        return;
+    if (gesture.state == UIGestureRecognizerStateCancelled || gesture.state == UIGestureRecognizerStateFailed) {
+        _jgTracking = false;
+        [self _layoutPlayerView];
+        return;
+    }
+    CGFloat diameter = _playerWrapperView.bounds.size.width;
+    if (diameter <= 0)
+        return;
+    CGFloat factor = 1.0;
+    CGPoint delta = CGPointZero;
+    CGPoint focus = CGPointMake(0.5, 0.5);
+    // Pan owns translation even during a pinch. Its translation is continuous
+    // when another finger lands or lifts. Pinch owns scale only.
+    if (gesture == _jgPan) {
+        CGPoint movement = [_jgPan translationInView:_playerView];
+        [_jgPan setTranslation:CGPointZero inView:_playerView];
+        delta = CGPointMake(movement.x / diameter, movement.y / diameter);
+    } else if (gesture.numberOfTouches >= 2) {
+        CGPoint point = [gesture locationInView:_playerView];
+        focus.x += (point.x - CGRectGetMidX(_playerView.bounds)) / diameter;
+        focus.y += (point.y - CGRectGetMidY(_playerView.bounds)) / diameter;
+        factor = _jgPinch.scale;
+        _jgPinch.scale = 1.0;
+    }
+    CGFloat minimumSide = MIN(_jgReference.size.width, _jgReference.size.height) / 3.0;
+    _jgCrop = JGRoundMove(_jgCrop, _videoDimensions, MIN(_jgCrop.size.width, MAX(16.0, minimumSide)), factor, focus, delta);
+    [self jgApplyRoundCrop];
+    if (gesture.state == UIGestureRecognizerStateEnded) {
+        UIGestureRecognizer *other = gesture == _jgPan ? (UIGestureRecognizer *)_jgPinch : _jgPan;
+        if (other.state != UIGestureRecognizerStateBegan && other.state != UIGestureRecognizerStateChanged)
+            [self jgCommitRoundCrop];
+    }
+}
+
+- (void)jgCommitRoundCrop
+{
+    if (!_jgTracking)
+        return;
+    _jgTracking = false;
+    TGMediaEditingContext *context = self.item.editingContext;
+    TGVideoEditAdjustments *value = (TGVideoEditAdjustments *)[context adjustmentsForItem:self.item.editableMediaItem];
+    if (value.preset != TGMediaVideoConversionPresetVideoMessage || CGRectEqualToRect(_jgCrop, value.cropRect))
+        return;
+    TGVideoEditAdjustments *next = [TGVideoEditAdjustments editAdjustmentsWithOriginalSize:value.originalSize cropRect:_jgCrop cropOrientation:value.cropOrientation cropRotation:value.cropRotation cropLockedAspectRatio:1.0 cropMirrored:value.cropMirrored trimStartValue:value.trimStartValue trimEndValue:value.trimEndValue toolValues:value.toolValues paintingData:value.paintingData sendAsGif:false preset:value.preset];
+    if (next != nil) {
+        _jgCommitting = true;
+        [context setAdjustments:next forItem:self.item.editableMediaItem];
+        _jgCommitting = false;
+    }
+}
+
+- (void)jgResetCrop:(UITapGestureRecognizer *)gesture
+{
+    if (gesture.state != UIGestureRecognizerStateEnded || !_jgRound || _jgTracking)
+        return;
+    [self jgAnimateChange:^{
+        self->_jgCrop = JGRoundSquare(self->_jgReference, self->_videoDimensions);
+        self->_jgTracking = true;
+        [self jgApplyRoundCrop];
+        [self jgCommitRoundCrop];
+    }];
+}
+
+- (void)jgAnimateChange:(void (^)(void))change
+{
+    // Snapshot the presentation tree before mutating the editing context.
+    // The model always contains the final composition, even on immediate Send.
+    CALayer *window = _playerWrapperView.layer;
+    CALayer *content = _playerContainerView.layer;
+    CALayer *shownWindow = window.presentationLayer ?: window;
+    CALayer *shownContent = content.presentationLayer ?: content;
+    CGRect bounds = shownWindow.bounds;
+    CGFloat radius = shownWindow.cornerRadius;
+    CGPoint position = shownContent.position;
+    CATransform3D transform = shownContent.transform;
+    [self jgStopRoundAnimations];
+    [UIView performWithoutAnimation:change];
+    if (self.window == nil || UIAccessibilityIsReduceMotionEnabled() || CGRectIsEmpty(bounds))
+        return;
+    JGRoundAnimate(window, @"bounds", [NSValue valueWithCGRect:bounds]);
+    JGRoundAnimate(window, @"cornerRadius", @(radius));
+    JGRoundAnimate(content, @"position", [NSValue valueWithCGPoint:position]);
+    JGRoundAnimate(content, @"transform", [NSValue valueWithCATransform3D:transform]);
+}
+
+static TGVideoEditAdjustments *JGRoundAdjustments(TGMediaEditingContext *context, id<TGMediaEditableItem> item, CGSize size, NSTimeInterval duration, NSTimeInterval position, NSTimeInterval start, NSTimeInterval end)
+{
+    if (![NSThread isMainThread] || !context.jgRoundVideoAllowed || context.jgCanSendRoundVideo == nil || !context.jgCanSendRoundVideo() ||
+        !isfinite(duration) || duration <= 0 ||
+        !isfinite(size.width) || !isfinite(size.height) || MIN(size.width, size.height) < 16)
+        return nil;
+    TGVideoEditAdjustments *current = (TGVideoEditAdjustments *)[context adjustmentsForItem:item];
+    if (current != nil && (![current isKindOfClass:[TGVideoEditAdjustments class]] || current.sendAsGif))
+        return nil;
+    CGRect crop = [context jgSavedRoundCropForItem:item];
+    if (CGRectIsEmpty(crop))
+        crop = current.cropRect;
+    crop = JGRoundSquare(crop, size);
+    if (end == 0) {
+        start = current.trimStartValue;
+        end = current.trimEndValue;
+    }
+    if (!isfinite(start) || !isfinite(end) || start < 0 || start >= duration)
+        return nil;
+    JGRoundTimeRange(duration, position, &start, &end);
+    return [TGVideoEditAdjustments editAdjustmentsWithOriginalSize:size cropRect:crop cropOrientation:current.cropOrientation cropRotation:current.cropRotation cropLockedAspectRatio:1.0 cropMirrored:current.cropMirrored trimStartValue:start trimEndValue:end toolValues:current.toolValues paintingData:current.paintingData sendAsGif:false preset:TGMediaVideoConversionPresetVideoMessage];
+}
+
++ (bool)jgPrepareRoundDraft:(TGMediaEditingContext *)draft
+                    source:(TGMediaEditingContext *)source
+                      item:(id<TGMediaEditableItem>)item
+                      size:(CGSize)size
+                  duration:(NSTimeInterval)duration
+                  position:(NSTimeInterval)position
+                 trimStart:(NSTimeInterval)trimStart
+                   trimEnd:(NSTimeInterval)trimEnd
+{
+    if (!item.isVideo || draft == nil || draft == source || source.inhibitEditing)
+        return false;
+    TGVideoEditAdjustments *round = JGRoundAdjustments(source, item, size, duration, position, trimStart, trimEnd);
+    if (round == nil)
+        return false;
+    draft.jgRoundVideoAllowed = true;
+    draft.jgRoundVideoDraft = true;
+    [draft jgSetRoundAdjustments:round forItem:item];
+    return [draft adjustmentsForItem:item] == round;
+}
+
+- (void)jgToggleRound
+{
+    TGMediaEditingContext *context = self.item.editingContext;
+    if (!context.jgRoundVideoAllowed || context.jgRoundVideoDraft || [self itemIsLivePhoto] || _videoDuration <= 0 || MIN(_videoDimensions.width, _videoDimensions.height) < 16)
+        return;
+    [self jgCommitRoundCrop];
+    id<TGMediaEditableItem> item = self.item.editableMediaItem;
+    TGVideoEditAdjustments *current = (TGVideoEditAdjustments *)[context adjustmentsForItem:item];
+    if (current.sendAsGif)
+        return;
+    NSTimeInterval position = _scrubberView.value;
+    if (_player.currentItem != nil) {
+        NSTimeInterval actual = CMTimeGetSeconds(_chasingTime ? _chaseTime : _player.currentItem.currentTime);
+        if (isfinite(actual))
+            position = actual;
+    }
+
+    TGVideoEditAdjustments *next = nil;
+    if (current.preset != TGMediaVideoConversionPresetVideoMessage) {
+        next = JGRoundAdjustments(context, item, _videoDimensions, _videoDuration, position, 0, 0);
+        if (next == nil)
+            return;
+    }
+    [self jgAnimateChange:^{
+        [context jgSetRoundAdjustments:next forItem:item];
+        [self _layoutPlayerView];
+    }];
+
+    TGVideoEditAdjustments *active = (TGVideoEditAdjustments *)[context adjustmentsForItem:item];
+    NSTimeInterval start = active.trimStartValue;
+    NSTimeInterval end = active.trimEndValue > start ? active.trimEndValue : _videoDuration;
+    _scrubberView.maximumLength = active.preset == TGMediaVideoConversionPresetVideoMessage ? 60.0 : 0;
+    _scrubberView.trimStartValue = _coverScrubberView.trimStartValue = start;
+    _scrubberView.trimEndValue = _coverScrubberView.trimEndValue = end;
+    [_scrubberView setTrimApplied:(start > 0 || end < _videoDuration)];
+    [_scrubberView _layoutTrimCurtainViews];
+    [_coverScrubberView _layoutTrimCurtainViews];
+    [self updatePlayerRange:end];
+    NSTimeInterval clamped = MIN(end, MAX(start, position));
+    _scrubberView.value = _coverScrubberView.value = clamped;
+    if (fabs(position - clamped) > DBL_EPSILON)
+        [self _seekToPosition:clamped manual:false];
 }
 
 - (void)toggleSendAsGif:(bool)showTooltip
@@ -1658,6 +2044,8 @@
         TGVideoEditAdjustments *updatedAdjustments = [TGVideoEditAdjustments editAdjustmentsWithOriginalSize:_videoDimensions cropRect:cropRect cropOrientation:cropOrientation cropRotation:adjustments.cropRotation cropLockedAspectRatio:cropLockedAspectRatio cropMirrored:adjustments.cropMirrored trimStartValue:_scrubberView.trimStartValue trimEndValue:_scrubberView.trimEndValue toolValues:adjustments.toolValues paintingData:adjustments.paintingData sendAsGif:adjustments.sendAsGif preset:adjustments.preset];
         
         [self.item.editingContext setAdjustments:updatedAdjustments forItem:self.item.editableMediaItem];
+        if (updatedAdjustments.preset == TGMediaVideoConversionPresetVideoMessage)
+            [self.item.editingContext jgKeepRoundTrimForItem:self.item.editableMediaItem];
     }
 }
 

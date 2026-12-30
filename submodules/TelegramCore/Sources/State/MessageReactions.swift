@@ -23,7 +23,8 @@ public enum UpdateMessageReaction {
 
 public func updateMessageReactionsInteractively(account: Account, messageIds: [MessageId], reactions: [UpdateMessageReaction], isLarge: Bool, storeAsRecentlyUsed: Bool, add: Bool = false) -> Signal<Never, NoError> {
     return account.postbox.transaction { transaction -> Void in
-        guard let chatPeerId = messageIds.first?.peerId else {
+        guard let chatPeerId = messageIds.first?.peerId,
+              !jerkgramIsRetainedExcludedChat(transaction.getPeer(chatPeerId)) else {
             return
         }
         
@@ -173,7 +174,8 @@ public func updateMessageReactionsInteractively(account: Account, messageIds: [M
 }
 
 func _internal_sendStarsReactionsInteractively(account: Account, messageId: MessageId, count: Int, privacy: TelegramPaidReactionPrivacy?) -> Signal<TelegramPaidReactionPrivacy, NoError> {
-    return account.postbox.transaction { transaction -> TelegramPaidReactionPrivacy in
+    return account.postbox.transaction { transaction -> TelegramPaidReactionPrivacy? in
+        guard !jerkgramIsRetainedExcludedChat(transaction.getPeer(messageId.peerId)) else { return nil }
         transaction.setPendingMessageAction(type: .sendStarsReaction, id: messageId, action: SendStarsReactionsAction(randomId: Int64.random(in: Int64.min ... Int64.max)))
         var resolvedPrivacyValue: TelegramPaidReactionPrivacy = .default
         transaction.updateMessage(messageId, update: { currentMessage in
@@ -221,6 +223,10 @@ func _internal_sendStarsReactionsInteractively(account: Account, messageId: Mess
         })
         
         return resolvedPrivacyValue
+    }
+    |> mapToSignal { value -> Signal<TelegramPaidReactionPrivacy, NoError> in
+        guard let value else { return .complete() }
+        return .single(value)
     }
 }
 
@@ -738,21 +744,11 @@ private func synchronizeMessageStarsReactions(transaction: Transaction, postbox:
 }
 
 public extension EngineMessageReactionListContext.State {
-    init(message: EngineMessage, readStats: MessageReadStats?, reaction: MessageReaction.Reaction?, accountPeerId: PeerId? = nil) {
+    init(message: EngineMessage, readStats: MessageReadStats?, reaction: MessageReaction.Reaction?) {
         var totalCount = 0
         var hasOutgoingReaction = false
         var items: [EngineMessageReactionListContext.Item] = []
-        let reactionsAttribute: ReactionsMessageAttribute?
-        if let accountPeerId {
-            reactionsAttribute = jerkgramFilteredMessageReactions(
-                accountPeerId: accountPeerId,
-                message: message._asMessage(),
-                attribute: message._asMessage().reactionsAttribute
-            )
-        } else {
-            reactionsAttribute = message._asMessage().reactionsAttribute
-        }
-        if let reactionsAttribute {
+        if let reactionsAttribute = message._asMessage().reactionsAttribute {
             for messageReaction in reactionsAttribute.reactions {
                 if reaction == nil || messageReaction.value == reaction {
                     if messageReaction.chosenOrder != nil {
@@ -864,7 +860,7 @@ public final class EngineMessageReactionListContext {
             self.message = message
             self.reaction = reaction
             
-            let initialState = EngineMessageReactionListContext.State(message: message, readStats: readStats, reaction: reaction, accountPeerId: account.peerId)
+            let initialState = EngineMessageReactionListContext.State(message: message, readStats: readStats, reaction: reaction)
             self.state = InternalState(hasOutgoingReaction: initialState.hasOutgoingReaction, totalCount: initialState.totalCount, items: initialState.items, canLoadMore: initialState.canLoadMore, nextOffset: nil)
             
             if initialState.canLoadMore {
@@ -924,25 +920,17 @@ public final class EngineMessageReactionListContext {
                             updatePeers(transaction: transaction, accountPeerId: accountPeerId, peers: parsedPeers)
                             
                             var items: [EngineMessageReactionListContext.Item] = []
-                            var blockedItemsOnPage = 0
-                            let filterBlocked = JerkgramBlockedReactionPolicy.isGroupMessage(message._asMessage())
-                                && JerkgramBlockedReactionPolicy.hideBlockedReactions(accountPeerId: accountPeerId)
                             for reaction in reactions {
                                 switch reaction {
                                 case let .messagePeerReaction(messagePeerReactionData):
                                     let (peer, date, reaction) = (messagePeerReactionData.peerId, messagePeerReactionData.date, messagePeerReactionData.reaction)
-                                    let peerId = peer.peerId
-                                    if filterBlocked && peerId != accountPeerId && JerkgramBlockedReactionPolicy.isBlocked(accountPeerId: accountPeerId, peerId: peerId) {
-                                        blockedItemsOnPage += 1
-                                        continue
-                                    }
-                                    if let peer = transaction.getPeer(peerId), let reaction = MessageReaction.Reaction(apiReaction: reaction) {
+                                    if let peer = transaction.getPeer(peer.peerId), let reaction = MessageReaction.Reaction(apiReaction: reaction) {
                                         items.append(EngineMessageReactionListContext.Item(peer: EnginePeer(peer), reaction: reaction, timestamp: date, timestampIsReaction: true))
                                     }
                                 }
                             }
-                            let visibleTotalCount = max(0, Int(count) - blockedItemsOnPage)
-                            return InternalState(hasOutgoingReaction: false, totalCount: visibleTotalCount, items: items, canLoadMore: nextOffset != nil, nextOffset: nextOffset)
+                            
+                            return InternalState(hasOutgoingReaction: false, totalCount: Int(count), items: items, canLoadMore: nextOffset != nil, nextOffset: nextOffset)
                         case .none:
                             return InternalState(hasOutgoingReaction: false, totalCount: 0, items: [], canLoadMore: false, nextOffset: nil)
                         }

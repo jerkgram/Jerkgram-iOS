@@ -2,6 +2,33 @@ import Foundation
 import UIKit
 import AsyncDisplayKit
 import SwiftSignalKit
+import UIKitRuntimeUtils
+
+private func globalOverlayFillsScreen(_ size: CGSize, appWindow: UIWindow?) -> Bool {
+    let screen = appWindow?.screen.bounds.size ?? mainWindowScreenBounds.size
+    return size == screen || (size.width == screen.height && size.height == screen.width)
+}
+
+private func globalOverlayKeyboardWindow(host: StatusBarHost?, appWindow: UIWindow?) -> UIWindow? {
+    guard let appWindow, let scene = appWindow.windowScene, let host, let keyboardView = host.keyboardView,
+          let keyboardWindow = keyboardView.window, keyboardWindow !== appWindow,
+          !keyboardWindow.isHidden, keyboardWindow.alpha > 0.01,
+          !keyboardWindow.bounds.isEmpty, !keyboardView.bounds.isEmpty,
+          isViewVisibleInHierarchy(keyboardView) else {
+        return nil
+    }
+    if keyboardWindow.windowScene === scene && keyboardWindow.screen === appWindow.screen {
+        guard host.keyboardWindow === keyboardWindow else { return nil }
+    } else {
+        // A keyboard scene can have a distinct UIScreen on the same display.
+        // The legacy window search can also return another scene's keyboard.
+        guard UIApplication.shared.internalGetKeyboard(for: scene) === keyboardWindow else { return nil }
+    }
+    let visibleArea = keyboardView.convert(keyboardView.bounds, to: keyboardWindow).intersection(keyboardWindow.bounds)
+    guard !visibleArea.isEmpty else { return nil }
+    let inApp = keyboardWindow.convertAcrossWindows(visibleArea, to: appWindow)
+    return inApp.intersection(appWindow.bounds).isEmpty ? nil : keyboardWindow
+}
 
 public enum NavigationStatusBarStyle {
     case black
@@ -288,6 +315,17 @@ open class NavigationController: UINavigationController, ContainableController, 
         didSet {
         }
     }
+
+    // A windowed overlay already fits above the input. Only a full-screen
+    // menu with no usable keyboard window needs the composer to resign.
+    public var needsKeyboardDismissalForGlobalOverlay: Bool {
+        guard let layout = self.validLayout, (layout.inputHeight ?? 0.0) > 0.0,
+              let window = self.viewIfLoaded?.window, globalOverlayFillsScreen(layout.size, appWindow: window) else {
+            return false
+        }
+        return globalOverlayKeyboardWindow(host: self.statusBarHost, appWindow: window) == nil
+    }
+
     var keyboardViewManager: KeyboardViewManager?
     
     var updateSupportedOrientations: (() -> Void)?
@@ -537,12 +575,7 @@ open class NavigationController: UINavigationController, ContainableController, 
         }
         
         if let globalOverlayContainerParent = self.globalOverlayContainerParent {
-            let portraitSize = CGSize(width: min(layout.size.width, layout.size.height), height: max(layout.size.width, layout.size.height))
-            // The screen the window is on, not `UIScreen.main`: on iPhone Duo unfolded the main screen is the cover
-            // screen, which would make the full-screen window look like a multitasking window here.
-            let screenSize = self.view.window?.screen.bounds.size ?? mainWindowScreenBounds.size
-            let portraitScreenSize = CGSize(width: min(screenSize.width, screenSize.height), height: max(screenSize.width, screenSize.height))
-            if portraitSize.width != portraitScreenSize.width || portraitSize.height != portraitScreenSize.height {
+            if !globalOverlayFillsScreen(layout.size, appWindow: self.view.window) {
                 if globalOverlayContainerParent.view.superview != self.displayNode.view {
                     self.displayNode.addSubnode(globalOverlayContainerParent)
                 }
@@ -550,12 +583,12 @@ open class NavigationController: UINavigationController, ContainableController, 
                 globalOverlayLayout.size.height = globalOverlayLayout.size.height - (layout.inputHeight ?? 0.0)
                 globalOverlayLayout.inputHeight = nil
                 globalOverlayLayout.inputHeightIsInteractivellyChanging = false
-            } else if layout.inputHeight == nil {
+            } else if (layout.inputHeight ?? 0.0) <= 0.0 {
                 if globalOverlayContainerParent.view.superview != self.displayNode.view {
                     self.displayNode.addSubnode(globalOverlayContainerParent)
                 }
             } else {
-                if let statusBarHost = self.statusBarHost, let keyboardWindow = statusBarHost.keyboardWindow, let keyboardView = statusBarHost.keyboardView, !keyboardView.frame.height.isZero, isViewVisibleInHierarchy(keyboardView) {
+                if let keyboardWindow = globalOverlayKeyboardWindow(host: self.statusBarHost, appWindow: self.view.window) {
                     if globalOverlayContainerParent.view.superview != keyboardWindow {
                         globalOverlayContainerParent.layer.zPosition = 1000.0
                         keyboardWindow.addSubnode(globalOverlayContainerParent)

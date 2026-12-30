@@ -104,7 +104,7 @@ final class MessageHistoryIndexTable: Table {
         return self.lowerBound(peerId: peerId).successor
     }
     
-    func addMessages(_ messages: [InternalStoreMessage], operations: inout [MessageHistoryIndexOperation]) {
+    func addMessages(_ messages: [InternalStoreMessage], operations: inout [MessageHistoryIndexOperation], replacing: ((MessageIndex, InternalStoreMessage) -> InternalStoreMessage?)? = nil) {
         if messages.count == 0 {
             return
         }
@@ -116,8 +116,15 @@ final class MessageHistoryIndexTable: Table {
                 if currentIndex.timestamp == index.timestamp {
                     operations.append(.InsertExistingMessage(message))
                 } else {
+                    let replacement: InternalStoreMessage
+                    if let replacing {
+                        guard let merged = replacing(currentIndex, message) else { continue }
+                        replacement = merged
+                    } else {
+                        replacement = message
+                    }
                     self.justRemove(currentIndex, operations: &operations)
-                    self.justInsertMessage(message, operations: &operations)
+                    self.justInsertMessage(replacement, operations: &operations)
                 }
             } else {
                 self.justInsertMessage(message, operations: &operations)

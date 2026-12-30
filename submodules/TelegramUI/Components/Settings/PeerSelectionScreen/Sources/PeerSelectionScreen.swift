@@ -249,9 +249,9 @@ final class PeerSelectionScreenComponent: Component {
         }
         
         func setEntries(entries: [ContentEntry], presentationData: PresentationData, animated: Bool) {
-            let themeChanged = self.presentationData.theme !== presentationData.theme || self.presentationData.strings !== presentationData.strings
+            let presentationChanged = self.presentationData.theme !== presentationData.theme || self.presentationData.strings !== presentationData.strings
             self.presentationData = presentationData
-            let (deleteIndices, indicesAndItems, updateIndices) = mergeListsStableWithUpdates(leftList: self.currentEntries, rightList: entries, allUpdated: themeChanged)
+            let (deleteIndices, indicesAndItems, updateIndices) = mergeListsStableWithUpdates(leftList: self.currentEntries, rightList: entries, allUpdated: presentationChanged)
             self.currentEntries = entries
             
             let deletions = deleteIndices.map { ListViewDeleteItem(index: $0, directionHint: nil) }
@@ -611,7 +611,10 @@ final class PeerSelectionScreenComponent: Component {
             }
             
             let environment = environment[EnvironmentType.self].value
-            let themeUpdated = self.environment?.theme !== environment.theme
+            let source = component.context.sharedContext.currentPresentationData.with { $0 }
+            let listTheme = environment.theme
+            let listPresentation = source.theme === listTheme ? source : source.withUpdated(theme: listTheme)
+            let themeUpdated = self.contentListNode?.presentationData.theme !== listTheme || self.environment?.strings !== environment.strings
             self.environment = environment
             
             self.component = component
@@ -621,7 +624,7 @@ final class PeerSelectionScreenComponent: Component {
             let _ = alphaTransition
             
             if themeUpdated {
-                self.backgroundColor = environment.theme.list.plainBackgroundColor
+                self.backgroundColor = listTheme.list.plainBackgroundColor
             }
             
             var isModal = false
@@ -638,7 +641,7 @@ final class PeerSelectionScreenComponent: Component {
             listBottomInset = max(listBottomInset, environment.inputHeight)
             let navigationHeight = self.updateNavigationBar(
                 component: component,
-                theme: environment.theme,
+                theme: listTheme,
                 strings: environment.strings,
                 size: availableSize,
                 insets: environment.safeInsets,
@@ -656,12 +659,17 @@ final class PeerSelectionScreenComponent: Component {
                 var searchBarTransition = transition
                 if let current = self.searchBarNode {
                     searchBarNode = current
+                    if themeUpdated {
+                        let searchBarTheme = SearchBarNodeTheme(theme: listTheme, hasSeparator: false)
+                        searchBarNode.updateThemeAndStrings(theme: searchBarTheme, presentationTheme: listTheme, strings: environment.strings)
+                        searchBarNode.placeholderString = NSAttributedString(string: environment.strings.Common_Search, font: Font.regular(17.0), textColor: searchBarTheme.placeholder)
+                    }
                 } else {
                     searchBarTransition = .immediate
-                    let searchBarTheme = SearchBarNodeTheme(theme: environment.theme, hasSeparator: false)
+                    let searchBarTheme = SearchBarNodeTheme(theme: listTheme, hasSeparator: false)
                     searchBarNode = SearchBarNode(
                         theme: searchBarTheme,
-                        presentationTheme: environment.theme,
+                        presentationTheme: listTheme,
                         strings: environment.strings,
                         fieldStyle: .glass,
                         displayBackground: false
@@ -782,7 +790,6 @@ final class PeerSelectionScreenComponent: Component {
                     entries.append(.item(peer: channel.peer, subscriberCount: channel.subscriberCount, sortIndex: entries.count))
                 }
             }
-            let listPresentation = component.context.sharedContext.currentPresentationData.with { $0 }.withUpdated(theme: environment.theme)
             contentListNode.setEntries(entries: entries, presentationData: listPresentation, animated: !transition.animation.isImmediate)
             
             if !self.searchQuery.isEmpty && entries.isEmpty {
@@ -798,7 +805,7 @@ final class PeerSelectionScreenComponent: Component {
                 let emptySearchStateSize = emptySearchState.update(
                     transition: .immediate,
                     component: AnyComponent(BalancedTextComponent(
-                        text: .plain(NSAttributedString(string: environment.strings.Conversation_SearchNoResults, font: Font.regular(17.0), textColor: environment.theme.list.freeTextColor, paragraphAlignment: .center)),
+                        text: .plain(NSAttributedString(string: environment.strings.Conversation_SearchNoResults, font: Font.regular(17.0), textColor: listTheme.list.freeTextColor, paragraphAlignment: .center)),
                         horizontalAlignment: .center,
                         maximumNumberOfLines: 0
                     )),

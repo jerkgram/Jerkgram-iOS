@@ -10,7 +10,7 @@ import MessageInlineBlockBackgroundView
 import InvisibleInkDustNode
 import EmojiTextAttachmentView
 
-private let defaultFont = UIFont.systemFont(ofSize: 15.0)
+private var defaultFont: UIFont { Font.jerkgram(ofSize: 15.0) }
 
 private let quoteIcon: UIImage = {
     return generateTintedImage(image: UIImage(bundleImageName: "Chat/Message/ReplyQuoteIcon"), color: .white)!

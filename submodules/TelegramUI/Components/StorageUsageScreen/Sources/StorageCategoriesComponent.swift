@@ -37,51 +37,50 @@ final class StorageCategoriesComponent: Component {
     
     let theme: PresentationTheme
     let strings: PresentationStrings
+    let decimalSeparator: String
+    let isBusy: Bool
     let categories: [CategoryData]
     let isOtherExpanded: Bool
+    let actionTitle: String?
+    let selectedBytes: Int64
     let displayAction: Bool
-    let isReadOnly: Bool
-    let decimalSeparator: String
     let toggleCategorySelection: (StorageUsageScreenComponent.Category) -> Void
     let toggleOtherExpanded: () -> Void
-    let actionTitle: String?
-    let actionEnabled: Bool
     let clearAction: () -> Void
     
     init(
         theme: PresentationTheme,
         strings: PresentationStrings,
+        decimalSeparator: String,
+        isBusy: Bool,
         categories: [CategoryData],
         isOtherExpanded: Bool,
+        selectedBytes: Int64,
+        actionTitle: String? = nil,
         displayAction: Bool,
         toggleCategorySelection: @escaping (StorageUsageScreenComponent.Category) -> Void,
         toggleOtherExpanded: @escaping () -> Void,
-        isReadOnly: Bool = false,
-        decimalSeparator: String = ".",
-        actionTitle: String? = nil,
-        actionEnabled: Bool = true,
         clearAction: @escaping () -> Void
     ) {
         self.theme = theme
         self.strings = strings
+        self.decimalSeparator = decimalSeparator
+        self.isBusy = isBusy
         self.categories = categories
         self.isOtherExpanded = isOtherExpanded
+        self.selectedBytes = selectedBytes
+        self.actionTitle = actionTitle
         self.displayAction = displayAction
-        self.isReadOnly = isReadOnly
-        self.decimalSeparator = decimalSeparator
         self.toggleCategorySelection = toggleCategorySelection
         self.toggleOtherExpanded = toggleOtherExpanded
-        self.actionTitle = actionTitle
-        self.actionEnabled = actionEnabled
         self.clearAction = clearAction
     }
     
     static func ==(lhs: StorageCategoriesComponent, rhs: StorageCategoriesComponent) -> Bool {
-        if lhs.isReadOnly != rhs.isReadOnly || lhs.decimalSeparator != rhs.decimalSeparator { return false }
         if lhs.theme !== rhs.theme {
             return false
         }
-        if lhs.strings !== rhs.strings {
+        if lhs.strings !== rhs.strings || lhs.decimalSeparator != rhs.decimalSeparator || lhs.isBusy != rhs.isBusy {
             return false
         }
         if lhs.categories != rhs.categories {
@@ -90,8 +89,7 @@ final class StorageCategoriesComponent: Component {
         if lhs.isOtherExpanded != rhs.isOtherExpanded {
             return false
         }
-        if lhs.actionTitle != rhs.actionTitle || lhs.actionEnabled != rhs.actionEnabled { return false }
-        if lhs.displayAction != rhs.displayAction {
+        if lhs.displayAction != rhs.displayAction || lhs.selectedBytes != rhs.selectedBytes || lhs.actionTitle != rhs.actionTitle {
             return false
         }
         return true
@@ -121,26 +119,9 @@ final class StorageCategoriesComponent: Component {
             
             let expandedCategory: StorageUsageScreenComponent.Category? = component.isOtherExpanded ? .other : nil
             
-            var totalSelectedSize: Int64 = 0
-            var hasDeselected = false
-            for category in component.categories {
-                if !category.subcategories.isEmpty {
-                    for subcategory in category.subcategories {
-                        if subcategory.isSelected {
-                            totalSelectedSize += subcategory.size
-                        } else {
-                            hasDeselected = true
-                        }
-                    }
-                } else {
-                    if category.isSelected {
-                        totalSelectedSize += category.size
-                    } else {
-                        hasDeselected = true
-                    }
-                }
-            }
-            
+            let totalSelectedSize = component.selectedBytes
+            let hasDeselected = component.categories.contains { !$0.isSelected }
+
             var contentHeight: CGFloat = 0.0
             
             var validKeys = Set<StorageUsageScreenComponent.Category>()
@@ -164,14 +145,14 @@ final class StorageCategoriesComponent: Component {
                     component: AnyComponent(StorageCategoryItemComponent(
                         theme: component.theme,
                         strings: component.strings,
+                        decimalSeparator: component.decimalSeparator,
+                        isBusy: component.isBusy,
                         category: category,
                         isExpandedLevel: false,
                         isExpanded: expandedCategory == category.key,
                         hasNext: i != component.categories.count - 1,
-                        isReadOnly: component.isReadOnly,
-                        decimalSeparator: component.decimalSeparator,
                         action: { [weak self] key, actionType in
-                            guard let self, let component = self.component else {
+                            guard let self, let component = self.component, !component.isBusy else {
                                 return
                             }
                             
@@ -219,18 +200,18 @@ final class StorageCategoriesComponent: Component {
             if component.displayAction {
                 let clearTitle: String
                 let label: String?
-                if let actionTitle = component.actionTitle {
-                    clearTitle = actionTitle
+                if let title = component.actionTitle {
+                    clearTitle = title
                     label = nil
                 } else if totalSelectedSize == 0 {
                     clearTitle = component.strings.StorageManagement_ClearSelected
                     label = nil
                 } else if hasDeselected {
                     clearTitle = component.strings.StorageManagement_ClearSelected
-                    label = dataSizeString(totalSelectedSize, formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: "."))
+                    label = dataSizeString(totalSelectedSize, formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: component.decimalSeparator))
                 } else {
                     clearTitle = component.strings.StorageManagement_ClearAll
-                    label = dataSizeString(totalSelectedSize, formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: "."))
+                    label = dataSizeString(totalSelectedSize, formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: component.decimalSeparator))
                 }
                 
                 var buttonContents: [AnyComponentWithIdentity<Empty>] = [
@@ -263,10 +244,10 @@ final class StorageCategoriesComponent: Component {
                                     HStack(buttonContents, spacing: 4.0)
                                 )
                             ),
-                            isEnabled: component.actionEnabled && (component.actionTitle != nil || totalSelectedSize != 0),
+                            isEnabled: !component.isBusy && totalSelectedSize > 0,
                             displaysProgress: false,
                             action: { [weak self] in
-                                guard let self, let component = self.component else {
+                                guard let self, let component = self.component, !component.isBusy else {
                                     return
                                 }
                                 component.clearAction()

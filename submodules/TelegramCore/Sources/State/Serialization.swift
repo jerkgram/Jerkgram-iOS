@@ -42,6 +42,8 @@ private let alwaysRedactFunctionParameters: [String: Set<String>] = [
 ]
 
 func apiFunctionDescription(of desc: FunctionDescription) -> String {
+    // Do not materialize credentials even when verbose logging is enabled.
+    if desc.name == "auth.importBotAuthorization" { return desc.name }
     var result = desc.name
     if !desc.parameters.isEmpty {
         result.append("(")

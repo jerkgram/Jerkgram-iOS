@@ -598,31 +598,59 @@ func mergedMessageHistoryThreadData(stored: MessageHistoryThreadData?, page: Mes
     return merged
 }
 
+// getSavedDialogsByID confirmed this particular thread empty. Never clear
+// whole-chat holes or materialize unrelated dialogs. Existing observations
+// belong to local retention, even after the setting is turned off.
+private func reconcileRemovedSavedDialog(transaction: Transaction, owner: PeerId, threadId: Int64, mediaBox: MediaBox?) -> Bool {
+    let ns = Namespaces.Message.Cloud
+    let lower = MessageIndex.lowerBound(peerId: owner, namespace: ns)
+    var cursor = MessageIndex.upperBound(peerId: owner, namespace: ns)
+    let options = mediaBox.flatMap { StoredMessageConfirmationDeletionReporters.shared.historyOptions(for: $0) }
+    let history = JerkgramMessageHistory(transaction: transaction, historyOptions: options, mediaBox: mediaBox)
+    var hasLocalRows = false
+    while true {
+        let page = transaction.getMessagesWithThreadId(peerId: owner, namespace: ns, threadId: threadId,
+            from: cursor, includeFrom: false, to: lower, limit: 128)
+        var candidates: [MessageId] = []
+        for row in page {
+            guard row.id.peerId == owner, row.id.namespace == ns, row.threadId == threadId else { continue }
+            if jerkgramIsSavedHistoryDeletion(row) {
+                hasLocalRows = true
+            } else {
+                candidates.append(row.id)
+            }
+        }
+        if !candidates.isEmpty {
+            if options?.current.contains(.saveDeleted) == true {
+                let kept = history.retainedMessageIds(candidates)
+                if !kept.isEmpty {
+                    hasLocalRows = true
+                    candidates.removeAll { kept.contains($0) }
+                }
+            }
+            if !candidates.isEmpty { transaction.deleteMessages(candidates, forEachMedia: nil) }
+        }
+        guard page.count == 128, let next = page.last?.index, next < cursor else { break }
+        cursor = next
+    }
+    return hasLocalRows
+}
+
 /// A topic-list page written on the core path (the topic lists' machine's commit, M5c): as
 /// `applyLoadMessageHistoryThreadsResults` writes it, but its messages go through the recent deletions and edits (D2, as
 /// a history fill's), each topic's record is merged over the stored one (`mergedMessageHistoryThreadData`), and the
 /// topics its confirmation found deleted (`removed`) are removed first: their records, and for the account's saved
 /// messages their cloud messages too (a saved dialog is listed while any message of it is stored, its record being
 /// automatic; the server confirmed it has none).
-func applyLoadMessageHistoryThreadsResultMerging(accountPeerId: PeerId, transaction: Transaction, result: LoadMessageHistoryThreadsResult, removed: [Int64], fetchStartedAt: Double, counterMark: Int64? = nil) {
+func applyLoadMessageHistoryThreadsResultMerging(accountPeerId: PeerId, transaction: Transaction, result: LoadMessageHistoryThreadsResult, removed: [Int64], fetchStartedAt: Double, counterMark: Int64? = nil, mediaBox: MediaBox? = nil) {
     let parsedPeers = AccumulatedPeers(transaction: transaction, chats: result.chats, users: result.users)
     updatePeers(transaction: transaction, accountPeerId: accountPeerId, peers: parsedPeers)
     
     for threadId in removed {
+        if result.peerId == accountPeerId, reconcileRemovedSavedDialog(transaction: transaction, owner: accountPeerId, threadId: threadId, mediaBox: mediaBox) {
+            continue
+        }
         transaction.setMessageHistoryThreadInfo(peerId: result.peerId, threadId: threadId, info: nil)
-    }
-    if result.peerId == accountPeerId && !removed.isEmpty {
-        // By id, not `clearHistory(threadId:)`, which also removes every hole of the whole chat: the saved messages' other
-        // dialogs not yet loaded would never be asked for again (found by the topic lists' truth sessions).
-        let removedThreads = Set(removed)
-        var ids: [MessageId] = []
-        transaction.withAllMessages(peerId: result.peerId, namespace: Namespaces.Message.Cloud, { message in
-            if let threadId = message.threadId, removedThreads.contains(threadId) {
-                ids.append(message.id)
-            }
-            return true
-        })
-        transaction.deleteMessages(ids, forEachMedia: nil)
     }
     
     let notDeleted = fetchedMessagesWithoutRecentDeletions(transaction: transaction, messages: result.messages, logTag: "TopicList", logPrefix: "topic-list page")

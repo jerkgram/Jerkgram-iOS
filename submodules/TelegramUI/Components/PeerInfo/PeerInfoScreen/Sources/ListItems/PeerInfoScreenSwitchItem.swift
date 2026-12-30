@@ -12,14 +12,16 @@ final class PeerInfoScreenSwitchItem: PeerInfoScreenItem {
     let value: Bool
     let icon: UIImage?
     let isLocked: Bool
+    let wrapsTitle: Bool
     let toggled: ((Bool) -> Void)?
     
-    init(id: AnyHashable, text: String, value: Bool, icon: UIImage? = nil, isLocked: Bool = false, toggled: ((Bool) -> Void)?) {
+    init(id: AnyHashable, text: String, value: Bool, icon: UIImage? = nil, isLocked: Bool = false, wrapsTitle: Bool = false, toggled: ((Bool) -> Void)?) {
         self.id = id
         self.text = text
         self.value = value
         self.icon = icon
         self.isLocked = isLocked
+        self.wrapsTitle = wrapsTitle
         self.toggled = toggled
     }
     
@@ -166,7 +168,7 @@ private final class PeerInfoScreenSwitchItemNode: PeerInfoScreenItemNode {
         
         let textColorValue: UIColor = presentationData.theme.list.itemPrimaryTextColor
         
-        self.textNode.maximumNumberOfLines = 1
+        self.textNode.maximumNumberOfLines = item.wrapsTitle ? 0 : 1
         self.textNode.attributedText = NSAttributedString(string: item.text, font: Font.regular(17.0), textColor: textColorValue)
         
         self.activateArea.accessibilityLabel = item.text
@@ -177,7 +179,7 @@ private final class PeerInfoScreenSwitchItemNode: PeerInfoScreenItemNode {
         self.switchNode.view.accessibilityElementsHidden = true
         self.switchNode.view.isAccessibilityElement = false
         
-        let textSize = self.textNode.updateLayout(CGSize(width: width - leftInset - rightInset, height: .greatestFiniteMagnitude))
+        let textSize = self.textNode.updateLayout(CGSize(width: max(1, width - leftInset - rightInset - (item.wrapsTitle ? 24 : 0)), height: .greatestFiniteMagnitude))
         let textFrame = CGRect(origin: CGPoint(x: leftInset, y: 16.0), size: textSize)
         
         let height = textSize.height + 32.0
@@ -204,8 +206,9 @@ private final class PeerInfoScreenSwitchItemNode: PeerInfoScreenItemNode {
             
             let switchFrame = CGRect(origin: CGPoint(x: width - switchSize.width - 15.0 - safeInsets.right, y: floor((height - switchSize.height) / 2.0)), size: switchSize)
             self.switchNode.frame = switchFrame
-            if switchView.isOn != item.value {
-                switchView.setOn(item.value, animated: !firstTime)
+            if switchView.isOn != item.value || self.switchNode.isOn != item.value {
+                // VoiceOver also reads the node's value, including initial ON.
+                self.switchNode.setOn(item.value, animated: !firstTime)
             }
             
             self.lockedButtonNode?.frame = switchFrame
@@ -219,7 +222,7 @@ private final class PeerInfoScreenSwitchItemNode: PeerInfoScreenItemNode {
         let hasTopCorners = hasCorners && topItem == nil
         let hasBottomCorners = hasCorners && bottomItem == nil
         
-        self.maskNode.image = hasCorners ? PresentationResourcesItemList.cornersImage(presentationData.theme, top: hasTopCorners, bottom: hasBottomCorners, glass: true) : nil
+        self.maskNode.image = hasCorners && !self.sectionOwnsBackground ? PresentationResourcesItemList.cornersImage(presentationData.theme, top: hasTopCorners, bottom: hasBottomCorners, glass: true) : nil
         self.maskNode.frame = CGRect(origin: CGPoint(x: safeInsets.left, y: 0.0), size: CGSize(width: width - safeInsets.left - safeInsets.right, height: height))
         self.bottomSeparatorNode.isHidden = hasBottomCorners
         

@@ -347,6 +347,7 @@ private final class WalletNavigationBalanceComponent: Component {
 
     let theme: PresentationTheme
     let balance: Int64?
+    private let exactBalance: Bool
     let fiatCurrency: WalletContext.FiatCurrency
     let fiatRate: WalletContext.FiatRate?
     let dateTimeFormat: PresentationDateTimeFormat
@@ -354,12 +355,14 @@ private final class WalletNavigationBalanceComponent: Component {
     init(
         theme: PresentationTheme,
         balance: Int64?,
+        exactBalance: Bool = false,
         fiatCurrency: WalletContext.FiatCurrency,
         fiatRate: WalletContext.FiatRate?,
         dateTimeFormat: PresentationDateTimeFormat
     ) {
         self.theme = theme
         self.balance = balance
+        self.exactBalance = exactBalance
         self.fiatCurrency = fiatCurrency
         self.fiatRate = fiatRate
         self.dateTimeFormat = dateTimeFormat
@@ -369,7 +372,7 @@ private final class WalletNavigationBalanceComponent: Component {
         if lhs.theme !== rhs.theme {
             return false
         }
-        if lhs.balance != rhs.balance {
+        if lhs.balance != rhs.balance || lhs.exactBalance != rhs.exactBalance {
             return false
         }
         if lhs.fiatCurrency != rhs.fiatCurrency || lhs.fiatRate != rhs.fiatRate {
@@ -431,7 +434,7 @@ private final class WalletNavigationBalanceComponent: Component {
                 formattedBalance = formatTonAmountText(
                     balance,
                     dateTimeFormat: component.dateTimeFormat,
-                    maxDecimalPositions: 2
+                    maxDecimalPositions: component.exactBalance ? nil : 2
                 )
             } else {
                 formattedBalance = "0"
@@ -817,7 +820,7 @@ private final class WalletScreenComponent: Component {
         private lazy var giftStickers = WalletGiftStickerCoordinator(host: self, scrollView: self.scrollView, grid: self.collectiblesSection)
         private let emptyTransactionsInfo = ComponentView<Empty>()
         private let emptyTransactionsFooter = ComponentView<Empty>()
-        private let emptyTransactionsSurfaceView = UIView()
+        private var emptyTransactionsBackground: UIView?
         private let accountProtectionIcon = renderSettingsIcon(
             name: "Item List/Icons/Warning",
             backgroundColors: [UIColor(rgb: 0xff453a)]
@@ -1668,8 +1671,10 @@ private final class WalletScreenComponent: Component {
                 subtitleColor = theme.list.itemDisclosureActions.constructive.fillColor
 
                 // The whole position's yield once the rest of the balance is in it.
-                let remaining = max(0, (self.displayBalance ?? 0) - WalletContext.stakingDepositReserve)
-                let remainingReward = WalletContext.stakingYearlyReward(amount: info.staked + remaining, apr: info.apr)
+                // This is the displayed estimate only. openStakingAmount reads the wallet's actual limits.
+                let remaining = max(0, max(0, self.displayBalance ?? 0) - WalletContext.stakingDepositReserve)
+                let (total, overflow) = info.staked.addingReportingOverflow(remaining)
+                let remainingReward = WalletContext.stakingYearlyReward(amount: overflow ? Int64.max : total, apr: info.apr)
                 if info.canStake, remaining >= 1_000_000_000, remainingReward > 0 {
                     let textColor = theme.list.freeTextColor
                     footer = AnyComponent(MultilineTextComponent(
@@ -1981,7 +1986,7 @@ private final class WalletScreenComponent: Component {
                 self.localGramVisualBalance = nil
                 return
             }
-            let accountPeerId = component.context.account.peerId.toInt64()
+            let accountPeerId = component.context.account.jerkgramPreferenceId
             if let notification {
                 guard let changedAccountPeerId = notification.userInfo?["accountPeerId"] as? NSNumber,
                     changedAccountPeerId.int64Value == accountPeerId else { return }
@@ -1997,6 +2002,10 @@ private final class WalletScreenComponent: Component {
             if let local = self.localGramVisualBalance {
                 return local
             }
+            return self.nativeDisplayBalance
+        }
+
+        private var nativeDisplayBalance: Int64? {
             guard let balance = self.walletState?.balance.currentValue else {
                 return nil
             }
@@ -3642,6 +3651,7 @@ private final class WalletScreenComponent: Component {
                 component: AnyComponent(WalletNavigationBalanceComponent(
                     theme: environment.theme,
                     balance: self.displayBalance,
+                    exactBalance: self.localGramVisualBalance != nil,
                     fiatCurrency: self.walletState?.fiat.selectedCurrency ?? .usd,
                     fiatRate: self.walletState?.fiat.selectedRate,
                     dateTimeFormat: environment.dateTimeFormat
@@ -3935,9 +3945,10 @@ private final class WalletScreenComponent: Component {
                 self.selectedSection = .transactions
             }
             let hasEmptyTransactions = self.selectedSection == .transactions && transactions.isEmpty
-            let hasEmptyTransactionsSurface = hasEmptyTransactions && (environment.controller()?.jerkgramSettingsSurfaceActive ?? false)
-            if !hasEmptyTransactionsSurface {
-                self.emptyTransactionsSurfaceView.removeFromSuperview()
+            let showsEmptyCard = hasEmptyTransactions && environment.theme.jerkgramTranslucentList
+            if !showsEmptyCard, let background = self.emptyTransactionsBackground {
+                background.removeFromSuperview()
+                self.emptyTransactionsBackground = nil
             }
 
             let headerLayout = self.updateHeader(
@@ -3980,6 +3991,7 @@ private final class WalletScreenComponent: Component {
                 component: AnyComponent(WalletCardComponent(
                     theme: environment.theme,
                     balance: self.displayBalance,
+                    exactBalance: self.localGramVisualBalance != nil,
                     fiatCurrency: fiatCurrency,
                     fiatRate: fiatRate,
                     dateTimeFormat: environment.dateTimeFormat,
@@ -4397,11 +4409,9 @@ private final class WalletScreenComponent: Component {
                 }
                 self.hideSection(self.transactionsSection, transition: transition)
 
-                // The inherited Settings theme clears the page background. Give
-                // only the benefits and terms an opaque surface over that image.
-                let titleColor = hasEmptyTransactionsSurface ? UIColor(rgb: 0xffffff) : environment.theme.actionSheet.primaryTextColor
-                let textColor = hasEmptyTransactionsSurface ? UIColor(rgb: 0xd1d1d6) : environment.theme.actionSheet.secondaryTextColor
-                let accentColor = hasEmptyTransactionsSurface ? UIColor(rgb: 0x64b5ff) : environment.theme.list.itemAccentColor
+                let titleColor = showsEmptyCard ? UIColor(rgb: 0xffffff) : environment.theme.actionSheet.primaryTextColor
+                let textColor = showsEmptyCard ? UIColor(rgb: 0xd1d1d6) : environment.theme.actionSheet.secondaryTextColor
+                let accentColor = showsEmptyCard ? UIColor(rgb: 0x64b5ff) : environment.theme.list.itemAccentColor
                 let emptyItems: [AnyComponentWithIdentity<Empty>] = [
                     AnyComponentWithIdentity(
                         id: "instantTransfers",
@@ -4503,7 +4513,7 @@ private final class WalletScreenComponent: Component {
                         }
                     )),
                     environment: {},
-                    containerSize: CGSize(width: max(0.0, cardWidth - (hasEmptyTransactionsSurface ? 32.0 : 0.0)), height: 10000.0)
+                    containerSize: CGSize(width: showsEmptyCard ? max(0.0, cardWidth - 32.0) : cardWidth, height: 10000.0)
                 )
                 let emptyTransactionsFooterOriginY = max(
                     contentHeight + 24.0,
@@ -4534,25 +4544,26 @@ private final class WalletScreenComponent: Component {
                     )
                 }
                 contentHeight = emptyTransactionsFooterOriginY + emptyTransactionsFooterSize.height
-
-                if hasEmptyTransactionsSurface {
-                    self.emptyTransactionsSurfaceView.isUserInteractionEnabled = false
-                    self.emptyTransactionsSurfaceView.layer.cornerRadius = 24.0
-                    let surfaceTransition: ComponentTransition = self.emptyTransactionsSurfaceView.superview == nil ? .immediate : contentLayoutTransition
-                    if self.emptyTransactionsSurfaceView.superview == nil {
-                        self.scrollView.insertSubview(self.emptyTransactionsSurfaceView, at: 0)
+                if showsEmptyCard {
+                    let background: UIView
+                    let cardTransition: ComponentTransition
+                    if let current = self.emptyTransactionsBackground {
+                        background = current
+                        cardTransition = contentLayoutTransition
+                    } else {
+                        background = UIView()
+                        background.isUserInteractionEnabled = false
+                        background.layer.cornerRadius = 24.0
+                        background.backgroundColor = UIColor(rgb: 0x1c1c1e).withAlphaComponent(0.45)
+                        self.scrollView.insertSubview(background, at: 0)
+                        self.emptyTransactionsBackground = background
+                        cardTransition = .immediate
                     }
-                    surfaceTransition.setBackgroundColor(view: self.emptyTransactionsSurfaceView, color: UIColor(rgb: 0x1c1c1e).withAlphaComponent(0.45))
-                    // Wallet empty surface frame
-                    surfaceTransition.setFrame(
-                        view: self.emptyTransactionsSurfaceView,
-                        frame: CGRect(
-                            x: environment.safeInsets.left + sideInset,
-                            y: emptyTransactionsOriginY - 20.0,
-                            width: cardWidth,
-                            height: contentHeight - emptyTransactionsOriginY + 36.0
-                        )
+                    let cardFrame = CGRect(
+                        x: environment.safeInsets.left + sideInset, y: emptyTransactionsOriginY - 20.0,
+                        width: cardWidth, height: contentHeight - emptyTransactionsOriginY + 36.0
                     )
+                    cardTransition.setFrame(view: background, frame: cardFrame)
                     contentHeight += 16.0
                 }
                 

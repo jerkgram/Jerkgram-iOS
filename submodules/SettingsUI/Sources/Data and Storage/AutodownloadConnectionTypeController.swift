@@ -175,8 +175,8 @@ private enum AutodownloadMediaCategoryEntry: ItemListNodeEntry {
                 }, tag: AutodownloadMediaCategoryEntryTag.master)
             case let .dataUsageHeader(_, text):
                 return ItemListSectionHeaderItem(presentationData: presentationData, text: text, sectionId: self.section)
-            case let .dataUsageItem(theme, strings, value, customPosition, enabled):
-                return AutodownloadDataUsagePickerItem(theme: theme, strings: strings, systemStyle: .glass, value: value, customPosition: customPosition, enabled: enabled, sectionId: self.section, updated: { preset in
+            case let .dataUsageItem(_, strings, value, customPosition, enabled):
+                return AutodownloadDataUsagePickerItem(theme: presentationData.theme, strings: strings, systemStyle: .glass, value: value, customPosition: customPosition, enabled: enabled, sectionId: self.section, updated: { preset in
                     arguments.changePreset(preset)
                 }, tag: AutodownloadMediaCategoryEntryTag.usage)
             case let .typesHeader(_, text):

@@ -1,6 +1,5 @@
 import Foundation
 import UIKit
-import Darwin
 import Display
 import AsyncDisplayKit
 import TelegramCore
@@ -16,6 +15,7 @@ import AppBundle
 import DatePickerNode
 import DebugSettingsUI
 import TabBarUI
+import MediaPlaybackHeaderPanelComponent
 import WallpaperBackgroundNode
 import ChatPresentationInterfaceState
 import CameraScreen
@@ -79,12 +79,15 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     private let context: AccountContext
     
     public var rootTabController: TabBarController?
+    private var ambient: JerkgramAmbientCoordinator?
     
     public var contactsController: ContactsController?
     private weak var pushedContactsController: ContactsController?
     public var callListController: CallListController?
     public var chatListController: ChatListController?
     public var accountSettingsController: PeerInfoScreen?
+    private var nativeTabs = (calls: false, news: false)
+    private var tabsObserver: NSObjectProtocol?
     public var newsController: NewsScreen?
     
     private var permissionsDisposable: Disposable?
@@ -94,14 +97,9 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     private var detailsPlaceholderNode: DetailsChatPlaceholderNode?
     
     private var applicationInFocusDisposable: Disposable?
+    private var memoryLabel: UILabel?
+    private var memoryDisplay = JerkgramMemoryDisplay()
     private var storyUploadEventsDisposable: Disposable?
-    
-    private var ghostBaseRamLabel: UILabel?
-    private var ghostBaseRamTimer: Foundation.Timer?
-    private var ghostBaseRamDefaultsObserver: NSObjectProtocol?
-    private var ghostBaseRamActiveObserver: NSObjectProtocol?
-    private var ghostBaseRamInactiveObserver: NSObjectProtocol?
-    private var ghostBaseRamLayout: ContainerViewLayout?
     
     override public var minimizedContainer: MinimizedContainer? {
         didSet {
@@ -118,6 +116,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         self.presentationData = context.sharedContext.currentPresentationData.with { $0 }
         
         super.init(mode: .automaticMasterDetail, theme: NavigationControllerTheme(presentationTheme: self.presentationData.theme))
+        self.ambient = JerkgramAmbientCoordinator(root: self, context: context)
         
         self.presentationDataDisposable = (context.sharedContext.presentationData
         |> deliverOnMainQueue).startStrict(next: { [weak self] presentationData in
@@ -127,7 +126,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
                 let previousTheme = strongSelf.presentationData.theme
                 strongSelf.presentationData = presentationData
                 if previousTheme !== presentationData.theme {
-                    strongSelf.ghostBaseRamLabel?.textColor = presentationData.theme.overallDarkAppearance ? UIColor.white.withAlphaComponent(0.78) : UIColor.black.withAlphaComponent(0.68)
+                    strongSelf.updateMemoryColor()
                     (strongSelf.rootTabController as? TabBarControllerImpl)?.updateTheme(theme: presentationData.theme)
                     strongSelf.rootTabController?.statusBar.statusBarStyle = presentationData.theme.rootController.statusBarStyle.style
                 }
@@ -140,7 +139,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             |> deliverOn(Queue.mainQueue())).startStrict(next: { value in
                 context.sharedContext.mainWindow?.setForceBadgeHidden(!value)
             })
-            
+
             self.storyUploadEventsDisposable = (context.engine.messages.allStoriesUploadEvents()
             |> deliverOnMainQueue).startStrict(next: { [weak self] event in
                 guard let self else {
@@ -150,8 +149,6 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
                 moveStorySource(engine: self.context.engine, peerId: self.context.account.peerId, from: Int64(stableId), to: Int64(id))
             })
         }
-    
-        self.ghostBaseSetupRamOverlay()
     }
     
     required public init(coder aDecoder: NSCoder) {
@@ -159,139 +156,11 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     }
     
     deinit {
+        if let tabsObserver { NotificationCenter.default.removeObserver(tabsObserver) }
         self.permissionsDisposable?.dispose()
         self.presentationDataDisposable?.dispose()
         self.applicationInFocusDisposable?.dispose()
         self.storyUploadEventsDisposable?.dispose()
-        self.ghostBaseRamTimer?.invalidate()
-        if let observer = self.ghostBaseRamDefaultsObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        if let observer = self.ghostBaseRamActiveObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        if let observer = self.ghostBaseRamInactiveObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-    }
-    
-    private static let ghostBaseRamEnabledKey =
-        "jerkgram.Appearance.ShowRamUnderClock"
-
-    private func ghostBaseSetupRamOverlay() {
-        self.ghostBaseRamDefaultsObserver = NotificationCenter.default.addObserver(
-            forName: Notification.Name("GhostBaseRamOverlayPreferenceChanged"),
-            object: nil,
-            queue: .main,
-            using: { [weak self] _ in
-                self?.ghostBaseUpdateRamOverlayState()
-            }
-        )
-        self.ghostBaseRamActiveObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main,
-            using: { [weak self] _ in
-                self?.ghostBaseUpdateRamOverlayState()
-            }
-        )
-        self.ghostBaseRamInactiveObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willResignActiveNotification,
-            object: nil,
-            queue: .main,
-            using: { [weak self] _ in
-                self?.ghostBaseUpdateRamOverlayState(forceInactive: true)
-            }
-        )
-        self.ghostBaseUpdateRamOverlayState()
-    }
-
-    private func ghostBaseUpdateRamOverlayState(forceInactive: Bool = false) {
-        let enabled = (
-            UserDefaults.standard.object(
-                forKey: Self.ghostBaseRamEnabledKey
-            ) as? Bool
-        ) ?? false
-        let active = !forceInactive && UIApplication.shared.applicationState == .active
-
-        guard enabled && active else {
-            self.ghostBaseRamTimer?.invalidate()
-            self.ghostBaseRamTimer = nil
-            self.ghostBaseRamLabel?.removeFromSuperview()
-            self.ghostBaseRamLabel = nil
-            return
-        }
-
-        let label: UILabel
-        if let current = self.ghostBaseRamLabel {
-            label = current
-        } else {
-            label = UILabel()
-            label.isUserInteractionEnabled = false
-            label.backgroundColor = .clear
-            label.font = UIFont.monospacedDigitSystemFont(
-                ofSize: 8.5,
-                weight: .semibold
-            )
-            label.textAlignment = .left
-            label.adjustsFontSizeToFitWidth = false
-            self.view.addSubview(label)
-            self.ghostBaseRamLabel = label
-        }
-
-        label.textColor = self.presentationData.theme.overallDarkAppearance
-            ? UIColor.white.withAlphaComponent(0.78)
-            : UIColor.black.withAlphaComponent(0.68)
-
-        if self.ghostBaseRamTimer == nil {
-            let timer = Foundation.Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-                self?.ghostBaseUpdateRamValue()
-            }
-            timer.tolerance = 0.5
-            RunLoop.main.add(timer, forMode: .common)
-            self.ghostBaseRamTimer = timer
-        }
-
-        self.ghostBaseUpdateRamValue()
-        self.ghostBaseLayoutRamLabel()
-        self.view.bringSubviewToFront(label)
-    }
-
-        private func ghostBaseUpdateRamValue() {
-        guard self.ghostBaseRamLabel != nil else { return }
-        JerkgramMemorySampler.shared.sample(consumer: "ramOverlay") { [weak self] bytes in
-            guard let label = self?.ghostBaseRamLabel else { return }
-            if bytes > 0 {
-                let megabytes = Int((bytes + 524_288) / 1_048_576)
-                label.text = "RAM \(megabytes) MB"
-            } else {
-                label.text = "RAM —"
-            }
-        }
-    }
-
-    private func ghostBaseLayoutRamLabel() {
-        guard let label = self.ghostBaseRamLabel,
-              let layout = self.ghostBaseRamLayout else {
-            return
-        }
-        let statusHeight = max(
-            layout.statusBarHeight ?? 0.0,
-            layout.safeInsets.top
-        )
-        let height: CGFloat = 11.0
-        let y: CGFloat
-        if statusHeight >= 40.0 {
-            y = max(0.0, statusHeight - height - 2.0)
-        } else {
-            y = statusHeight + 1.0
-        }
-        label.frame = CGRect(
-            x: max(6.0, layout.safeInsets.left + 6.0),
-            y: y,
-            width: 76.0,
-            height: height
-        )
     }
     
     public func getContactsController() -> ViewController? {
@@ -341,12 +210,60 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         }
     
         super.containerLayoutUpdated(layout, transition: transition)
-        self.ghostBaseRamLayout = layout
-        self.ghostBaseLayoutRamLabel()
+        if let label = self.memoryLabel {
+            label.frame = self.memoryLabelFrame(layout)
+            self.view.bringSubviewToFront(label)
+        }
+    }
+
+    private func memoryLabelFrame(_ layout: ContainerViewLayout) -> CGRect {
+        let top = max(layout.statusBarHeight ?? 0, layout.safeInsets.top)
+        return CGRect(x: max(6, layout.safeInsets.left + 6), y: top >= 40 ? top - 13 : top + 1, width: 76, height: 11)
+    }
+
+    func hideMemoryFootprint() {
+        (self.context as? AccountContextImpl)?.jerkgramMemoryText.set(nil)
+        self.memoryLabel?.removeFromSuperview()
+        self.memoryLabel = nil
+        self.memoryDisplay = JerkgramMemoryDisplay()
+    }
+
+    private func updateMemoryColor() {
+        self.memoryLabel?.textColor = self.presentationData.theme.overallDarkAppearance
+            ? UIColor.white.withAlphaComponent(0.78) : UIColor.black.withAlphaComponent(0.68)
+    }
+
+    // Consume the app's existing sample before its logging threshold. No second timer or queued callbacks.
+    func displayMemoryFootprint(_ bytes: Int) {
+        guard let layout = self.validLayout else { return }
+        guard let text = self.memoryDisplay.update(bytes: bytes, time: CACurrentMediaTime()) else { return }
+        if self.memoryLabel == nil {
+            let label = UILabel(frame: self.memoryLabelFrame(layout))
+            label.isUserInteractionEnabled = false
+            label.font = .monospacedDigitSystemFont(ofSize: 8.5, weight: .semibold)
+            self.memoryLabel = label
+            self.updateMemoryColor()
+            self.view.addSubview(label)
+        }
+        self.memoryLabel?.text = text
+        (self.context as? AccountContextImpl)?.jerkgramMemoryText.set(text)
     }
     
+    private func visibleTabs() -> (contacts: Bool, calls: Bool, news: Bool) {
+        let options = JerkgramTabs(account: self.context.account.id.int64)
+        return options.visibility(calls: self.nativeTabs.calls && !jerkgramSettingsIsBotAccount(context: self.context, peer: nil), news: self.nativeTabs.news)
+    }
+
     public func addRootControllers(showCallsTab: Bool, showNewsTab: Bool) {
+        self.nativeTabs = (showCallsTab, showNewsTab)
+        let tabs = self.visibleTabs()
+        if let tabsObserver { NotificationCenter.default.removeObserver(tabsObserver) }
+        self.tabsObserver = NotificationCenter.default.addObserver(forName: JerkgramTabs.changed, object: nil, queue: .main) { [weak self] note in
+            guard let self, (note.object as? Int64) == self.context.account.id.int64 else { return }
+            self.updateRootControllers(showCallsTab: self.nativeTabs.calls, showNewsTab: self.nativeTabs.news)
+        }
         let tabBarController = TabBarControllerImpl(theme: self.presentationData.theme, strings: self.presentationData.strings)
+        tabBarController.currentControllerUpdated = { [weak self] in self?.ambient?.schedule() }
         tabBarController.navigationPresentation = .master
         // The server's killswitch for swipes between tabs: any value turns them off, from the next swipe on.
         tabBarController.swipesBetweenTabsDisabled = { [weak self] in
@@ -370,14 +287,14 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         contactsController.switchToChatsController = {  [weak self] in
             self?.openChatsController(activateSearch: false)
         }
-        if !showNewsTab {
+        if tabs.contacts {
             controllers.append(contactsController)
         }
         
-        if showCallsTab && !UserDefaults.standard.bool(forKey: "jerkgram.BotAccount.\(self.context.account.peerId.toInt64())") {
+        if tabs.calls {
             controllers.append(callListController)
         }
-        if showNewsTab {
+        if tabs.news {
             controllers.append(newsController)
         }
         controllers.append(chatListController)
@@ -412,6 +329,18 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         controllers.append(accountSettingsController)
                 
         let chatsIndex = controllers.firstIndex(where: { $0 === chatListController }) ?? 0
+        tabBarController.bottomAccessory = MusicTabAccessory(context: self.context, list: chatListController, search: { [weak self, weak tabBarController] in
+            guard let self, let tabBarController, self.rootTabController === tabBarController,
+                  let selected = tabBarController.currentController else { return }
+            if let chats = selected as? ChatListController {
+                chats.activateSearch(filter: .chats, query: nil)
+            } else if selected is CallListController || selected is NewsScreen {
+                // In Calls the default tab action starts a new call.
+                self.openChatsController(activateSearch: true)
+            } else {
+                selected.tabBarActivateSearch()
+            }
+        })
         tabBarController.setControllers(controllers, selectedIndex: restoreSettignsController != nil ? (controllers.count - 1) : chatsIndex)
         
         self.contactsController = contactsController
@@ -424,17 +353,19 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     }
         
     public func updateRootControllers(showCallsTab: Bool, showNewsTab: Bool) {
+        self.nativeTabs = (showCallsTab, showNewsTab)
+        let tabs = self.visibleTabs()
         guard let rootTabController = self.rootTabController as? TabBarControllerImpl else {
             return
         }
         var controllers: [ViewController] = []
-        if !showNewsTab {
+        if tabs.contacts {
             controllers.append(self.contactsController!)
         }
-        if showCallsTab && !UserDefaults.standard.bool(forKey: "jerkgram.BotAccount.\(self.context.account.peerId.toInt64())") {
+        if tabs.calls {
             controllers.append(self.callListController!)
         }
-        if showNewsTab, let newsController = self.newsController {
+        if tabs.news, let newsController = self.newsController {
             controllers.append(newsController)
         }
         controllers.append(self.chatListController!)

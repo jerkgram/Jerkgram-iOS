@@ -634,3 +634,9 @@ struct ContactAccessPickerHostingView: View {
     }
 }
 #endif
+
+extension ContactsControllerNode: JerkgramAmbientProviding {
+    var jerkgramAmbientPlane: JerkgramAmbientPlane? {
+        return .canvas(contactListNode.listNode.view)
+    }
+}

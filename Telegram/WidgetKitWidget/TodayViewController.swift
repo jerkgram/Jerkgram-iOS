@@ -19,143 +19,17 @@ import AvatarPlaceholderColors
 
 import GeneratedSources
 
-
-private func jerkgramResolvedApplicationGroupIdentifier(
-    fallback: String
-) -> String {
-    let bundleURL = Bundle.main.bundleURL
-
-    var profileURLs: [URL] = [
-        bundleURL.appendingPathComponent(
-            "embedded.mobileprovision"
-        )
-    ]
-
-    // For an extension:
-    //
-    // Foo.app/PlugIns/Bar.appex
-    //                 ↓
-    // Foo.app/embedded.mobileprovision
-    //
-    // Some signers embed a profile in every .appex,
-    // others only keep the main-app profile. Support both.
-    let possibleContainingAppURL =
-        bundleURL
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-
-    if possibleContainingAppURL.pathExtension == "app" {
-        profileURLs.append(
-            possibleContainingAppURL
-                .appendingPathComponent(
-                    "embedded.mobileprovision"
-                )
-        )
-    }
-
-    var visited = Set<String>()
-
-    for profileURL in profileURLs {
-        if visited.contains(profileURL.path) {
-            continue
-        }
-
-        visited.insert(profileURL.path)
-
-        guard let profileData =
-            try? Data(contentsOf: profileURL)
-        else {
-            continue
-        }
-
-        // A .mobileprovision is CMS-wrapped, but the plist
-        // payload itself is embedded as XML. We only read
-        // that plist; no private Security API is required.
-        let profileText = String(
-            decoding: profileData,
-            as: UTF8.self
-        )
-
-        guard
-            let plistStart = profileText.range(
-                of: "<plist"
-            ),
-            let plistEnd = profileText.range(
-                of: "</plist>",
-                options: [.backwards]
-            ),
-            plistStart.lowerBound
-                < plistEnd.upperBound
-        else {
-            continue
-        }
-
-        let plistText = String(
-            profileText[
-                plistStart.lowerBound
-                ..< plistEnd.upperBound
-            ]
-        )
-
-        guard
-            let plistData = plistText.data(
-                using: .utf8
-            ),
-            let root = try?
-                PropertyListSerialization
-                    .propertyList(
-                        from: plistData,
-                        options: [],
-                        format: nil
-                    ) as? [String: Any],
-            let entitlements =
-                root["Entitlements"]
-                    as? [String: Any],
-            let groups =
-                entitlements[
-                    "com.apple.security.application-groups"
-                ] as? [String]
-        else {
-            continue
-        }
-
-        //
-        // Never trust entitlement array ordering.
-        //
-        // 1. Prefer the normal Telegram-derived fallback
-        //    when the signer actually grants it.
-        //
-        //    the signer-provided App Group whose role suffix
-        //    is ".1".
-        //
-        // 3. A single granted group is unambiguous.
-        //
-        // 4. For an ambiguous multi-group profile with no
-        //    matching role, do not select an arbitrary first
-        //    entry. Try the containing-app profile and then
-        //    fall back to the normal Telegram derivation.
-        let allowedGroups = groups.filter {
-            !$0.isEmpty
-        }
-
-        if allowedGroups.contains(fallback) {
-            return fallback
-        }
-
-        let roleOneGroups = allowedGroups.filter {
-            $0.hasSuffix(".1")
-        }
-
-        if roleOneGroups.count == 1 {
-            return roleOneGroups[0]
-        }
-
-        if allowedGroups.count == 1 {
-            return allowedGroups[0]
-        }
-    }
-
-    return fallback
+// One outcome per requested account, including an exhausted provider.
+// A successful empty transaction is distinct from an unavailable store.
+func widgetAccountResult(_ source: Signal<[ParsedPeer], AccountTransactionError>, wait: Double = 8.0) -> Signal<[ParsedPeer]?, NoError> {
+    return source
+    |> map { Optional($0) }
+    |> `catch` { _ -> Signal<[ParsedPeer]?, NoError> in .single(nil) }
+    |> then(.single(nil))
+    // A provider may neither emit nor complete while the account is closing.
+    // Bound just this read and retain successful results of other accounts.
+    |> timeout(wait, queue: .concurrentDefaultQueue(), alternate: .single(nil))
+    |> take(1)
 }
 
 struct ParsedPeer {
@@ -181,12 +55,38 @@ private extension ParsedPeers {
     }
 }
 
-private var installedSharedLogger = false
+// Two widget families can ask for timelines concurrently. A new
+// TempBox launch id would remove the previous request's scratch.
+private let initializedWidgetRoot = Atomic<String?>(value: nil)
 
-private func setupSharedLogger(rootPath: String, path: String) {
-    if !installedSharedLogger {
-        installedSharedLogger = true
-        Logger.setSharedLogger(Logger(rootPath: rootPath, basePath: path))
+private func initializeWidgetStorage(rootPath: String) -> Bool {
+    let installed = initializedWidgetRoot.modify { existing in
+        if let existing { return existing }
+        EngineTempBox.initializeShared(basePath: rootPath, processType: "widget", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
+        let logsPath = rootPath + "/logs/widget-logs"
+        try? FileManager.default.createDirectory(atPath: logsPath, withIntermediateDirectories: true)
+        Logger.setSharedLogger(Logger(rootPath: logsPath, basePath: logsPath))
+        initializeAccountManagement()
+        return rootPath
+    }
+    return installed == rootPath
+}
+
+struct WidgetPeerSelection {
+    private(set) var peersByAccount: [Int64: Set<Int64>] = [:]
+    private(set) var order: [(Int64, Int64)] = []
+
+    init(identifiers: [String?]) {
+        for case let identifier? in identifiers {
+            guard let separator = identifier.firstIndex(of: ":"),
+                  let account = Int64(identifier[..<separator]),
+                  let peer = Int64(identifier[identifier.index(after: separator)...]),
+                  // PeerId packs 56 id bits and 3 namespace bits. Its
+                  // reserved maximum-namespace zero has no display peer.
+                  peer >= 0, peer >> 59 == 0, peer != 0x7_0000_0000 else { continue }
+            self.peersByAccount[account, default: []].insert(peer)
+            self.order.append((account, peer))
+        }
     }
 }
 
@@ -200,10 +100,6 @@ private let accountAuxiliaryMethods = AccountAuxiliaryMethods(fetchResource: { a
     return .single(nil)
 })
 
-private func rootPathForBasePath(_ appGroupPath: String) -> String {
-    return appGroupPath + "/telegram-data"
-}
-
 @available(iOS 14.0, *)
 private func getCommonTimeline(friends: [Friend]?, in context: TimelineProviderContext, completion: @escaping (Timeline<SimpleEntry>) -> ()) {
     if context.isPreview {
@@ -211,118 +107,50 @@ private func getCommonTimeline(friends: [Friend]?, in context: TimelineProviderC
         return
     }
     
-    let currentDate = Date()
-    let entryDate = Calendar.current.date(byAdding: .hour, value: 0, to: currentDate)!
-    
-    guard let appBundleIdentifier = Bundle.main.bundleIdentifier, let lastDotRange = appBundleIdentifier.range(of: ".", options: [.backwards]) else {
-        completion(Timeline(entries: [SimpleEntry(date: entryDate, contents: .recent)], policy: .atEnd))
+    let entryDate = Date()
+    let selection = WidgetPeerSelection(identifiers: friends?.map { $0.identifier } ?? [])
+    guard !selection.order.isEmpty else {
+        let empty = ParsedPeers(peers: [], updateTimestamp: 0)
+        completion(Timeline(entries: [SimpleEntry(date: entryDate, contents: .peers(empty))], policy: .atEnd))
         return
     }
-    _ = lastDotRange
+    
+    guard let appBundleIdentifier = Bundle.main.bundleIdentifier,
+          let lastDotRange = appBundleIdentifier.range(of: ".", options: [.backwards]),
+          lastDotRange.lowerBound > appBundleIdentifier.startIndex else {
+        completion(SimpleEntry.storageUnavailableTimeline(at: entryDate))
+        return
+    }
     
     let baseAppBundleId = String(appBundleIdentifier[..<lastDotRange.lowerBound])
     
-    
     let appGroupName = jerkgramResolvedApplicationGroupIdentifier(fallback: "group.\(baseAppBundleId)")
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "widget",
-    stage: "profile",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: nil,
-    detail: "selected app-group identifier"
-)
-    
-    let passcodeConfigured = (try? PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))) != nil
+    do {
+        try PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension, keychainScope: appGroupName == "group.\(baseAppBundleId)" ? nil : baseAppBundleId))
+    } catch {
+        completion(SimpleEntry.storageUnavailableTimeline(at: entryDate))
+        return
+    }
     let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "widget",
-    stage: "container",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: maybeAppGroupUrl?.path,
-    detail: "containerURL resolved"
-)
     
-    guard let appGroupUrl = maybeAppGroupUrl, passcodeConfigured else {
-        let message = BuildConfig.jerkgramExtensionBoundarySummary(
-            process: "Widget", stage: "container", path: nil
-        )
-        completion(Timeline(entries: [SimpleEntry(date: entryDate, contents: .diagnostic(message))], policy: .atEnd))
-        return
-    }
-    let classification = BuildConfig.jerkgramExtensionContainerClassification(path: appGroupUrl.path)
-    if classification != "shared" {
-        let message = BuildConfig.jerkgramExtensionBoundarySummary(
-            process: "Widget", stage: "account", path: appGroupUrl.path
-        )
-        completion(Timeline(entries: [SimpleEntry(date: entryDate, contents: .diagnostic(message))], policy: .atEnd))
+    guard let appGroupUrl = maybeAppGroupUrl else {
+        completion(SimpleEntry.storageUnavailableTimeline(at: entryDate))
         return
     }
     
-    let rootPath = rootPathForBasePath(appGroupUrl.path)
-    
-    EngineTempBox.initializeShared(basePath: rootPath, processType: "widget", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
-    
-    let logsPath = rootPath + "/logs/widget-logs"
-    let _ = try? FileManager.default.createDirectory(atPath: logsPath, withIntermediateDirectories: true, attributes: nil)
-    
-    setupSharedLogger(rootPath: logsPath, path: logsPath)
-    
-    initializeAccountManagement()
-    
-    guard let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId) else {
-        completion(Timeline(entries: [SimpleEntry(date: entryDate, contents: .diagnostic("Account storage unavailable; existing data was not reset."))], policy: .atEnd))
+    guard case let .success(rootPath) = preparedAppGroupRoot(appGroupUrl.path),
+          let parameters = BuildConfig.existingDeviceSpecificEncryptionParameters(rootPath),
+          let key = EngineValueBoxEncryptionParameters.Key(data: parameters.key),
+          let salt = EngineValueBoxEncryptionParameters.Salt(data: parameters.salt),
+          initializeWidgetStorage(rootPath: rootPath) else {
+        completion(SimpleEntry.storageUnavailableTimeline(at: entryDate))
         return
     }
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "widget",
-    stage: "root",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: appGroupUrl.path,
-    detail: "telegram-data root ready"
-)
-BuildConfig.jerkgramRecordExtensionDiagnostic(
-    process: "widget",
-    stage: "encryption",
-    appGroupIdentifier: appGroupName,
-    sharedContainerPath: appGroupUrl.path,
-    detail: "encryption parameters ready"
-)
-    let encryptionParameters = EngineValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: EngineValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: EngineValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
-    
-    BuildConfig.jerkgramRecordExtensionDiagnostic(
-        process: "widget",
-        stage: "account",
-        appGroupIdentifier: appGroupName,
-        sharedContainerPath: appGroupUrl.path,
-        detail: "account-backed implementation initialization"
-    )
-    var itemsByAccount: [Int64: [(Int64, Friend)]] = [:]
-    var itemOrder: [(Int64, Int64)] = []
-    if let friends = friends {
-        for item in friends {
-            guard let identifier = item.identifier else {
-                continue
-            }
-            guard let index = identifier.firstIndex(of: ":") else {
-                continue
-            }
-            guard let accountId = Int64(identifier[identifier.startIndex ..< index]) else {
-                continue
-            }
-            guard let peerId = Int64(identifier[identifier.index(after: index)...]) else {
-                continue
-            }
-            if itemsByAccount[accountId] == nil {
-                itemsByAccount[accountId] = []
-            }
-            itemsByAccount[accountId]?.append((peerId, item))
-            itemOrder.append((accountId, peerId))
-        }
-    }
-    
-    var friendsByAccount: [Signal<[ParsedPeer], NoError>] = []
-    for (accountId, items) in itemsByAccount {
-        friendsByAccount.append(accountTransaction(rootPath: rootPath, id: AccountRecordId(rawValue: accountId), encryptionParameters: encryptionParameters, isReadOnly: true, useCopy: false, transaction: { postbox, transaction -> [ParsedPeer] in
+    let encryptionParameters = EngineValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: key, salt: salt)
+
+    var friendsByAccount: [Signal<[ParsedPeer]?, NoError>] = []
+    for (accountId, items) in selection.peersByAccount {
+        friendsByAccount.append(widgetAccountResult(accountTransaction(rootPath: rootPath, id: AccountRecordId(rawValue: accountId), encryptionParameters: encryptionParameters, isReadOnly: true, useCopy: false, removeDatabaseOnError: false, transaction: { postbox, transaction -> [ParsedPeer] in
             guard let state = transaction.getState() as? AuthorizedAccountState else {
                 return []
             }
@@ -330,7 +158,7 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             var result: [ParsedPeer] = []
             let availableReplyColors = currentAvailableColorOptions(transaction: transaction, scope: .replies)
             
-            for (peerId, _) in items {
+            for peerId in items {
                 guard let peer = transaction.getPeer(EnginePeer.Id(peerId)) else {
                     continue
                 }
@@ -384,26 +212,25 @@ BuildConfig.jerkgramRecordExtensionDiagnostic(
             }
             
             return result
-        })
-        |> `catch` { _ -> Signal<[ParsedPeer], NoError> in
-            return .single([])
-        })
+        })))
     }
     
-    let _ = combineLatest(friendsByAccount).start(next: { allPeers in
-        var orderedPeers: [ParsedPeer] = []
-        
-        outer: for (accountId, peerId) in itemOrder {
-            for peerSet in allPeers {
-                for peer in peerSet {
-                    if peer.accountId == accountId && peer.peer.id == peerId {
-                        orderedPeers.append(peer)
-                        continue outer
-                    }
-                }
+    let _ = (combineLatest(friendsByAccount) |> take(1)).start(next: { results in
+        let allPeers = results.compactMap { $0 }
+        if allPeers.count < results.count && allPeers.allSatisfy({ $0.isEmpty }) {
+            completion(SimpleEntry.storageUnavailableTimeline(at: entryDate))
+            return
+        }
+        // A peer id is not unique across accounts. Respect the configured
+        // order (including repeats) without scanning every result for each row.
+        var byAccount: [Int64: [Int64: ParsedPeer]] = [:]
+        for peers in allPeers {
+            for peer in peers {
+                byAccount[peer.accountId, default: [:]][peer.peer.id] = peer
             }
         }
-        
+        let orderedPeers = selection.order.compactMap { account, peer in byAccount[account]?[peer] }
+
         let result = ParsedPeers(peers: orderedPeers, updateTimestamp: Int32(Date().timeIntervalSince1970))
         completion(Timeline(entries: [SimpleEntry(date: entryDate, contents: .peers(result))], policy: .atEnd))
     })
@@ -454,20 +281,44 @@ struct AvatarsProvider: IntentTimelineProvider {
 struct SimpleEntry: TimelineEntry {
     enum Contents {
         case recent
+        case storageUnavailable
         case preview
         case peers(ParsedPeers)
-        case diagnostic(String)
     }
     
     let date: Date
     let contents: Contents
+
+    static func storageUnavailableTimeline(at date: Date) -> Timeline<SimpleEntry> {
+        return Timeline(entries: [SimpleEntry(date: date, contents: .storageUnavailable)], policy: .atEnd)
+    }
 }
 
 enum PeersWidgetData {
     case empty
+    case storageUnavailable
     case preview
     case peers(ParsedPeers)
-    case diagnostic(String)
+}
+
+// Both widget families render a fixed category. No paths, identifiers or
+// untrusted error descriptions enter the timeline or the widget snapshot.
+@available(iOSApplicationExtension 14.0, iOS 14.0, *)
+private struct StorageUnavailableView: View {
+    @Environment(\.locale) private var locale
+    var body: some View {
+        VStack(spacing: 8.0) {
+            Image(systemName: "exclamationmark.triangle")
+                .accessibilityHidden(true)
+            Text("Jerkgram")
+                .font(.headline)
+            Text(verbatim: StorageUnavailableText.message(language: self.locale.identifier))
+                .font(.caption)
+                .multilineTextAlignment(.center)
+        }
+        .padding(12.0)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 }
 
 @available(iOSApplicationExtension 14.0, iOS 14.0, *)
@@ -487,22 +338,6 @@ struct AvatarItemView: View {
                     .frame(width: itemSize, height: itemSize)
             }
         }
-    }
-}
-
-@available(iOSApplicationExtension 14.0, iOS 14.0, *)
-private struct JerkgramWidgetDiagnosticView: View {
-    let message: String
-    var body: some View {
-        VStack(spacing: 8.0) {
-            Image(systemName: "exclamationmark.triangle")
-            Text("Jerkgram")
-                .font(.headline)
-            Text(String(message.prefix(240)))
-                .font(.caption)
-                .multilineTextAlignment(.center)
-        }
-        .padding(12.0)
     }
 }
 
@@ -938,19 +773,21 @@ struct WidgetView: View {
     }
     
     var body: some View {
-        GeometryReader(content: { geometry in
-            if case let .diagnostic(message) = data {
-                JerkgramWidgetDiagnosticView(message: message)
+        Group {
+            if case .storageUnavailable = data {
+                StorageUnavailableView()
             } else {
-                VStack(alignment: .center, spacing: 0.0, content: {
-                chatContentView(0, size: geometry.size)
-                chatSeparatorView(size: geometry.size)
-                chatContentView(1, size: geometry.size)
-                chatUpdateView(size: geometry.size)
+                GeometryReader(content: { geometry in
+                    VStack(alignment: .center, spacing: 0.0, content: {
+                        chatContentView(0, size: geometry.size)
+                        chatSeparatorView(size: geometry.size)
+                        chatContentView(1, size: geometry.size)
+                        chatUpdateView(size: geometry.size)
+                    })
                 })
+                .padding(0.0)
             }
-        })
-        .padding(0.0)
+        }
         .unredacted()
         .widgetBackground(Rectangle().foregroundColor(getBackgroundColor()))
     }
@@ -1047,26 +884,26 @@ struct AvatarsWidgetView: View {
     
     var body: some View {
         Group {
-            if case let .diagnostic(message) = data {
-                JerkgramWidgetDiagnosticView(message: message)
+            if case .storageUnavailable = data {
+                StorageUnavailableView()
             } else {
                 VStack(alignment: .center, spacing: 18.0, content: {
-            HStack(alignment: .center, spacing: nil, content: {
-                ForEach(0 ..< 4, id: \.self) { index in
-                    itemView(index: index)
-                    if index != 3 {
-                        Spacer()
-                    }
-                }
-            })
-            HStack(alignment: .center, spacing: nil, content: {
-                ForEach(0 ..< 4, id: \.self) { index in
-                    itemView(index: 4 + index)
-                    if index != 3 {
-                        Spacer()
-                    }
-                }
-            })
+                    HStack(alignment: .center, spacing: nil, content: {
+                        ForEach(0 ..< 4, id: \.self) { index in
+                            itemView(index: index)
+                            if index != 3 {
+                                Spacer()
+                            }
+                        }
+                    })
+                    HStack(alignment: .center, spacing: nil, content: {
+                        ForEach(0 ..< 4, id: \.self) { index in
+                            itemView(index: 4 + index)
+                            if index != 3 {
+                                Spacer()
+                            }
+                        }
+                    })
                 })
                 .padding(EdgeInsets(top: 10.0, leading: 10.0, bottom: 10.0, trailing: 10.0))
             }
@@ -1081,7 +918,6 @@ private let buildConfig: BuildConfig = {
     guard let lastDotRange = appBundleIdentifier.range(of: ".", options: [.backwards]) else {
         preconditionFailure()
     }
-    _ = lastDotRange
     let baseAppBundleId = String(appBundleIdentifier[..<lastDotRange.lowerBound])
     
     let buildConfig = BuildConfig(baseAppBundleId: baseAppBundleId)
@@ -1093,12 +929,12 @@ func getWidgetData(contents: SimpleEntry.Contents) -> PeersWidgetData {
     switch contents {
     case .recent:
         return .empty
+    case .storageUnavailable:
+        return .storageUnavailable
     case .preview:
         return .preview
     case let .peers(peers):
         return .peers(peers)
-    case let .diagnostic(message):
-        return .diagnostic(message)
     }
 }
 
@@ -1107,7 +943,7 @@ struct Static_Widget: Widget {
     private let kind: String = "Static_Widget"
 
     public var body: some WidgetConfiguration {
-        let presentationData = WidgetPresentationData.getForExtension()
+        let presentationData = WidgetPresentationData.getForExtension(resolveGroup: jerkgramResolvedApplicationGroupIdentifier(fallback:))
         
         if #available(iOSApplicationExtension 15.0, iOS 15.0, *) {
             return IntentConfiguration(kind: kind, intent: SelectFriendsIntent.self, provider: Provider(), content: { entry in
@@ -1133,7 +969,7 @@ struct Static_AvatarsWidget: Widget {
     private let kind: String = "Static_AvatarsWidget"
 
     public var body: some WidgetConfiguration {
-        let presentationData = WidgetPresentationData.getForExtension()
+        let presentationData = WidgetPresentationData.getForExtension(resolveGroup: jerkgramResolvedApplicationGroupIdentifier(fallback:))
         
         if #available(iOSApplicationExtension 15.0, iOS 15.0, *) {
             return IntentConfiguration(kind: kind, intent: SelectAvatarFriendsIntent.self, provider: AvatarsProvider(), content: { entry in

@@ -77,12 +77,58 @@ public struct JerkgramLocalAppearanceBackup: Codable, Equatable {
         return value.isValid ? value : nil
     }
 
+    // A transfer replaces the complete style only after confirming the exact
+    // observed version. Revision belongs to the destination Postbox.
+    func replacing(_ previous: JerkgramLocalAppearanceSettings) -> JerkgramLocalAppearanceSettings? {
+        guard previous.isValid, var value = self.restored(recordId: previous.owner, accountPeerId: previous.peer,
+            testing: previous.testing, revision: previous.revision) else { return nil }
+        if value == previous { return previous }
+        guard previous.revision < Int64.max else { return nil }
+        value.revision += 1
+        return value
+    }
+
     public static func decode(_ data: Data, accountPeerId: Int64, testing: Bool) throws -> JerkgramLocalAppearanceBackup {
         guard data.count <= 16384 else { throw CocoaError(.fileReadTooLarge) }
+        let keys: Set<String> = ["version", "accountPeerId", "testing", "enabled", "emojiEnabled",
+            "emojiFileId", "emojiExpiration", "colorsEnabled", "nameColor", "profileColor", "replyEmoji", "profileEmoji"]
+        guard let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(fields.keys).isSubset(of: keys) else { throw CocoaError(.fileReadCorruptFile) }
         let backup = try JSONDecoder().decode(Self.self, from: data)
         guard backup.restored(recordId: 0, accountPeerId: accountPeerId, testing: testing, revision: 0) != nil else {
             throw CocoaError(.fileReadCorruptFile)
         }
         return backup
+    }
+}
+
+extension JerkgramLocalAppearanceSettings {
+    func applying(_ desired: Self, replacing before: Self) -> Self? {
+        guard self.isValid, desired.isValid, before.isValid,
+              before.owner == self.owner, before.peer == self.peer, before.testing == self.testing,
+              desired.owner == self.owner, desired.peer == self.peer, desired.testing == self.testing,
+              self.revision >= before.revision, desired.revision == before.revision, desired.enabled == before.enabled else { return nil }
+        var next = self
+        func apply<Value: Equatable>(_ key: WritableKeyPath<Self, Value>) -> Bool {
+            let old = before[keyPath: key]
+            let target = desired[keyPath: key]
+            if old != target {
+                guard next[keyPath: key] == old || next[keyPath: key] == target else { return false }
+                next[keyPath: key] = target
+            }
+            return true
+        }
+        // An expiration belongs to its exact emoji, never to a later selection.
+        if desired.emojiFileId != before.emojiFileId || desired.emojiExpiration != before.emojiExpiration {
+            guard self.emojiFileId == before.emojiFileId, self.emojiExpiration == before.emojiExpiration else { return nil }
+            next.emojiFileId = desired.emojiFileId
+            next.emojiExpiration = desired.emojiExpiration
+        }
+        guard apply(\.emojiEnabled), apply(\.colorsEnabled), apply(\.nameColor), apply(\.profileColor),
+              apply(\.replyEmoji), apply(\.profileEmoji) else { return nil }
+        if next == self { return self }
+        guard next.revision < Int64.max else { return nil }
+        next.revision += 1
+        return next
     }
 }

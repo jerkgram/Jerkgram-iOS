@@ -152,6 +152,10 @@ public enum MediaQualityPreset: Int32 {
     case passthrough
     case quality
 
+    // Decode only. Pending uploads already store the declared dimensions
+    // separately from the conversion recipe. Never select this for a new edit.
+    case queuedRoundVideo720 = 15
+
     var hasAudio: Bool {
         switch self {
         case .animation, .profileLow, .profile, .profileHigh, .profileVeryHigh, .sticker:
@@ -175,6 +179,8 @@ public enum MediaQualityPreset: Int32 {
             return 1920.0
         case .videoMessage:
             return VideoMessageExportSettings.maximumDimension
+        case .queuedRoundVideo720:
+            return 720.0
         case .profileLow:
             return 720.0
         case .profile, .profileHigh, .profileVeryHigh:
@@ -200,6 +206,8 @@ public enum MediaQualityPreset: Int32 {
             return 6600
         case .videoMessage:
             return 1200
+        case .queuedRoundVideo720:
+            return 1900
         case .profileLow:
             return 1100
         case .profile:
@@ -219,7 +227,7 @@ public enum MediaQualityPreset: Int32 {
         switch self {
         case .compressedVeryLow, .compressedLow:
             return 32
-        case .compressedMedium, .compressedHigh, .compressedVeryHigh, .videoMessage:
+        case .compressedMedium, .compressedHigh, .compressedVeryHigh, .videoMessage, .queuedRoundVideo720:
             return 64
         default:
             return 0
@@ -279,6 +287,27 @@ public enum MediaCropOrientation: Int32 {
 }
 
 public final class MediaEditorValues: Codable, Equatable, CustomStringConvertible {
+    // Ephemeral export metadata. Only populated for a tagged gallery round,
+    // from the actual source asset on every fetch, including upload retries.
+    private(set) var jgRoundTrack: (rotation: TextureRotation, mirrored: Bool)?
+
+    static func jgRoundOrientation(_ t: CGAffineTransform) -> (rotation: TextureRotation, mirrored: Bool) {
+        // Decompose the track into a quarter turn followed by an upright X
+        // reflection. Translation is implicit in the texture's normalized UVs.
+        let reflected = t.a * t.d - t.b * t.c < 0
+        if abs(t.b) > abs(t.a) {
+            return (t.b > 0 ? .rotate90Degrees : .rotate270Degrees, reflected)
+        }
+        return ((t.a < 0) != reflected ? .rotate180Degrees : .rotate0Degrees, reflected)
+    }
+
+    public func jgPrepareGalleryRound(asset: AVAsset) {
+        guard self.qualityPreset == .videoMessage, let track = asset.tracks(withMediaType: .video).first else {
+            return
+        }
+        self.jgRoundTrack = Self.jgRoundOrientation(track.preferredTransform)
+    }
+
     public static func == (lhs: MediaEditorValues, rhs: MediaEditorValues) -> Bool {
         if lhs.peerId != rhs.peerId {
             return false
@@ -2009,23 +2038,37 @@ public func mediaEditorImageExportDuration(values: MediaEditorValues) -> Double 
 }
 
 public func chatMediaEditorValues(peerId: EnginePeer.Id, originalDimensions: PixelDimensions, qualityPreset: MediaQualityPreset, videoIsMirrored: Bool = false) -> MediaEditorValues {
+    return makeChatMediaEditorValues(peerId: peerId, originalDimensions: originalDimensions, qualityPreset: qualityPreset, videoIsMirrored: videoIsMirrored, cropRect: nil, trimRange: nil, videoVolume: 1.0)
+}
+
+public extension MediaEditorValues {
+    /// Keep a recorded square distinct from a gallery crop on trim or conversion.
+    static func recordedRound(peerId: EnginePeer.Id, dimensions: PixelDimensions, trimRange: Range<Double>?) -> MediaEditorValues {
+        return makeChatMediaEditorValues(
+            peerId: peerId, originalDimensions: dimensions, qualityPreset: .videoMessage,
+            videoIsMirrored: false, cropRect: CGRect(origin: .zero, size: dimensions.cgSize), trimRange: trimRange, videoVolume: nil
+        )
+    }
+}
+
+private func makeChatMediaEditorValues(peerId: EnginePeer.Id, originalDimensions: PixelDimensions, qualityPreset: MediaQualityPreset, videoIsMirrored: Bool, cropRect: CGRect?, trimRange: Range<Double>?, videoVolume: CGFloat?) -> MediaEditorValues {
     return MediaEditorValues(
         peerId: peerId,
         originalDimensions: originalDimensions,
         cropOffset: .zero,
-        cropRect: nil,
+        cropRect: cropRect,
         cropScale: 1.0,
         cropRotation: 0.0,
         cropMirroring: videoIsMirrored,
         cropOrientation: nil,
         cropPerspective: .zero,
         gradientColors: nil,
-        videoTrimRange: nil,
+        videoTrimRange: trimRange,
         videoBounce: false,
         videoIsMuted: false,
         videoIsFullHd: false,
         videoIsMirrored: videoIsMirrored,
-        videoVolume: 1.0,
+        videoVolume: videoVolume,
         additionalVideoPath: nil,
         additionalVideoIsDual: false,
         additionalVideoMirroringChanges: [],
@@ -2068,11 +2111,23 @@ private struct VideoMessageExportSettings {
     let dimensions: CGSize
     let bitrateKbps: Int
 
-    init(sourceSize: CGSize, cropSize: CGSize, rotateSideward: Bool) {
+    init(sourceSize: CGSize, cropSize: CGSize, rotateSideward: Bool, gallerySquare: Bool = false, preset: MediaQualityPreset = .videoMessage) {
+        if gallerySquare {
+            // Do not divide by a fractional pinch size and multiply back.
+            // Rounding down twice can produce a 192x191 H.264 surface.
+            let side = floor(min(Self.maximumDimension, cropSize.width) / 16.0) * 16.0
+            self.dimensions = CGSize(width: side, height: side)
+            self.bitrateKbps = side <= 400.0 ? 1000 : 1200
+            return
+        }
+        // Recreate a pending export at the size already stored in the queue.
+        let queued = preset == .queuedRoundVideo720
+            && min(sourceSize.width, sourceSize.height, cropSize.width, cropSize.height) >= preset.maximumDimensions
+        let limit = queued ? preset.maximumDimensions : Self.maximumDimension
         // A quality ceiling must never enlarge a legacy recording or a smaller crop.
         let scale = min(
             1.0,
-            Self.maximumDimension / max(cropSize.width, cropSize.height),
+            limit / max(cropSize.width, cropSize.height),
             sourceSize.width / cropSize.width,
             sourceSize.height / cropSize.height
         )
@@ -2080,7 +2135,7 @@ private struct VideoMessageExportSettings {
             cropSize: CGSize(width: cropSize.width * scale, height: cropSize.height * scale),
             rotateSideward: rotateSideward
         )
-        self.bitrateKbps = max(self.dimensions.width, self.dimensions.height) <= 400.0 ? 1000 : 1200
+        self.bitrateKbps = queued ? preset.videoBitrateKbps : (max(self.dimensions.width, self.dimensions.height) <= 400.0 ? 1000 : 1200)
     }
 }
 
@@ -2134,8 +2189,9 @@ public func recommendedVideoExportConfiguration(values: MediaEditorValues, durat
         let cropSize = values.cropRect.flatMap { $0.isEmpty ? nil : $0.size } ?? sourceSize
         let rotateSideward = values.cropOrientation?.isSideward ?? false
         let resultSize: CGSize
-        if qualityPreset == .videoMessage {
-            let settings = VideoMessageExportSettings(sourceSize: sourceSize, cropSize: cropSize, rotateSideward: rotateSideward)
+        if qualityPreset == .videoMessage || qualityPreset == .queuedRoundVideo720 {
+            if qualityPreset == .queuedRoundVideo720 { frameRate = min(frameRate, 30) }
+            let settings = VideoMessageExportSettings(sourceSize: sourceSize, cropSize: cropSize, rotateSideward: rotateSideward, gallerySquare: values.jgRoundTrack != nil, preset: qualityPreset)
             resultSize = settings.dimensions
             videoBitrate = settings.bitrateKbps
         } else {

@@ -21,8 +21,11 @@ struct ChatListV2PageUpdate {
     let entries: [ChatListNodeEntry]
     /// The root's history preload: the top 30 chats when the window is at the top (`ChatListNode.fillPreloadItems`).
     let preloadItems: [ChatHistoryPreloadItem]
-    /// Each row's chat list index, for moving the window; nil for rows that are not chats.
+    /// Display order for locating keyboard selections.
     let chatIndices: [EngineChatList.Item.Index?]
+    /// Native order for moving the Postbox window. Shares storage with
+    /// chatIndices unless a previous group message changed the display order.
+    let windowIndices: [EngineChatList.Item.Index?]
     /// More rows above the array (newer) / below it (older).
     let hasLater: Bool
     let hasEarlier: Bool
@@ -202,7 +205,8 @@ final class ChatListV2PageData {
         self.interactionHost = interactionHost
 
         let accountPeerId = context.account.peerId
-        let account = context.account
+        let viewProcessingQueue = self.queue
+        let mode: ChatListNodeMode = interactionHost.mode
         // Each view with the request it answers (and so the folder definition it was read with).
         let views = self.locationRequest.get()
         |> mapToSignal { request -> Signal<(ChatListNodeViewUpdate, Request), NoError> in
@@ -213,7 +217,7 @@ final class ChatListV2PageData {
                 navigationCount = count
             }
             #endif
-            let view = chatListViewForLocation(chatListLocation: location, location: request.location, account: account, shouldLoadCanMessagePeer: false, unreadOnly: request.unreadOnly, navigationCount: navigationCount)
+            let view = chatListPageViewForLocation(chatListLocation: location, location: request.location, context: context, mode: mode, queue: viewProcessingQueue, unreadOnly: request.unreadOnly, navigationCount: navigationCount)
             |> map { update -> (ChatListNodeViewUpdate, Request) in
                 return (update, request)
             }
@@ -264,7 +268,6 @@ final class ChatListV2PageData {
         } else {
             isMainTab = false
         }
-        let mode: ChatListNodeMode = interactionHost.mode
         if isMainTab && !isSideList {
             // `ChatListNode.updateIsMainTabDisposable` (CLN:2170-2175).
             let _ = context.engine.privacy.cleanupSessionReviews().startStandalone()
@@ -348,14 +351,14 @@ final class ChatListV2PageData {
         } else {
             contacts = .single([])
         }
-        let extras = combineLatest(sideListParentPeer, displayArchiveIntro, contacts)
+        let extras = combineLatest(sideListParentPeer, displayArchiveIntro, contacts, context.account.jerkgramOptions.showDeletedChanges)
 
         let animationHistory = ChatListV2AnimationHistory()
         let rowRefresh = ChatListV2RowRefresh<ChatListV2RowRefreshInputs>()
         let removingItemId = interactionHost.removingItemId
         self.disposable = (combineLatest(queue: self.queue, views, hideArchivedFolderByDefault, interactionHost.statePromise.get(), self.sideInsets.get(), chatListFilters, accountIsPremium, extras)
         |> map { [weak interactionHost] viewAndRequest, hideArchivedFolderByDefault, state, sideInsets, chatListFilters, isPremium, extras -> (ChatListV2PageUpdate, Request)? in
-            let (sideListParentPeer, displayArchiveIntro, contacts) = extras
+            let (sideListParentPeer, displayArchiveIntro, contacts, showDeleted) = extras
             guard let interaction = interactionHost?.interaction else {
                 return nil
             }
@@ -376,12 +379,13 @@ final class ChatListV2PageData {
             // The entries run bottom to top (ListView's index order); the list's array is top to bottom.
             let displayEntries = Array(entries.reversed())
             // The folders (their tags) and Premium changing lays every row out again (CLN's `forceAllUpdated`).
-            let refreshRevision = rowRefresh.revision(for: ChatListV2RowRefreshInputs(chatListFilters: chatListFilters, isPremium: isPremium))
+            let refreshRevision = rowRefresh.revision(for: ChatListV2RowRefreshInputs(chatListFilters: chatListFilters, isPremium: isPremium, showDeleted: showDeleted))
             let listItems = chatListNodeItems(context: context, nodeInteraction: interaction, location: location, isPremium: isPremium, filterData: filterData, chatListFilters: chatListFilters, mode: mode, entries: displayEntries, presentationData: state.presentationData)
             var items: [CoreListItem] = []
             items.reserveCapacity(displayEntries.count)
             var chatIndices: [EngineChatList.Item.Index?] = []
             chatIndices.reserveCapacity(displayEntries.count)
+            var hasPreviousPreview = false
             for index in 0 ..< displayEntries.count {
                 let neighbors = ListViewItemNeighbors(
                     previous: index > 0 ? listItems[index - 1].neighborDescriptor : nil,
@@ -392,6 +396,9 @@ final class ChatListV2PageData {
                 switch entry {
                 case let .PeerEntry(data):
                     chatIndices.append(data.index)
+                    if case let .index(order) = entry.sortIndex, order != data.index {
+                        hasPreviousPreview = true
+                    }
                 case let .GroupReferenceEntry(data):
                     chatIndices.append(data.index)
                 default:
@@ -430,7 +437,8 @@ final class ChatListV2PageData {
                 topFillColor = state.presentationData.theme.chatList.pinnedItemBackgroundColor
             }
 
-            return (ChatListV2PageUpdate(items: items, entries: displayEntries, preloadItems: preloadItems, chatIndices: chatIndices, hasLater: update.list.hasLater, hasEarlier: update.list.hasEarlier, emptyState: emptyState, isAnimated: isAnimated, topFillColor: topFillColor), request)
+            let windowIndices = hasPreviousPreview ? chatListV2WindowIndices(chatIndices) : chatIndices
+            return (ChatListV2PageUpdate(items: items, entries: displayEntries, preloadItems: preloadItems, chatIndices: chatIndices, windowIndices: windowIndices, hasLater: update.list.hasLater, hasEarlier: update.list.hasEarlier, emptyState: emptyState, isAnimated: isAnimated, topFillColor: topFillColor), request)
         }
         |> deliverOnMainQueue).startStrict(next: { [weak self] updateAndRequest in
             guard let self, let (update, request) = updateAndRequest else {
@@ -723,6 +731,11 @@ final class ChatListV2PageData {
         }
     }
 
+    func numberedChats() -> Signal<[(index: EngineChatList.Item.Index, peer: EnginePeer?)], NoError> {
+        let hasTop = !self.isRequestPending && self.current?.hasLater == false
+        return chatListNumberedChats(top: hasTop ? self.current?.entries : nil, location: self.location, context: self.context, mode: self.interactionHost.mode, queue: self.queue, filter: self.filter, unreadOnly: self.isUnreadOnly)
+    }
+
     /// A window around the chat nearest to the display index.
     func request(_ request: ChatListV2WindowRequest) {
         guard let current = self.current else {
@@ -730,7 +743,7 @@ final class ChatListV2PageData {
         }
         switch request {
         case let .around(displayIndex):
-            guard let index = chatListV2NearestChatIndex(current.chatIndices, around: displayIndex) else {
+            guard let index = chatListV2NearestChatIndex(current.windowIndices, around: displayIndex) else {
                 return
             }
             Logger.shared.log("ChatListV2", "window around=\(displayIndex) count=\(current.items.count)")
@@ -750,6 +763,30 @@ final class ChatListV2PageData {
     func requestTop() -> Bool {
         return self.setLocationRequest(.initial(count: ChatListV2Window.initialCount, filter: self.filter))
     }
+}
+
+/// A group moved to the bottom by an older preview can still have the
+/// newest native index. Using that row as a bottom anchor fetches the wrong
+/// window. Restore only the unpinned chat slots, retaining gaps and headers.
+private func chatListV2WindowIndices(_ indices: [EngineChatList.Item.Index?]) -> [EngineChatList.Item.Index?] {
+    var native: [EngineChatList.Item.Index] = []
+    var reordered = false
+    for case let .chatList(index)? in indices where index.pinningIndex == nil {
+        let value = EngineChatList.Item.Index.chatList(index)
+        if let last = native.last, last < value {
+            reordered = true
+        }
+        native.append(value)
+    }
+    guard reordered else { return indices }
+    native.sort()
+    var result = indices
+    for (row, index) in indices.enumerated() {
+        if case let .chatList(index)? = index, index.pinningIndex == nil {
+            result[row] = native.removeLast()
+        }
+    }
+    return result
 }
 
 private func chatListV2NearestChatIndex(_ indices: [EngineChatList.Item.Index?], around displayIndex: Int) -> EngineChatList.Item.Index? {
@@ -780,6 +817,7 @@ private struct ChatListV2RowContent: Equatable {
 private struct ChatListV2RowRefreshInputs: Equatable {
     let chatListFilters: [ChatListFilter]?
     let isPremium: Bool
+    let showDeleted: Bool
 }
 
 /// The rows' left and right insets.

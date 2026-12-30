@@ -264,6 +264,19 @@ final class ViewTracker {
                 pipe.putNext(PeerView(mutableView))
             }
         }
+        self.refreshPeerDataValidation(postbox: postbox)
+    }
+
+    // Revalidate live access checks and short-lived paged reads. Avoid
+    // refreshing histories and other combined views on every external write.
+    private func refreshPeerDataValidation(postbox: PostboxImpl) {
+        for (combined, pipe) in self.combinedViews.copyItems() {
+            var changed = false
+            for case let validation as MutableExternalAccessView in combined.views.values {
+                if validation.refreshDueToExternalTransaction(postbox: postbox) { changed = true }
+            }
+            if changed { pipe.putNext(combined.immutableView()) }
+        }
     }
     
     func updateViews(postbox: PostboxImpl, currentTransaction: Transaction, transaction: PostboxTransaction) {

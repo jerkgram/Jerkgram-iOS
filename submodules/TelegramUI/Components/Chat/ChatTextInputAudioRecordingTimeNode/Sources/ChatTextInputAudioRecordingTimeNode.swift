@@ -19,7 +19,7 @@ private final class ChatTextInputAudioRecordingTimeNodeParameters: NSObject {
     }
 }
 
-private let textFont = Font.with(size: 15.0, design: .camera)
+private var textFont: UIFont { Font.cameraLabel(size: 15.0) }
 
 public final class ChatTextInputAudioRecordingTimeNode: ASDisplayNode {
     private let textNode: TextNode

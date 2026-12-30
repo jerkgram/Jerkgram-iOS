@@ -11,8 +11,8 @@ import ComponentFlow
 import ComponentDisplayAdapters
 import MultilineTextComponent
 
-private let titleFont = Font.semibold(17.0)
-private let dateFont = Font.regular(12.0)
+private var titleFont: UIFont { Font.semibold(17.0) }
+private var dateFont: UIFont { Font.regular(12.0) }
 
 /// The title's geometry in its own coordinates: the pill (author and date) and, under the title's bounds, the album
 /// title's tag, centred on one axis. The title is as wide as the wider of the two (a hidden tag counts for nothing) and

@@ -1370,7 +1370,7 @@ final class GiftStoreScreenComponent: Component {
             guard let component = self.component, let starsContext = component.context.starsContext, let controller = self.environment?.controller() else {
                 return
             }
-            let tonBalance = JerkgramLocalGramBalance.visualBalance(accountPeerId: component.context.account.peerId.toInt64()) ?? self.gramsBalance ?? 0
+            let tonBalance = JerkgramLocalGramBalance.visualBalance(accountPeerId: component.context.account.jerkgramPreferenceId) ?? self.gramsBalance ?? 0
             if tonBalance == 0 {
                 let starsController = component.context.sharedContext.makeStarsTransactionsScreen(context: component.context, starsContext: starsContext)
                 controller.push(starsController)
@@ -1383,18 +1383,18 @@ final class GiftStoreScreenComponent: Component {
             
             let items: Signal<[ContextMenuItem], NoError> = combineLatest(
                 queue: Queue.mainQueue(),
-                starsContext.state,
-                JerkgramLocalGramBalance.displayedBalance(accountPeerId: component.context.account.peerId.toInt64(), native: giftGramsBalance(context: component.context))
+                JerkgramLocalStarsBalance.amounts(accountPeerId: component.context.account.jerkgramPreferenceId, native: starsContext.state |> map { $0?.balance ?? .zero }),
+                JerkgramLocalGramBalance.presentation(accountPeerId: component.context.account.jerkgramPreferenceId, native: giftGramsBalance(context: component.context))
             )
             |> take(1)
             |> map { [weak self] starsState, tonBalance -> [ContextMenuItem] in
-                let starsBalance = starsState?.balance ?? .zero
+                let starsBalance = starsState.displayed
                 
                 var items: [ContextMenuItem] = []
                 
                 items.append(.action(ContextMenuActionItem(
                     text: presentationData.strings.Gift_Store_Balance_MyStars,
-                    textLayout: .secondLineWithValue(formatStarsAmountText(starsBalance, dateTimeFormat: presentationData.dateTimeFormat)),
+                    textLayout: .secondLineWithValue(formatStarsAmountText(starsBalance, dateTimeFormat: presentationData.dateTimeFormat, exact: starsState.local != nil)),
                     icon: { theme in return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Stars"), color: theme.contextMenu.primaryColor) },
                     action: { [weak self] _, f in
                         f(.dismissWithoutContent)
@@ -1410,7 +1410,7 @@ final class GiftStoreScreenComponent: Component {
                 
                 items.append(.action(ContextMenuActionItem(
                     text: presentationData.strings.Gift_Store_Balance_MyTon,
-                    textLayout: .secondLineWithValue(formatTonAmountText(tonBalance, dateTimeFormat: presentationData.dateTimeFormat)),
+                    textLayout: .secondLineWithValue(formatTonAmountText(tonBalance.displayed, dateTimeFormat: presentationData.dateTimeFormat, maxDecimalPositions: tonBalance.local == nil ? 2 : nil)),
                     icon: { theme in return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Ton"), color: theme.contextMenu.primaryColor) },
                     action: { [weak self] _, f in
                         f(.dismissWithoutContent)

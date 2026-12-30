@@ -12,7 +12,7 @@ private let glassColor = UIColor(rgb: 0x25272e, alpha: 0.72)
 /// in-call message rows use. At most `maxVisibleLines` lines show; the newest text stays at the bottom and older lines
 /// leave through the top under a short fade. Never given `.hidden`: the screen removes it instead.
 final class VideoChatCaptionsComponent: Component {
-    static let font = Font.regular(16.0)
+    static var font: UIFont { Font.regular(16.0) }
     static let maxVisibleLines: Int = 3
     static let fadeHeight: CGFloat = 12.0
     static let insets = UIEdgeInsets(top: 8.0, left: 14.0, bottom: 8.0, right: 14.0)

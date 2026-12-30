@@ -11,6 +11,10 @@ protocol PeerInfoScreenItem: AnyObject {
 }
 
 class PeerInfoScreenItemNode: ASDisplayNode, AccessibilityFocusableNode {
+    // The section owns its material and clipping. A child keeps its normal
+    // separator geometry, but must not paint opaque corners over that layer.
+    var sectionOwnsBackground = false
+
     var bringToFrontForHighlight: (() -> Void)?
     
     func update(context: AccountContext, width: CGFloat, safeInsets: UIEdgeInsets, presentationData: PresentationData, item: PeerInfoScreenItem, topItem: PeerInfoScreenItem?, bottomItem: PeerInfoScreenItem?, hasCorners: Bool, transition: ContainedViewLayoutTransition) -> CGFloat {

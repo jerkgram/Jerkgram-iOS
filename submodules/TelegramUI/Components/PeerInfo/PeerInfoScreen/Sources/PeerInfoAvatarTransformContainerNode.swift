@@ -13,14 +13,12 @@ import AvatarVideoNode
 import SwiftSignalKit
 import TelegramUniversalVideoContent
 import PeerInfoAvatarListNode
-import PeerInfoData
 import TelegramCore
 import EmojiStatusComponent
 import GalleryUI
 import HierarchyTrackingLayer
 
 final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
-    weak var performanceProbe: JerkgramProfilePerformanceProbe?
     let context: AccountContext
     
     let containerNode: ContextControllerSourceNode
@@ -31,7 +29,6 @@ final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
     var markupNode: AvatarVideoNode?
     var iconView: ComponentView<Empty>?
     private var videoContent: NativeVideoContent?
-    private var videoCaptureProtected = false
     private var videoStartTimestamp: Double?
     
     private let hierarchyTrackingLayer = HierarchyTrackingLayer()
@@ -267,38 +264,16 @@ final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
     }
         
     func updateTransitionFraction(_ fraction: CGFloat, transition: ContainedViewLayoutTransition) {
-        let timing = self.performanceProbe?.begin(.transition)
-        defer { if let timing { self.performanceProbe?.end(.transition, timing) } }
         if let videoNode = self.videoNode {
             if case .immediate = transition, fraction == 1.0 {
                 return
             }
-
-            //
-            // V11O:
-            // Fullscreen background and circular avatar share the same
-            // is enabled this node must not pause that shared playback.
-            let preferencesTiming = self.performanceProbe?.begin(.preferences)
-            let animatedBackgroundEnabled = GhostBaseGlassStyle.profileAnimatedBackgroundEnabled
-            let keepVideoAlive = animatedBackgroundEnabled
-            if let preferencesTiming { self.performanceProbe?.end(.preferences, preferencesTiming) }
-
-            if keepVideoAlive {
-                let timing = self.performanceProbe?.begin(.play)
-                videoNode.play()
-                if let timing { self.performanceProbe?.end(.play, timing) }
-            } else if fraction > 0.0 {
+            if fraction > 0.0 {
                 videoNode.pause()
             } else {
                 videoNode.play()
             }
-
-            let alphaTiming = self.performanceProbe?.begin(.alpha)
-            transition.updateAlpha(
-                node: videoNode,
-                alpha: 1.0 - fraction
-            )
-            if let alphaTiming { self.performanceProbe?.end(.alpha, alphaTiming) }
+            transition.updateAlpha(node: videoNode, alpha: 1.0 - fraction)
         }
         if let markupNode = self.markupNode {
             if case .immediate = transition, fraction == 1.0 {
@@ -357,7 +332,6 @@ final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
 
     func update(peer: EnginePeer?, threadId: Int64?, threadInfo: EngineMessageHistoryThread.Info?, item: PeerInfoAvatarListItem?, theme: PresentationTheme, avatarSize: CGFloat, isExpanded: Bool, isSettings: Bool) {
         self.params = Params(peer: peer, threadId: threadId, threadInfo: threadInfo, item: item, theme: theme, avatarSize: avatarSize, isExpanded: isExpanded, isSettings: isSettings)
-        self.isExpanded = isExpanded
 
         if let peer = peer {
             let previousItem = self.item
@@ -510,9 +484,8 @@ final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
                     markupNode.updateVisibility(true)
                 } else if threadInfo == nil, let video = videoRepresentations.last, let peerReference = PeerReference(peer) {
                     let videoFileReference = FileMediaReference.avatarList(peer: peerReference, media: TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: 0), partialReference: nil, resource: video.representation.resource, previewRepresentations: representations.map { $0.representation }, videoThumbnails: [], immediateThumbnailData: immediateThumbnailData, mimeType: "video/mp4", size: nil, attributes: [.Animated, .Video(duration: 0, size: video.representation.dimensions, flags: [], preloadSize: nil, coverTime: nil, videoCodec: nil)], alternativeRepresentations: []))
-                    let captureProtected = JerkgramProfileCapturePolicy.isProtected(nativeProtected: peer.isCopyProtectionEnabled)
-                    let videoContent = NativeVideoContent(id: .profileVideo(videoId, peer.isCopyProtectionEnabled && !captureProtected ? "jerkgram-capture-allowed" : nil), userLocation: .other, fileReference: videoFileReference, streamVideo: isMediaStreamable(resource: video.representation.resource) ? .conservative : .none, loopVideo: true, enableSound: false, fetchAutomatically: true, onlyFullSizeThumbnail: false, useLargeThumbnail: true, autoFetchFullSizeThumbnail: true, startTimestamp: video.representation.startTimestamp, continuePlayingWithoutSoundOnLostAudioSession: false, placeholderColor: .clear, captureProtected: captureProtected, storeAfterDownload: nil)
-                    if videoContent.id != self.videoContent?.id || self.videoCaptureProtected != captureProtected {
+                    let videoContent = NativeVideoContent(id: .profileVideo(videoId, nil), userLocation: .other, fileReference: videoFileReference, streamVideo: isMediaStreamable(resource: video.representation.resource) ? .conservative : .none, loopVideo: true, enableSound: false, fetchAutomatically: true, onlyFullSizeThumbnail: false, useLargeThumbnail: true, autoFetchFullSizeThumbnail: true, startTimestamp: video.representation.startTimestamp, continuePlayingWithoutSoundOnLostAudioSession: false, placeholderColor: .clear, captureProtected: peer.isCopyProtectionEnabled, storeAfterDownload: nil)
+                    if videoContent.id != self.videoContent?.id {
                         self.videoNode?.removeFromSupernode()
                         
                         if self.hierarchyTrackingLayer.isInHierarchy {
@@ -549,7 +522,6 @@ final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
                             }
                             
                             self.videoContent = videoContent
-                            self.videoCaptureProtected = captureProtected
                             self.videoNode = videoNode
                             
                             let maskPath: UIBezierPath
@@ -604,7 +576,8 @@ final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
                 }
                 videoNode.frame = self.avatarNode.contentNode.bounds
                 
-                if videoNode.canAttachContent != (!isExpanded && self.canAttachVideo) {
+                if isExpanded == videoNode.canAttachContent {
+                    self.isExpanded = isExpanded
                     let update = {
                         videoNode.canAttachContent = !self.isExpanded && self.canAttachVideo
                         if videoNode.canAttachContent {

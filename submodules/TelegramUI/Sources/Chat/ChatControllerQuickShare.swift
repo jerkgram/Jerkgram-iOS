@@ -3,6 +3,9 @@ import AsyncDisplayKit
 import Display
 import SwiftSignalKit
 import TelegramCore
+import TelegramPresentationData
+import ChatControllerInteraction
+import UndoUI
 import ContextUI
 import QuickShareScreen
 
@@ -36,7 +39,7 @@ extension ChatControllerImpl {
                             let message = self.chatDisplayNode.historyNode.messageGroupInCurrentHistoryView(id)?.first(where: { $0.id == id })
                             let state = self.presentationInterfaceState
                             if state.copyProtectionEnabled || state.myCopyProtectionEnabled || message?.isCopyProtected() == true {
-                                if let message, JerkgramProtectedContentPolicy.allows(.chatForward, for: message) {
+                                if let message, JerkgramProtectedContentPolicy.allows(.chatForward, for: message, options: self.context.account.jerkgramOptions) {
                                     let _ = enqueueMessages(account: self.context.account, peerId: peer.id, messages: [
                                         .forward(source: id, threadId: nil, grouping: .auto, attributes: [], correlationId: nil)
                                     ]).startStandalone()
@@ -59,7 +62,13 @@ extension ChatControllerImpl {
                                 peerId: peer.id,
                                 threadId: nil,
                                 messages: [enqueueMessage]
-                            )).startStandalone()
+                            )
+                            |> deliverOnMainQueue).startStandalone(error: { [weak self] error in
+                                guard let self, case .mediaRestricted? = error.reason else { return }
+                                self.controllerInteraction?.displayUndo(.info(title: nil,
+                                    text: self.presentationData.strings.Conversation_CopyProtectionForwardingDisabledSecret,
+                                    timeout: nil, customUndoText: nil))
+                            })
                         }
                     }
                 )

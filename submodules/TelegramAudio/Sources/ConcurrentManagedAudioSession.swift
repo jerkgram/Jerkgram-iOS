@@ -43,6 +43,7 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
         let activateImmediately: Bool
         let restartsAudioOnActivation: Bool
         let recordsDuringCalls: Bool
+        var prefersBuiltInMicrophone: Bool
         let manualActivate: (ManagedAudioSessionControl) -> Void
         let deactivate: (Bool) -> Signal<Void, NoError>
         let headsetConnectionStatusChanged: (Bool) -> Void
@@ -72,6 +73,7 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
             self.activateImmediately = params.activateImmediately
             self.restartsAudioOnActivation = params.restartsAudioOnActivation
             self.recordsDuringCalls = params.recordsDuringCalls
+            self.prefersBuiltInMicrophone = params.prefersBuiltInMicrophone
             self.manualActivate = params.manualActivate
             self.deactivate = params.deactivate
             self.headsetConnectionStatusChanged = params.headsetConnectionStatusChanged
@@ -164,8 +166,10 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
     private func observeSystemNotifications() {
         let queue = self.queue
         let session = AVAudioSession.sharedInstance()
-        self.observers.append(NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: nil, using: { [weak self] _ in
+        self.observers.append(NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: nil, using: { [weak self] notification in
+            let reason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
             queue.async {
+                self?.backend.microphonePreference?.routeChanged(reason)
                 self?.updateCurrentAudioRouteInfo()
             }
         }))
@@ -181,6 +185,7 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
                     }
                     // The system deactivated the session.
                     self.isSessionActive = false
+                    self.backend.microphonePreference?.suspend()
                     self.deactivateAllExceptCalls()
                 }
             }
@@ -196,6 +201,7 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
     /// Re-applies the configuration last written: a media-services reset loses the session's state.
     func recoverFromMediaServicesLoss() {
         self.queue.async {
+            self.backend.microphonePreference?.suspend()
             if self.callKitAudioSessionIsActive {
                 // Only CallKit and the call write the session during a CallKit call, and the configuration
                 // last written is a pre-call one. Rewrite it after the call instead.
@@ -252,9 +258,20 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
 
     public func push(params: ManagedAudioSessionClientParams) -> Disposable {
         let id = self.nextId.modify { $0 + 1 }
-        self.queue.async {
+        self.queue.async { [self] in
             let holder = Holder(id: id, params: params)
             holder.control = self.makeControl(holder: holder)
+            let queue = self.queue
+            holder.control?.updateMicrophonePreference = { [weak self, weak holder] enabled in
+                queue.async {
+                    guard let self, let holder, holder.prefersBuiltInMicrophone != enabled else { return }
+                    holder.prefersBuiltInMicrophone = enabled
+                    if self.isSessionActive && self.activeCall === holder && (self.callKitAudioSessionIsActive || holder.hasRequestedSession) {
+                        self.prepareMicrophone(for: holder)
+                        self.backend.microphonePreference?.activate()
+                    }
+                }
+            }
             self.holders.append(holder)
             managedAudioSessionLog("ConcurrentManagedAudioSession push \(id) \(holder.type), \(self.holders.count) holders")
             self.update()
@@ -286,6 +303,10 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
             self.isConfigurationStale = true
             self.isSessionActive = true
             self.update()
+            if let call = self.activeCall {
+                self.prepareMicrophone(for: call)
+                self.backend.microphonePreference?.activate()
+            }
             self.notifyIsActive()
         }
     }
@@ -295,6 +316,7 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
             managedAudioSessionLog("ConcurrentManagedAudioSession callKitDeactivatedAudioSession")
             self.callKitAudioSessionIsActive = false
             self.isSessionActive = false
+            self.backend.microphonePreference?.end()
             // CallKit's deactivation stopped the I/O of everyone admitted under the call. Only a
             // technicality ended the session (CallKit always deactivates the session it activated), so
             // holders whose activation can be re-run keep it: they get their activation again once the
@@ -388,6 +410,7 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
             return
         }
         let holder = self.holders[index]
+        self.backend.microphonePreference?.end(id: id)
         holder.deactivatingDisposable?.dispose()
         holder.deactivatingDisposable = nil
         holder.isDeactivating = false
@@ -515,6 +538,10 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
         holder.isRestarting = false
         if holder.holderClass == .call {
             self.isConfigurationStale = true
+            if self.callKitAudioSessionIsActive {
+                self.prepareMicrophone(for: holder)
+                self.backend.microphonePreference?.activate()
+            }
         }
         managedAudioSessionLog("ConcurrentManagedAudioSession activate \(holder.id) \(holder.type)")
         holder.manualActivate(control)
@@ -524,6 +551,7 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
     }
 
     private func deactivateHolder(_ holder: Holder) {
+        self.backend.microphonePreference?.end(id: holder.id)
         holder.isActive = false
         holder.hasRequestedSession = false
         holder.needsRestart = false
@@ -566,6 +594,11 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
         return audioSessionRouteOwner(holders.map { $0.type }).flatMap { holders[$0] }
     }
 
+    private func prepareMicrophone(for holder: Holder) {
+        self.backend.microphonePreference?.prepare(id: holder.id, enabled: holder.prefersBuiltInMicrophone,
+            type: holder.type, outputMode: holder.outputMode)
+    }
+
     /// A holder asked for the session. Returns whether the session is live for it afterwards: a call's or
     /// CallKit's session it joins, or ours, active.
     @discardableResult
@@ -589,7 +622,8 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
         guard let configuration = mergedAudioSessionConfiguration(holders, headphones: self.isHeadsetPluggedInValue) else {
             return self.isSessionActive
         }
-        self.writeConfiguration(configuration, canBounce: requesters.count == 1)
+        if let owner = self.routeOwner(among: requesters) { self.prepareMicrophone(for: owner) }
+        self.writeConfiguration(self.backend.microphonePreference?.configuration(configuration) ?? configuration, canBounce: requesters.count == 1)
         self.updateDerivedState()
 
         if activateNow {
@@ -609,12 +643,15 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
             return
         }
         let requesters = self.requesters
-        guard let configuration = mergedAudioSessionConfiguration(requesters.map { (type: $0.type, outputMode: $0.outputMode) }, headphones: self.isHeadsetPluggedInValue) else {
+        guard let owner = self.routeOwner(among: requesters),
+              let base = mergedAudioSessionConfiguration(requesters.map { (type: $0.type, outputMode: $0.outputMode) }, headphones: self.isHeadsetPluggedInValue) else {
             return
         }
+        self.prepareMicrophone(for: owner)
+        let configuration = self.backend.microphonePreference?.configuration(base) ?? base
         let configurationChanged = configuration != self.appliedConfiguration
         self.writeConfiguration(configuration, canBounce: false)
-        if self.isSessionActive, let owner = self.routeOwner(among: requesters) {
+        if self.isSessionActive {
             let route = AppliedRoute(holderId: owner.id, type: owner.type, outputMode: owner.outputMode)
             // A category change resets the output override, so the route is re-applied after one.
             if configurationChanged || route != self.appliedRoute {
@@ -702,6 +739,7 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
     private func applyRoute(_ route: AppliedRoute) {
         do {
             try self.backend.applyOutputMode(route.outputMode, type: route.type, isHeadsetPluggedIn: self.isHeadsetPluggedInValue)
+            self.backend.microphonePreference?.activate()
         } catch let error {
             managedAudioSessionLog("ConcurrentManagedAudioSession route error \(error)")
         }
@@ -740,6 +778,7 @@ public final class ConcurrentManagedAudioSession: NSObject, ManagedAudioSession 
         self.appliedRoute = nil
         self.isConfigurationStale = false
         self.releasesImmediately = false
+        self.backend.microphonePreference?.end()
 
         managedAudioSessionLog("ConcurrentManagedAudioSession setting active false")
         do {

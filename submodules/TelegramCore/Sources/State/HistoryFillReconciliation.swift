@@ -118,19 +118,19 @@ func historyFillStoredIdsNearEdge(transaction: Transaction, peerId: PeerId, name
 /// What a history fill confirms before it writes anything.
 struct HistoryFillReconciliation {
     var plan: HistoryFillConfirmationPlan
-    /// `stableVersion` of each batch candidate when it was read. `applyStoredMessageConfirmation` leaves
+    /// `StoredMessageRevision` of each batch candidate when it was read. `applyStoredMessageConfirmation` leaves
     /// alone a candidate written since (an edit or a deletion that arrived meanwhile): the newer write wins.
-    var versions: [MessageId: UInt32]
-    /// `stableVersion` of each answer message that was already stored when the answer was parsed. The
+    var versions: [MessageId: StoredMessageRevision]
+    /// `StoredMessageRevision` of each answer message that was already stored when the answer was parsed. The
     /// answer is stored only once the confirmation answers, so it can be older than a deletion or an edit
     /// that arrived meanwhile; `historyFillAnswerToStore` leaves such a message as that write left it.
-    var answerVersions: [MessageId: UInt32]
+    var answerVersions: [MessageId: StoredMessageRevision]
 }
 
 /// The answer messages a fill that waited for a confirmation stores: all of them except those stored when
 /// the answer was parsed (`answerVersions`) and deleted or written again since. Those writes arrived while
 /// the confirmation was in flight and are newer than the answer, so they win, as a candidate's do.
-func historyFillAnswerToStore(transaction: Transaction, storeMessages: [StoreMessage], answerVersions: [MessageId: UInt32]) -> [StoreMessage] {
+func historyFillAnswerToStore(transaction: Transaction, storeMessages: [StoreMessage], answerVersions: [MessageId: StoredMessageRevision]) -> [StoreMessage] {
     return storeMessages.filter { message in
         guard case let .Id(id) = message.id, let version = answerVersions[id] else {
             return true
@@ -138,7 +138,7 @@ func historyFillAnswerToStore(transaction: Transaction, storeMessages: [StoreMes
         guard let current = transaction.getMessage(id) else {
             return false
         }
-        return current.stableVersion == version
+        return StoredMessageRevision(current) == version && !jerkgramIsSavedHistoryDeletion(current)
     }
 }
 
@@ -168,7 +168,10 @@ func fetchedMessagesWithoutRecentDeletions(transaction: Transaction, messages: [
             result.append(message)
             continue
         }
-        if keepingStored && transaction.getMessage(id) != nil {
+        // Reuse the requested version check. The Postbox insertion boundary
+        // covers direct and unversioned stores without rendering every row here.
+        if keepingStored, let current = transaction.getMessage(id) {
+            if jerkgramIsSavedHistoryDeletion(current) { continue }
             result.append(message)
             continue
         }
@@ -341,19 +344,19 @@ func historyFillCandidates(transaction: Transaction, peer: Peer, peerInput: Fetc
     }
 }
 
-/// `stableVersion` of each of `ids` that is stored, read now.
-func historyFillVersions(transaction: Transaction, ids: [MessageId]) -> [MessageId: UInt32] {
-    var versions: [MessageId: UInt32] = [:]
+/// `StoredMessageRevision` of each of `ids` that is stored, read now.
+func historyFillVersions(transaction: Transaction, ids: [MessageId]) -> [MessageId: StoredMessageRevision] {
+    var versions: [MessageId: StoredMessageRevision] = [:]
     for id in ids {
         if let message = transaction.getMessage(id) {
-            versions[id] = message.stableVersion
+            versions[id] = StoredMessageRevision(message)
         }
     }
     return versions
 }
 
-/// `stableVersion` of each answer message already stored, read now (`HistoryFillReconciliation.answerVersions`).
-func historyFillAnswerVersions(transaction: Transaction, storeMessages: [StoreMessage]) -> [MessageId: UInt32] {
+/// `StoredMessageRevision` of each answer message already stored, read now (`HistoryFillReconciliation.answerVersions`).
+func historyFillAnswerVersions(transaction: Transaction, storeMessages: [StoreMessage]) -> [MessageId: StoredMessageRevision] {
     var answerIds = Set<MessageId>()
     for message in storeMessages {
         if case let .Id(id) = message.id {

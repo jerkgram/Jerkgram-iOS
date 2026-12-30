@@ -35,7 +35,7 @@ final class _AdaptedPostboxEncoder {
 
     let typeHash: Int32
     
-    fileprivate var container: AdaptedPostboxEncodingContainer?
+    private(set) var container: AdaptedPostboxEncodingContainer?
 
     init(typeHash: Int32) {
         self.typeHash = typeHash

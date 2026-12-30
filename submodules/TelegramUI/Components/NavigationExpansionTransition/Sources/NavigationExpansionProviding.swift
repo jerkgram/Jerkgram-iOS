@@ -87,6 +87,8 @@ public final class NavigationExpansionDestinationLoan {
     /// The live view showing the avatar (or, on the photo path, the expanded photo), laid out at `avatarRestFrame`.
     public let avatarView: UIView?
     public let avatarRestFrame: CGRect
+    /// Optional unmasked sibling of the round avatar, in its rest coordinates.
+    public let avatarDecorationView: UIView?
     /// Title, then status, in the same order as the source's.
     public let labels: [NavigationExpansionLabel]
     /// The labels' colours at rest: what the ink runs to.
@@ -148,12 +150,13 @@ public final class NavigationExpansionDestinationLoan {
     /// (`ExpansionGeometry.holdsHeader`).
     public let holdsHeader: Bool
 
-    public init(avatar: CGRect?, photo: CGRect?, avatarView: UIView?, avatarRestFrame: CGRect, labels: [NavigationExpansionLabel], labelColors: [UIColor], carriedEdge: CGFloat, appearingViews: [UIView], appearingCompanions: [[UIView]] = [], overlayViews: [UIView] = [], frontViews: [UIView] = [], backgroundViews: [UIView], listViews: [UIView], pageViews: [UIView] = [], pageEdgeViews: [UIView] = [], landingViews: [UIView] = [], patternViews: [UIView], glassTint: UIColor?, screenCornerRadii: CornerRadii, backButtonFrame: CGRect?, backgroundOpening: ClosedRange<CGFloat>? = nil, backgroundClosing: ClosedRange<CGFloat>? = nil, flyingViews: [UIView] = [], avatarCornerFraction: CGFloat = 0.5, photoTailLayers: [CALayer] = [], photoShapeLayers: [CALayer] = [], photoTailExtent: CGFloat = 0.0, holdsHeader: Bool = false) {
+    public init(avatar: CGRect?, photo: CGRect?, avatarView: UIView?, avatarRestFrame: CGRect, avatarDecorationView: UIView? = nil, labels: [NavigationExpansionLabel], labelColors: [UIColor], carriedEdge: CGFloat, appearingViews: [UIView], appearingCompanions: [[UIView]] = [], overlayViews: [UIView] = [], frontViews: [UIView] = [], backgroundViews: [UIView], listViews: [UIView], pageViews: [UIView] = [], pageEdgeViews: [UIView] = [], landingViews: [UIView] = [], patternViews: [UIView], glassTint: UIColor?, screenCornerRadii: CornerRadii, backButtonFrame: CGRect?, backgroundOpening: ClosedRange<CGFloat>? = nil, backgroundClosing: ClosedRange<CGFloat>? = nil, flyingViews: [UIView] = [], avatarCornerFraction: CGFloat = 0.5, photoTailLayers: [CALayer] = [], photoShapeLayers: [CALayer] = [], photoTailExtent: CGFloat = 0.0, holdsHeader: Bool = false) {
         self.holdsHeader = holdsHeader
         self.avatar = avatar
         self.photo = photo
         self.avatarView = avatarView
         self.avatarRestFrame = avatarRestFrame
+        self.avatarDecorationView = avatarDecorationView
         self.labels = labels
         self.labelColors = labelColors
         self.carriedEdge = carriedEdge

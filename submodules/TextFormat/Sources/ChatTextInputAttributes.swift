@@ -295,9 +295,9 @@ public func textAttributedStringForStateText(context: AnyObject, stateText: NSAt
             } else if fontAttributes == [.italic, .monospace] {
                 font = Font.italicMonospace(fontSize)
             } else if fontAttributes == [.bold, .italic] {
-                font = Font.semiboldItalic(fontSize)
+                font = Font.jerkgramBoldItalic(fontSize)
             } else if fontAttributes == [.bold] {
-                font = Font.semibold(fontSize)
+                font = Font.jerkgramEmphasis(fontSize, weight: .semibold) ?? UIFont.systemFont(ofSize: fontSize, weight: .semibold)
             } else if fontAttributes == [.italic] {
                 font = Font.italic(fontSize)
             } else if fontAttributes == [.monospace] {
@@ -918,13 +918,13 @@ public func refreshChatTextInputAttributes(context: AnyObject, textView: UITextV
                 if fontAttributes == [.bold, .italic, .monospace] {
                     font = Font.semiboldItalicMonospace(baseFontSize)
                 } else if fontAttributes == [.bold, .italic] {
-                    font = Font.semiboldItalic(baseFontSize)
+                    font = Font.jerkgramBoldItalic(baseFontSize)
                 } else if fontAttributes == [.bold, .monospace] {
                     font = Font.semiboldMonospace(baseFontSize)
                 } else if fontAttributes == [.italic, .monospace] {
                     font = Font.italicMonospace(baseFontSize)
                 } else if fontAttributes == [.bold] {
-                    font = Font.semibold(baseFontSize)
+                    font = Font.jerkgramEmphasis(baseFontSize, weight: .semibold) ?? UIFont.systemFont(ofSize: baseFontSize, weight: .semibold)
                 } else if fontAttributes == [.italic] {
                     font = Font.italic(baseFontSize)
                 } else if fontAttributes == [.monospace] {
@@ -1024,13 +1024,13 @@ public func refreshGenericTextInputAttributes(context: AnyObject, textView: UITe
                 if fontAttributes == [.bold, .italic, .monospace] {
                     font = Font.semiboldItalicMonospace(baseFontSize)
                 } else if fontAttributes == [.bold, .italic] {
-                    font = Font.semiboldItalic(baseFontSize)
+                    font = Font.jerkgramBoldItalic(baseFontSize)
                 } else if fontAttributes == [.bold, .monospace] {
                     font = Font.semiboldMonospace(baseFontSize)
                 } else if fontAttributes == [.italic, .monospace] {
                     font = Font.italicMonospace(baseFontSize)
                 } else if fontAttributes == [.bold] {
-                    font = Font.semibold(baseFontSize)
+                    font = Font.jerkgramEmphasis(baseFontSize, weight: .semibold) ?? UIFont.systemFont(ofSize: baseFontSize, weight: .semibold)
                 } else if fontAttributes == [.italic] {
                     font = Font.italic(baseFontSize)
                 } else if fontAttributes == [.monospace] {
@@ -1166,6 +1166,23 @@ public func breakChatInputText(_ text: NSAttributedString) -> [NSAttributedStrin
                         break inner
                     }
                 }
+                // Message entities use per-piece UTF-16 offsets. Do not split
+                // an extended grapheme (or a surrogate pair) across messages.
+                let boundary = rawText.rangeOfComposedCharacterSequence(at: range.upperBound).location
+                if boundary > offset {
+                    range.length = boundary - offset
+                } else {
+                    // A period followed by marks may itself be the first
+                    // cluster. Retry without preferring the punctuation.
+                    range.length = 4096
+                    let end = rawText.rangeOfComposedCharacterSequence(at: range.upperBound).location
+                    if end > offset {
+                        range.length = end - offset
+                    } else if (0xd800 ... 0xdbff).contains(rawText.character(at: range.upperBound - 1)) {
+                        // Only an oversized cluster must be split.
+                        range.length -= 1
+                    }
+                }
             }
             result.append(trimChatInputText(text.attributedSubstring(from: range)))
             offset = range.upperBound
@@ -1174,120 +1191,96 @@ public func breakChatInputText(_ text: NSAttributedString) -> [NSAttributedStrin
     }
 }
 
-private let markdownRegexFormat = "(^|\\s|\\n)(````?)([\\s\\S]+?)(````?)([\\s\\n\\.,:?!;]|$)|(^|\\s)(`|\\*\\*|__|~~|\\|\\|)([^\\n]+?)\\7([\\s\\.,:?!;]|$)|@(\\d+)\\s*\\((.+?)\\)"
+private let markdownRegexFormat = "(^|\\G|\\s|\\n)(````?)([\\s\\S]+?)(````?)([\\s\\n\\.,:?!;]|$)|(^|\\G|\\s)(`|\\*\\*|__|~~|\\|\\|)([^\\n]+?)\\7([\\s\\.,:?!;]|$)|@(\\d+)\\s*\\((.+?)\\)"
 private let markdownRegex = try? NSRegularExpression(pattern: markdownRegexFormat, options: [.caseInsensitive, .anchorsMatchLines])
 
-public func convertMarkdownToAttributes(_ text: NSAttributedString) -> NSAttributedString {
-    var string = text.string as NSString
-    
-    var offsetRanges:[(NSRange, Int)] = []
-    if let regex = markdownRegex {
-        var stringOffset = 0
-        let result = NSMutableAttributedString()
-        
-        while let match = regex.firstMatch(in: string as String, range: NSMakeRange(0, string.length)) {
-            let matchIndex = stringOffset + match.range.location
-            
-            result.append(text.attributedSubstring(from: NSMakeRange(text.length - string.length, match.range.location)))
-            
-            var pre = match.range(at: 3)
-            if pre.location != NSNotFound {
-                var intersectsWithEntities = false
-                text.enumerateAttributes(in: pre, options: [], using: { attributes, _, _ in
-                    for (key, _) in attributes {
-                        if key.rawValue.hasPrefix("Attribute__") {
-                            intersectsWithEntities = true
-                        }
-                    }
-                })
-                if intersectsWithEntities {
-                    result.append(text.attributedSubstring(from: match.range(at: 0)))
-                } else {
-                    let text = string.substring(with: pre)
-                    
-                    stringOffset -= match.range(at: 2).length + match.range(at: 4).length
-                    
-                    var substring = (string.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines) + text + string.substring(with: match.range(at: 5))) as NSString
-                    
-                    var language: String?
-                    let newlineRange = substring.range(of: "\n")
-                    if newlineRange.location != NSNotFound {
-                        if newlineRange.location != 0 {
-                            language = substring.substring(with: NSRange(location: 0, length: newlineRange.location))
-                        }
-                        substring = substring.substring(with: NSRange(location: newlineRange.upperBound, length: substring.length - newlineRange.upperBound)) as NSString
-                    }
-                    if substring.hasSuffix("\n") {
-                        substring = substring.substring(with: NSRange(location: 0, length: substring.length - 1)) as NSString
-                    }
-                    
-                    result.append(NSAttributedString(string: substring as String, attributes: [ChatTextInputAttributes.block: ChatTextInputTextQuoteAttribute(kind: .code(language: language), isCollapsed: false)]))
-                    offsetRanges.append((NSMakeRange(matchIndex + match.range(at: 1).length, text.count), 6))
-                }
+public func convertMarkdownToAttributes(_ text: NSAttributedString, enabled: Bool = true) -> NSAttributedString {
+    guard enabled, let regex = markdownRegex else { return text }
+    let source = text.string
+    let string = source as NSString
+    let result = NSMutableAttributedString(string: "")
+    var copiedUntil = 0
+
+    // Each match uses the original UTF-16 offsets. The \\G anchor also accepts a delimiter
+    // directly after a consumed separator, without repeatedly copying and scanning the tail.
+    regex.enumerateMatches(in: source, range: NSRange(location: 0, length: text.length)) { match, _, _ in
+        guard let match else { return }
+
+        let block = match.range(at: 3)
+        let isBlock = block.location != NSNotFound
+        let body = isBlock ? block : match.range(at: 8)
+        // The numeric mention syntax has no conversion here. Keep the user's text and attributes.
+        guard body.location != NSNotFound else { return }
+
+        // The regex consumes adjacent punctuation and whitespace. Preserve them with their own
+        // attributes. Formatting on either delimiter is just as explicit as formatting on the body.
+        let start = match.range(at: isBlock ? 1 : 6).upperBound
+        let end = match.range(at: isBlock ? 5 : 9).location
+        let marked = NSRange(location: start, length: end - start)
+        var intersectsWithEntities = false
+        text.enumerateAttributes(in: marked, options: [.longestEffectiveRangeNotRequired]) { attributes, _, stop in
+            if attributes.keys.contains(where: { $0.rawValue.hasPrefix("Attribute__") }) {
+                intersectsWithEntities = true
+                stop.pointee = true
             }
-            
-            pre = match.range(at: 8)
-            if pre.location != NSNotFound {
-                var intersectsWithEntities = false
-                text.enumerateAttributes(in: pre, options: [], using: { attributes, _, _ in
-                    for (key, _) in attributes {
-                        if key.rawValue.hasPrefix("Attribute__") {
-                            intersectsWithEntities = true
-                        }
-                    }
-                })
-                if intersectsWithEntities {
-                    result.append(text.attributedSubstring(from: match.range(at: 0)))
-                } else {
-                    let text = string.substring(with: pre)
-                    
-                    var entity = string.substring(with: match.range(at: 7))
-                    var substring = string.substring(with: match.range(at: 6)) + text + string.substring(with: match.range(at: 9))
-                    
-                    if entity == "`" && substring.hasPrefix("``") && substring.hasSuffix("``") {
-                        entity = "```"
-                        substring = String(substring[substring.index(substring.startIndex, offsetBy: 2) ..< substring.index(substring.endIndex, offsetBy: -2)])
-                    }
-                    
-                    let textInputAttribute: NSAttributedString.Key?
-                    switch entity {
-                        case "`":
-                            textInputAttribute = ChatTextInputAttributes.monospace
-                        case "```":
-                            textInputAttribute = ChatTextInputAttributes.block
-                        case "**":
-                            textInputAttribute = ChatTextInputAttributes.bold
-                        case "__":
-                            textInputAttribute = ChatTextInputAttributes.italic
-                        case "~~":
-                            textInputAttribute = ChatTextInputAttributes.strikethrough
-                        case "||":
-                            textInputAttribute = ChatTextInputAttributes.spoiler
-                        default:
-                            textInputAttribute = nil
-                    }
-                    
-                    if let textInputAttribute = textInputAttribute {
-                        result.append(NSAttributedString(string: substring, attributes: [textInputAttribute: true as NSNumber]))
-                        offsetRanges.append((NSMakeRange(matchIndex + match.range(at: 6).length, text.count), match.range(at: 6).length * 2))
-                    }
-                    
-                    stringOffset -= match.range(at: 7).length * 2
-                }
+        }
+        guard !intersectsWithEntities else { return }
+
+        let replacement: NSAttributedString
+        let content = string.substring(with: body)
+        if isBlock {
+            var substring = content as NSString
+
+            var language: String?
+            let newlineRange = substring.range(of: "\n")
+            if newlineRange.location != NSNotFound {
+                // Pasted code may use CRLF. Strip only the fence boundaries, keeping interior line endings.
+                var header = substring.substring(to: newlineRange.location)
+                if header.last == "\r" { header.removeLast() }
+                if !header.isEmpty { language = header }
+                substring = substring.substring(from: newlineRange.upperBound) as NSString
             }
-            
-            string = string.substring(from: match.range.location + match.range(at: 0).length) as NSString
-            stringOffset += match.range.location + match.range(at: 0).length
+            if substring.hasSuffix("\r\n") {
+                substring = substring.substring(to: substring.length - 2) as NSString
+            } else if substring.hasSuffix("\n") {
+                substring = substring.substring(to: substring.length - 1) as NSString
+            }
+
+            guard substring.length > 0 else { return }
+            replacement = NSAttributedString(string: substring as String, attributes: [ChatTextInputAttributes.block: ChatTextInputTextQuoteAttribute(kind: .code(language: language), isCollapsed: false)])
+        } else {
+            let attribute: NSAttributedString.Key
+            switch string.substring(with: match.range(at: 7)) {
+            case "`":
+                // A short sequence of backticks can also match the inline expression.
+                // Only the fenced branch above can create a code block.
+                if content.hasPrefix("``") && content.hasSuffix("``") { return }
+                attribute = ChatTextInputAttributes.monospace
+            case "**":
+                attribute = ChatTextInputAttributes.bold
+            case "__":
+                attribute = ChatTextInputAttributes.italic
+            case "~~":
+                attribute = ChatTextInputAttributes.strikethrough
+            case "||":
+                attribute = ChatTextInputAttributes.spoiler
+            default:
+                return
+            }
+            replacement = NSAttributedString(string: content, attributes: [attribute: true as NSNumber])
         }
-        
-        if string.length > 0 {
-            result.append(text.attributedSubstring(from: NSMakeRange(text.length - string.length, string.length)))
+        if copiedUntil < start {
+            result.append(text.attributedSubstring(from: NSRange(location: copiedUntil, length: start - copiedUntil)))
         }
-            
-        return result
+        result.append(replacement)
+        copiedUntil = end
     }
-    
-    return text
+
+    if copiedUntil == 0 { return text }
+    if copiedUntil < text.length {
+        result.append(text.attributedSubstring(from: NSRange(location: copiedUntil, length: text.length - copiedUntil)))
+    }
+    return result
 }
 
 private final class EmojiTextAttachment: NSTextAttachment {

@@ -7,6 +7,8 @@ import SwiftSignalKit
 import TelegramPresentationData
 import PresentationDataUtils
 import AccountContext
+import JerkgramTide
+import class MediaPlaybackHeaderPanelComponent.MusicTabAccessory
 import MergeLists
 import ItemListUI
 import ContextUI
@@ -1759,7 +1761,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
     private let listNode: ListView?
     private let mediaNode: ChatListSearchMediaNode?
     private var enqueuedRecentTransitions: [(ChatListSearchContainerRecentTransition, Bool)] = []
-    private var enqueuedTransitions: [(ChatListSearchContainerTransition, Bool)] = []
+    private var enqueuedTransitions: [(ChatListSearchContainerTransition, Bool, Int)] = []
 
     private var presentationDataDisposable: Disposable?
     private let updatedRecentPeersDisposable = MetaDisposable()
@@ -1783,13 +1785,16 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
     }
 
     private var searchQueryValue: String?
+    private var pickerQueryRevision = 0
     private var searchOptionsValue: ChatListSearchOptions?
     private var approvedGlobalPostQueryStateValue: ApprovedGlobalPostQueryState?
     private var globalPostSearchStateValue: TelegramGlobalPostSearchState?
     private var globalPostSearchUnlockTimer: Foundation.Timer?
     private var isPremium: Bool = false
 
-    var isCurrent: Bool = false
+    var isCurrent: Bool = false {
+        didSet { self.musicHeader?.setPaneCurrent(self.isCurrent) }
+    }
 
     private let _isSearching = ValuePromise<Bool>(false, ignoreRepeated: true)
     public var isSearching: Signal<Bool, NoError> {
@@ -1802,6 +1807,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
     private var playlistStateAndType: (SharedMediaPlaylistItem, SharedMediaPlaylistItem?, SharedMediaPlaylistItem?, MusicPlaybackSettingsOrder, MediaManagerPlayerType, Account)?
     private var playlistLocation: SharedMediaPlaylistLocation?
 
+    private var musicHeader: MusicTabAccessory?
     private var mediaAccessoryPanelContainer: PassthroughContainerNode
     private var mediaAccessoryPanel: (MediaNavigationAccessoryPanel, MediaManagerPlayerType)?
     private var dismissingPanel: ASDisplayNode?
@@ -2053,7 +2059,8 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
         self.mediaNode?.isHidden = true
         self.recentListNode.isHidden = peersFilter.contains(.excludeRecent)
 
-        let currentRemotePeers = Atomic<([FoundPeer], [FoundPeer], [AdPeer])?>(value: nil)
+        // A picker must never offer a previous query's peers while the next one loads.
+        let currentRemotePeers = interaction.isSettingsPeerPicker ? nil : Atomic<([FoundPeer], [FoundPeer], [AdPeer])?>(value: nil)
         let presentationDataPromise = self.presentationDataPromise
         let searchStatePromise = self.searchStatePromise
         let selectionPromise = self.selectedMessagesPromise
@@ -2218,7 +2225,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
         |> debounceOnMainThread
         |> mapToSignal { [weak self] query, approvedGlobalPostQueryState, options, searchScope, downloadItems, _, _ -> Signal<([ChatListSearchEntry], Bool, String?)?, NoError> in
             if query == nil && (options == nil || options?.withUpdatedFolder(nil).isEmpty == true) && [.chats, .topics, .channels, .apps].contains(key) {
-                let _ = currentRemotePeers.swap(nil)
+                let _ = currentRemotePeers?.swap(nil)
                 return .single(nil)
             }
 
@@ -2780,7 +2787,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
             }
 
             let foundRemotePeers: Signal<([FoundPeer], [FoundPeer], [AdPeer], Bool), NoError>
-            let currentRemotePeersValue: ([FoundPeer], [FoundPeer], [AdPeer]) = currentRemotePeers.with { $0 } ?? ([], [], [])
+            let currentRemotePeersValue: ([FoundPeer], [FoundPeer], [AdPeer]) = currentRemotePeers?.with { $0 } ?? ([], [], [])
             if communityId != nil || peersFilter.contains(.onlyLocationResults) {
                 foundRemotePeers = .single(([], [], [], false))
             } else if case .savedMessagesChats = location {
@@ -3133,7 +3140,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                     recentPeers = []
                 }
 
-                let _ = currentRemotePeers.swap((foundRemotePeers.0, foundRemotePeers.1, foundRemotePeers.2))
+                let _ = currentRemotePeers?.swap((foundRemotePeers.0, foundRemotePeers.1, foundRemotePeers.2))
 
                 let filteredPeer: (EnginePeer, EnginePeer) -> Bool = { peer, accountPeer in
                     if excludedPeerIds.contains(peer.id) {
@@ -3904,6 +3911,10 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
             if let searchQueryValue = self.searchQueryValue, searchQueryValue == self.approvedGlobalPostQueryStateValue?.query {
                 self.approvedGlobalPostQueryState.set(nil)
             }
+            if self.interaction.isSettingsPeerPicker && self.searchQueryValue != query {
+                self.pickerQueryRevision += 1
+                self.isHidden = true
+            }
             self.searchQueryValue = query
 
             listInteraction?.searchTextHighightState = query
@@ -4056,6 +4067,9 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
         }
         |> deliverOnMainQueue).startStrict(next: { [weak self] foundItems in
             if let strongSelf = self {
+                if strongSelf.interaction.isSettingsPeerPicker && foundItems?.2 != strongSelf.searchQueryValue {
+                    return
+                }
                 let previousSelectedMessageIds = previousSelectedMessages.swap(strongSelf.selectedMessages)
                 let previousExpandGlobalSearch = previousExpandGlobalSearch.swap(strongSelf.searchStateValue.expandGlobalSearch)
                 let previousAdsHidden = previousAdsHidden.swap(strongSelf.adsHidden)
@@ -4941,6 +4955,10 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                     switch state {
                     case let .state(state):
                         if let playlistId = state.playlistId as? PeerMessagesMediaPlaylistId, case .custom = playlistId {
+                            if let location = state.playlistLocation as? PeerMessagesPlaylistLocation,
+                               case let .custom(_, _, _, _, hidePanel) = location, hidePanel {
+                                return .single(nil)
+                            }
                             switch type {
                             case .voice:
                                 if ![.voiceOrInstantVideo, .voice, .roundVideo].contains(tagMask) {
@@ -4970,7 +4988,9 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                 guard let self else {
                     return
                 }
-                if !arePlaylistItemsEqual(self.playlistStateAndType?.0, playlistStateAndType?.1.item) ||
+                self.playlistLocation = playlistStateAndType?.1.playlistLocation
+                if self.playlistStateAndType?.5 !== playlistStateAndType?.0 ||
+                    !arePlaylistItemsEqual(self.playlistStateAndType?.0, playlistStateAndType?.1.item) ||
                     !arePlaylistItemsEqual(self.playlistStateAndType?.1, playlistStateAndType?.1.previousItem) ||
                     !arePlaylistItemsEqual(self.playlistStateAndType?.2, playlistStateAndType?.1.nextItem) ||
                     self.playlistStateAndType?.3 != playlistStateAndType?.1.order || self.playlistStateAndType?.4 != playlistStateAndType?.2 {
@@ -4985,7 +5005,6 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                         self.update(size: size, sideInsets: sideInsets, topInset: topInset, bottomInset: bottomInset, visibleHeight: visibleHeight, presentationData: presentationData, synchronous: true, transition: .animated(duration: 0.4, curve: .spring))
                     }
                 }
-                self.playlistLocation = playlistStateAndType?.1.playlistLocation
             })
         }
 
@@ -5104,8 +5123,27 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
         let layoutChanged = self.currentParams?.size != size || self.currentParams?.sideInsets != sideInsets ||  self.currentParams?.topInset != topInset || self.currentParams?.bottomInset != bottomInset || self.currentParams?.visibleHeight != visibleHeight
         self.currentParams = (size, sideInsets, topInset, bottomInset, visibleHeight, presentationData)
 
+        if self.musicHeader != nil || self.playlistStateAndType != nil {
+            self.musicHeader = MusicTabAccessory.header(self.musicHeader, in: self.mediaAccessoryPanelContainer.view,
+                context: self.context, source: self.playlistStateAndType.map { ($0.0, $0.4, $0.5) }, embedded: false, changed: { [weak self] in
+                    guard let self, let (size, sideInsets, topInset, bottomInset, visibleHeight, presentationData) = self.currentParams else { return }
+                    self.update(size: size, sideInsets: sideInsets, topInset: topInset, bottomInset: bottomInset, visibleHeight: visibleHeight, presentationData: presentationData, synchronous: true, transition: .immediate)
+                })
+        }
+        transition.updateFrame(node: self.mediaAccessoryPanelContainer, frame: CGRect(origin: CGPoint(), size: CGSize(width: size.width, height: self.musicHeader?.isAvailable == true ? 56.0 : MediaNavigationAccessoryHeaderNode.minimizedHeight)))
         var topPanelHeight: CGFloat = 0.0
-        if let (item, previousItem, nextItem, order, type, _) = self.playlistStateAndType {
+        if let musicHeader = self.musicHeader, musicHeader.isAvailable {
+            self.playlistPreloadDisposable?.dispose()
+            self.playlistPreloadDisposable = nil
+            self.dismissingPanel?.removeFromSupernode()
+            self.dismissingPanel = nil
+            self.mediaAccessoryPanel?.0.removeFromSupernode()
+            self.mediaAccessoryPanel = nil
+            topPanelHeight = 56.0
+            musicHeader.layoutHeader(frame: CGRect(x: sideInsets.left + 14.0, y: topPanelHeight - 52.0,
+                width: max(0.0, size.width - sideInsets.left - sideInsets.right - 28.0), height: 48.0),
+                visible: visibleHeight > 0.0, current: self.isCurrent, transition: transition)
+        } else if let (item, previousItem, nextItem, order, type, _) = self.playlistStateAndType {
             let panelHeight = MediaNavigationAccessoryHeaderNode.minimizedHeight
             topPanelHeight = panelHeight
             let panelFrame = CGRect(origin: CGPoint(x: 0.0, y: topPanelHeight - panelHeight), size: CGSize(width: size.width, height: panelHeight))
@@ -5268,75 +5306,99 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                     guard let strongSelf = self, let navigationController = strongSelf.navigationController, let (state, _, _, order, type, account) = strongSelf.playlistStateAndType else {
                         return
                     }
-                    if let id = state.id as? PeerMessagesMediaPlaylistItemId, let playlistLocation = strongSelf.playlistLocation as? PeerMessagesPlaylistLocation {
-                        if type == .music {
-                            if case .custom = playlistLocation {
-                                let controllerContext: AccountContext
-                                if account.id == strongSelf.context.account.id {
-                                    controllerContext = strongSelf.context
-                                } else {
-                                    controllerContext = strongSelf.context.sharedContext.makeTempAccountContext(account: account)
-                                }
-                                let controller = strongSelf.context.sharedContext.makeOverlayAudioPlayerController(context: controllerContext, chatLocation: .peer(id: id.messageId.peerId), type: type, initialMessageId: id.messageId, initialOrder: order, playlistLocation: playlistLocation, parentNavigationController: navigationController)
-                                strongSelf.interaction.dismissInput()
-                                strongSelf.interaction.present(controller, nil)
-                            } else if case let .messages(chatLocation, _, _) = playlistLocation {
-                                let signal = strongSelf.context.sharedContext.messageFromPreloadedChatHistoryViewForLocation(id: id.messageId, location: ChatHistoryLocationInput(content: .InitialSearch(subject: MessageHistoryInitialSearchSubject(location: .id(id.messageId)), count: 60, highlight: true, setupReply: false), id: 0), context: strongSelf.context, chatLocation: chatLocation, subject: nil, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>(value: nil), tag: .tag(EngineMessage.Tags.music))
+                    let native = { [weak self] in
+                        guard let strongSelf = self, let current = strongSelf.playlistStateAndType,
+                              current.5 === account, current.0.id.isEqual(to: state.id),
+                              TideHeader.sameMusicItem(current.0, state) else { return }
+                        if let id = state.id as? PeerMessagesMediaPlaylistItemId, let playlistLocation = strongSelf.playlistLocation as? PeerMessagesPlaylistLocation {
+                            if type == .music {
+                                if case .custom = playlistLocation {
+                                    let controllerContext: AccountContext
+                                    if account.id == strongSelf.context.account.id {
+                                        controllerContext = strongSelf.context
+                                    } else {
+                                        controllerContext = strongSelf.context.sharedContext.makeTempAccountContext(account: account)
+                                    }
+                                    let controller = strongSelf.context.sharedContext.makeOverlayAudioPlayerController(context: controllerContext, chatLocation: .peer(id: id.messageId.peerId), type: type, initialMessageId: id.messageId, initialOrder: order, playlistLocation: playlistLocation, parentNavigationController: navigationController)
+                                    strongSelf.interaction.dismissInput()
+                                    strongSelf.interaction.present(controller, nil)
+                                } else if case let .messages(chatLocation, _, _) = playlistLocation {
+                                    let signal = strongSelf.context.sharedContext.messageFromPreloadedChatHistoryViewForLocation(id: id.messageId, location: ChatHistoryLocationInput(content: .InitialSearch(subject: MessageHistoryInitialSearchSubject(location: .id(id.messageId)), count: 60, highlight: true, setupReply: false), id: 0), context: strongSelf.context, chatLocation: chatLocation, subject: nil, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>(value: nil), tag: .tag(EngineMessage.Tags.music))
 
-                                var cancelImpl: (() -> Void)?
-                                let presentationData = strongSelf.context.sharedContext.currentPresentationData.with { $0 }
-                                let progressSignal = Signal<Never, NoError> { subscriber in
-                                    let controller = OverlayStatusController(theme: presentationData.theme, type: .loading(cancelled: {
-                                        cancelImpl?()
-                                    }))
-                                    self?.interaction.present(controller, nil)
-                                    return ActionDisposable { [weak controller] in
-                                        Queue.mainQueue().async() {
-                                            controller?.dismiss()
+                                    var cancelImpl: (() -> Void)?
+                                    let presentationData = strongSelf.context.sharedContext.currentPresentationData.with { $0 }
+                                    let progressSignal = Signal<Never, NoError> { subscriber in
+                                        let controller = OverlayStatusController(theme: presentationData.theme, type: .loading(cancelled: {
+                                            cancelImpl?()
+                                        }))
+                                        self?.interaction.present(controller, nil)
+                                        return ActionDisposable { [weak controller] in
+                                            Queue.mainQueue().async() {
+                                                controller?.dismiss()
+                                            }
                                         }
                                     }
-                                }
-                                |> runOn(Queue.mainQueue())
-                                |> delay(0.15, queue: Queue.mainQueue())
-                                let progressDisposable = MetaDisposable()
-                                var progressStarted = false
-                                strongSelf.playlistPreloadDisposable?.dispose()
-                                strongSelf.playlistPreloadDisposable = (signal
-                                |> afterDisposed {
-                                    Queue.mainQueue().async {
-                                        progressDisposable.dispose()
-                                    }
-                                }
-                                |> deliverOnMainQueue).startStrict(next: { index in
-                                    guard let strongSelf = self else {
-                                        return
-                                    }
-                                    if let _ = index.0 {
-                                        let controllerContext: AccountContext
-                                        if account.id == strongSelf.context.account.id {
-                                            controllerContext = strongSelf.context
-                                        } else {
-                                            controllerContext = strongSelf.context.sharedContext.makeTempAccountContext(account: account)
-                                        }
-                                        let controller = strongSelf.context.sharedContext.makeOverlayAudioPlayerController(context: controllerContext, chatLocation: chatLocation, type: type, initialMessageId: id.messageId, initialOrder: order, playlistLocation: nil, parentNavigationController: navigationController)
-                                        strongSelf.interaction.dismissInput()
-                                        strongSelf.interaction.present(controller, nil)
-                                    } else if index.1 {
-                                        if !progressStarted {
-                                            progressStarted = true
-                                            progressDisposable.set(progressSignal.start())
+                                    |> runOn(Queue.mainQueue())
+                                    |> delay(0.15, queue: Queue.mainQueue())
+                                    let progressDisposable = MetaDisposable()
+                                    var progressStarted = false
+                                    strongSelf.playlistPreloadDisposable?.dispose()
+                                    strongSelf.playlistPreloadDisposable = (signal
+                                    |> afterDisposed {
+                                        Queue.mainQueue().async {
+                                            progressDisposable.dispose()
                                         }
                                     }
-                                }, completed: {
-                                }).strict()
-                                cancelImpl = {
-                                    self?.playlistPreloadDisposable?.dispose()
+                                    |> deliverOnMainQueue).startStrict(next: { index in
+                                        guard let strongSelf = self else {
+                                            return
+                                        }
+                                        guard !JerkgramMusicPlayer.isEnabled, !TideHeader.hasPresentedPlayer, let current = strongSelf.playlistStateAndType,
+                                              current.5 === account, current.0.id.isEqual(to: state.id),
+                                              TideHeader.sameMusicItem(current.0, state) else { return }
+                                        if let _ = index.0 {
+                                            let controllerContext: AccountContext
+                                            if account.id == strongSelf.context.account.id {
+                                                controllerContext = strongSelf.context
+                                            } else {
+                                                controllerContext = strongSelf.context.sharedContext.makeTempAccountContext(account: account)
+                                            }
+                                            let controller = strongSelf.context.sharedContext.makeOverlayAudioPlayerController(context: controllerContext, chatLocation: chatLocation, type: type, initialMessageId: id.messageId, initialOrder: order, playlistLocation: nil, parentNavigationController: navigationController)
+                                            strongSelf.interaction.dismissInput()
+                                            strongSelf.interaction.present(controller, nil)
+                                        } else if index.1 {
+                                            if !progressStarted {
+                                                progressStarted = true
+                                                progressDisposable.set(progressSignal.start())
+                                            }
+                                        }
+                                    }, completed: {
+                                    }).strict()
+                                    cancelImpl = {
+                                        self?.playlistPreloadDisposable?.dispose()
+                                    }
                                 }
+                            } else {
+                                strongSelf.context.sharedContext.navigateToChat(accountId: strongSelf.context.account.id, peerId: id.messageId.peerId, messageId: id.messageId)
                             }
-                        } else {
-                            strongSelf.context.sharedContext.navigateToChat(accountId: strongSelf.context.account.id, peerId: id.messageId.peerId, messageId: id.messageId)
                         }
                     }
+                    guard TideHeader.supports(type, item: state) else {
+                        native()
+                        return
+                    }
+                    guard account === strongSelf.context.account else {
+                        if !JerkgramMusicPlayer.isEnabled { native() }
+                        return
+                    }
+                    strongSelf.playlistPreloadDisposable?.dispose()
+                    strongSelf.playlistPreloadDisposable = nil
+                    let window = strongSelf.view.window
+                    TideHeader.presentMusic(context: strongSelf.context, item: state, in: window, isCurrent: { [weak self, weak window] in
+                        guard let self, let window, self.view.window === window,
+                              let current = self.playlistStateAndType else { return false }
+                        return current.5 === account && TideHeader.sameMusicItem(current.0, state)
+                    }, native: native)
                 }
                 mediaAccessoryPanel.frame = panelFrame
                 if let dismissingPanel = self.dismissingPanel {
@@ -5375,13 +5437,11 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
             })
         }
 
-        transition.updateFrame(node: self.mediaAccessoryPanelContainer, frame: CGRect(origin: CGPoint(), size: CGSize(width: size.width, height: MediaNavigationAccessoryHeaderNode.minimizedHeight)))
-
         let topInset: CGFloat = topInset + topPanelHeight
         let overflowInset: CGFloat = 0.0
         // The chat side list's results keep to the plates of its list.
         let listSideInset: CGFloat = self.peersFilter.contains(.onlyLocationResults) ? 8.0 : 0.0
-        let insets = UIEdgeInsets(top: topInset + topPanelHeight, left: sideInsets.left + listSideInset, bottom: bottomInset, right: sideInsets.right + listSideInset)
+        let insets = UIEdgeInsets(top: topInset + (self.musicHeader?.isAvailable == true ? 0.0 : topPanelHeight), left: sideInsets.left + listSideInset, bottom: bottomInset, right: sideInsets.right + listSideInset)
 
         self.shimmerNode.frame = CGRect(origin: CGPoint(x: overflowInset, y: topInset), size: CGSize(width: size.width - overflowInset * 2.0, height: size.height))
         self.shimmerNode.update(context: self.context, size: CGSize(width: size.width - overflowInset * 2.0, height: size.height), presentationData: self.presentationData, animationCache: self.animationCache, animationRenderer: self.animationRenderer, key: !(self.searchQueryValue?.isEmpty ?? true) && self.key == .media ? .chats : self.key, hasSelection: self.selectedMessages != nil, transition: transition)
@@ -5693,7 +5753,12 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
     }
 
     private func enqueueTransition(_ transition: ChatListSearchContainerTransition, firstTime: Bool) {
-        self.enqueuedTransitions.append((transition, firstTime))
+        // A final empty diff can complete before the loading diff for the very same query.
+        // Only the newest completion may change the picker placeholder or reveal its list.
+        if self.interaction.isSettingsPeerPicker {
+            self.pickerQueryRevision += 1
+        }
+        self.enqueuedTransitions.append((transition, firstTime, self.pickerQueryRevision))
 
         if self.currentParams != nil {
             while !self.enqueuedTransitions.isEmpty {
@@ -5703,7 +5768,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
     }
 
     private func dequeueTransition() {
-        if let (transition, isFirstTime) = self.enqueuedTransitions.first {
+        if let (transition, isFirstTime, pickerQueryRevision) = self.enqueuedTransitions.first {
             self.enqueuedTransitions.remove(at: 0)
 
             var options = ListViewDeleteAndInsertOptions()
@@ -5722,6 +5787,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
 
             self.listNode?.transaction(deleteIndices: transition.deletions, insertIndicesAndItems: transition.insertions, updateIndicesAndItems: transition.updates, options: options, updateSizeAndInsets: nil, updateOpaqueState: nil, completion: { [weak self] _ in
                 if let strongSelf = self {
+                    guard strongSelf.pickerQueryRevision == pickerQueryRevision else { return }
                     let searchOptions = strongSelf.searchOptionsValue
                     strongSelf.listNode?.isHidden = strongSelf.tagMask == .photoOrVideo && (strongSelf.searchQueryValue ?? "").isEmpty
                     strongSelf.mediaNode?.isHidden = !(strongSelf.listNode?.isHidden ?? true)
@@ -5872,6 +5938,14 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                     }
                 }
             })
+            if self.interaction.isSettingsPeerPicker && self.isHidden {
+                // Empty diffs can complete ahead of queued edits. Reveal only after
+                // the list has applied the edits for this query, including A → B → A.
+                self.listNode?.addAfterTransactionsCompleted { [weak self] in
+                    guard let self, self.pickerQueryRevision == pickerQueryRevision else { return }
+                    self.isHidden = false
+                }
+            }
         }
     }
 

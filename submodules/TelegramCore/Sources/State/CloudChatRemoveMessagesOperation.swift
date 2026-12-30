@@ -8,7 +8,15 @@ func cloudChatAddRemoveChatOperation(transaction: Transaction, peerId: PeerId, r
     transaction.operationLogAddEntry(peerId: peerId, tag: OperationLogTags.CloudChatRemoveMessages, tagLocalIndex: .automatic, tagMergedIndex: .automatic, contents: CloudChatRemoveChatOperation(peerId: peerId, reportChatSpam: reportChatSpam, deleteGloballyIfPossible: deleteGloballyIfPossible, topMessageId: transaction.getTopPeerMessageId(peerId: peerId, namespace: Namespaces.Message.Cloud)))
 }
 
-func cloudChatAddClearHistoryOperation(transaction: Transaction, peerId: PeerId, threadId: Int64?, explicitTopMessageId: MessageId?, minTimestamp: Int32?, maxTimestamp: Int32?, type: CloudChatClearHistoryType) {
+func cloudChatAddClearHistoryOperation(transaction: Transaction, peerId: PeerId, threadId: Int64?, explicitTopMessageId: MessageId?, minTimestamp: Int32?, maxTimestamp: Int32?, type: CloudChatClearHistoryType, retainedIds: [Int32]? = nil, retainedOwner: Int64? = nil, retainedDialogRequest: String? = nil) {
+    if retainedIds != nil || retainedOwner != nil || retainedDialogRequest != nil {
+        guard let ids = retainedIds, let top = explicitTopMessageId, let owner = retainedOwner,
+              type == .forEveryone, threadId == nil, minTimestamp == nil, maxTimestamp == nil else { return }
+        transaction.operationLogAddEntry(peerId: peerId, tag: OperationLogTags.CloudChatRemoveMessages,
+            tagLocalIndex: .automatic, tagMergedIndex: .automatic, contents: JerkgramRetainedHistoryOperation(
+                peerId: peerId, topMessageId: top, ids: ids, owner: owner, dialogRequest: retainedDialogRequest))
+        return
+    }
     if type == .scheduledMessages {
         var messageIds: [MessageId] = []
         transaction.withAllMessages(peerId: peerId, namespace: Namespaces.Message.ScheduledCloud) { message -> Bool in

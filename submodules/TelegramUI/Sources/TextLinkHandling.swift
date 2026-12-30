@@ -74,13 +74,16 @@ func handleTextLinkActionImpl(context: AccountContext, peerId: EnginePeer.Id?, n
         present: presentImpl, dismissInput: {}, contentContext: nil, progress: nil, completion: nil)
     }
     
-    let openLinkImpl: (String) -> Void = { [weak controller] url in
+    let openLinkImpl: (String, Bool) -> Void = { [weak controller] url, isNumericMention in
         navigateDisposable.set((context.sharedContext.resolveUrl(context: context, peerId: peerId, url: url, skipUrlAuth: true) |> deliverOnMainQueue).start(next: { result in
             if let controller = controller {
                 switch result {
                     case let .externalUrl(url):
                         context.sharedContext.openExternalUrl(context: context, urlContext: .generic, url: url, forceExternal: false, presentationData: presentationData, navigationController: controller.navigationController as? NavigationController, dismissInput: {
                         })
+                    case .inaccessiblePeer where isNumericMention:
+                        // Same unavailable-contact feedback as an unresolved username.
+                        openResolvedPeerImpl(nil, .default)
                     case let .peer(peer, navigation):
                         openResolvedPeerImpl(peer.flatMap(EnginePeer.init), navigation)
                     case let .botStart(peer, payload):
@@ -130,37 +133,11 @@ func handleTextLinkActionImpl(context: AccountContext, peerId: EnginePeer.Id?, n
         }))
     }
     
-    // Reuse Official Telegram's t.me/@idN parser for textual numeric
-    // mentions instead of introducing a second peer lookup implementation.
-    let jerkgramNumericMentionPeerId: (String) -> Int64? = { mention in
-        var value = mention.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if value.hasPrefix("@") {
-            value.removeFirst()
-        }
-
-        if value.lowercased().hasPrefix("id") {
-            value.removeFirst(2)
-        }
-
-        guard !value.isEmpty,
-              value.unicodeScalars.allSatisfy({ scalar in
-                  scalar.value >= 48 && scalar.value <= 57
-              }),
-              let idValue = Int64(value),
-              idValue > 0 else {
-            return nil
-        }
-
-        return idValue
-    }
-
     let openPeerMentionImpl: (String) -> Void = { mention in
-        if let idValue = jerkgramNumericMentionPeerId(mention) {
-            openLinkImpl("https://t.me/@id\(idValue)")
+        if let url = JerkgramContactReference.mentionURL(mention) {
+            openLinkImpl(url, true)
             return
         }
-
         navigateDisposable.set((context.engine.peers.resolvePeerByName(name: mention, referrer: nil, ageLimit: 10)
         |> mapToSignal { result -> Signal<EnginePeer?, NoError> in
             guard case let .result(result) = result else {
@@ -198,10 +175,10 @@ func handleTextLinkActionImpl(context: AccountContext, peerId: EnginePeer.Id?, n
                             if let loginPartUrl {
                                 noteLoginPartConfirmed(loginPartUrl)
                             }
-                            openLinkImpl(url)
+                            openLinkImpl(url, false)
                         })]), in: .window(.root))
                     } else {
-                        openLinkImpl(url)
+                        openLinkImpl(url, false)
                     }
                 case let .mention(mention):
                     openPeerMentionImpl(mention)
@@ -253,7 +230,7 @@ func handleTextLinkActionImpl(context: AccountContext, peerId: EnginePeer.Id?, n
                         return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Browser"), color: theme.contextMenu.primaryColor)
                     }, action: { _, f in
                         f(.default)
-                        openLinkImpl(url)
+                        openLinkImpl(url, false)
                     })))
                     items.append(.action(ContextMenuActionItem(text: presentationData.strings.ShareMenu_CopyShareLink, icon: { theme in
                         return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Copy"), color: theme.contextMenu.primaryColor)

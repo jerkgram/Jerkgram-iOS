@@ -131,7 +131,7 @@ extension ReplayContext {
             for id in messageIds {
                 let messageId = MessageId(peerId: peerId, namespace: Namespaces.Message.Cloud, id: id)
                 if transaction.messageExists(id: messageId) {
-                    markMessageContentAsConsumedRemotely(transaction: transaction, messageId: messageId, consumeDate: date)
+                    markMessageContentAsConsumedRemotely(transaction: transaction, messageId: messageId, consumeDate: date, jerkgramOptions: self.historyOptions)
                 } else {
                     // A channel's read of a message that is not stored: no unseen mention, reaction or vote any more
                     // (a read of contents clears all three), in the chat's key and its topic's.
@@ -143,7 +143,7 @@ extension ReplayContext {
             // counters that could count it are forgotten.
             let attributed = transaction.messageIdsForGlobalIds(messageIds)
             for messageId in attributed {
-                markMessageContentAsConsumedRemotely(transaction: transaction, messageId: messageId, consumeDate: date)
+                markMessageContentAsConsumedRemotely(transaction: transaction, messageId: messageId, consumeDate: date, jerkgramOptions: self.historyOptions)
             }
             if attributed.count < Set(messageIds).count {
                 forgetMessageCountersOfUnattributedIds(transaction: transaction)

@@ -11,16 +11,16 @@ import Markdown
 import TextFormat
 import AccountContext
 
-private let titleFont = Font.bold(17.0)
-private let defaultTextFont = Font.regular(15.0)
-private let defaultBoldTextFont = Font.semibold(15.0)
-private let defaultItalicTextFont = Font.italic(15.0)
-private let defaultBoldItalicTextFont = Font.with(size: 15.0, weight: .semibold, traits: [.italic])
+private var titleFont: UIFont { Font.bold(17.0) }
+private var defaultTextFont: UIFont { Font.regular(15.0) }
+private var defaultBoldTextFont: UIFont { Font.semibold(15.0) }
+private var defaultItalicTextFont: UIFont { Font.italic(15.0) }
+private var defaultBoldItalicTextFont: UIFont { Font.with(size: 15.0, weight: .semibold, traits: [.italic]) }
 private let defaultFixedTextFont = Font.monospace(15.0)
-private let smallTextFont = Font.regular(14.0)
-private let smallBoldTextFont = Font.semibold(14.0)
-private let smallItalicTextFont = Font.italic(14.0)
-private let smallBoldItalicTextFont = Font.with(size: 14.0, weight: .semibold, traits: [.italic])
+private var smallTextFont: UIFont { Font.regular(14.0) }
+private var smallBoldTextFont: UIFont { Font.semibold(14.0) }
+private var smallItalicTextFont: UIFont { Font.italic(14.0) }
+private var smallBoldItalicTextFont: UIFont { Font.with(size: 14.0, weight: .semibold, traits: [.italic]) }
 private let smallFixedTextFont = Font.monospace(14.0)
 private let backgroundInset: CGFloat = 8.0
 

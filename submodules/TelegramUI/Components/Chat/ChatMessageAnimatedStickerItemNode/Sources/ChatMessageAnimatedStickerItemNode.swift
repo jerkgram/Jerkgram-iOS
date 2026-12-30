@@ -49,8 +49,8 @@ import ChatMessageSuggestedPostInfoNode
 import TelegramStringFormatting
 import StaticGlassBackground
 
-private let nameFont = Font.medium(14.0)
-private let inlineBotPrefixFont = Font.regular(14.0)
+private var nameFont: UIFont { Font.medium(14.0) }
+private var inlineBotPrefixFont: UIFont { Font.regular(14.0) }
 private let inlineBotNameFont = nameFont
 
 public protocol GenericAnimatedStickerNode: ASDisplayNode {
@@ -488,8 +488,8 @@ public class ChatMessageAnimatedStickerItemNode: ChatMessageItemView {
     
     override public func setupItem(_ item: ChatMessageItem, synchronousLoad: Bool) {
         super.setupItem(item, synchronousLoad: synchronousLoad)
-        let ghostBaseDeletedAnimatedStickerAlpha: CGFloat = (((item.message.attributes.first(where: { $0 is GhostBaseMessageAttribute }) as? GhostBaseMessageAttribute)?.isDeleted) ?? false) ? 0.55 : 1.0
-        self.contextSourceNode.contentNode.alpha = ghostBaseDeletedAnimatedStickerAlpha
+        let jerkgramDeletedAnimatedStickerAlpha: CGFloat = (((item.message.attributes.first(where: { $0 is JerkgramMessageAttribute }) as? JerkgramMessageAttribute)?.isDeleted) ?? false) ? 0.55 : 1.0
+        self.contextSourceNode.contentNode.alpha = jerkgramDeletedAnimatedStickerAlpha
         
         if item.message.id.namespace == Namespaces.Message.Local || item.message.id.namespace == Namespaces.Message.ScheduledLocal || item.message.id.namespace == Namespaces.Message.QuickReplyLocal {
             self.wasPending = true
@@ -1050,10 +1050,8 @@ public class ChatMessageAnimatedStickerItemNode: ChatMessageItemView {
                     }
                 }
                 
-
-                let ghostBaseProtectedChatForward = JerkgramProtectedContentPolicy.allows(.chatForward, for: item.message)
-
-                if (item.associatedData.isCopyProtectionEnabled || item.message.isCopyProtected()) && !ghostBaseProtectedChatForward {
+                if (item.associatedData.isCopyProtectionEnabled || item.message.isCopyProtected())
+                    && !JerkgramProtectedContentPolicy.allows(.chatForward, for: item.message, options: item.context.account.jerkgramOptions) {
                     if hasCommentButton(item: item) {
                     } else {
                         needsShareButton = false
@@ -1502,7 +1500,7 @@ public class ChatMessageAnimatedStickerItemNode: ChatMessageItemView {
             if shouldDisplayInlineDateReactions(message: EngineMessage(item.message), isPremium: item.associatedData.isPremium, forceInline: item.associatedData.forceInlineReactions) {
                 reactions = ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [], recentPeers: [], topPeers: [])
             } else {
-                reactions = jerkgramVisibleMessageReactions(accountPeerId: item.context.account.peerId, message: item.message) ?? ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [], recentPeers: [], topPeers: [])
+                reactions = mergedMessageReactions(attributes: item.message.attributes, isTags: item.message.areReactionsTags(accountPeerId: item.context.account.peerId)) ?? ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [], recentPeers: [], topPeers: [])
             }
             var reactionButtonsFinalize: ((CGFloat) -> (CGSize, (_ animation: ListViewItemUpdateAnimation) -> ChatMessageReactionButtonsNode))?
             if !reactions.reactions.isEmpty {
@@ -2213,6 +2211,9 @@ public class ChatMessageAnimatedStickerItemNode: ChatMessageItemView {
                     case let .optionalAction(f):
                         f()
                     case let .openContextMenu(openContextMenu):
+                        if case .doubleTap = gesture, item.controllerInteraction.editOwnMessageOnDoubleTap(openContextMenu.tapMessage) {
+                            return
+                        }
                         if canAddMessageReactions(message: EngineMessage(item.message)) {
                             item.controllerInteraction.updateMessageReaction(item.message, .default, false, nil)
                         } else {

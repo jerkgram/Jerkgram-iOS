@@ -414,9 +414,9 @@ final class WalletSendAmountCanvas: UIView {
 }
 
 enum WalletSendAmountFonts {
-    static let integral = Font.with(size: 48.0, design: .round, weight: .bold, traits: [])
-    static let fractional = Font.with(size: 32.0, design: .round, weight: .bold)
-    static let rate = Font.with(size: 13.0, design: .round, weight: .semibold)
+    static var integral: UIFont { Font.with(size: 48.0, design: .round, weight: .bold, traits: []) }
+    static var fractional: UIFont { Font.with(size: 32.0, design: .round, weight: .bold) }
+    static var rate: UIFont { Font.with(size: 13.0, design: .round, weight: .semibold) }
 }
 
 final class WalletSendAmountGlyphAtlas {

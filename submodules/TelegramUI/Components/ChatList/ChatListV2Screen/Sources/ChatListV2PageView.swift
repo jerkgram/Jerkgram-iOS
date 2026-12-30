@@ -26,6 +26,7 @@ final class ChatListV2PageView: UIView {
     /// The history preload's items (`ChatListNode.preloadItems`).
     let preloadItems = Promise<[ChatHistoryPreloadItem]>([])
     private var lastVisibleRange: ClosedRange<Int>?
+    private var numberedChatDisposable: Disposable?
     private lazy var messageCounterContext: Int = ObjectIdentifier(self).hashValue
 
     /// Called once, right after the first pass with rows (the screen puts the list at its initial offset).
@@ -75,6 +76,9 @@ final class ChatListV2PageView: UIView {
         self.selectionRecognizer = ListViewItemCoreListSelectionRecognizer(list: self.listView.coreList)
 
         super.init(frame: CGRect())
+        // A preloaded neighbour may still have a translated row while the
+        // previous page is settling. Keep it inside its own folder.
+        self.listView.clipsToBounds = true
 
         // The chat side list scrolls only as far as its rows reach (`ChatListContainerItemNode`).
         self.listView.keepsMinimalScrollHeight = !data.interactionHost.isSideList
@@ -123,6 +127,7 @@ final class ChatListV2PageView: UIView {
     }
 
     deinit {
+        self.numberedChatDisposable?.dispose()
         self.data.interactionHost.context.account.viewTracker.endMessageCounterContext(context: self.messageCounterContext)
     }
 
@@ -587,6 +592,8 @@ final class ChatListV2PageView: UIView {
     /// `ChatListNode.selectChat` (CLN:4001-4135), the keyboard's chat shortcuts: the chat above or below the open one, the
     /// nearest unread one, a chat by id, or the n-th from the top. The list scrolls to it and it opens.
     func selectChat(_ option: ChatListSelectionOption) {
+        self.numberedChatDisposable?.dispose()
+        self.numberedChatDisposable = nil
         let host = self.data.interactionHost
         guard let interaction = host.interaction, let current = self.data.current else {
             return
@@ -667,17 +674,12 @@ final class ChatListV2PageView: UIView {
                 self.data.interactionHost.peerSelected?(peer, nil, false, false, nil)
             })
         case let .index(index):
-            guard index < 10, case let .chatList(groupId) = host.location else {
-                return
-            }
-            let _ = (chatListViewForLocation(chatListLocation: .chatList(groupId: groupId), location: .initial(count: 10, filter: self.data.filter), account: host.context.account, shouldLoadCanMessagePeer: false, unreadOnly: self.data.isUnreadOnly)
-            |> take(1)
-            |> deliverOnMainQueue).startStandalone(next: { [weak self] update in
-                guard let self else {
-                    return
-                }
-                let items = update.list.items
-                guard let position = chatListV2NumberedChatIndex(index: index, count: items.count), let peer = items[position].renderedPeer.peer else {
+            guard (0 ..< 10).contains(index), case .chatList = host.location else { return }
+            let filter = self.data.filter
+            let unreadOnly = self.data.isUnreadOnly
+            self.numberedChatDisposable = (self.data.numberedChats() |> deliverOnMainQueue).start(next: { [weak self] items in
+                guard let self, self.data.filter == filter, self.data.isUnreadOnly == unreadOnly,
+                      let position = chatListV2NumberedChatIndex(index: index, count: items.count), let peer = items[position].peer else {
                     return
                 }
                 self.scroll(toChat: items[position].index)

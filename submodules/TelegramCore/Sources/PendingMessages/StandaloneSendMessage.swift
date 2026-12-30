@@ -136,70 +136,6 @@ func standaloneSendBatches(groupingKeys: [Int64?]) -> [Range<Int>] {
     return result
 }
 
-
-private func ghostBaseV10SApplyStandaloneSchedule(
-    peerId: PeerId,
-    attributes: inout [MessageAttribute]
-) {
-    let standardDefaults = UserDefaults.standard
-    let sharedDefaults = UserDefaults(
-        suiteName: "group.com.jerkgram.ios"
-    )
-
-    let standardEnabled = (
-        standardDefaults.object(
-            forKey: "jerkgram.GhostMode.ScheduledSend"
-        ) as? Bool
-    ) ?? false
-
-    let sharedEnabled = (
-        sharedDefaults?.object(
-            forKey: "jerkgram.GhostMode.ScheduledSend"
-        ) as? Bool
-    ) ?? false
-
-    if !standardEnabled && !sharedEnabled {
-        return
-    }
-
-    if attributes.contains(where: {
-        $0 is OutgoingScheduleInfoMessageAttribute
-    }) {
-        return
-    }
-
-    let scheduleTime =
-        Int32(Date().timeIntervalSince1970) + 12
-
-    attributes.append(
-        OutgoingScheduleInfoMessageAttribute(
-            scheduleTime: scheduleTime,
-            repeatPeriod: nil
-        )
-    )
-
-    let counterKey =
-        "jerkgram.SH2.StandaloneScheduledIntercept.Count"
-
-    let nextCount = max(
-        standardDefaults.integer(forKey: counterKey),
-        sharedDefaults?.integer(forKey: counterKey) ?? 0
-    ) + 1
-
-    standardDefaults.set(nextCount, forKey: counterKey)
-    sharedDefaults?.set(nextCount, forKey: counterKey)
-
-    standardDefaults.set(
-        "\(peerId)",
-        forKey: "jerkgram.SH2.LastStandalonePeerId"
-    )
-
-    standardDefaults.set(
-        Int(scheduleTime),
-        forKey: "jerkgram.SH2.LastStandaloneScheduleTime"
-    )
-}
-
 public func standaloneSendEnqueueMessages(
     accountPeerId: PeerId,
     postbox: Postbox,
@@ -210,6 +146,15 @@ public func standaloneSendEnqueueMessages(
     threadId: Int64?,
     messages: [StandaloneSendEnqueueMessage]
 ) -> Signal<StandaloneSendMessageStatus, StandaloneSendMessagesError> {
+    // The secret-chat uploader cannot represent a forward by server id.
+    // Reject it before the attribute can be discarded into an empty message.
+    if peerId.namespace == Namespaces.Peer.SecretChat, messages.contains(where: {
+        if case .forward = $0.content { return true }
+        return false
+    }) {
+        return .fail(StandaloneSendMessagesError(peerId: peerId, reason: .mediaRestricted))
+    }
+
     struct MessageResult {
         var result: PendingMessageUploadedContentResult
         var media: [Media]
@@ -217,9 +162,12 @@ public func standaloneSendEnqueueMessages(
         var groupingKey: Int64?
     }
     
+    let delayedTime = network.scheduledSendTime(accountPeerId: accountPeerId, to: peerId, explicit: nil)
     let signals: [Signal<MessageResult, PendingMessageUploadError>] = messages.map { message in
         var attributes: [MessageAttribute] = []
-        ghostBaseV10SApplyStandaloneSchedule(peerId: peerId, attributes: &attributes)
+        if let delayedTime {
+            attributes.append(OutgoingScheduleInfoMessageAttribute(scheduleTime: delayedTime, repeatPeriod: nil))
+        }
         var text: String = ""
         var media: [Media] = []
         
@@ -453,6 +401,57 @@ private func enqueueSecretChatUploadedMessageContent(
     return updatedState
 }
 
+/// Quick Share commits after the undo interval. Read the current source
+/// inside the transaction that creates the forward RPC, never a UI snapshot.
+private func standaloneForwardSource(transaction: Transaction, network: Network, accountPeerId: PeerId,
+                                     sourceId: MessageId) -> Api.InputPeer? {
+    guard let state = transaction.getState() as? AuthorizedAccountState, state.peerId == accountPeerId,
+          state.isTestingEnvironment == network.context.isTestingEnvironment,
+          sourceId.peerId.namespace != Namespaces.Peer.SecretChat, !sourceId.peerId.isReplies,
+          (sourceId.namespace == Namespaces.Message.Cloud && sourceId.id > 0) || Namespaces.Message.allEphemeral.contains(sourceId.namespace),
+          let peer = transaction.getPeer(sourceId.peerId), peer.id == sourceId.peerId, !peer.isCopyProtectionEnabled,
+          let message = transaction.getMessage(sourceId), message.id == sourceId,
+          !message.isCopyProtected(), !message.containsSecretMedia,
+          !message.flags.isSending, !message.flags.contains(.Failed) else { return nil }
+    if peer is TelegramUser, let data = transaction.getPeerCachedData(peerId: peer.id) as? CachedUserData,
+       data.flags.contains(.copyProtectionEnabled) || data.flags.contains(.myCopyProtectionEnabled) { return nil }
+    if (peer as? TelegramUser)?.restrictionInfo != nil || (peer as? TelegramChannel)?.restrictionInfo != nil,
+       peer.restrictionText(platform: "ios", contentSettings: getContentSettings(transaction: transaction)) != nil { return nil }
+
+    let now = network.getApproximateRemoteTimestamp()
+    // A live chat auto-delete period alone does not forbid forwarding.
+    func unavailable(_ timeout: Int32, _ start: Int32?) -> Bool {
+        if timeout == viewOnceTimeout { return true }
+        guard let start, start != 0 else { return false }
+        return autoremoveExpiryTimestamp(countdownBeginTime: start, timeout: timeout) <= now
+    }
+
+    for attribute in message.attributes {
+        if let marker = attribute as? JerkgramMessageAttribute, marker.isDeleted { return nil }
+        if let ephemeral = attribute as? EphemeralMessageAttribute, ephemeral.isForwardingDisabled { return nil }
+        if let restriction = attribute as? RestrictedContentMessageAttribute, !restriction.rules.isEmpty {
+            let settings = getContentSettings(transaction: transaction)
+            if restriction.rules.contains(where: {
+                $0.reason != "sensitive" && $0.appliesTo(platform: "ios", contentSettings: settings)
+                    && !settings.ignoreContentRestrictionReasons.contains($0.reason)
+            }) { return nil }
+        }
+        if let timer = attribute as? AutoremoveTimeoutMessageAttribute, unavailable(timer.timeout, timer.countdownBeginTime) { return nil }
+        if let timer = attribute as? AutoclearTimeoutMessageAttribute, unavailable(timer.timeout, timer.countdownBeginTime) { return nil }
+    }
+    for media in message.media {
+        if media is TelegramMediaExpiredContent || media is TelegramMediaAction { return nil }
+        if let invoice = media as? TelegramMediaInvoice, invoice.extendedMedia != nil { return nil }
+        if let story = media as? TelegramMediaStory {
+            // A removed story or a placeholder has no current sharing rights.
+            guard !story.isMention, let entry = message.associatedStories[story.storyId],
+                  !entry.data.isEmpty, case let .item(item)? = entry.get(Stories.StoredItem.self),
+                  !item.isForwardingDisabled, item.isPublic, item.isPinned || item.expirationTimestamp > now else { return nil }
+        }
+    }
+    return apiInputPeer(peer)
+}
+
 private func sendUploadedMessageContent(
     postbox: Postbox,
     network: Network,
@@ -468,8 +467,7 @@ private func sendUploadedMessageContent(
     return postbox.transaction { transaction -> Signal<Never, StandaloneSendMessagesError> in
         if peerId.namespace == Namespaces.Peer.SecretChat {
             return .fail(StandaloneSendMessagesError(peerId: peerId, reason: .none))
-        } else if let peer = transaction.getPeer(peerId), let inputPeer = apiInputPeer(peer) {
-            let botBridgeContext = botBridgeOperationContext(network: network, peer: peer, attributes: attributes, hasText: !text.isEmpty)
+        } else if let peer = transaction.getPeer(peerId), !jerkgramIsRetainedExcludedChat(peer), let inputPeer = apiInputPeer(peer) {
             var uniqueId: Int64 = 0
             var forwardSourceInfoAttribute: ForwardSourceInfoAttribute?
             var messageEntities: [Api.MessageEntity]?
@@ -626,7 +624,7 @@ private func sendUploadedMessageContent(
                         flags |= 1 << 22
                     }
                 
-                    sendMessageRequest = network.requestWithAdditionalInfo(Api.functions.messages.sendMessage(flags: flags, peer: inputPeer, replyTo: replyTo, message: text, randomId: uniqueId, replyMarkup: nil, entities: messageEntities, scheduleDate: scheduleTime, scheduleRepeatPeriod: scheduleRepeatPeriod, sendAs: sendAsInputPeer, quickReplyShortcut: nil, effect: nil, allowPaidStars: allowPaidStars, suggestedPost: suggestedPost, richMessage: apiRichMessage), info: .acknowledgement, tag: dependencyTag, diagnosticContext: botBridgeContext)
+                    sendMessageRequest = network.requestWithAdditionalInfo(Api.functions.messages.sendMessage(flags: flags, peer: inputPeer, replyTo: replyTo, message: text, randomId: uniqueId, replyMarkup: nil, entities: messageEntities, scheduleDate: scheduleTime, scheduleRepeatPeriod: scheduleRepeatPeriod, sendAs: sendAsInputPeer, quickReplyShortcut: nil, effect: nil, allowPaidStars: allowPaidStars, suggestedPost: suggestedPost, richMessage: apiRichMessage), info: .acknowledgement, tag: dependencyTag)
                 case let .media(inputMedia, text):
                     if bubbleUpEmojiOrStickersets {
                         flags |= Int32(1 << 15)
@@ -661,7 +659,7 @@ private func sendUploadedMessageContent(
                         flags |= 1 << 22
                     }
                     
-                    sendMessageRequest = network.request(Api.functions.messages.sendMedia(flags: flags, peer: inputPeer, replyTo: replyTo, media: inputMedia, message: text, randomId: uniqueId, replyMarkup: nil, entities: messageEntities, scheduleDate: scheduleTime, scheduleRepeatPeriod: scheduleRepeatPeriod, sendAs: sendAsInputPeer, quickReplyShortcut: nil, effect: nil, allowPaidStars: allowPaidStars, suggestedPost: suggestedPost), tag: dependencyTag, diagnosticContext: botBridgeContext)
+                    sendMessageRequest = network.request(Api.functions.messages.sendMedia(flags: flags, peer: inputPeer, replyTo: replyTo, media: inputMedia, message: text, randomId: uniqueId, replyMarkup: nil, entities: messageEntities, scheduleDate: scheduleTime, scheduleRepeatPeriod: scheduleRepeatPeriod, sendAs: sendAsInputPeer, quickReplyShortcut: nil, effect: nil, allowPaidStars: allowPaidStars, suggestedPost: suggestedPost), tag: dependencyTag)
                     |> map(NetworkRequestResult.result)
                 case let .forward(sourceInfo):
                     if topMsgId != nil {
@@ -671,12 +669,13 @@ private func sendUploadedMessageContent(
                         flags |= 1 << 25
                     }
                 
-                    if let forwardSourceInfoAttribute = forwardSourceInfoAttribute, let sourcePeer = transaction.getPeer(forwardSourceInfoAttribute.messageId.peerId), let sourceInputPeer = apiInputPeer(sourcePeer) {
-                        sendMessageRequest = network.request(Api.functions.messages.forwardMessages(flags: flags, fromPeer: sourceInputPeer, id: [sourceInfo.messageId.id], randomId: [uniqueId], toPeer: inputPeer, topMsgId: topMsgId, replyTo: nil, scheduleDate: scheduleTime, scheduleRepeatPeriod: scheduleRepeatPeriod, sendAs: sendAsInputPeer, quickReplyShortcut: nil, effect: nil, videoTimestamp: videoTimestamp, allowPaidStars: allowPaidStars, suggestedPost: nil), tag: dependencyTag, diagnosticContext: botBridgeContext)
-                        |> map(NetworkRequestResult.result)
-                    } else {
-                        sendMessageRequest = .fail(MTRpcError(errorCode: 400, errorDescription: "internal"))
+                    guard forwardSourceInfoAttribute?.messageId == sourceInfo.messageId,
+                          let sourceInputPeer = standaloneForwardSource(transaction: transaction, network: network,
+                              accountPeerId: accountPeerId, sourceId: sourceInfo.messageId) else {
+                        return .fail(StandaloneSendMessagesError(peerId: peerId, reason: .mediaRestricted))
                     }
+                    sendMessageRequest = network.request(Api.functions.messages.forwardMessages(flags: flags, fromPeer: sourceInputPeer, id: [sourceInfo.messageId.id], randomId: [uniqueId], toPeer: inputPeer, topMsgId: topMsgId, replyTo: nil, scheduleDate: scheduleTime, scheduleRepeatPeriod: scheduleRepeatPeriod, sendAs: sendAsInputPeer, quickReplyShortcut: nil, effect: nil, videoTimestamp: videoTimestamp, allowPaidStars: allowPaidStars, suggestedPost: nil), tag: dependencyTag)
+                    |> map(NetworkRequestResult.result)
                 case let .chatContextResult(chatContextResult):
                     if chatContextResult.hideVia {
                         flags |= Int32(1 << 11)
@@ -701,7 +700,7 @@ private func sendUploadedMessageContent(
                         }
                     }
 
-                    sendMessageRequest = network.request(Api.functions.messages.sendInlineBotResult(flags: flags, peer: inputPeer, replyTo: replyTo, randomId: uniqueId, queryId: chatContextResult.queryId, id: chatContextResult.id, scheduleDate: scheduleTime, sendAs: sendAsInputPeer, quickReplyShortcut: nil, allowPaidStars: allowPaidStars), diagnosticContext: botBridgeContext)
+                    sendMessageRequest = network.request(Api.functions.messages.sendInlineBotResult(flags: flags, peer: inputPeer, replyTo: replyTo, randomId: uniqueId, queryId: chatContextResult.queryId, id: chatContextResult.id, scheduleDate: scheduleTime, sendAs: sendAsInputPeer, quickReplyShortcut: nil, allowPaidStars: allowPaidStars))
                     |> map(NetworkRequestResult.result)
                 case .messageScreenshot:
                     let replyTo: Api.InputReplyTo
@@ -722,7 +721,7 @@ private func sendUploadedMessageContent(
                         replyTo = .inputReplyToMessage(.init(flags: replyFlags, replyToMsgId: 0, topMsgId: nil, replyToPeerId: nil, quoteText: nil, quoteEntities: nil, quoteOffset: nil, monoforumPeerId: nil, todoItemId: nil, pollOption: nil, quoteRich: nil))
                     }
                 
-                    sendMessageRequest = network.request(Api.functions.messages.sendScreenshotNotification(peer: inputPeer, replyTo: replyTo, randomId: uniqueId), diagnosticContext: botBridgeContext)
+                    sendMessageRequest = network.request(Api.functions.messages.sendScreenshotNotification(peer: inputPeer, replyTo: replyTo, randomId: uniqueId))
                     |> map(NetworkRequestResult.result)
                 case .secretMedia:
                     assertionFailure()
@@ -743,6 +742,9 @@ private func sendUploadedMessageContent(
                 }
             }
             |> mapError { error -> StandaloneSendMessagesError in
+                if case .forward = content.content, error.errorDescription == "CHAT_FORWARDS_RESTRICTED" || error.errorDescription == "MESSAGE_ID_INVALID" {
+                    return StandaloneSendMessagesError(peerId: peerId, reason: .mediaRestricted)
+                }
                 if error.errorDescription.hasPrefix("FILEREF_INVALID") || error.errorDescription.hasPrefix("FILE_REFERENCE_") {
                     return StandaloneSendMessagesError(peerId: peerId, reason: nil)
                 } else if let failureReason = sendMessageReasonForError(error.errorDescription) {
@@ -771,7 +773,7 @@ private func sendUploadedGroupedMessageContent(
     threadId: Int64?
 ) -> Signal<Never, StandaloneSendMessagesError> {
     return postbox.transaction { transaction -> Signal<Never, StandaloneSendMessagesError> in
-        guard let firstAttributes = contents.first?.attributes, peerId.namespace != Namespaces.Peer.SecretChat, let peer = transaction.getPeer(peerId), let inputPeer = apiInputPeer(peer) else {
+        guard let firstAttributes = contents.first?.attributes, peerId.namespace != Namespaces.Peer.SecretChat, let peer = transaction.getPeer(peerId), !jerkgramIsRetainedExcludedChat(peer), let inputPeer = apiInputPeer(peer) else {
             return .fail(StandaloneSendMessagesError(peerId: peerId, reason: .none))
         }
 
@@ -956,12 +958,7 @@ private func sendMessageContent(account: Account, peerId: PeerId, attributes: [M
         if peerId.namespace == Namespaces.Peer.SecretChat {
             // Secret chats cannot be written to from here.
             return .fail(.generic)
-        } else if let peer = transaction.getPeer(peerId), let inputPeer = apiInputPeer(peer) {
-            let botBridgeHasText: Bool
-            switch content {
-            case let .text(text), let .media(_, text): botBridgeHasText = !text.isEmpty
-            }
-            let botBridgeContext = botBridgeOperationContext(network: account.network, peer: peer, attributes: attributes, hasText: botBridgeHasText)
+        } else if let peer = transaction.getPeer(peerId), !jerkgramIsRetainedExcludedChat(peer), let inputPeer = apiInputPeer(peer) {
             var uniqueId: Int64 = Int64.random(in: Int64.min ... Int64.max)
             //var forwardSourceInfoAttribute: ForwardSourceInfoAttribute?
             var messageEntities: [Api.MessageEntity]?
@@ -1044,7 +1041,7 @@ private func sendMessageContent(account: Account, peerId: PeerId, attributes: [M
                         replyTo = .inputReplyToMessage(.init(flags: flags, replyToMsgId: threadId, topMsgId: threadId, replyToPeerId: nil, quoteText: nil, quoteEntities: nil, quoteOffset: nil, monoforumPeerId: nil, todoItemId: nil, pollOption: nil, quoteRich: nil))
                     }
 
-                    sendMessageRequest = account.network.request(Api.functions.messages.sendMessage(flags: flags, peer: inputPeer, replyTo: replyTo, message: text, randomId: uniqueId, replyMarkup: nil, entities: messageEntities, scheduleDate: scheduleTime, scheduleRepeatPeriod: scheduleRepeatPeriod, sendAs: sendAsInputPeer, quickReplyShortcut: nil, effect: nil, allowPaidStars: allowPaidStars, suggestedPost: nil, richMessage: apiRichMessage), diagnosticContext: botBridgeContext)
+                    sendMessageRequest = account.network.request(Api.functions.messages.sendMessage(flags: flags, peer: inputPeer, replyTo: replyTo, message: text, randomId: uniqueId, replyMarkup: nil, entities: messageEntities, scheduleDate: scheduleTime, scheduleRepeatPeriod: scheduleRepeatPeriod, sendAs: sendAsInputPeer, quickReplyShortcut: nil, effect: nil, allowPaidStars: allowPaidStars, suggestedPost: nil, richMessage: apiRichMessage))
                     |> mapError { _ -> StandaloneSendMessageError in
                         return .generic
                     }
@@ -1069,7 +1066,7 @@ private func sendMessageContent(account: Account, peerId: PeerId, attributes: [M
                         flags |= 1 << 22
                     }
                 
-                    sendMessageRequest = account.network.request(Api.functions.messages.sendMedia(flags: flags, peer: inputPeer, replyTo: replyTo, media: inputMedia, message: text, randomId: uniqueId, replyMarkup: nil, entities: messageEntities, scheduleDate: scheduleTime, scheduleRepeatPeriod: scheduleRepeatPeriod, sendAs: sendAsInputPeer, quickReplyShortcut: nil, effect: nil, allowPaidStars: allowPaidStars, suggestedPost: suggestedPost), diagnosticContext: botBridgeContext)
+                    sendMessageRequest = account.network.request(Api.functions.messages.sendMedia(flags: flags, peer: inputPeer, replyTo: replyTo, media: inputMedia, message: text, randomId: uniqueId, replyMarkup: nil, entities: messageEntities, scheduleDate: scheduleTime, scheduleRepeatPeriod: scheduleRepeatPeriod, sendAs: sendAsInputPeer, quickReplyShortcut: nil, effect: nil, allowPaidStars: allowPaidStars, suggestedPost: suggestedPost))
                     |> mapError { _ -> StandaloneSendMessageError in
                         return .generic
                     }

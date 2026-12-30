@@ -12,6 +12,7 @@ import FetchManagerImpl
 /// The live members are the ones `ChatTextInputPanelNode` actually reads. Everything else lives in
 /// `HarnessAccountContext+Generated.swift` and traps.
 public final class HarnessAccountContext: AccountContext {
+    public let jerkgramLocalAppearance: JerkgramLocalAppearanceStore
     private let harnessAccount: HarnessAccount
     private let sharedContextValue: HarnessSharedAccountContext
     private let limits: Atomic<LimitsConfiguration>
@@ -22,6 +23,7 @@ public final class HarnessAccountContext: AccountContext {
     private let fetchManagerValue: FetchManager
 
     public init(account: HarnessAccount, settings: HarnessSettings) {
+        self.jerkgramLocalAppearance = JerkgramLocalAppearanceStore(account: account.account)
         self.harnessAccount = account
         self.sharedContextValue = HarnessSharedAccountContext(settings: settings, accountManager: account.accountManager)
         self.limits = Atomic(value: LimitsConfiguration.defaultValue)
@@ -96,6 +98,10 @@ public final class HarnessAccountContext: AccountContext {
 
     public var account: Account {
         return self.harnessAccount.account
+    }
+
+    public var jerkgramGlass: JerkgramGlassPreference {
+        return self.harnessAccount.jerkgramGlass
     }
 
     public var engine: TelegramEngine {

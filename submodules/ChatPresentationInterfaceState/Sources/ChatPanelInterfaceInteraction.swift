@@ -88,7 +88,7 @@ public final class ChatPanelInterfaceInteraction {
     public let reportMessages: ([EngineRawMessage], ContextControllerProtocol?) -> Void
     public let blockMessageAuthor: (EngineRawMessage, ContextControllerProtocol?) -> Void
     public let deleteMessages: ([EngineRawMessage], ContextControllerProtocol?, @escaping (ContextMenuActionResult) -> Void) -> Void
-    public let forwardSelectedMessages: () -> Void
+    public let forwardSelectedMessages: (ChatInterfaceForwardOptionsState?) -> Void
     public let forwardCurrentForwardMessages: () -> Void
     public let forwardMessages: ([EngineRawMessage]) -> Void
     public let updateForwardOptionsState: ((ChatInterfaceForwardOptionsState) -> ChatInterfaceForwardOptionsState) -> Void
@@ -224,7 +224,7 @@ public final class ChatPanelInterfaceInteraction {
         reportMessages: @escaping ([EngineRawMessage], ContextControllerProtocol?) -> Void,
         blockMessageAuthor: @escaping (EngineRawMessage, ContextControllerProtocol?) -> Void,
         deleteMessages: @escaping ([EngineRawMessage], ContextControllerProtocol?, @escaping (ContextMenuActionResult) -> Void) -> Void,
-        forwardSelectedMessages: @escaping () -> Void,
+        forwardSelectedMessages: @escaping (ChatInterfaceForwardOptionsState?) -> Void,
         forwardCurrentForwardMessages: @escaping () -> Void,
         forwardMessages: @escaping ([EngineRawMessage]) -> Void,
         updateForwardOptionsState: @escaping ((ChatInterfaceForwardOptionsState) -> ChatInterfaceForwardOptionsState) -> Void,
@@ -500,7 +500,7 @@ public final class ChatPanelInterfaceInteraction {
         }, blockMessageAuthor: { _, _ in
         }, deleteMessages: { _, _, f in
             f(.default)
-        }, forwardSelectedMessages: {
+        }, forwardSelectedMessages: { _ in
         }, forwardCurrentForwardMessages: {
         }, forwardMessages: { _ in
         }, updateForwardOptionsState: { _ in

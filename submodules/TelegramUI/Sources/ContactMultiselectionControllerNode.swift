@@ -56,6 +56,8 @@ final class ContactMultiselectionControllerNode: ASDisplayNode {
     let contentNode: ContactMultiselectionContentNode
     let tokenListNode: EditableTokenListNode
     var searchResultsNode: ContactListNode?
+    private var searchText: ValuePromise<String>?
+    private var tracksSettingsList = false
     
     private let context: AccountContext
     private let mode: ContactMultiselectionControllerMode
@@ -332,8 +334,6 @@ final class ContactMultiselectionControllerNode: ASDisplayNode {
             }
         }
         
-        let searchText = ValuePromise<String>()
-        
         self.tokenListNode.deleteToken = { [weak self] id in
             if let id = id as? EnginePeer.Id {
                 self?.removeSelectedPeer?(ContactListPeerId.peer(id))
@@ -344,16 +344,28 @@ final class ContactMultiselectionControllerNode: ASDisplayNode {
         
         self.tokenListNode.textUpdated = { [weak self] text in
             if let strongSelf = self {
-                searchText.set(text)
                 if text.isEmpty {
+                    strongSelf.searchResultsReadyDisposable.set(nil)
+                    strongSelf.searchText = nil
+                    strongSelf.contentNode.node.isHidden = false
                     if let searchResultsNode = strongSelf.searchResultsNode {
                         searchResultsNode.removeFromSupernode()
                         strongSelf.searchResultsNode = nil
+                        if strongSelf.tracksSettingsList { JerkgramAmbientPlane.invalidate() }
                     }
                     // VoiceOver: the list under the search results is read again once they are gone.
                     strongSelf.contentNode.node.accessibilityElementsHidden = false
                 } else {
-                    if strongSelf.searchResultsNode == nil {
+                    // The results can have a transparent background. Hide the source
+                    // even while the first result (including an empty list) is loading.
+                    strongSelf.contentNode.node.isHidden = true
+                    strongSelf.contentNode.node.accessibilityElementsHidden = true
+                    if let searchText = strongSelf.searchText {
+                        searchText.set(text)
+                    } else {
+                        // A detached node can outlive dismissal. Keep each query stream local to its list.
+                        let searchText = ValuePromise(text, ignoreRepeated: true)
+                        strongSelf.searchText = searchText
                         var selectionState: ContactListNodeGroupSelectionState?
                         switch strongSelf.contentNode {
                         case let .contacts(contactsNode):
@@ -406,14 +418,13 @@ final class ContactMultiselectionControllerNode: ASDisplayNode {
                                 globalSearch: globalSearch,
                                 displaySavedMessages: displaySavedMessages
                         ))), filters: filters, onlyWriteable: strongSelf.onlyWriteable, isGroupInvitation: strongSelf.isGroupInvitation, isPeerEnabled: strongSelf.isPeerEnabled, selectionState: selectionState, isSearch: true)
-                        searchResultsNode.openPeer = { peer, _, _, _ in
-                            self?.tokenListNode.setText("")
-                            self?.openPeer?(peer)
+                        searchResultsNode.openPeer = { [weak self, weak searchResultsNode] peer, _, _, _ in
+                            guard let self, let searchResultsNode, self.searchResultsNode === searchResultsNode else { return }
+                            self.tokenListNode.setText("")
+                            self.openPeer?(peer)
                         }
-                        searchResultsNode.openDisabledPeer = { peer, reason in
-                            guard let self else {
-                                return
-                            }
+                        searchResultsNode.openDisabledPeer = { [weak self, weak searchResultsNode] peer, reason in
+                            guard let self, let searchResultsNode, self.searchResultsNode === searchResultsNode else { return }
                             self.openDisabledPeer?(peer, reason)
                         }
                         strongSelf.searchResultsNode = searchResultsNode
@@ -432,11 +443,10 @@ final class ContactMultiselectionControllerNode: ASDisplayNode {
                             searchResultsNode.frame = CGRect(origin: CGPoint(), size: layout.size)
                         }
                         
-                        strongSelf.searchResultsReadyDisposable.set((searchResultsNode.ready |> deliverOnMainQueue).startStrict(next: { _ in
-                            if let strongSelf = self, let searchResultsNode = strongSelf.searchResultsNode {
+                        strongSelf.searchResultsReadyDisposable.set((searchResultsNode.ready |> take(1) |> deliverOnMainQueue).startStrict(next: { [weak searchResultsNode] _ in
+                            if let strongSelf = self, let searchResultsNode, strongSelf.searchResultsNode === searchResultsNode {
                                 strongSelf.insertSubnode(searchResultsNode, aboveSubnode: strongSelf.contentNode.node)
-                                // VoiceOver: the opaque results cover the list; only the results are read.
-                                strongSelf.contentNode.node.accessibilityElementsHidden = true
+                                if strongSelf.tracksSettingsList { JerkgramAmbientPlane.invalidate() }
                             }
                         }))
                     }
@@ -471,6 +481,10 @@ final class ContactMultiselectionControllerNode: ASDisplayNode {
     }
     
     func scrollToTop() {
+        if let searchResultsNode = self.searchResultsNode {
+            searchResultsNode.scrollToTop()
+            return
+        }
         switch self.contentNode {
         case let .contacts(contactsNode):
             contactsNode.scrollToTop()
@@ -808,5 +822,18 @@ private final class FooterPanelNode: ASDisplayNode {
         self.edgeEffectFillView.backgroundColor = self.theme.chatList.backgroundColor
 
         return (height, frameHeight)
+    }
+}
+
+extension ContactMultiselectionControllerNode: JerkgramAmbientProviding {
+    var jerkgramAmbientPlane: JerkgramAmbientPlane? {
+        tracksSettingsList = true
+        if let result = searchResultsNode, result.supernode === self {
+            return .canvas(result.listNode.view)
+        }
+        switch contentNode {
+        case let .contacts(node): return .canvas(node.listNode.view)
+        case let .chats(node): return .canvas(node.view)
+        }
     }
 }

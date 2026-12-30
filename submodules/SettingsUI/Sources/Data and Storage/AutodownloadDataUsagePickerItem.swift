@@ -262,6 +262,7 @@ private final class AutodownloadDataUsagePickerItemNode: ListViewItemNode, ItemL
                     let _ = mediumTextApply()
                     let _ = highTextApply()
                     let _ = customTextApply()
+                    strongSelf.customTextNode.isHidden = item.customPosition == nil
                     
                     var textNodes: [(TextNode, CGSize)] = [(strongSelf.lowTextNode, lowTextLayout.size),
                                                            (strongSelf.mediumTextNode, mediumTextLayout.size),

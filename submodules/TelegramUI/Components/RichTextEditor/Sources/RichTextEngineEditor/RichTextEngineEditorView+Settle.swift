@@ -485,7 +485,7 @@ extension RichTextEngineEditorView {
     /// The keys the bridge renders — what a document set decides. The engine's own keys stay.
     internal static let presentationKeys: [NSAttributedString.Key] = [
         .font, .paragraphStyle, .foregroundColor, .backgroundColor, .underlineStyle, .strikethroughStyle,
-        .link, .baselineOffset, .rtBold, .rtInlineCode, .rtSpoiler,
+        .link, .baselineOffset, .rtBold, .rtItalic, .rtLogicalFontSize, .rtInlineCode, .rtSpoiler,
         NSAttributedString.Key.IDInlineTextBaseFontAttributeName,
     ]
 

@@ -82,9 +82,29 @@ private enum ID3ArtworkFormat: CaseIterable {
 }
 
 private enum ID3ArtworkReaderLimits {
+    static let firstReadSize = 256 * 1024
     static let maximumTagSize = 16 * 1024 * 1024
     static let maximumFrameSize = 16 * 1024 * 1024
     static let maximumArtworkSize = 16 * 1024 * 1024
+}
+
+/// Complete and partially cached audio use identical, disjoint byte ranges.
+struct ID3ArtworkReadPlan {
+    let size: Int64
+    let first: Range<Int64>
+
+    init?(size: Int64, declaredSize: Int64?) {
+        guard size >= Int64(ID3Tag.headerLength) else { return nil }
+        if let declaredSize, declaredSize != 0, declaredSize != size { return nil }
+        self.size = size
+        self.first = 0 ..< min(size, Int64(ID3ArtworkReaderLimits.firstReadSize))
+    }
+
+    func remainder(required: Int) -> Range<Int64>? {
+        guard required <= ID3ArtworkReaderLimits.maximumTagSize,
+              Int64(required) > self.first.upperBound, Int64(required) <= self.size else { return nil }
+        return self.first.upperBound ..< Int64(required)
+    }
 }
 
 private let id3Prefix = Data([0x49, 0x44, 0x33])
@@ -131,7 +151,9 @@ private func decodeSynchsafeUInt32(_ value: UInt32) -> Int? {
 }
 
 private func extractArtworkData(from data: Data, frameDataRange: Range<Int>) -> Data? {
-    let frameData = data.subdata(in: frameDataRange)
+    // Keep a slice until the final image range is known. An APIC frame can
+    // occupy nearly the entire tag.
+    let frameData = data[frameDataRange]
     
     var bestMatch: (format: ID3ArtworkFormat, range: Range<Data.Index>)?
     for format in ID3ArtworkFormat.allCases {
@@ -179,7 +201,9 @@ enum ID3ArtworkResult {
     case artworkData(Data)
 }
 
-func readAlbumArtworkData(_ data: Data) -> ID3ArtworkResult {
+func readAlbumArtworkData(_ data: Data, fileSize: Int64 = Int64.max) -> ID3ArtworkResult {
+    // rangeData can supply a Data slice with a non-zero startIndex.
+    let data = data.startIndex == 0 ? data : Data(data)
     if data.count < id3Prefix.count {
         return id3Prefix.starts(with: data) ? .moreDataNeeded(ID3Tag.headerLength) : .notFound
     }
@@ -211,7 +235,8 @@ func readAlbumArtworkData(_ data: Data) -> ID3ArtworkResult {
     guard let rawTagSize = readBigEndianUInt32(in: data, at: 6), let tagPayloadSize = decodeSynchsafeUInt32(rawTagSize) else {
         return .notFound
     }
-    guard let totalTagSize = checkedAdd(ID3Tag.headerLength, tagPayloadSize), totalTagSize <= ID3ArtworkReaderLimits.maximumTagSize else {
+    guard let totalTagSize = checkedAdd(ID3Tag.headerLength, tagPayloadSize),
+          totalTagSize <= ID3ArtworkReaderLimits.maximumTagSize, Int64(totalTagSize) <= fileSize else {
         return .notFound
     }
     
@@ -255,5 +280,6 @@ func readAlbumArtworkData(_ data: Data) -> ID3ArtworkResult {
         frameOffset = frameEnd
     }
     
-    return .notFound
+    // A non-artwork frame may end exactly at the first read boundary.
+    return totalTagSize > data.count ? .moreDataNeeded(totalTagSize) : .notFound
 }

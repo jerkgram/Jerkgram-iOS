@@ -66,14 +66,14 @@ class ChartStackSection: UIView, ChartThemeContainer {
         sectionContainerView.addSubview(titleLabel)
         sectionContainerView.addSubview(backButton)
         
-        titleLabel.font = UIFont.systemFont(ofSize: 14, weight: .bold)
+        titleLabel.font = Font.jerkgram(ofSize: 14, weight: .bold)
         titleLabel.textAlignment = .center
         visibilityView.clipsToBounds = true
         backButton.isExclusiveTouch = true
         
         backButton.addTarget(self, action: #selector(self.didTapBackButton), for: .touchUpInside)
         backButton.setTitle("Zoom Out", for: .normal)
-        backButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .regular)
+        backButton.titleLabel?.font = Font.jerkgram(ofSize: 14, weight: .regular)
         backButton.setTitleColor(UIColor(rgb: 0x0088ff), for: .normal)
         backButton.setImage(UIImage(bundleImageName: "Chart/arrow_left"), for: .normal)
         backButton.legacyImageEdgeInsets = UIEdgeInsets(top: 0.0, left: 6.0, bottom: 0.0, right: 3.0)
@@ -90,7 +90,7 @@ class ChartStackSection: UIView, ChartThemeContainer {
     override func awakeFromNib() {
         super.awakeFromNib()
         
-        titleLabel.font = UIFont.systemFont(ofSize: 14, weight: .bold)
+        titleLabel.font = Font.jerkgram(ofSize: 14, weight: .bold)
         visibilityView.clipsToBounds = true
         backButton.isExclusiveTouch = true
         

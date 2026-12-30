@@ -54,11 +54,15 @@ final class CameraNeo: NSObject, CameraProtocol {
 
     private var frameProcessor: RoundVideoFrameProcessor?
     private var recorder: VideoRecorder?
-    private let recordingActive = Atomic<Bool>(value: false)
-    private let recordingStopRequested = Atomic<Bool>(value: false)
+    // The writer can finish before the caller subscribes to stopRecording().
+    // Each segment retains only its own result, including across a rapid pause/resume.
+    private final class RecordingSegment {
+        let result = Promise<VideoCaptureResult>()
+        var stopRequested = false // mediaQueue only
+    }
+    private let recordingSegment = Atomic<RecordingSegment?>(value: nil)
     private let recordingDuration = Atomic<Double>(value: 0.0)
     private let singleCameraSwitchGeneration = Atomic<Int>(value: 0)
-    private let recordingCompletionPipe = ValuePipe<VideoCaptureResult>()
     private let captureInitializationStatus = Atomic<CaptureInitializationStatus>(value: .pending)
 
     private var mainVideoOutput: CameraVideoOutput?
@@ -158,6 +162,7 @@ final class CameraNeo: NSObject, CameraProtocol {
                 self.recorder?.cancel()
             }
         }
+        self.recordingSegment.swap(nil)?.result.set(.single(.failed))
     }
 
     func startCapture() {
@@ -199,10 +204,10 @@ final class CameraNeo: NSObject, CameraProtocol {
                 guard let self else {
                     return
                 }
-                self.recorder?.cancel()
-                self.recorder = nil
-                let _ = self.recordingActive.modify { _ in false }
-                let _ = self.recordingStopRequested.modify { _ in false }
+                if let segment = self.recordingSegment.with({ $0 }) {
+                    self.recorder?.cancel()
+                    self.finishRecording(segment, result: .failed)
+                }
             }
         }
     }
@@ -303,15 +308,10 @@ final class CameraNeo: NSObject, CameraProtocol {
             return .fail(error)
         }
 
-        var wasActive = false
-        let _ = self.recordingActive.modify { current in
-            wasActive = current
-            return true
-        }
-        guard !wasActive else {
+        let segment = RecordingSegment()
+        guard self.recordingSegment.modify({ $0 ?? segment }) === segment else {
             return .complete()
         }
-        let _ = self.recordingStopRequested.modify { _ in false }
 
         let outputUrl = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString).appendingPathExtension("mp4")
         let orientation: AVCaptureVideoOrientation
@@ -339,37 +339,33 @@ final class CameraNeo: NSObject, CameraProtocol {
                     guard let self else {
                         return
                     }
-                    guard subscriberActive.with({ $0 }), self.recordingActive.with({ $0 }) else {
-                        let _ = self.recordingActive.modify { _ in false }
-                        let _ = self.recordingStopRequested.modify { _ in false }
+                    guard self.recordingSegment.with({ $0 === segment }) else { return }
+                    guard subscriberActive.with({ $0 }) else {
+                        self.finishRecording(segment, result: .failed)
                         return
                     }
                     if case let .failed(error) = self.captureInitializationStatus.with({ $0 }) {
-                        let _ = self.recordingActive.modify { _ in false }
-                        let _ = self.recordingStopRequested.modify { _ in false }
+                        self.finishRecording(segment, result: .failed)
                         if subscriberActive.swap(false) {
                             subscriber.putError(error)
                         }
                         return
                     }
 
-                    let processor: RoundVideoFrameProcessor
-                    if let current = self.frameProcessor {
-                        processor = current
-                    } else if let decorationResources, let current = RoundVideoFrameProcessor(mediaQueue: self.mediaQueue, decorationResources: decorationResources, mode: self.roundVideoMode) {
-                        self.frameProcessor = current
-                        processor = current
-                    } else {
-                        guard let current = RoundVideoFrameProcessor(mediaQueue: self.mediaQueue, decorationResources: nil, mode: self.roundVideoMode) else {
-                            let _ = self.recordingActive.modify { _ in false }
-                            let _ = self.recordingStopRequested.modify { _ in false }
-                            if subscriberActive.swap(false) {
-                                subscriber.putError(.videoRecorderInitializationError)
-                            }
-                            return
+                    if self.frameProcessor == nil {
+                        if let decorationResources {
+                            self.frameProcessor = RoundVideoFrameProcessor(mediaQueue: self.mediaQueue, decorationResources: decorationResources, mode: self.roundVideoMode)
                         }
-                        self.frameProcessor = current
-                        processor = current
+                        if self.frameProcessor == nil {
+                            self.frameProcessor = RoundVideoFrameProcessor(mediaQueue: self.mediaQueue, decorationResources: nil, mode: self.roundVideoMode)
+                        }
+                    }
+                    guard let processor = self.frameProcessor else {
+                        self.finishRecording(segment, result: .failed)
+                        if subscriberActive.swap(false) {
+                            subscriber.putError(.videoRecorderInitializationError)
+                        }
+                        return
                     }
 
                     self.recordingOrientation = orientation
@@ -397,21 +393,18 @@ final class CameraNeo: NSObject, CameraProtocol {
                                 subscriber.putError(error)
                             }
                         },
-                        completion: { [weak self] result in
+                        completion: { [weak self, profile = processor.profile] result in
                             guard let self else {
                                 return
                             }
-                            self.recorder = nil
-                            let _ = self.recordingActive.modify { _ in false }
-                            let _ = self.recordingStopRequested.modify { _ in false }
                             switch result {
                             case let .success(url, thumbnail, duration, positionChangeTimestamps):
-                                self.recordingCompletionPipe.putNext(.finished(
+                                self.finishRecording(segment, result: .finished(
                                     main: VideoCaptureResult.Result(
                                         path: url.path,
                                         thumbnail: thumbnail ?? UIImage(),
                                         isMirrored: false,
-                                        dimensions: CGSize(width: RoundVideoFrameProcessor.outputWidth, height: RoundVideoFrameProcessor.outputHeight)
+                                        dimensions: CGSize(width: profile.side, height: profile.side)
                                     ),
                                     additional: nil,
                                     duration: duration,
@@ -419,22 +412,25 @@ final class CameraNeo: NSObject, CameraProtocol {
                                     captureTimestamp: CACurrentMediaTime()
                                 ))
                             case .failed:
-                                self.recordingCompletionPipe.putNext(.failed)
+                                self.finishRecording(segment, result: .failed)
                             }
                         }
                     )
                     self.recorder = recorder
                     let _ = recordingPrepared.modify { _ in true }
-                    if self.recordingStopRequested.with({ $0 }) {
+                    if segment.stopRequested {
                         recorder.stop()
                     }
                 }
             }
 
-            RoundVideoDecorationProvider.shared.prepare(completion: beginRecording)
+            RoundVideoDecorationProvider.shared.prepare { resources in
+                beginRecording(resources)
+            }
 
             let timer = SwiftSignalKit.Timer(timeout: 0.09, repeat: true, completion: { [weak self] in
-                guard let self, subscriberActive.with({ $0 }), recordingPrepared.with({ $0 }) else {
+                guard let self, subscriberActive.with({ $0 }), recordingPrepared.with({ $0 }),
+                      self.recordingSegment.with({ $0 === segment }) else {
                     return
                 }
                 subscriber.putNext(CameraRecordingData(
@@ -451,16 +447,24 @@ final class CameraNeo: NSObject, CameraProtocol {
         }
     }
 
+    private func finishRecording(_ segment: RecordingSegment, result: VideoCaptureResult) {
+        dispatchPrecondition(condition: .onQueue(self.mediaQueue))
+        guard self.recordingSegment.with({ $0 === segment }) else { return }
+        self.recorder = nil
+        let _ = self.recordingSegment.swap(nil)
+        segment.result.set(.single(result))
+    }
+
     func stopRecording() -> Signal<VideoCaptureResult, NoError> {
-        guard self.recordingActive.with({ $0 }) else {
+        guard let segment = self.recordingSegment.with({ $0 }) else {
             return .complete()
         }
-        let _ = self.recordingStopRequested.modify { _ in true }
         self.mediaQueue.async { [weak self] in
-            self?.recorder?.stop()
+            guard let self, self.recordingSegment.with({ $0 === segment }), !segment.stopRequested else { return }
+            segment.stopRequested = true
+            self.recorder?.stop()
         }
-        return self.recordingCompletionPipe.signal()
-        |> take(1)
+        return segment.result.get() |> take(1)
     }
 
     func focus(at point: CGPoint, autoFocus: Bool) {

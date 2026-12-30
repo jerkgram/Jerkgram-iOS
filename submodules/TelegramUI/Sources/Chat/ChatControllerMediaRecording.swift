@@ -138,6 +138,7 @@ extension ChatControllerImpl {
                     resumeData: resumeData,
                     beginWithTone: beginWithTone,
                     pauseMusicOnRecording: self.context.sharedContext.currentMediaInputSettings.with({ $0.pauseMusicOnRecording }),
+                    prefersBuiltInMicrophone: self.context.account.jerkgramOptions.current.contains(.deviceMicVoiceMessages),
                     applicationBindings: self.context.sharedContext.applicationBindings,
                     beganWithTone: { _ in
                     }
@@ -205,9 +206,7 @@ extension ChatControllerImpl {
                         }
                         
                         var usedCorrelationId = false
-                        let ghostBaseRuntimeScheduledSend = ((JerkgramHotSettings.object(forKey: "jerkgram.GhostMode.ScheduledSend") as? Bool) ?? false) && scheduleTime == nil
-
-                        if !ghostBaseRuntimeScheduledSend, scheduleTime == nil, shouldAnimateMessageTransition, let extractedView = videoController.extractVideoSnapshot() {
+                        if scheduleTime == nil, shouldAnimateMessageTransition, self.context.account.scheduledSendTime(to: self.chatLocation.peerId) == nil, let extractedView = videoController.extractVideoSnapshot() {
                             usedCorrelationId = true
                             self.chatDisplayNode.messageTransitionNode.add(correlationId: correlationId, source:  .videoMessage(ChatMessageTransitionNodeImpl.Source.VideoMessage(view: extractedView)), initiated: { [weak videoController, weak self] in
                                 videoController?.hideVideoSnapshot()
@@ -283,23 +282,16 @@ extension ChatControllerImpl {
         }
         
         var sendImmediately = false
-        var ghostBaseSendImmediatelyViewOnce = false
-
-        if let _ = self.presentationInterfaceState.sendPaidMessageStars, case .send = action {
+        if !isScheduledMessages, case .send(false) = updatedAction,
+           self.context.account.scheduledSendTime(to: self.chatLocation.peerId) != nil {
+            // Use the existing recorded-media path so the schedule attribute
+            // reaches transformEnqueueMessages before the upload starts.
             updatedAction = .preview
             sendImmediately = true
         }
-
-        let ghostBaseScheduledVoiceDirectSendEnabled = (
-            JerkgramHotSettings.object(forKey: "jerkgram.GhostMode.ScheduledSend") as? Bool
-        ) ?? false
-
-        if ghostBaseScheduledVoiceDirectSendEnabled,
-           !isScheduledMessages,
-           case let .send(viewOnce) = action {
+        if let _ = self.presentationInterfaceState.sendPaidMessageStars, case .send = action {
             updatedAction = .preview
             sendImmediately = true
-            ghostBaseSendImmediatelyViewOnce = viewOnce
         }
         
         if let audioRecorderValue = self.audioRecorderValue {
@@ -373,10 +365,7 @@ extension ChatControllerImpl {
                                     strongSelf.updateDownButtonVisibility()
                                     
                                     if sendImmediately {
-                                        strongSelf.interfaceInteraction?.sendRecordedMedia(
-                                            false,
-                                            ghostBaseSendImmediatelyViewOnce
-                                        )
+                                        strongSelf.interfaceInteraction?.sendRecordedMedia(false, false)
                                     }
                                 }
                             }
@@ -790,28 +779,7 @@ extension ChatControllerImpl {
             let messages: [EnqueueMessage] = [.message(text: "", attributes: attributes, inlineStickers: [:], mediaReference: .standalone(media: TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: Int64.random(in: Int64.min ... Int64.max)), partialReference: nil, resource: resource, previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: nil, mimeType: "audio/ogg", size: Int64(audio.fileSize), attributes: [.Audio(isVoice: true, duration: finalDuration, title: nil, performer: nil, waveform: waveformBuffer)], alternativeRepresentations: [])), threadId: self.chatLocation.threadId, replyToMessageId: self.presentationInterfaceState.interfaceState.replyMessageSubject?.subjectModel, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])]
             
             let effectiveSilentPosting = silentPosting ?? self.presentationInterfaceState.interfaceState.silentPosting
-
-            let ghostBaseScheduledVoiceEnabled = (
-                JerkgramHotSettings.object(forKey: "jerkgram.GhostMode.ScheduledSend") as? Bool
-            ) ?? false
-
-            let ghostBaseEffectiveScheduleTime: Int32?
-            if let scheduleTime {
-                ghostBaseEffectiveScheduleTime = scheduleTime
-            } else if ghostBaseScheduledVoiceEnabled && !isScheduledMessages {
-                ghostBaseEffectiveScheduleTime =
-                    Int32(Date().timeIntervalSince1970) + 12
-            } else {
-                ghostBaseEffectiveScheduleTime = nil
-            }
-
-            let transformedMessages = self.transformEnqueueMessages(
-                messages,
-                silentPosting: effectiveSilentPosting,
-                scheduleTime: ghostBaseEffectiveScheduleTime,
-                repeatPeriod: repeatPeriod,
-                postpone: postpone
-            )
+            let transformedMessages = self.transformEnqueueMessages(messages, silentPosting: effectiveSilentPosting, scheduleTime: scheduleTime, repeatPeriod: repeatPeriod, postpone: postpone)
             
             guard let peerId = self.chatLocation.peerId else {
                 return
@@ -819,16 +787,10 @@ extension ChatControllerImpl {
             
             let _ = (enqueueMessages(account: self.context.account, peerId: peerId, messages: transformedMessages)
             |> deliverOnMainQueue).startStandalone(next: { [weak self] _ in
-                guard let strongSelf = self else {
-                    return
-                }
-
-                if strongSelf.presentationInterfaceState.subject != .scheduledMessages {
+                if let strongSelf = self, strongSelf.presentationInterfaceState.subject != .scheduledMessages {
                     strongSelf.chatDisplayNode.historyNode.scrollToEndOfHistory()
                 }
-
             })
-
             
             donateSendMessageIntent(account: self.context.account, sharedContext: self.context.sharedContext, intentContext: .chat, peerIds: [peerId])
         case .video:

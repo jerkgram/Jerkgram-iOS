@@ -497,7 +497,7 @@ official_apple_pay_merchants = [
 
 official_bundle_ids = [
     "ph.telegra.Telegraph",
-    "ph.telegra.Telegraph",
+    "org.telegram.Telegram-iOS",
 ]
 
 store_bundle_ids = [
@@ -522,6 +522,8 @@ official_unrestricted_voip_fragment = """
 unrestricted_voip_fragment = official_unrestricted_voip_fragment if telegram_bundle_id in official_bundle_ids else ""
 
 official_carplay_fragment = """
+<key>com.apple.developer.carplay-messaging</key>
+<true/>
 """
 carplay_fragment = official_carplay_fragment if telegram_bundle_id in official_bundle_ids else ""
 
@@ -1172,6 +1174,7 @@ swift_library(
     module_name = "ShareExtensionLib",
     srcs = glob([
         "Share/**/*.swift",
+        "ExtensionSupport/StorageUnavailableText.swift",
     ]),
     copts = [
         "-warnings-as-errors",
@@ -1277,6 +1280,8 @@ swift_library(
         "-warnings-as-errors",
     ],
     deps = [
+        "//submodules/BuildConfig:BuildConfig",
+        "//submodules/TelegramCore:TelegramCore",
         "//submodules/TelegramUI:TelegramUI",
         "//submodules/PasscodeCore",
         ":NotificationContentExtensionLink",
@@ -1368,6 +1373,7 @@ swift_library(
     module_name = "WidgetExtensionLib",
     srcs = glob([
         "WidgetKitWidget/**/*.swift",
+        "ExtensionSupport/StorageUnavailableText.swift",
     ]),
     copts = [
         "-warnings-as-errors",
@@ -1397,6 +1403,8 @@ swift_library(
     ]),
     deps = [
         ":WidgetExtensionLib",
+        "//submodules/BuildConfig:BuildConfig",
+        "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
         "//submodules/TelegramCore:TelegramCore",
         "//submodules/WidgetItems:WidgetItems",
         "//submodules/AvatarPlaceholderColors",
@@ -1684,6 +1692,7 @@ swift_library(
         "-warnings-as-errors",
     ],
     deps = [
+        "//submodules/TelegramCore:TelegramCore",
         "//submodules/TelegramUI:TelegramUI",
         "//submodules/TelegramVoip:TelegramVoip",
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
@@ -1987,7 +1996,7 @@ plist_fragment(
                 <string>BlueIcon@3x.png</string>
             </array>
             <key>UTTypeIdentifier</key>
-            <string>ph.telegra.Telegraph.theme</string>
+            <string>org.telegram.Telegram-iOS.theme</string>
             <key>UTTypeTagSpecification</key>
             <dict>
                 <key>public.filename-extension</key>
@@ -2075,8 +2084,6 @@ ios_application(
     ],
     resources = [
         ":LaunchScreen",
-        "//third-party/recaptcha:RecaptchaEnterprisePrivacyBundle",
-        "//third-party/webrtc/absl:AbseilPrivacyBundle",
         ":JerkgramGlassUIPreviews",
         #":DefaultAppIcon",
     ] + ([":WidgetRuntimeExtension_ExtensionPoint"] if telegram_has_widget_runtime_extension else []),
@@ -2158,7 +2165,7 @@ swift_library(
 
 ios_ui_test_suite(
     name = "iOSAppUITestSuite",
-    bundle_id = "ph.telegra.Telegraph-uitests",
+    bundle_id = "org.telegram.Telegram-iOS-uitests",
     minimum_os_version = minimum_os_version,
     runners = [
         ":iPhone-17__26.2",

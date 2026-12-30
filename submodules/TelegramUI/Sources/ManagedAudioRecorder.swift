@@ -152,6 +152,7 @@ final class ManagedAudioRecorderContext {
 
     private let beginWithTone: Bool
     private let pauseMusicOnRecording: Bool
+    private let prefersBuiltInMicrophone: Bool
     private let beganWithTone: (Bool) -> Void
     
     private var trimRange: Range<Double>?
@@ -201,6 +202,7 @@ final class ManagedAudioRecorderContext {
         previewState: ValuePromise<AudioPreviewState>,
         beginWithTone: Bool,
         pauseMusicOnRecording: Bool,
+        prefersBuiltInMicrophone: Bool,
         beganWithTone: @escaping (Bool) -> Void
     ) {
         assert(queue.isCurrent())
@@ -209,6 +211,7 @@ final class ManagedAudioRecorderContext {
         self.micLevel = micLevel
         self.beginWithTone = beginWithTone
         self.pauseMusicOnRecording = pauseMusicOnRecording
+        self.prefersBuiltInMicrophone = prefersBuiltInMicrophone
         self.beganWithTone = beganWithTone
         
         self.recordingState = recordingState
@@ -446,7 +449,8 @@ final class ManagedAudioRecorderContext {
         if self.audioSessionDisposable == nil {
             let queue = self.queue
             // A voice message may record during a call (concurrent session only; the call mutes itself meanwhile).
-            self.audioSessionDisposable = self.mediaManager.audioSession.push(audioSessionType: .voiceMessageRecording(beginWithTone: self.beginWithTone, pauseMusicOnRecording: self.pauseMusicOnRecording), recordsDuringCalls: true, activate: { [weak self] state in
+            self.audioSessionDisposable = self.mediaManager.audioSession.push(audioSessionType: .voiceMessageRecording(beginWithTone: self.beginWithTone, pauseMusicOnRecording: self.pauseMusicOnRecording),
+                recordsDuringCalls: true, prefersBuiltInMicrophone: self.prefersBuiltInMicrophone, activate: { [weak self] state in
                 queue.async {
                     if let strongSelf = self, !strongSelf.paused {
                         strongSelf.hasAudioSession = true
@@ -822,11 +826,12 @@ final class ManagedAudioRecorderImpl: ManagedAudioRecorder {
         pushIdleTimerExtension: @escaping () -> Disposable,
         beginWithTone: Bool,
         pauseMusicOnRecording: Bool,
+        prefersBuiltInMicrophone: Bool,
         beganWithTone: @escaping (Bool) -> Void
     ) {
         self.beginWithTone = beginWithTone
         self.queue.async {
-            let context = ManagedAudioRecorderContext(queue: self.queue, mediaManager: mediaManager, resumeData: resumeData, pushIdleTimerExtension: pushIdleTimerExtension, micLevel: self.micLevelValue, recordingState: self.recordingStateValue, previewState: self.previewStateValue, beginWithTone: beginWithTone, pauseMusicOnRecording: pauseMusicOnRecording, beganWithTone: beganWithTone)
+            let context = ManagedAudioRecorderContext(queue: self.queue, mediaManager: mediaManager, resumeData: resumeData, pushIdleTimerExtension: pushIdleTimerExtension, micLevel: self.micLevelValue, recordingState: self.recordingStateValue, previewState: self.previewStateValue, beginWithTone: beginWithTone, pauseMusicOnRecording: pauseMusicOnRecording, prefersBuiltInMicrophone: prefersBuiltInMicrophone, beganWithTone: beganWithTone)
             self.contextRef = Unmanaged.passRetained(context)
         }
     }

@@ -1,4 +1,5 @@
 import Foundation
+import JerkgramTide
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -15,14 +16,15 @@ import TelegramNotices
 import TooltipUI
 import SliderContextItem
 
-private let titleFont = Font.regular(12.0)
-private let subtitleFont = Font.regular(10.0)
+private var titleFont: UIFont { Font.regular(12.0) }
+private var subtitleFont: UIFont { Font.regular(10.0) }
 
 private func normalizeValue(_ value: CGFloat) -> CGFloat {
     return round(value * 10.0) / 10.0
 }
 
 private class MediaHeaderItemNode: ASDisplayNode {
+    var musicLabel: (title: String, artist: String)?
     private let titleNode: TextNode
     private let subtitleNode: TextNode
     
@@ -50,8 +52,8 @@ private class MediaHeaderItemNode: ASDisplayNode {
             switch displayData {
                 case let .music(title, performer, _, long, _):
                     rateButtonHidden = !long
-                    let titleText: String = title ?? strings.MediaPlayer_UnknownTrack
-                    let subtitleText: String = performer ?? strings.MediaPlayer_UnknownArtist
+                    let titleText = self.musicLabel?.title ?? title ?? strings.MediaPlayer_UnknownTrack
+                    let subtitleText = self.musicLabel?.artist ?? performer ?? strings.MediaPlayer_UnknownArtist
                     
                     titleString = NSAttributedString(string: titleText, font: titleFont, textColor: theme.rootController.navigationBar.primaryTextColor)
                     subtitleString = NSAttributedString(string: subtitleText, font: subtitleFont, textColor: theme.rootController.navigationBar.secondaryTextColor)
@@ -204,6 +206,21 @@ public final class MediaNavigationAccessoryHeaderNode: ASDisplayNode, ASScrollVi
         }
     }
     
+    func updateMusicLabel(_ panel: TideHeader.Panel?) {
+        let next: (title: String, artist: String)?
+        if let panel, let current = self.playbackItems?.0, TideHeader.sameMusicItem(current, panel.item) {
+            next = (panel.title, panel.artist)
+        } else {
+            next = nil
+        }
+        let previous = self.currentItemNode.musicLabel
+        guard previous?.title != next?.title || previous?.artist != next?.artist else { return }
+        self.currentItemNode.musicLabel = next
+        if let layout = self.validLayout {
+            self.updateLayout(size: layout.0, leftInset: layout.1, rightInset: layout.2, transition: .immediate)
+        }
+    }
+
     public var playbackItems: (SharedMediaPlaylistItem?, SharedMediaPlaylistItem?, SharedMediaPlaylistItem?)? {
         didSet {
             if !arePlaylistItemsEqual(self.playbackItems?.0, oldValue?.0) || !arePlaylistItemsEqual(self.playbackItems?.1, oldValue?.1) || !arePlaylistItemsEqual(self.playbackItems?.2, oldValue?.2), let layout = validLayout {

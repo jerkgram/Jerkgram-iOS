@@ -6,8 +6,8 @@ import AVFoundation
 /// (`MicrophoneWired`) in the route, not a USB port, and a USB DAC moves the whole route (its sample rate included) with
 /// the built-in microphone still the input, so both sides are logged.
 struct CameraAudioRoute {
-    let description: String
     let hasBluetoothHFPInput: Bool
+    let description: String
 
     static var current: CameraAudioRoute {
         let session = AVAudioSession.sharedInstance()
@@ -19,8 +19,8 @@ struct CameraAudioRoute {
         let inputs = route.inputs.map(describe).joined(separator: ", ")
         let outputs = route.outputs.map(describe).joined(separator: ", ")
         return CameraAudioRoute(
-            description: "route inputs=[\(inputs)] outputs=[\(outputs)], session \(Int(session.sampleRate)) Hz, \(session.inputNumberOfChannels) input ch",
-            hasBluetoothHFPInput: route.inputs.contains { $0.portType == .bluetoothHFP }
+            hasBluetoothHFPInput: route.inputs.contains { $0.portType == .bluetoothHFP },
+            description: "route inputs=[\(inputs)] outputs=[\(outputs)], session \(session.sampleRate) Hz, \(session.inputNumberOfChannels) input ch"
         )
     }
 }

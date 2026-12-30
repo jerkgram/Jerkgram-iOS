@@ -35,7 +35,8 @@ func _internal_applyMaxReadMessageIdInteractively(postbox: Postbox, stateManager
             return false
         }
         // A channel the account is not a member of has no read state to apply to.
-        guard jerkgramIsRetainedExcludedChat(transaction.getPeer(messageId.peerId)) || peerKeepsReadState(transaction.getPeer(messageId.peerId)) else {
+        let peer = transaction.getPeer(messageId.peerId)
+        guard jerkgramIsRetainedExcludedChat(peer) || peerKeepsReadState(peer) else {
             return false
         }
         let index = transaction.getMessage(messageId)?.index ?? MessageIndex(id: messageId, timestamp: 0)
@@ -48,7 +49,8 @@ func _internal_applyMaxReadIndexInteractively(transaction: Transaction, stateMan
     // Retained history has a local read position, while membership stays kicked/removed.
     // Use the noninteractive update, then discard any validation it may request for holes.
     // Do not queue a receipt, notify the state manager, or touch secret-chat countdowns.
-    if jerkgramIsRetainedExcludedChat(transaction.getPeer(index.id.peerId)) {
+    let readPeer = transaction.getPeer(index.id.peerId)
+    if jerkgramIsRetainedExcludedChat(readPeer) {
         transaction.applyIncomingReadMaxId(index.id)
         transaction.applyMarkUnread(peerId: index.id.peerId, namespace: index.id.namespace, value: false, interactive: false)
         transaction.confirmSynchronizedIncomingReadState(index.id.peerId)
@@ -56,7 +58,7 @@ func _internal_applyMaxReadIndexInteractively(transaction: Transaction, stateMan
     }
     // A channel the account is not a member of has no read state on the server
     // (NonMemberChannelReadState.swift): nothing moves locally and no push is queued.
-    guard peerKeepsReadState(transaction.getPeer(index.id.peerId)) else {
+    guard peerKeepsReadState(readPeer) else {
         return
     }
     let messageIds = transaction.applyInteractiveReadMaxIndex(index)
@@ -147,8 +149,7 @@ func _internal_applyMaxReadIndexInteractively(transaction: Transaction, stateMan
             }
         }
     } else if index.id.peerId.namespace == Namespaces.Peer.CloudUser || index.id.peerId.namespace == Namespaces.Peer.CloudGroup || index.id.peerId.namespace == Namespaces.Peer.CloudChannel {
-        let ghostBaseReadGhost = JerkgramGhostModePolicy.shared.shouldSuppress(accountPeerId: stateManager.accountPeerId.toInt64(), peerId: index.id.peerId.toInt64(), flag: .readMessages)
-        if !ghostBaseReadGhost {
+        if !stateManager.network.suppressesReceipt(accountPeerId: stateManager.accountPeerId, peerId: index.id.peerId) {
             stateManager.notifyAppliedIncomingReadMessages([index.id])
         }
     }
@@ -226,7 +227,7 @@ func _internal_togglePeerUnreadMarkInteractively(postbox: Postbox, network: Netw
 }
 
 func _internal_toggleForumThreadUnreadMarkInteractively(transaction: Transaction, network: Network, viewTracker: AccountViewTracker, peerId: PeerId, threadId: Int64, setToValue: Bool?) {
-    guard let peer = transaction.getPeer(peerId) else {
+    guard let peer = transaction.getPeer(peerId), !jerkgramIsRetainedExcludedChat(peer) else {
         return
     }
     guard peer.isForumOrMonoForum else {
@@ -273,7 +274,7 @@ func _internal_toggleForumThreadUnreadMarkInteractively(transaction: Transaction
 }
 
 func _internal_markForumThreadAsReadInteractively(transaction: Transaction, network: Network, viewTracker: AccountViewTracker, peerId: PeerId, threadId: Int64) {
-    guard let peer = transaction.getPeer(peerId) else {
+    guard let peer = transaction.getPeer(peerId), !jerkgramIsRetainedExcludedChat(peer) else {
         return
     }
     guard peer.isForumOrMonoForum else {
@@ -307,6 +308,17 @@ func _internal_togglePeerUnreadMarkInteractively(transaction: Transaction, netwo
         return
     }
     
+    if jerkgramIsRetainedExcludedChat(peer) {
+        let unread = transaction.getPeerReadStates(peerId)?.contains(where: { $0.1.isUnread }) ?? false
+        if let setToValue, setToValue == unread { return }
+        if unread {
+            _internal_readPeerHistoryToTopInteractively(transaction: transaction, peer: peer, principalNamespace: Namespaces.Message.Cloud)
+        } else {
+            transaction.applyMarkUnread(peerId: peerId, namespace: Namespaces.Message.Cloud, value: true, interactive: false)
+        }
+        return
+    }
+
     var displayAsRegularChat: Bool = false
     if let channel = peer as? TelegramChannel, channel.flags.contains(.displayForumAsTabs) {
         displayAsRegularChat = true
@@ -377,6 +389,14 @@ if hasUnread {
 /// it still unread (the push's `updateReadChannelInbox` with `still_unread_count`, or the validation that follows,
 /// since the local count no longer matched), so the chat returned to the list unread a moment after it left.
 func _internal_readPeerHistoryToTopInteractively(transaction: Transaction, peer: Peer, principalNamespace: MessageId.Namespace) {
+    if jerkgramIsRetainedExcludedChat(peer) {
+        if let top = transaction.getTopPeerMessageIndex(peerId: peer.id, namespace: principalNamespace) {
+            transaction.applyIncomingReadMaxId(top.id)
+        }
+        transaction.applyMarkUnread(peerId: peer.id, namespace: principalNamespace, value: false, interactive: false)
+        transaction.confirmSynchronizedIncomingReadState(peer.id)
+        return
+    }
     guard let topIndex = transaction.getTopPeerMessageIndex(peerId: peer.id) else {
         transaction.applyMarkUnread(peerId: peer.id, namespace: principalNamespace, value: false, interactive: true)
         return

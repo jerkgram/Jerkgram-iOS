@@ -52,6 +52,17 @@ typedef NS_ENUM(NSUInteger, TGMediaLivePhotoMode)
 
 
 @interface TGMediaEditingContext : NSObject
+@property (nonatomic) BOOL jgRoundVideoAllowed;
+// Optional, installed by the chat. A missing block always denies the send.
+@property (nonatomic, copy) BOOL (^jgCanSendRoundVideo)(void);
+@property (nonatomic, copy) NSString *jgRoundVideoLabel;
+// A single-video editor opened from the modern gallery owns a separate draft.
+@property (nonatomic) BOOL jgRoundVideoDraft;
+- (CGRect)jgOriginalCropForItem:(id<TGMediaEditableItem>)item;
+- (CGRect)jgSavedRoundCropForItem:(id<TGMediaEditableItem>)item;
+- (void)jgKeepRoundTrimForItem:(id<TGMediaEditableItem>)item;
+// nil ends round editing and restores ordinary edits plus any explicit trim or orientation change.
+- (void)jgSetRoundAdjustments:(id<TGMediaEditAdjustments>)round forItem:(id<TGMediaEditableItem>)item;
 
 @property (nonatomic, readonly) bool inhibitEditing;
 

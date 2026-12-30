@@ -4,7 +4,7 @@ import AsyncDisplayKit
 import Display
 import TelegramPresentationData
 
-private let titleFont = Font.regular(17.0)
+private var titleFont: UIFont { Font.regular(17.0) }
 
 enum BotPaymentFieldContentType {
     case generic

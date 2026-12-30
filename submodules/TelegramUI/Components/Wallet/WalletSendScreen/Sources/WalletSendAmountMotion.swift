@@ -1,3 +1,4 @@
+import Display
 import Foundation
 import UIKit
 import CoreText
@@ -74,7 +75,7 @@ struct WalletSendAmountGlyph: Equatable {
         return text.string.map { character in
             let string = String(character)
             let attributes = text.attributes(at: offset, effectiveRange: nil)
-            let font = attributes[.font] as? UIFont ?? UIFont.systemFont(ofSize: 13.0)
+            let font = attributes[.font] as? UIFont ?? Font.jerkgram(ofSize: 13.0)
             let width = WalletSendAmountGlyphMetrics.width(string, font: font)
             let position = positionsByIndex[offset] ?? CGPoint(x: CTLineGetOffsetForStringIndex(line, offset, nil), y: 0.0)
             offset += string.utf16.count

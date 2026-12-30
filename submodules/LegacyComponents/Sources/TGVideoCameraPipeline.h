@@ -19,6 +19,7 @@
 @property (nonatomic, readonly) NSTimeInterval videoDuration;
 @property (nonatomic, readonly) CGAffineTransform videoTransform;
 @property (nonatomic, readonly) bool isRecording;
+@property (nonatomic, readonly) bool recordingThumbnailMirrored;
 
 @property (nonatomic, copy) void (^micLevel)(CGFloat);
 

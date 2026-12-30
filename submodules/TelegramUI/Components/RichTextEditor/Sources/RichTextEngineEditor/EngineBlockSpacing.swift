@@ -675,7 +675,7 @@ internal enum EngineBlockSpacing {
         // present, because it is where a language is typed. `layoutCodeBlock` makes the same
         // distinction (`hasLanguageLine ? languageOverheadTop : codeOverheads.top`); the two fonts
         // differ, so taking the code's overhead at the top would misplace the band by their gap.
-        let language = UIFont.systemFont(ofSize: styleSheet.metrics.body.size, weight: .semibold)
+        let language = FontResolver.interfaceFont(ofSize: styleSheet.metrics.body.size, weight: .semibold)
         return UIEdgeInsets(top: max(0.0, inset - max(0.0, language.ascender - language.capHeight)),
                             left: 0.0,
                             bottom: max(0.0, inset - max(0.0, -code.descender)),

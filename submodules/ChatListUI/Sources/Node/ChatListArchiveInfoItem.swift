@@ -62,8 +62,8 @@ class ChatListArchiveInfoItem: ListViewItem {
 
 private let separatorHeight = 1.0 / UIScreen.main.scale
 
-private let titleFont = Font.regular(20.0)
-private let textFont = Font.regular(15.0)
+private var titleFont: UIFont { Font.regular(20.0) }
+private var textFont: UIFont { Font.regular(15.0) }
 
 private final class InfoPageNode: ASDisplayNode {
     private let iconNodeBase: ASImageNode

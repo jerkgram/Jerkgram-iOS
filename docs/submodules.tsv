@@ -1,0 +1,15 @@
+path	url	commit
+build-system/bazel-rules/apple_support	https://github.com/bazelbuild/apple_support.git	872de7149cfbcaaf854c7867e98b6d4798ba0d27
+build-system/bazel-rules/rules_apple	https://github.com/ali-fareed/rules_apple.git	485016eb5b0948cc17307064e7977a6d68e94046
+build-system/bazel-rules/rules_swift	https://github.com/bazelbuild/rules_swift.git	dd10a2497a691237eb9716586acee1a9c4fe3e59
+build-system/bazel-rules/rules_xcodeproj	https://github.com/MobileNativeFoundation/rules_xcodeproj.git	f6a54168d19f917d0630e7d4efa8f2f9fa0ddc36
+submodules/TgVoipWebrtc/tgcalls	https://github.com/TelegramMessenger/tgcalls.git	9437d612ae67620d25ae5cbd96c91ed0f831ed5a
+submodules/tlottie/tlottie	https://github.com/dkaraush/tlottie.git	92df98dc209bc39b1e567ec74a8c86a0af5239de
+third-party/dav1d/dav1d	https://github.com/ali-fareed/dav1d.git	330e20672e85f9de1678dccd6957845898ef57a1
+third-party/libvpx/libvpx	https://github.com/webmproject/libvpx.git	83cecfe89e44e098c894674009aae53742143978
+third-party/mtproto-engine	https://github.com/TelegramMessenger/mtproto-engine.git	39ca2bc4f531202babfa572d5012ff7b37075c48
+third-party/td/td	https://github.com/tdlib/td	e894536b2f46caad93f997448d2daff9431b19dd
+third-party/tinyasr/tinyasr	https://github.com/dkaraush/tinyasr.git	58acbfdfd73e31523f4d9ec80b9aae3c0e582f49
+third-party/tinylid/tinylid	https://github.com/dkaraush/tinylid.git	dc720ee2289ff0cbf5959a888294be1b928ac072
+third-party/wallet-engine/wallet-engine	https://github.com/i582/wallet-engine.git	88df18f89229e1dd6da624ada8fef66906211830
+third-party/webrtc/webrtc	https://github.com/ali-fareed/webrtc.git	f52456fd658c01de0551d23a44ebfffe0f35c128

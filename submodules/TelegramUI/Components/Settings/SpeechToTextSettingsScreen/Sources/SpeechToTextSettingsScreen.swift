@@ -390,7 +390,7 @@ final class SpeechToTextSettingsScreenComponent: Component {
             return .custom(ListActionItemComponent.CustomAccessory(component: AnyComponentWithIdentity(id: "check", component: AnyComponent(Image(image: image, size: image?.size))), insets: UIEdgeInsets(top: 0.0, left: 0.0, bottom: 0.0, right: 16.0)))
         }
 
-        private func languageItem(language: String, record: SpeechModelRecord, title: String, isChecked: Bool, theme: PresentationTheme, strings: PresentationStrings, formatting: DataSizeStringFormatting, titleFont: UIFont, glyphs: (download: UIImage?, pause: UIImage?), chevron: UIImage?) -> AnyComponent<Empty> {
+        private func languageItem(language: String, record: SpeechModelRecord, title: String, isChecked: Bool, theme: PresentationTheme, strings: PresentationStrings, formatting: DataSizeStringFormatting, titleFont: UIFont, statusFont: UIFont, glyphs: (download: UIImage?, pause: UIImage?), chevron: UIImage?) -> AnyComponent<Empty> {
             let hasVariants = !SpeechModelVariants.codes(of: language, in: record.languages).isEmpty
             let state = self.modelState(record, language: language)
             let subtitleText: String
@@ -457,7 +457,7 @@ final class SpeechToTextSettingsScreenComponent: Component {
                     title: NSAttributedString(string: title, font: titleFont, textColor: theme.list.itemPrimaryTextColor),
                     chevron: hasVariants ? chevron : nil,
                     glyph: glyph,
-                    status: NSAttributedString(string: subtitleText, font: Font.regular(floor(titleFont.pointSize * 15.0 / 17.0)), textColor: theme.list.itemSecondaryTextColor),
+                    status: NSAttributedString(string: subtitleText, font: statusFont, textColor: theme.list.itemSecondaryTextColor),
                     nameAction: hasVariants ? { [weak self] view in
                         self?.tapLanguage(language, target: .name, sourceView: view)
                     } : nil,
@@ -547,7 +547,10 @@ final class SpeechToTextSettingsScreenComponent: Component {
             let theme = environment.theme
             let strings = environment.strings
             let presentationData = component.context.sharedContext.currentPresentationData.with { $0 }
-            let titleFont = Font.regular(presentationData.listsFontSize.baseDisplaySize)
+            let titleSize = presentationData.listsFontSize.baseDisplaySize
+            let titleFont = Font.regular(titleSize)
+            let statusSize = floor(titleSize * 15.0 / 17.0)
+            let statusFont = Font.regular(statusSize)
             let footerFont = Font.regular(presentationData.listsFontSize.itemListBaseHeaderFontSize)
             let formatting = DataSizeStringFormatting(strings: strings, decimalSeparator: presentationData.dateTimeFormat.decimalSeparator)
             let locale = Locale(identifier: strings.baseLanguageCode)
@@ -556,10 +559,10 @@ final class SpeechToTextSettingsScreenComponent: Component {
                 self.cachedGlyphs = (SpeechToTextRowGlyph.image(.download, color: theme.list.itemAccentColor), SpeechToTextRowGlyph.image(.pause, color: theme.list.itemAccentColor), theme)
             }
             let glyphs = (download: self.cachedGlyphs?.download, pause: self.cachedGlyphs?.pause)
-            if self.cachedVariantsChevron == nil || self.cachedVariantsChevron?.theme !== theme || self.cachedVariantsChevron?.fontSize != titleFont.pointSize {
+            if self.cachedVariantsChevron == nil || self.cachedVariantsChevron?.theme !== theme || self.cachedVariantsChevron?.fontSize != titleSize {
                 // The design's chevron.up.chevron.down at 15 points (at the default text size), in the secondary colour.
-                let configuration = UIImage.SymbolConfiguration(pointSize: floor(15.0 * titleFont.pointSize / 17.0), weight: .regular)
-                self.cachedVariantsChevron = (speechToTextTintedImage(UIImage(systemName: "chevron.up.chevron.down", withConfiguration: configuration), color: theme.list.itemSecondaryTextColor), theme, titleFont.pointSize)
+                let configuration = UIImage.SymbolConfiguration(pointSize: statusSize, weight: .regular)
+                self.cachedVariantsChevron = (speechToTextTintedImage(UIImage(systemName: "chevron.up.chevron.down", withConfiguration: configuration), color: theme.list.itemSecondaryTextColor), theme, titleSize)
             }
 
             if self.cachedPremiumGlyphs == nil || self.cachedPremiumGlyphs?.theme !== theme {
@@ -658,7 +661,7 @@ final class SpeechToTextSettingsScreenComponent: Component {
                             SpeechToTextFeaturesComponent.Feature(id: "private", iconName: "Settings/Dictation/FeaturePrivate", title: strings.SpeechToText_FeaturePrivateTitle, text: strings.SpeechToText_FeaturePrivateText)
                         ],
                         linkTitle: strings.SpeechToText_LearnMore,
-                        fontSize: titleFont.pointSize,
+                        fontSize: titleSize,
                         titleColor: theme.list.itemPrimaryTextColor,
                         textColor: theme.list.itemSecondaryTextColor,
                         accentColor: theme.list.itemAccentColor,
@@ -716,6 +719,7 @@ final class SpeechToTextSettingsScreenComponent: Component {
                     strings: strings,
                     formatting: formatting,
                     titleFont: titleFont,
+                    statusFont: statusFont,
                     glyphs: glyphs,
                     chevron: self.cachedVariantsChevron?.image
                 )))

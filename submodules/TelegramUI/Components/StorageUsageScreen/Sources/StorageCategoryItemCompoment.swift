@@ -22,42 +22,41 @@ final class StorageCategoryItemComponent: Component {
     
     let theme: PresentationTheme
     let strings: PresentationStrings
+    let decimalSeparator: String
+    let isBusy: Bool
     let category: StorageCategoriesComponent.CategoryData
     let isExpandedLevel: Bool
     let isExpanded: Bool
     let hasNext: Bool
-    let isReadOnly: Bool
-    let decimalSeparator: String
     let action: (StorageUsageScreenComponent.Category, ActionType) -> Void
     
     init(
         theme: PresentationTheme,
         strings: PresentationStrings,
+        decimalSeparator: String,
+        isBusy: Bool,
         category: StorageCategoriesComponent.CategoryData,
         isExpandedLevel: Bool,
         isExpanded: Bool,
         hasNext: Bool,
-        isReadOnly: Bool = false,
-        decimalSeparator: String = ".",
         action: @escaping (StorageUsageScreenComponent.Category, ActionType) -> Void
     ) {
         self.theme = theme
         self.strings = strings
+        self.decimalSeparator = decimalSeparator
+        self.isBusy = isBusy
         self.category = category
         self.isExpandedLevel = isExpandedLevel
         self.isExpanded = isExpanded
         self.hasNext = hasNext
-        self.isReadOnly = isReadOnly
-        self.decimalSeparator = decimalSeparator
         self.action = action
     }
     
     static func ==(lhs: StorageCategoryItemComponent, rhs: StorageCategoryItemComponent) -> Bool {
-        if lhs.isReadOnly != rhs.isReadOnly || lhs.decimalSeparator != rhs.decimalSeparator { return false }
         if lhs.theme !== rhs.theme {
             return false
         }
-        if lhs.strings !== rhs.strings {
+        if lhs.strings !== rhs.strings || lhs.decimalSeparator != rhs.decimalSeparator || lhs.isBusy != rhs.isBusy {
             return false
         }
         if lhs.category != rhs.category {
@@ -149,7 +148,7 @@ final class StorageCategoryItemComponent: Component {
         }
         
         @objc private func pressed() {
-            guard let component = self.component, !component.isReadOnly else {
+            guard let component = self.component, !component.isBusy else {
                 return
             }
             component.action(component.category.key, .generic)
@@ -157,10 +156,10 @@ final class StorageCategoryItemComponent: Component {
         
         // VoiceOver: the row is one button ("Misc, 82.8%" = "529.6 MB", selected while its check is on; activation is
         // the row tap), followed by the subcategory rows while expanded. A row with subcategories expands on
-        // activation and toggles its check through a "Select" custom action, as the check area does.
+        // activation and toggles its check through a Select/Deselect action, as the check area does.
         private var accessibilityRowTexts: (label: String, value: String) = ("", "")
-        private var rowAccessibilityElement: RowAccessibilityElement?
         private var accessibilityRowHeight: CGFloat = 52.0
+        private var rowAccessibilityElement: RowAccessibilityElement?
         
         private final class RowAccessibilityElement: UIAccessibilityElement {
             var activate: (() -> Bool)?
@@ -196,21 +195,26 @@ final class StorageCategoryItemComponent: Component {
                 } else {
                     element = RowAccessibilityElement(accessibilityContainer: self)
                     element.activate = { [weak self] in
-                        self?.pressed()
+                        guard let self, self.component?.isBusy == false else { return false }
+                        self.pressed()
                         return true
                     }
                     self.rowAccessibilityElement = element
                 }
                 element.accessibilityLabel = self.accessibilityRowTexts.label
                 element.accessibilityValue = self.accessibilityRowTexts.value
-                element.accessibilityTraits = component.isReadOnly ? [.staticText] : (component.category.isSelected ? [.button, .selected] : [.button])
-                element.activate = component.isReadOnly ? nil : { [weak self] in self?.pressed(); return true }
+                element.accessibilityTraits = component.category.isSelected ? [.button, .selected] : [.button]
+                if component.isBusy {
+                    element.accessibilityTraits.insert(.notEnabled)
+                }
                 element.accessibilityFrameInContainerSpace = CGRect(origin: CGPoint(), size: CGSize(width: self.bounds.width, height: self.accessibilityRowHeight))
-                if component.category.subcategories.isEmpty {
+                if component.isBusy || component.category.subcategories.isEmpty {
                     element.accessibilityCustomActions = nil
                 } else {
-                    element.accessibilityCustomActions = [UIAccessibilityCustomAction(name: component.strings.Common_Select, actionHandler: { [weak self] _ in
-                        self?.checkPressed()
+                    let actionTitle = component.category.isSelected ? component.strings.StorageManagement_ContextDeselect : component.strings.StorageManagement_ContextSelect
+                    element.accessibilityCustomActions = [UIAccessibilityCustomAction(name: actionTitle, actionHandler: { [weak self] _ in
+                        guard let self, self.component?.isBusy == false else { return false }
+                        self.checkPressed()
                         return true
                     })]
                 }
@@ -224,7 +228,7 @@ final class StorageCategoryItemComponent: Component {
         }
         
         @objc private func checkPressed() {
-            guard let component = self.component, !component.isReadOnly else {
+            guard let component = self.component, !component.isBusy else {
                 return
             }
             component.action(component.category.key, .toggle)
@@ -241,11 +245,10 @@ final class StorageCategoryItemComponent: Component {
         }
         
         func update(component: StorageCategoryItemComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
-            let themeUpdated = self.component?.theme !== component.theme || self.component?.category.color != component.category.color || self.component?.isReadOnly != component.isReadOnly
+            let themeUpdated = self.component?.theme !== component.theme || self.component?.category.color != component.category.color
             
             self.component = component
-            self.isUserInteractionEnabled = !component.isReadOnly
-            self.checkButtonArea.isUserInteractionEnabled = !component.isReadOnly
+            self.isUserInteractionEnabled = !component.isBusy
             
             var leftInset: CGFloat = 62.0
             var additionalLeftInset: CGFloat = 0.0
@@ -282,29 +285,16 @@ final class StorageCategoryItemComponent: Component {
                 iconView.removeFromSuperview()
             }
             
-            var fractionString: String
-            if component.category.sizeFraction != 0.0 {
-                let fractionValue: Double = floor(component.category.sizeFraction * 100.0 * 10.0) / 10.0
-                if fractionValue < 0.1 {
-                    fractionString = "<0.1%"
-                } else if abs(Double(Int(fractionValue)) - fractionValue) < 0.001 {
-                    fractionString = "\(Int(fractionValue))%"
-                } else {
-                    fractionString = "\(fractionValue)%"
-                }
-            } else {
-                fractionString = ""
-            }
-            
-            fractionString = fractionString.replacingOccurrences(of: ".", with: component.decimalSeparator)
-
+            let rowWidth = max(1.0, availableWidth)
+            availableWidth = rowWidth
+            let fractionString = StorageUsagePresentation.percentage(component.category.sizeFraction, decimalSeparator: component.decimalSeparator)
+            let sizeString = dataSizeString(Int(component.category.size), formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: component.decimalSeparator))
             let labelSize = self.label.update(
                 transition: transition,
-                component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: dataSizeString(Int(component.category.size), formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: component.decimalSeparator)), font: Font.regular(17.0), textColor: component.theme.list.itemSecondaryTextColor)))),
+                component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: sizeString, font: Font.regular(17.0), textColor: component.theme.list.itemSecondaryTextColor)))),
                 environment: {},
                 containerSize: CGSize(width: availableWidth, height: 100.0)
             )
-            if !component.isReadOnly { availableWidth = max(1.0, availableWidth - labelSize.width - 1.0) }
             
             let titleValueSize = self.titleValue.update(
                 transition: .immediate,
@@ -312,32 +302,36 @@ final class StorageCategoryItemComponent: Component {
                 environment: {},
                 containerSize: CGSize(width: availableWidth, height: 100.0)
             )
-            if !component.isReadOnly { availableWidth = max(1.0, availableWidth - titleValueSize.width - 4.0) }
+            let layout = StorageUsagePresentation.legendLayout(width: rowWidth, fraction: titleValueSize.width, size: labelSize.width)
+            let stacked = layout != .inline
+            let titleWidth = stacked ? rowWidth : rowWidth - titleValueSize.width - labelSize.width - (titleValueSize.width > 0 ? 8.0 : 4.0)
             
-            self.accessibilityRowTexts = (fractionString.isEmpty ? component.category.title : "\(component.category.title), \(fractionString)", dataSizeString(Int(component.category.size), formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: component.decimalSeparator)))
+            self.accessibilityRowTexts = (fractionString.isEmpty ? component.category.title : "\(component.category.title), \(fractionString)", sizeString)
             
             let titleSize = self.title.update(
                 transition: transition,
                 component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: component.category.title, font: Font.regular(17.0), textColor: component.theme.list.itemPrimaryTextColor)), maximumNumberOfLines: 0)),
                 environment: {},
-                containerSize: CGSize(width: availableWidth, height: 100.0)
+                containerSize: CGSize(width: titleWidth, height: availableSize.height)
             )
             
-            // Preserve the original row padding and title/value spacing; in
-            // read-only local legends the value band moves below the full title.
-            let verticalInset: CGFloat = 16.0
-            let detailsSpacing: CGFloat = 4.0
-            let detailsHeight = max(titleValueSize.height, labelSize.height)
-            var height: CGFloat = component.isReadOnly ? max(52.0, titleSize.height + detailsSpacing + detailsHeight + verticalInset * 2.0) : max(52.0, titleSize.height + 32.0)
+            let detailHeight: CGFloat
+            switch layout {
+            case .inline:
+                detailHeight = 0.0
+            case .detailsBelow:
+                detailHeight = max(labelSize.height, titleValueSize.height) + 4.0
+            case .separateLines:
+                detailHeight = labelSize.height + titleValueSize.height + 8.0
+            }
+            var height = max(52.0, titleSize.height + 32.0 + detailHeight)
             self.accessibilityRowHeight = height
-            
-            let titleFrame = CGRect(origin: CGPoint(x: leftInset, y: component.isReadOnly ? verticalInset : floor((height - titleSize.height) / 2.0)), size: titleSize)
-            let titleValueFrame = CGRect(origin: CGPoint(x: component.isReadOnly ? leftInset : titleFrame.maxX + 4.0, y: component.isReadOnly ? titleFrame.maxY + detailsSpacing : floor((height - titleValueSize.height) / 2.0)), size: titleValueSize)
-            
-            var labelFrame = CGRect(origin: CGPoint(x: availableSize.width - rightInset - labelSize.width, y: component.isReadOnly ? titleFrame.maxY + detailsSpacing : floor((height - labelSize.height) / 2.0)), size: labelSize)
-            
+            let titleFrame = CGRect(origin: CGPoint(x: leftInset, y: floor((height - titleSize.height - detailHeight) / 2.0)), size: titleSize)
+            let titleValueFrame = CGRect(origin: CGPoint(x: stacked ? leftInset : titleFrame.maxX + 4.0, y: stacked ? titleFrame.maxY + 4.0 : floor((height - titleValueSize.height) / 2.0)), size: titleValueSize)
+            let labelY = layout == .separateLines ? titleValueFrame.maxY + 4.0 : (stacked ? titleFrame.maxY + 4.0 : floor((height - labelSize.height) / 2.0))
+            let labelFrame = CGRect(origin: CGPoint(x: leftInset + rowWidth - labelSize.width, y: labelY), size: labelSize)
+
             if let iconView = self.iconView, let image = iconView.image {
-                labelFrame.origin.x -= image.size.width - 6.0
                 
                 transition.setPosition(view: iconView, position: CGPoint(x: availableSize.width - rightInset + 6.0 - floor(image.size.width * 0.5), y: floor(height * 0.5)))
                 let angle: CGFloat = component.isExpanded ? CGFloat.pi : 0.0
@@ -388,8 +382,8 @@ final class StorageCategoryItemComponent: Component {
                 
                 self.checkLayer.theme = CheckNodeTheme(
                     backgroundColor: component.category.color,
-                    strokeColor: component.isReadOnly ? component.category.color : component.theme.list.itemCheckColors.foregroundColor,
-                    borderColor: component.isReadOnly ? component.category.color : component.theme.list.itemCheckColors.strokeColor,
+                    strokeColor: component.theme.list.itemCheckColors.foregroundColor,
+                    borderColor: component.theme.list.itemCheckColors.strokeColor,
                     overlayBorder: false,
                     hasInset: false,
                     hasShadow: false
@@ -406,12 +400,8 @@ final class StorageCategoryItemComponent: Component {
             
             transition.setFrame(view: self.checkButtonArea, frame: CGRect(origin: CGPoint(x: additionalLeftInset, y: 0.0), size: CGSize(width: leftInset - additionalLeftInset, height: height)))
             
-            // Informational legend: reuse the original filled CheckLayer with
-            // its check stroke equal to its fill, yielding a solid color marker.
-            // It is neither a selectable control nor a deletion permission.
-            let indicatorSelected = component.isReadOnly || component.category.isSelected
-            if self.checkLayer.selected != indicatorSelected {
-                self.checkLayer.setSelected(indicatorSelected, animated: !transition.animation.isImmediate)
+            if self.checkLayer.selected != component.category.isSelected {
+                self.checkLayer.setSelected(component.category.isSelected, animated: !transition.animation.isImmediate)
             }
             
             if themeUpdated {
@@ -445,12 +435,12 @@ final class StorageCategoryItemComponent: Component {
                         component: AnyComponent(StorageCategoryItemComponent(
                             theme: component.theme,
                             strings: component.strings,
+                            decimalSeparator: component.decimalSeparator,
+                            isBusy: component.isBusy,
                             category: category,
                             isExpandedLevel: true,
                             isExpanded: false,
                             hasNext: i != component.category.subcategories.count - 1,
-                            isReadOnly: component.isReadOnly,
-                            decimalSeparator: component.decimalSeparator,
                             action: { [weak self] key, _ in
                                 guard let self else {
                                     return

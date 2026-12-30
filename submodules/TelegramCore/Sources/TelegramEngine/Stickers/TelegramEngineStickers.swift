@@ -167,6 +167,19 @@ public extension TelegramEngine {
             }
         }
         
+        // Unlike availableReactions(), follow the actual Postbox cache through
+        // first sync and replacements for as long as a tag picker is visible.
+        public func availableReactionUpdates() -> Signal<AvailableReactions?, NoError> {
+            let key = ValueBoxKey(length: 8)
+            key.setInt64(0, value: 0)
+            let viewKey = PostboxViewKey.cachedItem(ItemCacheEntryId(collectionId: Namespaces.CachedItemCollection.availableReactions, key: key))
+            return self.account.postbox.combinedView(keys: [viewKey])
+            |> map { views -> AvailableReactions? in
+                return (views.views[viewKey] as? CachedItemView)?.value?.get(AvailableReactions.self)
+            }
+            |> distinctUntilChanged
+        }
+
         public func availableReactions() -> Signal<AvailableReactions?, NoError> {
             return _internal_cachedAvailableReactions(postbox: self.account.postbox)
         }

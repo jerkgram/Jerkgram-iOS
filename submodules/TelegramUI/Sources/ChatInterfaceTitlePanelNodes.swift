@@ -19,17 +19,10 @@ func titlePanelForChatPresentationInterfaceState(_ chatPresentationInterfaceStat
     if chatPresentationInterfaceState.renderedPeer?.peer?.restrictionText(platform: "ios", contentSettings: context.currentContentSettings.with { $0 }) != nil {
         return nil
     }
-    if chatPresentationInterfaceState.hasLocalSavedTags, chatPresentationInterfaceState.search == nil,
-        chatPresentationInterfaceState.interfaceState.selectionState == nil {
-        if let currentPanel = currentPanel as? ChatSearchTitleAccessoryPanelNode { return currentPanel }
-        let panel = ChatSearchTitleAccessoryPanelNode(context: context, chatLocation: chatPresentationInterfaceState.chatLocation)
-        panel.interfaceInteraction = interfaceInteraction
-        return panel
-    }
     if let search = chatPresentationInterfaceState.search {
         var matches = false
         if chatPresentationInterfaceState.chatLocation.peerId == context.account.peerId {
-            if chatPresentationInterfaceState.hasLocalSavedTags || chatPresentationInterfaceState.hasSearchTags || !chatPresentationInterfaceState.isPremium {
+            if (chatPresentationInterfaceState.supportsLocalSavedTags && context.account.jerkgramOptions.localFeature(.savedTags)) || chatPresentationInterfaceState.hasSearchTags || !chatPresentationInterfaceState.isPremium {
                 if case .everything = search.domain {
                     matches = true
                 } else if case .tag = search.domain, search.query.isEmpty {

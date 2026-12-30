@@ -152,7 +152,7 @@ final class ChatMediaEditorQualityPanelView: UIView {
         self.backgroundColor = UIColor(white: 0.0, alpha: 0.9)
         self.clipsToBounds = true
 
-        let font = UIFont.boldSystemFont(ofSize: 13.0)
+        let font = Font.bold(13.0)
         self.titleLabel.font = font
         self.titleLabel.textColor = .white
         self.titleLabel.textAlignment = .left

@@ -667,7 +667,9 @@ typedef enum {
         _startButton = startButton;
         [self.view addSubview:startButton];
     }
-    startButton.frame = CGRectMake(floor((self.view.bounds.size.width - startButtonWidth) / 2.0f), self.view.bounds.size.height - startButtonY - statusBarHeight - 60.0f, startButtonWidth, 110.0f);
+    // Keep Start Messaging and the language link at their original coordinates.
+    CGFloat buttonHeight = MAX(50.0f, CGRectGetHeight(startButton.bounds));
+    startButton.frame = CGRectMake(floor((self.view.bounds.size.width - startButtonWidth) / 2.0f), self.view.bounds.size.height - startButtonY - statusBarHeight - (buttonHeight - 50.0f), startButtonWidth, buttonHeight);
     
     _alternativeLanguageButton.frame = CGRectMake(floor((self.view.bounds.size.width - _alternativeLanguageButton.frame.size.width) / 2.0f), CGRectGetMaxY(startButton.frame) + languageButtonOffset, _alternativeLanguageButton.frame.size.width, _alternativeLanguageButton.frame.size.height);
     

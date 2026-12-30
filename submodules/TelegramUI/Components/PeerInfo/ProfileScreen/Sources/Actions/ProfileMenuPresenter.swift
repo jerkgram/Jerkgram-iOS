@@ -9,6 +9,8 @@ import AccountContext
 import ContextUI
 import PeerInfoCommon
 import ProfileModel
+import PresentationDataUtils
+import SettingsUI
 
 /// Where a menu opens from: a header button (a reference source, as today's buttons), a row taken into the menu (an
 /// extracted source, as today's rows), a tab's list row (a node, K §1.3), a preview controller (the grid's long press,
@@ -127,6 +129,10 @@ final class ProfileMenuPresenter {
             case .separator:
                 result.append(.separator)
             case let .item(item):
+                if item.kind == .deleteForOtherOnly {
+                    guard let peer = self.environment.userPeer, peer.id == self.environment.chatPeerId,
+                          canRetainConversation(context: self.environment.context, peer: peer) else { continue }
+                }
                 let appearance = profileMenuItemAppearance(item, strings: strings, peerName: peerName)
                 let textColor: ContextMenuActionItemTextColor = item.isDestructive ? .destructive : .primary
                 if item.kind == .back {
@@ -237,18 +243,18 @@ final class ProfileMenuPresenter {
     }
 
     /// Opens `entries` from `anchor`. `dismissed` runs when the menu goes away, however it closes.
-    func present(_ entries: [ProfileMenuEntry], tip: ProfileMenuTip? = nil, anchor: ProfileMenuAnchor, gesture: ContextGesture?, dismissed: @escaping () -> Void) {
+    func present(_ entries: [ProfileMenuEntry], tip: ProfileMenuTip? = nil, anchor: ProfileMenuAnchor, gesture: ContextGesture?, decoration: Bool = false, dismissed: @escaping () -> Void) {
         guard !entries.isEmpty else {
             dismissed()
             return
         }
-        self.present(.single(entries), tip: tip, anchor: anchor, gesture: gesture, overlay: .controller, passthroughTouchEvent: nil, dismissed: dismissed)
+        self.present(.single(entries), tip: tip, anchor: anchor, gesture: gesture, overlay: .controller, passthroughTouchEvent: nil, decoration: decoration, dismissed: dismissed)
     }
 
     /// The general form: the entries are a signal, so a stay-open item's change redraws the menu, and the menu goes into
     /// `overlay`. Returns the menu, for a caller that dismisses it later (a bar menu, on the pane's scroll).
     @discardableResult
-    func present(_ entries: Signal<[ProfileMenuEntry], NoError>, tip: ProfileMenuTip?, anchor: ProfileMenuAnchor, gesture: ContextGesture?, overlay: ProfileMenuOverlay, passthroughTouchEvent: ((UIView, CGPoint) -> ContextControllerHandledTouchEvent)?, dismissed: @escaping () -> Void) -> ContextControllerProtocol? {
+    func present(_ entries: Signal<[ProfileMenuEntry], NoError>, tip: ProfileMenuTip?, anchor: ProfileMenuAnchor, gesture: ContextGesture?, overlay: ProfileMenuOverlay, passthroughTouchEvent: ((UIView, CGPoint) -> ContextControllerHandledTouchEvent)?, decoration: Bool = false, dismissed: @escaping () -> Void) -> ContextControllerProtocol? {
         guard let controller = self.environment.controller else {
             dismissed()
             return nil
@@ -272,7 +278,22 @@ final class ProfileMenuPresenter {
         let contextTip = tip.flatMap { self.contextTip($0) }
         let items = entries
         |> map { [weak self] entries -> ContextController.Items in
-            return ContextController.Items(content: .list(self?.contextItems(entries) ?? []), tip: contextTip)
+            var result = self?.contextItems(entries) ?? []
+            if decoration, let environment = self?.environment, environment.chatPeerId.namespace == Namespaces.Peer.CloudUser, environment.chatPeerId != environment.context.account.peerId {
+                let ru = environment.presentationData.strings.baseLanguageCode.hasPrefix("ru")
+                result.insert(.action(ContextMenuActionItem(text: ru ? "Украшение профиля" : "Profile decoration", icon: { theme in PeerInfoChatMenus.decorationIcon(theme) }, action: { [weak environment] _, finish in
+                    finish(.dismissWithoutContent)
+                    guard let environment, let profile = environment.controller else { return }
+                    let screen = winterDecorationsController(context: environment.context, peer: environment.chatPeerId.toInt64())
+                    PeerInfoChatMenus.prepareDecoration(screen, from: profile)
+                    environment.push(screen)
+                })), at: 0)
+            }
+            if decoration, let environment = self?.environment, let profile = environment.controller,
+               let export = PeerInfoChatMenus.exportItem(profile: profile, context: environment.context, peerId: environment.chatPeerId) {
+                result.append(export)
+            }
+            return ContextController.Items(content: .list(result), tip: contextTip)
         }
         let contextController = makeContextController(presentationData: self.environment.presentationData, source: source, items: items, gesture: gesture)
         if let passthroughTouchEvent {

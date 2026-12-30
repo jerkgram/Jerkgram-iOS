@@ -21,7 +21,7 @@ struct ChatContextResultWidgetAppearance: Equatable {
     }
 }
 
-private let titleFont = Font.medium(16.0)
+private var titleFont: UIFont { Font.medium(16.0) }
 
 /// The accessibility label of a widget result: its title, else its text, else "Widget".
 private func widgetResultAccessibilityLabel(_ result: ChatContextResult, strings: PresentationStrings) -> String {

@@ -275,19 +275,20 @@ private final class StoryContainerScreenComponent: Component {
     
     let context: AccountContext
     let content: StoryContentContext
+    let opening: StoryViewerOpening
     let focusedItemPromise: Promise<EngineStoryId?>
     let transitionIn: StoryContainerScreen.TransitionIn?
     let transitionOut: (EnginePeer.Id, Int32) -> StoryContainerScreen.TransitionOut?
     
     init(
-        context: AccountContext,
-        content: StoryContentContext,
+        opening: StoryViewerOpening,
         focusedItemPromise: Promise<EngineStoryId?>,
         transitionIn: StoryContainerScreen.TransitionIn?,
         transitionOut: @escaping (EnginePeer.Id, Int32) -> StoryContainerScreen.TransitionOut?
     ) {
-        self.context = context
-        self.content = content
+        self.opening = opening
+        self.context = opening.context
+        self.content = opening.content
         self.focusedItemPromise = focusedItemPromise
         self.transitionIn = transitionIn
         self.transitionOut = transitionOut
@@ -297,7 +298,7 @@ private final class StoryContainerScreenComponent: Component {
         if lhs.context !== rhs.context {
             return false
         }
-        if lhs.content !== rhs.content {
+        if lhs.opening !== rhs.opening {
             return false
         }
         return true
@@ -777,6 +778,7 @@ private final class StoryContainerScreenComponent: Component {
         }
         
         deinit {
+            self.component?.opening.cancel()
             self.contentUpdatedDisposable?.dispose()
             self.volumeButtonsListenerShouldBeActiveDisposable?.dispose()
             self.headphonesDisposable?.dispose()
@@ -786,6 +788,7 @@ private final class StoryContainerScreenComponent: Component {
         }
         
         override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if self.component?.opening.isWaiting == true { return false }
             if gestureRecognizer is StoryPinchGesture {
                 return !hasFirstResponder(self)
             }
@@ -1172,6 +1175,7 @@ private final class StoryContainerScreenComponent: Component {
         }
                 
         func animateOut(completion: @escaping () -> Void) {
+            self.component?.opening.cancel()
             self.isAnimatingOut = true
             
             if !self.dismissWithoutTransitionOut, let component = self.component, let stateValue = self.stateValue, let slice = stateValue.slice, let itemSetView = self.visibleItemSetViews[slice.peer.id], let itemSetComponentView = itemSetView.view.view as? StoryItemSetContainerComponent.View, let transitionOut = component.transitionOut(slice.peer.id, slice.item.storyItem.id) {
@@ -1476,7 +1480,8 @@ private final class StoryContainerScreenComponent: Component {
                 update = true
             }
             
-            if self.component?.content !== component.content {
+            if self.component?.opening !== component.opening {
+                self.component?.opening.cancel()
                 if self.component == nil {
                     var update = false
                     let _ = (allowedStoryReactions(context: component.context)
@@ -1514,7 +1519,7 @@ private final class StoryContainerScreenComponent: Component {
                 
                 var update = false
                 
-                let contentUpdated: (StoryContainerScreenComponent) -> Void = { [weak self] component in
+                let applyContent: (StoryContainerScreenComponent) -> Void = { [weak self] component in
                     guard let self else {
                         return
                     }
@@ -1574,8 +1579,26 @@ private final class StoryContainerScreenComponent: Component {
                     }
                 }
                 
+                let contentUpdated: (StoryContainerScreenComponent) -> Void = { [weak self] component in
+                    guard let self, !self.isAnimatingOut, !self.didAnimateOut else { return }
+                    let waiting = component.opening.isWaiting
+                    if component.opening.admitCurrent(resolved: { [weak self, weak component] accepted in
+                        guard let self, let component, self.component === component,
+                              !self.isAnimatingOut, !self.didAnimateOut else { return }
+                        if accepted {
+                            applyContent(component)
+                        } else {
+                            self.environment?.controller()?.dismiss()
+                        }
+                    }) {
+                        applyContent(component)
+                    } else if !waiting && !self.isUpdating {
+                        self.state?.updated(transition: .immediate)
+                    }
+                }
+
                 self.contentUpdatedDisposable?.dispose()
-                self.stateValue = component.content.stateValue
+                self.stateValue = nil
                 self.contentUpdatedDisposable = (component.content.updated
                 |> deliverOnMainQueue).start(next: { [weak self] _ in
                     guard let self, let component = self.component else {
@@ -1643,7 +1666,7 @@ private final class StoryContainerScreenComponent: Component {
                 self.backgroundEffectView.removeFromSuperview()
             }
             
-            var isProgressPaused = false
+            var isProgressPaused = component.opening.isWaiting
             if self.itemSetPanState != nil {
                 isProgressPaused = true
             }
@@ -1670,14 +1693,14 @@ private final class StoryContainerScreenComponent: Component {
             var currentSlices: [StoryContentContextState.FocusedSlice] = []
             var focusedIndex: Int?
             if let stateValue = self.stateValue {
-                if let previousSlice = stateValue.previousSlice {
+                if let previousSlice = stateValue.previousSlice, component.opening.mayDisplay(previousSlice) {
                     currentSlices.append(previousSlice)
                 }
                 if let slice = stateValue.slice {
                     focusedIndex = currentSlices.count
                     currentSlices.append(slice)
                 }
-                if let nextSlice = stateValue.nextSlice {
+                if let nextSlice = stateValue.nextSlice, component.opening.mayDisplay(nextSlice) {
                     currentSlices.append(nextSlice)
                 }
             }
@@ -1849,6 +1872,7 @@ private final class StoryContainerScreenComponent: Component {
                                 storyItemSharedState: self.storyItemSharedState,
                                 availableReactions: self.availableReactions,
                                 slice: slice,
+                                confirmsAuthors: component.opening.confirmsAuthors,
                                 theme: environment.theme,
                                 strings: environment.strings,
                                 containerInsets: itemSetContainerInsets,
@@ -1927,7 +1951,7 @@ private final class StoryContainerScreenComponent: Component {
                                     guard let self, let component = self.component else {
                                         return
                                     }
-                                    component.content.markAsSeen(id: id)
+                                    component.opening.markAsSeen(id: id)
                                 },
                                 reorder: { [weak self] in
                                     guard let self, let environment = self.environment else {
@@ -2350,16 +2374,15 @@ public class StoryContainerScreen: ViewControllerComponentContainer, KeyShortcut
     public var performReorderAction: (() -> Void)?
     
     public init(
-        context: AccountContext,
-        content: StoryContentContext,
+        opening: StoryViewerOpening,
         transitionIn: TransitionIn?,
         transitionOut: @escaping (EnginePeer.Id, AnyHashable) -> TransitionOut?
     ) {
+        let context = opening.context
         self.context = context
         
         super.init(context: context, component: StoryContainerScreenComponent(
-            context: context,
-            content: content,
+            opening: opening,
             focusedItemPromise: self.focusedItemPromise,
             transitionIn: transitionIn,
             transitionOut: transitionOut

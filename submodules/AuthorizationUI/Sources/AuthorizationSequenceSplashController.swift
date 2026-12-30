@@ -11,36 +11,6 @@ import SolidRoundedButtonNode
 import RMIntro
 import AuthorizationUtils
 
-private let ghostBaseSplashSafeLoginEnabledKey = "jerkgram.SafeLogin.GhostModeEnabled"
-
-private let ghostBaseSplashGhostModeKeys: [String] = [
-    "jerkgram.GhostMode.ReadMessages",
-    "jerkgram.GhostMode.TypingActions",
-    "jerkgram.GhostMode.RecordingActions",
-    "jerkgram.GhostMode.UploadingActions",
-    "jerkgram.GhostMode.StickerActivity",
-    "jerkgram.GhostMode.GameActivity",
-    "jerkgram.GhostMode.EmojiActivity",
-    "jerkgram.GhostMode.Presence"
-]
-
-private func ghostBaseSplashSafeLoginInitialEnabled() -> Bool {
-    if let value = UserDefaults.standard.object(forKey: ghostBaseSplashSafeLoginEnabledKey) as? Bool {
-        return value
-    }
-    return true
-}
-
-private func ghostBaseSplashSafeLoginApply(enabled: Bool) {
-    UserDefaults.standard.set(enabled, forKey: ghostBaseSplashSafeLoginEnabledKey)
-    for key in ghostBaseSplashGhostModeKeys {
-        UserDefaults.standard.set(enabled, forKey: key)
-    }
-}
-
-private func ghostBaseSplashSafeLoginButtonTitle(_ enabled: Bool) -> String {
-    return enabled ? "👻 Ghost Mode: ON" : "👻 Ghost Mode: OFF"
-}
 public final class AuthorizationSequenceSplashController: ViewController {
     private var controllerNode: AuthorizationSequenceSplashControllerNode {
         return self.displayNode as! AuthorizationSequenceSplashControllerNode
@@ -60,9 +30,8 @@ public final class AuthorizationSequenceSplashController: ViewController {
     private let activateLocalizationDisposable = MetaDisposable()
     
     private let startButton: SolidRoundedButtonNode
-    private let ghostBaseSafeLoginButton: SolidRoundedButtonNode
-    private let ghostBaseSafeLoginContainer: UIView
-    private var ghostBaseSafeLoginEnabled: Bool
+    private let ghostButton: SolidRoundedButtonNode
+    private let buttonContainer = UIView()
     
     init(accountManager: AccountManager<TelegramAccountManagerTypes>, account: UnauthorizedAccount, theme: PresentationTheme) {
         self.accountManager = accountManager
@@ -114,14 +83,8 @@ public final class AuthorizationSequenceSplashController: ViewController {
 
         self.startButton = SolidRoundedButtonNode(title: "Start Messaging", theme: SolidRoundedButtonTheme(theme: theme), glass: false, height: 50.0, cornerRadius: 50.0 * 0.5, isShimmering: true)
         self.startButton.accessibilityIdentifier = "Auth.Welcome.StartButton"
-
-        let ghostBaseInitialSafeLoginEnabled = ghostBaseSplashSafeLoginInitialEnabled()
-        self.ghostBaseSafeLoginEnabled = ghostBaseInitialSafeLoginEnabled
-        ghostBaseSplashSafeLoginApply(enabled: ghostBaseInitialSafeLoginEnabled)
-        self.ghostBaseSafeLoginButton = SolidRoundedButtonNode(title: ghostBaseSplashSafeLoginButtonTitle(ghostBaseInitialSafeLoginEnabled), theme: SolidRoundedButtonTheme(theme: theme), glass: false, height: 50.0, cornerRadius: 50.0 * 0.5)
-        self.ghostBaseSafeLoginButton.accessibilityIdentifier = "Auth.Welcome.GhostModeButton"
-        self.ghostBaseSafeLoginContainer = UIView()
-        self.ghostBaseSafeLoginContainer.clipsToBounds = false
+        self.ghostButton = SolidRoundedButtonNode(title: nil, theme: SolidRoundedButtonTheme(theme: theme), glass: false, height: 50.0, cornerRadius: 25.0)
+        self.ghostButton.accessibilityIdentifier = "Auth.Welcome.GhostModeButton"
 
         super.init(navigationBarPresentationData: nil)
         
@@ -144,40 +107,34 @@ public final class AuthorizationSequenceSplashController: ViewController {
             self?.activateLocalization("en")
         }
         
-        self.ghostBaseSafeLoginButton.pressed = { [weak self] in
-            guard let strongSelf = self else {
-                return
-            }
-            strongSelf.ghostBaseSafeLoginEnabled = !strongSelf.ghostBaseSafeLoginEnabled
-            ghostBaseSplashSafeLoginApply(enabled: strongSelf.ghostBaseSafeLoginEnabled)
-            strongSelf.ghostBaseSafeLoginButton.title = ghostBaseSplashSafeLoginButtonTitle(strongSelf.ghostBaseSafeLoginEnabled)
-            strongSelf.ghostBaseSafeLoginButton.isEnabled = true
+        self.refreshGhostButton()
+        self.ghostButton.pressed = { [weak self] in
+            guard let self else { return }
+            let policy = JerkgramGhostModePolicy.shared
+            let login = self.account.jerkgramGhostLogin
+            guard let selected = policy.selectedBeforeLogin(login) else { return }
+            policy.selectBeforeLogin(login, enabled: !selected)
+            self.refreshGhostButton()
         }
-
         self.controller.createStartButton = { [weak self] width in
-            guard let strongSelf = self else {
-                return nil
+            guard let self else { return nil }
+            let ghostHeight = self.ghostButton.updateLayout(width: width, transition: .immediate)
+            let startHeight = self.startButton.updateLayout(width: width, transition: .immediate)
+            if self.startButton.view.superview == nil {
+                self.buttonContainer.addSubview(self.ghostButton.view)
+                self.buttonContainer.addSubview(self.startButton.view)
             }
-            let buttonHeight: CGFloat = 50.0
-            let spacing: CGFloat = 10.0
-            let totalHeight = buttonHeight * 2.0 + spacing
-
-            let _ = strongSelf.ghostBaseSafeLoginButton.updateLayout(width: width, transition: .immediate)
-            let _ = strongSelf.startButton.updateLayout(width: width, transition: .immediate)
-
-            if strongSelf.ghostBaseSafeLoginButton.view.superview == nil {
-                strongSelf.ghostBaseSafeLoginContainer.addSubview(strongSelf.ghostBaseSafeLoginButton.view)
-            }
-            if strongSelf.startButton.view.superview == nil {
-                strongSelf.ghostBaseSafeLoginContainer.addSubview(strongSelf.startButton.view)
-            }
-
-            strongSelf.ghostBaseSafeLoginContainer.frame = CGRect(origin: CGPoint(), size: CGSize(width: width, height: totalHeight))
-            strongSelf.ghostBaseSafeLoginButton.view.frame = CGRect(x: 0.0, y: 0.0, width: width, height: buttonHeight)
-            strongSelf.startButton.view.frame = CGRect(x: 0.0, y: buttonHeight + spacing, width: width, height: buttonHeight)
-
-            return strongSelf.ghostBaseSafeLoginContainer
+            self.buttonContainer.bounds.size = CGSize(width: width, height: ghostHeight + 10.0 + startHeight)
+            self.ghostButton.frame = CGRect(x: 0.0, y: 0.0, width: width, height: ghostHeight)
+            self.startButton.frame = CGRect(x: 0.0, y: ghostHeight + 10.0, width: width, height: startHeight)
+            return self.buttonContainer
         }
+    }
+
+    private func refreshGhostButton() {
+        let selected = JerkgramGhostModePolicy.shared.selectedBeforeLogin(self.account.jerkgramGhostLogin)
+        self.ghostButton.title = selected == true ? "👻 Ghost Mode: ON" : "👻 Ghost Mode: OFF"
+        self.ghostButton.isEnabled = selected != nil
     }
     
     required init(coder aDecoder: NSCoder) {
@@ -245,6 +202,7 @@ public final class AuthorizationSequenceSplashController: ViewController {
     
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        self.refreshGhostButton()
         self.addControllerIfNeeded()
         self.controller.viewWillAppear(false)
     }

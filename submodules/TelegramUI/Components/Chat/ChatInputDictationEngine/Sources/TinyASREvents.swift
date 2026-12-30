@@ -25,12 +25,28 @@ public struct TinyASRWord: Equatable {
     public static func append(_ words: [TinyASRWord], to text: String) -> String {
         var result = text
         for word in words where !word.text.isEmpty {
-            if !result.isEmpty && !word.joinsPrevious {
-                result += " "
-            }
-            result += word.text
+            word.append(to: &result)
         }
         return result
+    }
+
+    fileprivate func append(to result: inout String) {
+        if !result.isEmpty && !self.joinsPrevious { result += " " }
+        result += self.text
+    }
+}
+
+/// A file recognizer only adds committed words. Build the text once as
+/// pieces arrive instead of joining every prefix and the final text again.
+struct MessageTranscript {
+    private(set) var words: [TinyASRWord] = []
+    private(set) var text = ""
+
+    mutating func append(_ piece: [TinyASRWord]) {
+        for word in piece where !word.text.isEmpty {
+            self.words.append(word)
+            word.append(to: &self.text)
+        }
     }
 }
 

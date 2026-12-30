@@ -1,5 +1,4 @@
 import Foundation
-import Postbox
 import UIKit
 import TelegramCore
 import AsyncDisplayKit
@@ -32,7 +31,6 @@ import Pasteboard
 import BrowserUI
 import ChatRichTextEditorComposer
 import SettingsUI
-import ItemListUI
 import TextNodeWithEntities
 import ChatControllerInteraction
 import ChatMessageItemCommon
@@ -493,7 +491,7 @@ private func ephemeralReplacementContextMenuItems(chatPresentationInterfaceState
     }
 }
 
-func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState: ChatPresentationInterfaceState, context: AccountContext, messages: [EngineRawMessage], controllerInteraction: ChatControllerInteraction?, selectAll: Bool, interfaceInteraction: ChatPanelInterfaceInteraction?, readStats: MessageReadStats? = nil, messageNode: ChatMessageItemView? = nil) -> Signal<ContextController.Items, NoError> {
+func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState: ChatPresentationInterfaceState, context: AccountContext, messages: [EngineRawMessage], controllerInteraction: ChatControllerInteraction?, selectAll: Bool, interfaceInteraction: ChatPanelInterfaceInteraction?, readStats: MessageReadStats? = nil, messageNode: ChatMessageItemView? = nil, authorActions: [ContextMenuItem] = [], burnAction: ContextMenuItem? = nil) -> Signal<ContextController.Items, NoError> {
     guard let interfaceInteraction = interfaceInteraction, let controllerInteraction = controllerInteraction else {
         return .single(ContextController.Items(content: .list([])))
     }
@@ -681,7 +679,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
                         }
                         if controllerInteraction.summarizedMessageIds.contains(message.id), let attribute = message.attributes.first(where: { $0 is SummarizationMessageAttribute }) as? SummarizationMessageAttribute, let summary = attribute.summaryForLang(translateToLang) {
                             storeMessageTextInPasteboard(summary.text, entities: summary.entities)
-                        } else if let translateToLang, let translation = message.attributes.first(where: { ($0 as? TranslationMessageAttribute)?.toLang == translateToLang }) as? TranslationMessageAttribute, !translation.text.isEmpty, translation.isValidForMessage(message, accountPeerId: context.account.peerId.toInt64()) {
+                        } else if let translateToLang, let translation = message.attributes.first(where: { ($0 as? TranslationMessageAttribute)?.toLang == translateToLang }) as? TranslationMessageAttribute, !translation.text.isEmpty, translation.isValidForMessage(message, options: context.account.jerkgramOptions) {
                             storeMessageTextInPasteboard(translation.text, entities: translation.entities)
                         } else {
                             storeMessageTextInPasteboard(message.text, entities: messageEntities)
@@ -896,11 +894,36 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
     
     let isScheduled = chatPresentationInterfaceState.subject == .scheduledMessages
     
+    let menuActions = context.sharedContext.chatAvailableMessageActions(engine: context.engine, accountPeerId: context.account.peerId, messageIds: Set(messages.map { $0.id }), keepUpdated: false)
+    let allowHiddenAuthor = !chatPresentationInterfaceState.copyProtectionEnabled
+        && !chatPresentationInterfaceState.myCopyProtectionEnabled
+        && context.account.jerkgramOptions.offersForwardWithoutAuthor
+    let scopedActions: Signal<ChatAvailableMessageActions, NoError>
+    if allowHiddenAuthor && !selectAll && messages.count > 1 {
+        // A refusal for the whole album need not apply to the pressed item.
+        // Query that item only when necessary. Never expand any album permission.
+        scopedActions = menuActions |> mapToSignal { album in
+            if album.options.contains(.forwardWithoutAuthor) {
+                return .single(album)
+            }
+            return context.sharedContext.chatAvailableMessageActions(engine: context.engine, accountPeerId: context.account.peerId, messageIds: [message.id], keepUpdated: false)
+            |> map { focused in
+                var result = album
+                if focused.options.contains(.forwardWithoutAuthor) {
+                    result.options.insert(.forwardWithoutAuthor)
+                }
+                return result
+            }
+        }
+    } else {
+        scopedActions = menuActions
+    }
+
     let dataSignal: Signal<(MessageContextMenuData, [EngineMessage.Id: ChatUpdatingMessageMedia], InfoSummaryData, AppConfiguration, Bool, Int32, AvailableReactions?, TranslationSettings, LoggingSettings, NotificationSoundList?, EnginePeer?), NoError> = combineLatest(
         loadLimits,
         loadStickerSaveStatusSignal,
         loadResourceStatusSignal,
-        context.sharedContext.chatAvailableMessageActions(engine: context.engine, accountPeerId: context.account.peerId, messageIds: Set(messages.map { $0.id }), keepUpdated: false),
+        scopedActions,
         context.account.pendingUpdateMessageManager.updatingMessageMedia
         |> take(1),
         infoSummaryData,
@@ -935,8 +958,9 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
         
         var messageActions = messageActions
         if isEmbeddedMode {
+            let localHistoryIds = messageActions.localHistoryIds
             messageActions = ChatAvailableMessageActions(
-                options: messageActions.options.intersection([.deleteLocally, .deleteGlobally, .forward, .forwardWithoutAuthor]),
+                options: messageActions.options.intersection([.deleteLocally, .deleteGlobally, .deleteLocalHistory, .forward, .forwardWithoutAuthor]),
                 banAuthor: nil,
                 banAuthors: [],
                 disableDelete: true,
@@ -944,6 +968,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
                 setTag: false,
                 editTags: Set()
             )
+            messageActions.localHistoryIds = localHistoryIds
         } else if isScheduled {
             messageActions.setTag = false
             messageActions.editTags = Set()
@@ -964,8 +989,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
     
     return dataSignal
     |> deliverOnMainQueue
-    |> map { [context] (value: (MessageContextMenuData, [EngineMessage.Id: ChatUpdatingMessageMedia], InfoSummaryData, AppConfiguration, Bool, Int32, AvailableReactions?, TranslationSettings, LoggingSettings, NotificationSoundList?, EnginePeer?)) -> ContextController.Items in
-        let (data, updatingMessageMedia, infoSummaryData, appConfig, isMessageRead, _, availableReactions, translationSettings, loggingSettings, notificationSoundList, accountPeer) = value
+    |> map { [context] data, updatingMessageMedia, infoSummaryData, appConfig, isMessageRead, messageViewsPrivacyTips, availableReactions, translationSettings, loggingSettings, notificationSoundList, accountPeer -> ContextController.Items in
         let isPremium = accountPeer?.isPremium ?? false
 
         var actions: [ContextMenuItem] = []
@@ -999,17 +1023,6 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
 
         // Use current Saved IDs. Album context and an active batch retain every
         // selected ID; never substitute an original forward or minimum album ID.
-        if JerkgramLocalPremiumPolicy.savedTagsEnabled(accountPeerId: context.account.peerId.toInt64()), chatPresentationInterfaceState.chatLocation.peerId == context.account.peerId,
-            chatPresentationInterfaceState.subject != .scheduledMessages {
-            let localTagIds = chatPresentationInterfaceState.interfaceState.selectionState.map { Array($0.selectedIds) }
-                ?? (selectAll ? messages.map { $0.id } : [message.id])
-            actions.append(.action(ContextMenuActionItem(text: JerkgramSavedTagsStrings(chatPresentationInterfaceState.strings).title, icon: { _ in nil }, action: { controller, _ in
-                controller?.dismiss(completion: {
-                    jerkgramPresentSavedTagsController(context: context, selectedMessageIds: localTagIds)
-                })
-            })))
-        }
-
         var isPinnedMessages = false
         if case .pinnedMessages = chatPresentationInterfaceState.subject {
             isPinnedMessages = true
@@ -1220,6 +1233,10 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
             })))
         }
 
+        if let burnAction, !hasEphemeralMessages, !isPinnedMessages, !isReplyThreadHead {
+            actions.append(burnAction)
+        }
+
         if messages.count == 1, canStopOwnLiveLocation(message: message, timestamp: Int32(CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970)) {
             actions.append(.action(ContextMenuActionItem(text: chatPresentationInterfaceState.strings.Map_StopLiveLocation, icon: { theme in
                 return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/LocationOff"), color: theme.actionSheet.primaryTextColor)
@@ -1278,14 +1295,13 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
             })))
         }
         
-        let ghostBaseShowEditHistory = ((JerkgramHotSettings.object(forKey: "jerkgram.Messages.ShowEditHistory") as? Bool) ?? true)
-        let ghostBaseEditHistoryVersions = ghostBaseLoadEditHistoryVersions(message: messages[0])
-
-        if ghostBaseShowEditHistory && !ghostBaseEditHistoryVersions.isEmpty {
+        if let message = messages.first, context.account.jerkgramOptions.current.contains(.showEditHistory),
+           message.canDisplayJerkgramHistory,
+           let versions = message.attributes.contains(where: { $0 is JerkgramMessageAttribute }) ? jerkgramLoadEditHistoryVersions(message: message) : nil, !versions.isEmpty {
             actions.append(.action(ContextMenuActionItem(text: chatPresentationInterfaceState.strings.jerkgram.messageHistory, icon: { theme in
                 return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Copy"), color: theme.actionSheet.primaryTextColor)
             }, action: { _, f in
-                let contents = GhostBaseEditHistoryChatContents(baseMessage: messages[0], versions: ghostBaseEditHistoryVersions)
+                let contents = JerkgramEditHistoryChatContents(baseMessage: message, versions: versions)
                 let controller = context.sharedContext.makeChatController(context: context, chatLocation: .customChatContents, subject: .customChatContents(contents: contents), botStart: nil, mode: .standard(.previewing), params: nil)
                 controller.title = chatPresentationInterfaceState.strings.jerkgram.messageHistory
                 controllerInteraction.navigationController()?.pushViewController(controller)
@@ -1293,69 +1309,19 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
             })))
         }
 
-        // for focused single-message actions, with the canonical jerkgram.*
-        // key retained only as migration/default fallback.
-        let legacyForwardWithoutAuthorKey = "jerkgram.Messages.ForwardWithoutAuthor"
-        let scopedForwardWithoutAuthorKey = "jerkgram.account.\(context.account.peerId.toInt64()).setting.\(legacyForwardWithoutAuthorKey)"
-        let defaults = UserDefaults.standard
-        let ghostBaseForwardWithoutAuthor = (
-            defaults.object(forKey: scopedForwardWithoutAuthorKey) as? Bool
-        ) ?? (
-            defaults.object(forKey: legacyForwardWithoutAuthorKey) as? Bool
-        ) ?? true
-
-        // Long-pressing one album item must validate that one item. Validating
-        // the whole visual message group hid this action when an unrelated
-        // neighbour was expired or unsupported.
-        let jerkgramForwardWithoutAuthorTargets = selectAll ? messages : [message]
-        let protectedContext = chatPresentationInterfaceState.copyProtectionEnabled || chatPresentationInterfaceState.myCopyProtectionEnabled
-            || jerkgramForwardWithoutAuthorTargets.contains(where: { $0.isCopyProtected() })
-        let canForwardWithoutAuthor = protectedContext
-            ? data.messageActions.options.contains(.forwardWithoutAuthor)
-            : jerkgramForwardWithoutAuthorTargets.allSatisfy({ message in
-               message.id.peerId.namespace != Namespaces.Peer.SecretChat
-               && !message.isCopyProtected()
-               && !message.containsSecretMedia
-               && message.minAutoremoveOrClearTimeout == nil
-               && !message.media.contains(where: {
-                   $0 is TelegramMediaPaidContent
-                   || $0 is TelegramMediaAction
-                   || $0 is TelegramMediaExpiredContent
-               })
-           })
-        if ghostBaseForwardWithoutAuthor && canForwardWithoutAuthor {
+        if allowHiddenAuthor && data.messageActions.options.contains(.forwardWithoutAuthor) {
+            let ids = selectAll ? messages.map { $0.id } : [message.id]
             actions.append(.action(ContextMenuActionItem(
                 text: chatPresentationInterfaceState.strings.jerkgram.forwardWithoutAuthor,
                 icon: { theme in
-                    generateTintedImage(
-                        image: UIImage(
-                            bundleImageName:
-                                "Chat/Context Menu/Forward"
-                        ),
-                        color: theme.actionSheet.primaryTextColor
-                    )
+                    generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Forward"), color: theme.actionSheet.primaryTextColor)
                 },
-                action: { _, f in
-                    if let chatController =
-                        interfaceInteraction.chatController()
-                            as? ChatControllerImpl {
-                        let targetMessages =
-                            selectAll
-                            ? messages
-                            : [message]
-
-                        chatController.forwardMessages(
-                            messageIds: targetMessages.map { $0.id },
-                            options: ChatInterfaceForwardOptionsState(
-                                hideNames: true,
-                                hideCaptions: false,
-                                unhideNamesOnCaptionChange: false
-                            ),
-                            resetCurrent: true
-                        )
+                action: { _, complete in
+                    if let controller = interfaceInteraction.chatController() as? ChatControllerImpl,
+                       !controller.presentAccountFrozenInfoIfNeeded(delay: true) {
+                        controller.forwardMessages(messageIds: ids, options: .withoutAuthor, resetCurrent: true)
                     }
-
-                    f(.dismissWithoutContent)
+                    complete(.default)
                 }
             )))
         }
@@ -1466,11 +1432,11 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
         }
         
         let isCopyProtected = chatPresentationInterfaceState.copyProtectionEnabled || message.isCopyProtected()
+        let jerkgramProtectedChatCopy = JerkgramProtectedContentPolicy.allows(.chatCopy, for: message, options: context.account.jerkgramOptions)
         if !messageText.isEmpty || richMessageMarkdown != nil || (resourceAvailable && isImage) || diceEmoji != nil {
             if !isExpired {
                 if !isPoll {
-                    let ghostBaseProtectedChatCopy = JerkgramProtectedContentPolicy.allows(.chatCopy, for: message)
-                    if !isCopyProtected || ghostBaseProtectedChatCopy {
+                    if !isCopyProtected || jerkgramProtectedChatCopy {
                         actions.append(.action(ContextMenuActionItem(text: chatPresentationInterfaceState.strings.Conversation_ContextMenuCopy, icon: { theme in
                             return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Copy"), color: theme.actionSheet.primaryTextColor)
                         }, action: { _, f in
@@ -1513,7 +1479,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
                                         }
                                         if controllerInteraction.summarizedMessageIds.contains(message.id), let attribute = message.attributes.first(where: { $0 is SummarizationMessageAttribute }) as? SummarizationMessageAttribute, let summary = attribute.summaryForLang(translateToLang) {
                                             storeMessageTextInPasteboard(summary.text, entities: summary.entities)
-                                        } else if let translateToLang, let translation = message.attributes.first(where: { ($0 as? TranslationMessageAttribute)?.toLang == translateToLang }) as? TranslationMessageAttribute, !translation.text.isEmpty, translation.isValidForMessage(message, accountPeerId: context.account.peerId.toInt64()) {
+                                        } else if let translateToLang, let translation = message.attributes.first(where: { ($0 as? TranslationMessageAttribute)?.toLang == translateToLang }) as? TranslationMessageAttribute, !translation.text.isEmpty, translation.isValidForMessage(message, options: context.account.jerkgramOptions) {
                                             storeMessageTextInPasteboard(translation.text, entities: translation.entities)
                                         } else {
                                             storeMessageTextInPasteboard(messageText, entities: messageEntities)
@@ -1626,7 +1592,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
                         }
                         if controllerInteraction.summarizedMessageIds.contains(message.id), let attribute = message.attributes.first(where: { $0 is SummarizationMessageAttribute }) as? SummarizationMessageAttribute, let summary = attribute.summaryForLang(translateToLang) {
                             text = summary.text
-                        } else if let translateToLang, let translation = message.attributes.first(where: { ($0 as? TranslationMessageAttribute)?.toLang == translateToLang }) as? TranslationMessageAttribute, !translation.text.isEmpty, translation.isValidForMessage(message, accountPeerId: context.account.peerId.toInt64()) {
+                        } else if let translateToLang, let translation = message.attributes.first(where: { ($0 as? TranslationMessageAttribute)?.toLang == translateToLang }) as? TranslationMessageAttribute, !translation.text.isEmpty, translation.isValidForMessage(message, options: context.account.jerkgramOptions) {
                             text = translation.text
                         }
                         
@@ -1637,13 +1603,14 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
             }
         }
         
-        let ghostBaseProtectedChatSave = JerkgramProtectedContentPolicy.allows(.chatSave, for: message)
-
-        let ghostBaseTimedMediaSave = (((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true) && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeSave") as? Bool) ?? false) && message.id.peerId.namespace != Namespaces.Peer.SecretChat && message.paidContent == nil && message.minAutoremoveOrClearTimeout != nil)
-
-        let ghostBaseTimedImageMediaSave = ghostBaseTimedMediaSave && message.media.contains(where: { $0 is TelegramMediaImage })
-
-        if (resourceAvailable || ghostBaseTimedImageMediaSave), (!message.containsSecretMedia || ghostBaseTimedMediaSave) && (!isCopyProtected || ghostBaseProtectedChatSave || ghostBaseTimedMediaSave) {
+        let jerkgramProtectedChatSave = JerkgramProtectedContentPolicy.allows(.chatSave, for: message, options: context.account.jerkgramOptions)
+        let jerkgramTimedMediaSave = JerkgramProtectedContentPolicy.isEnabled(.oneTimeSave, options: context.account.jerkgramOptions)
+            && message.id.peerId.namespace != Namespaces.Peer.SecretChat
+            && message.paidContent == nil
+            && message.minAutoremoveOrClearTimeout != nil
+        let jerkgramTimedImageMediaSave = jerkgramTimedMediaSave && message.media.contains(where: { $0 is TelegramMediaImage })
+        if (resourceAvailable || jerkgramTimedImageMediaSave), (!message.containsSecretMedia || jerkgramTimedMediaSave)
+            && (!isCopyProtected || jerkgramProtectedChatSave || jerkgramTimedMediaSave) {
             var mediaReference: AnyMediaReference?
             var isVideo = false
             for media in message.effectiveMedia {
@@ -2095,8 +2062,8 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
         }
 
         if data.messageActions.options.contains(.forward) {
-            let ghostBaseProtectedChatForwardMenu = JerkgramProtectedContentPolicy.allows(.chatForward, for: message)
-            if !isCopyProtected || ghostBaseProtectedChatForwardMenu {
+            let jerkgramProtectedChatForward = JerkgramProtectedContentPolicy.allows(.chatForward, for: message, options: context.account.jerkgramOptions)
+            if !isCopyProtected || jerkgramProtectedChatForward {
                 actions.append(.action(ContextMenuActionItem(text: chatPresentationInterfaceState.strings.Conversation_ContextMenuForward, icon: { theme in
                     return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Forward"), color: theme.actionSheet.primaryTextColor)
                 }, action: { _, f in
@@ -2273,6 +2240,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
         }
 
         if !isPinnedMessages, !isReplyThreadHead, data.canSelect {
+            if !hasEphemeralMessages { actions.append(contentsOf: authorActions) }
             var didAddSeparator = false
             if !selectAll || messages.count == 1 {
                 if !actions.isEmpty && !didAddSeparator {
@@ -2304,7 +2272,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
                 })))
             }
         }
-        
+
         var canViewStats = false
         var canViewAuthor = false
         if let channel = chatPresentationInterfaceState.renderedPeer?.peer as? TelegramChannel, channel.isMonoForum, let associatedPeerId = channel.associatedPeerId {
@@ -2564,7 +2532,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
                             }
                             if controllerInteraction.summarizedMessageIds.contains(message.id), let attribute = message.attributes.first(where: { $0 is SummarizationMessageAttribute }) as? SummarizationMessageAttribute, let summary = attribute.summaryForLang(translateToLang) {
                                 storeMessageTextInPasteboard(summary.text, entities: summary.entities)
-                            } else if let translateToLang, let translation = message.attributes.first(where: { ($0 as? TranslationMessageAttribute)?.toLang == translateToLang }) as? TranslationMessageAttribute, !translation.text.isEmpty, translation.isValidForMessage(message, accountPeerId: context.account.peerId.toInt64()) {
+                            } else if let translateToLang, let translation = message.attributes.first(where: { ($0 as? TranslationMessageAttribute)?.toLang == translateToLang }) as? TranslationMessageAttribute, !translation.text.isEmpty, translation.isValidForMessage(message, options: context.account.jerkgramOptions) {
                                 storeMessageTextInPasteboard(translation.text, entities: translation.entities)
                             } else {
                                 storeMessageTextInPasteboard(message.text, entities: messageEntities)
@@ -2705,14 +2673,39 @@ func chatChannelAuthorIsBannable(authorId: EnginePeer.Id, chatPeerId: EnginePeer
     return linkedPeerId != authorId
 }
 
+// Only refine an existing Telegram permission. Paid, restricted, timed and
+// unavailable messages must not gain an alternative way to forward.
+// Telegram explicitly clears hideSendersNames for widgets in EnqueueMessage
+// and skips the hide-sender bit for their entire batch in PendingMessageManager.
+private func canForwardWithoutAuthor(_ message: EngineRawMessage, source: EngineRawPeer?, options: ChatAvailableMessageActionOptions, peerProtected: Bool, protectedForwardingAllowed: Bool) -> Bool {
+    guard options.contains([.forward, .externalShare]),
+          message.id.namespace == Namespaces.Message.Cloud, message.id.peerId.namespace != Namespaces.Peer.SecretChat,
+          let source,
+          !message.containsSecretMedia, message.minAutoremoveOrClearTimeout == nil,
+          !message.media.contains(where: { $0 is TelegramMediaAction || $0 is TelegramMediaPaidContent || $0 is TelegramMediaExpiredContent || $0 is TelegramMediaWidget }) else {
+        return false
+    }
+    if let channel = source as? TelegramChannel, channel.flags.contains(.isScam) || channel.flags.contains(.isFake) {
+        return false
+    }
+    let protected = source.isCopyProtectionEnabled || peerProtected || message.isCopyProtected()
+    if protected && !(protectedForwardingAllowed && JerkgramProtectedContentPolicy.isOrdinaryMessage(message)) {
+        return false
+    }
+    return true
+}
+
 func chatAvailableMessageActionsImpl(engine: TelegramEngine, accountPeerId: EnginePeer.Id, messageIds: Set<EngineMessage.Id>, messages: [EngineMessage.Id: EngineRawMessage] = [:], peers: [EnginePeer.Id: EngineRawPeer] = [:], keepUpdated: Bool) -> Signal<ChatAvailableMessageActions, NoError> {
+    // One live view for the selection. A separate view for every message
+    // would replay each bulk deletion once per selected id.
+    let peerIds = Set(messageIds.lazy.map(\.peerId))
     return engine.data.subscribe(
         TelegramEngine.EngineData.Item.Configuration.Limits(),
-        EngineDataMap(Set(messageIds.map(\.peerId)).map(TelegramEngine.EngineData.Item.Peer.Peer.init)),
-        EngineDataMap(Set(messageIds).map(TelegramEngine.EngineData.Item.Messages.Message.init)),
-        EngineDataMap(Set(messageIds.map(\.peerId)).map(TelegramEngine.EngineData.Item.Peer.CopyProtectionEnabled.init)),
-        EngineDataMap(Set(messageIds.map(\.peerId)).map(TelegramEngine.EngineData.Item.Peer.MyCopyProtectionEnabled.init)),
-        EngineDataMap(Set(messageIds.map(\.peerId)).map(TelegramEngine.EngineData.Item.Peer.LinkedDiscussionPeerId.init)),
+        EngineDataMap(peerIds.map(TelegramEngine.EngineData.Item.Peer.Peer.init)),
+        TelegramEngine.EngineData.Item.Messages.Messages(ids: messageIds),
+        EngineDataMap(peerIds.map(TelegramEngine.EngineData.Item.Peer.CopyProtectionEnabled.init)),
+        EngineDataMap(peerIds.map(TelegramEngine.EngineData.Item.Peer.MyCopyProtectionEnabled.init)),
+        EngineDataMap(peerIds.map(TelegramEngine.EngineData.Item.Peer.LinkedDiscussionPeerId.init)),
         TelegramEngine.EngineData.Item.Peer.Peer(id: accountPeerId)
     )
     |> take(keepUpdated ? Int.max : 1)
@@ -2729,10 +2722,13 @@ func chatAvailableMessageActionsImpl(engine: TelegramEngine, accountPeerId: Engi
         var banPeers: [EngineRawPeer] = []
         var hadPersonalIncoming = false
         var hadBanPeerId = false
+        var localHistoryIds = Set<EngineMessage.Id>()
         var disableDelete = false
         var isCopyProtected = false
-        let allowProtectedForwarding = JerkgramProtectedContentPolicy.isEnabled(.chatForward)
-        let allowProtectedSaving = JerkgramProtectedContentPolicy.isEnabled(.chatSave)
+        var isShareProtected = false
+        var isExternalShareProtected = false
+        let allowProtectedForwarding = JerkgramProtectedContentPolicy.isEnabled(.chatForward, options: engine.account.jerkgramOptions)
+        let allowProtectedSaving = JerkgramProtectedContentPolicy.isEnabled(.chatSave, options: engine.account.jerkgramOptions)
         
         var setTag = false
         var commonTags: Set<MessageReaction.Reaction>?
@@ -2748,7 +2744,7 @@ func chatAvailableMessageActionsImpl(engine: TelegramEngine, accountPeerId: Engi
         }
         
         func getMessage(_ messageId: EngineMessage.Id) -> EngineRawMessage? {
-            if let maybeMessage = messageMap[messageId], let message = maybeMessage {
+            if let message = messageMap[messageId] {
                 return message._asMessage()
             } else if let message = messages[messageId] {
                 return message
@@ -2768,8 +2764,6 @@ func chatAvailableMessageActionsImpl(engine: TelegramEngine, accountPeerId: Engi
         }
         
         for id in messageIds {
-            var isShareProtected = false
-            var isExternalShareProtected = false
             let isScheduled = id.namespace == Namespaces.Message.ScheduledCloud
             if optionsMap[id] == nil {
                 optionsMap[id] = []
@@ -2782,6 +2776,7 @@ func chatAvailableMessageActionsImpl(engine: TelegramEngine, accountPeerId: Engi
                     allowForward: allowProtectedForwarding,
                     allowSave: allowProtectedSaving
                 )
+                if JerkgramAuthorSelection.isRetained(message) { localHistoryIds.insert(id) }
                 if message.areReactionsTags(accountPeerId: accountPeerId) {
                     setTag = true
                     
@@ -2842,7 +2837,7 @@ func chatAvailableMessageActionsImpl(engine: TelegramEngine, accountPeerId: Engi
                     let isForwardingDisabled = (message.attributes.first(where: { $0 is EphemeralMessageAttribute }) as? EphemeralMessageAttribute)?.isForwardingDisabled ?? false
                     let isAction = message.media.contains(where: { $0 is TelegramMediaAction || $0 is TelegramMediaExpiredContent })
                     if !isForwardingDisabled && !message.containsSecretMedia && !isAction && !isCopyProtected && !isShareProtected && !(message.flags.isSending || message.flags.contains(.Failed)) {
-                        optionsMap[id]!.formUnion([.forward, .selectionExternalShare])
+                        optionsMap[id]!.insert(.forward)
                     }
                     optionsMap[id]!.insert(.deleteLocally)
                     if message.flags.contains(.Incoming), message.attributes.contains(where: { $0 is EphemeralMessageAttribute }) {
@@ -2869,7 +2864,7 @@ func chatAvailableMessageActionsImpl(engine: TelegramEngine, accountPeerId: Engi
                     }
                 } else if id.peerId == accountPeerId {
                     if !(message.flags.isSending || message.flags.contains(.Failed)) && !isShareProtected {
-                        optionsMap[id]!.formUnion(selectionActions)
+                        optionsMap[id]!.insert(.forward)
                     }
                     optionsMap[id]!.insert(.deleteLocally)
                 } else if let peer = getPeer(id.peerId) {
@@ -3023,19 +3018,8 @@ func chatAvailableMessageActionsImpl(engine: TelegramEngine, accountPeerId: Engi
             
             if !isShareProtected && !isExternalShareProtected {
                 optionsMap[id]!.insert(.externalShare)
-                if optionsMap[id]!.contains(.forward), let message = getMessage(id),
-                   id.namespace == Namespaces.Message.Cloud, id.peerId.namespace != Namespaces.Peer.SecretChat,
-                   !message.containsSecretMedia, message.minAutoremoveOrClearTimeout == nil,
-                   !message.media.contains(where: { $0 is TelegramMediaAction || $0 is TelegramMediaExpiredContent }) {
-                    let sourcePeer = getPeer(id.peerId) ?? message.peers[id.peerId]
-                    let channel = sourcePeer as? TelegramChannel
-                    let protected = message.isCopyProtected() || sourcePeer?.isCopyProtectionEnabled == true
-                        || isPeerCopyProtected(id.peerId) == true
-                        || channel?.flags.contains(.isScam) == true || channel?.flags.contains(.isFake) == true
-                    if !protected || (allowProtectedForwarding && JerkgramProtectedContentPolicy.isOrdinaryMessage(message)
-                        && channel?.flags.contains(.isScam) != true && channel?.flags.contains(.isFake) != true) {
-                        optionsMap[id]!.insert(.forwardWithoutAuthor)
-                    }
+                if let message = getMessage(id), canForwardWithoutAuthor(message, source: getPeer(id.peerId) ?? message.peers[id.peerId], options: optionsMap[id]!, peerProtected: isPeerCopyProtected(id.peerId) == true, protectedForwardingAllowed: allowProtectedForwarding) {
+                    optionsMap[id]!.insert(.forwardWithoutAuthor)
                 }
             }
         }
@@ -3048,13 +3032,24 @@ func chatAvailableMessageActionsImpl(engine: TelegramEngine, accountPeerId: Engi
             if hadPersonalIncoming && optionsMap.values.contains(where: { $0.contains(.deleteGlobally) }) && !reducedOptions.contains(.deleteGlobally) {
                 reducedOptions.insert(.unsendPersonal)
             }
+            if !localHistoryIds.isEmpty {
+                banPeer = nil
+                banPeers.removeAll()
+            }
+            if localHistoryIds.count == messageIds.count {
+                reducedOptions.subtract([.unsendPersonal, .deleteGlobally, .cancelSending])
+                reducedOptions.formUnion([.deleteLocally, .deleteLocalHistory])
+                disableDelete = false
+            }
             
             if !isPremium {
                 setTag = false
                 commonTags = nil
             }
             
-            return ChatAvailableMessageActions(options: reducedOptions, banAuthor: banPeer.flatMap(EnginePeer.init), banAuthors: banPeers.map(EnginePeer.init), disableDelete: disableDelete, isCopyProtected: isCopyProtected, setTag: setTag, editTags: commonTags ?? Set())
+            var result = ChatAvailableMessageActions(options: reducedOptions, banAuthor: banPeer.flatMap(EnginePeer.init), banAuthors: banPeers.map(EnginePeer.init), disableDelete: disableDelete, isCopyProtected: isCopyProtected, setTag: setTag, editTags: commonTags ?? Set())
+            result.localHistoryIds = localHistoryIds
+            return result
         } else {
             return ChatAvailableMessageActions(options: [], banAuthor: nil, banAuthors: [], disableDelete: false, isCopyProtected: isCopyProtected, setTag: false, editTags: Set())
         }
@@ -3075,7 +3070,7 @@ final class ChatDeleteMessageContextItem: ContextMenuCustomItem {
     }
 }
 
-private let textFont = Font.regular(17.0)
+private var textFont: UIFont { Font.regular(17.0) }
 
 private final class ChatDeleteMessageContextItemNode: ASDisplayNode, ContextMenuCustomNode, ContextActionNodeProtocol {
     private let item: ChatDeleteMessageContextItem
@@ -4327,8 +4322,9 @@ private final class ChatRateTranscriptionContextItemNode: ASDisplayNode, Context
     func actionNode(at point: CGPoint) -> ContextActionNodeProtocol {
         return self
     }
-}// MARK: GhostBase v0.9F.1 Native Edit History Chat
-private struct GhostBaseEditHistoryVersion: Equatable {
+}
+
+private struct JerkgramEditHistoryVersion: Equatable {
     let index: Int
     let text: String
     let timestamp: Double
@@ -4336,19 +4332,26 @@ private struct GhostBaseEditHistoryVersion: Equatable {
     let inlineStickerFiles: [TelegramMediaFile]
 }
 
-private func ghostBaseLoadEditHistoryVersions(message: Message) -> [GhostBaseEditHistoryVersion] {
-    var result: [GhostBaseEditHistoryVersion] = []
+private func jerkgramLoadEditHistoryVersions(message: EngineRawMessage) -> [JerkgramEditHistoryVersion] {
+    var result: [JerkgramEditHistoryVersion] = []
 
-    if let attribute = message.attributes.first(where: { $0 is GhostBaseMessageAttribute }) as? GhostBaseMessageAttribute {
+    if let attribute = message.attributes.first(where: { $0 is JerkgramMessageAttribute }) as? JerkgramMessageAttribute {
         for (index, text) in attribute.editHistoryTexts.enumerated() {
+            // The chat menu groups consecutive equal texts, keeping the
+            // first snapshot. The settings preview uses every stored edit.
+            guard result.last?.text != text else { continue }
             var timestamp: Double = 0.0
             if index < attribute.editHistoryDates.count {
                 timestamp = Double(attribute.editHistoryDates[index]) ?? 0.0
             }
 
-            if result.last?.text != text {
-                result.append(GhostBaseEditHistoryVersion(index: result.count, text: text, timestamp: timestamp, entities: attribute.entitiesForEditVersion(index), inlineStickerFiles: attribute.inlineStickerFilesForEditVersion(index)))
-            }
+            result.append(JerkgramEditHistoryVersion(
+                index: result.count,
+                text: text,
+                timestamp: timestamp,
+                entities: attribute.entitiesForEditVersion(index),
+                inlineStickerFiles: attribute.inlineStickerFilesForEditVersion(index)
+            ))
         }
 
         if result.isEmpty, let originalText = attribute.originalText, originalText != message.text {
@@ -4360,7 +4363,7 @@ private func ghostBaseLoadEditHistoryVersions(message: Message) -> [GhostBaseEdi
                 (message.attributes.first(where: { $0 is EditedMessageAttribute }) as? EditedMessageAttribute)?.date
                 ?? message.timestamp
             )
-            result.append(GhostBaseEditHistoryVersion(
+            result.append(JerkgramEditHistoryVersion(
                 index: result.count,
                 text: originalText,
                 timestamp: originalFallbackDate,
@@ -4380,32 +4383,32 @@ private func ghostBaseLoadEditHistoryVersions(message: Message) -> [GhostBaseEdi
     return result
 }
 
-private final class GhostBaseEditHistoryChatContents: ChatCustomContentsProtocol {
+private final class JerkgramEditHistoryChatContents: ChatCustomContentsProtocol {
     let kind: ChatCustomContentsKind = .hashTagSearch(publicPosts: false)
-    let ghostBaseSuppressSearchJump: Bool = true
-    private let historyViewValue: MessageHistoryView
+    let suppressesSourceJump: Bool = true
+    private let historyViewValue: EngineRawMessageHistoryView
 
     var previewMessages: [EngineMessage] { self.historyViewValue.entries.map { EngineMessage($0.message) } }
 
-    init(baseMessage: Message, versions: [GhostBaseEditHistoryVersion]) {
-        var messages: [Message] = []
+    init(baseMessage: EngineRawMessage, versions: [JerkgramEditHistoryVersion]) {
+        var messages: [EngineRawMessage] = []
 
         for (offset, version) in versions.enumerated() {
             let offsetValue = Int32(offset + 1)
-            let messageId = MessageId(
+            let messageId = EngineMessage.Id(
                 peerId: baseMessage.id.peerId,
                 namespace: baseMessage.id.namespace,
-                id: baseMessage.id.id - 100000 - offsetValue
+                id: baseMessage.id.id &- 100000 &- offsetValue
             )
 
             let timestamp: Int32
             if version.timestamp > 0.0 {
-                timestamp = Int32(version.timestamp)
+                timestamp = Int32(exactly: version.timestamp.rounded(.towardZero)) ?? baseMessage.timestamp
             } else {
-                timestamp = baseMessage.timestamp - Int32(max(1, versions.count - offset))
+                timestamp = baseMessage.timestamp &- Int32(max(1, versions.count - offset))
             }
 
-            let message = Message(
+            let message = EngineRawMessage(
                 stableId: baseMessage.stableId &+ UInt32(offset + 1),
                 stableVersion: baseMessage.stableVersion &+ UInt32(offset + 1),
                 id: messageId,
@@ -4415,15 +4418,15 @@ private final class GhostBaseEditHistoryChatContents: ChatCustomContentsProtocol
                 threadId: nil,
                 timestamp: timestamp,
                 flags: baseMessage.flags,
-                tags: MessageTags(),
-                globalTags: GlobalMessageTags(),
-                localTags: LocalMessageTags(),
+                tags: EngineMessage.Tags(),
+                globalTags: EngineMessage.GlobalTags(),
+                localTags: EngineMessage.LocalTags(),
                 customTags: [],
                 forwardInfo: nil,
                 author: baseMessage.author,
                 text: version.text.isEmpty ? "∅" : version.text,
                 attributes: {
-                    var attributes: [MessageAttribute] = []
+                    var attributes: [EngineMessage.Attribute] = []
                     if !version.entities.isEmpty {
                         attributes.append(TextEntitiesMessageAttribute(entities: version.entities))
                     }
@@ -4446,16 +4449,16 @@ private final class GhostBaseEditHistoryChatContents: ChatCustomContentsProtocol
 
         messages.sort(by: { $0.index < $1.index })
 
-        self.historyViewValue = MessageHistoryView(
+        self.historyViewValue = EngineRawMessageHistoryView(
             tag: nil,
             namespaces: .just(Set([Namespaces.Message.Cloud])),
             entries: messages.map {
-                MessageHistoryEntry(
+                EngineRawMessageHistoryEntry(
                     message: $0,
                     isRead: true,
                     location: nil,
                     monthLocation: nil,
-                    attributes: MutableMessageHistoryEntryAttributes(authorIsContact: false)
+                    attributes: EngineRawMutableMessageHistoryEntryAttributes(authorIsContact: false)
                 )
             },
             holeEarlier: false,
@@ -4464,7 +4467,7 @@ private final class GhostBaseEditHistoryChatContents: ChatCustomContentsProtocol
         )
     }
 
-    var historyView: Signal<(MessageHistoryView, ViewUpdateType), NoError> {
+    var historyView: Signal<(EngineRawMessageHistoryView, EngineViewUpdateType), NoError> {
         return .single((self.historyViewValue, .Initial))
     }
 
@@ -4499,11 +4502,11 @@ private final class GhostBaseEditHistoryChatContents: ChatCustomContentsProtocol
 
 // Settings preview bridge: only supplied in-memory attributes are read. No defaults
 // fallback and no Postbox mutation, even if a sample id matches a real message.
-func jerkgramBuildPreviewEditHistoryMessages(message: Message) -> [EngineMessage] {
-    let attribute = message.attributes.compactMap { $0 as? GhostBaseMessageAttribute }.first
+func jerkgramBuildPreviewEditHistoryMessages(message: EngineRawMessage) -> [EngineMessage] {
+    let attribute = message.attributes.compactMap { $0 as? JerkgramMessageAttribute }.first
     let versions = (attribute?.editHistoryTexts ?? []).enumerated().map { index, text in
         let dates = attribute?.editHistoryDates ?? []
-        return GhostBaseEditHistoryVersion(index: index, text: text, timestamp: index < dates.count ? (Double(dates[index]) ?? Double(message.timestamp)) : Double(message.timestamp), entities: attribute?.entitiesForEditVersion(index) ?? [], inlineStickerFiles: attribute?.inlineStickerFilesForEditVersion(index) ?? [])
+        return JerkgramEditHistoryVersion(index: index, text: text, timestamp: index < dates.count ? (Double(dates[index]) ?? Double(message.timestamp)) : Double(message.timestamp), entities: attribute?.entitiesForEditVersion(index) ?? [], inlineStickerFiles: attribute?.inlineStickerFilesForEditVersion(index) ?? [])
     }
-    return GhostBaseEditHistoryChatContents(baseMessage: message, versions: versions).previewMessages
+    return JerkgramEditHistoryChatContents(baseMessage: message, versions: versions).previewMessages
 }

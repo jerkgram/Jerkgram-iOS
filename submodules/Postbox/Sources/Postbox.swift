@@ -10,6 +10,28 @@ public protocol PeerChatState: PostboxCoding {
     func equals(_ other: PeerChatState) -> Bool
 }
 
+public enum MessageAttributeScanResult {
+    case failed
+    case end
+    case page(MessageIndex)
+}
+
+/// Expected result of one reviewed removal. Retain the identity and the
+/// original index for the read-back, never the message or its attachments.
+public struct MessageHistoryRemoval {
+    public let item: ItemCacheEntryId
+    public let index: MessageIndex
+    public let removesMessage: Bool
+    fileprivate let stableId: UInt32
+
+    public init(item: ItemCacheEntryId, message: Message, removesMessage: Bool) {
+        self.item = item
+        self.index = message.index
+        self.stableId = message.stableId
+        self.removesMessage = removesMessage
+    }
+}
+
 public enum PostboxUpdateMessage {
     case update(StoreMessage)
     case skip
@@ -17,6 +39,86 @@ public enum PostboxUpdateMessage {
 
 public protocol StoreOrUpdateMessageAction: AnyObject {
     func addOrUpdate(messages: [StoreMessage], transaction: Transaction)
+}
+
+/// A deliberately narrow transaction. Only personal tags and preferences
+/// may change. None of the ordinary caches or live views see speculative data.
+public final class PersonalImportTransaction {
+    fileprivate let transaction: Transaction
+    fileprivate let preferences: PreferencesTable
+    fileprivate var operations: [PreferencesOperation] = []
+    private let postbox: PostboxImpl
+
+    fileprivate init(postbox: PostboxImpl, transaction: Transaction) {
+        self.postbox = postbox
+        self.transaction = transaction
+        self.preferences = PreferencesTable(valueBox: postbox.valueBox, table: postbox.preferencesTable.table, useCaches: false)
+    }
+
+    private func checkScope() {
+        precondition(self.postbox.queue.isCurrent() && !self.transaction.disposed)
+    }
+
+    public func getState() -> PostboxCoding? {
+        self.checkScope()
+        return MetadataTable(valueBox: self.postbox.valueBox, table: self.postbox.metadataTable.table, useCaches: false).state()
+    }
+
+    public func getPeer(_ id: PeerId) -> Peer? {
+        self.checkScope()
+        let key = ValueBoxKey(length: 8)
+        key.setInt64(0, value: id.toInt64())
+        guard let value = self.postbox.valueBox.get(self.postbox.peerTable.table, key: key) else { return nil }
+        return PostboxDecoder(buffer: value).decodeRootObject() as? Peer
+    }
+
+    public func getPreferencesEntry(key: ValueBoxKey) -> PreferencesEntry? {
+        self.checkScope()
+        return self.preferences.get(key: key)
+    }
+
+    public func setPreferencesEntry(key: ValueBoxKey, value: PreferencesEntry) {
+        self.checkScope()
+        self.preferences.set(key: key, value: value, operations: &self.operations)
+    }
+
+    // Intentionally available only inside the rollback-capable transaction.
+    public func editLocalSavedTags(owner: PeerId, edit: LocalSavedTagsEdit, expected: (id: String, name: String)? = nil,
+                                   excluding: (Media) -> Bool, allowed: () -> Bool) throws -> (LocalSavedTag?, Int64) {
+        self.checkScope()
+        let table = try self.transaction.tagSource(owner)
+        let command: PersonalTagArchiveTable.Edit
+        func numbers(_ ids: [MessageId]) throws -> [Int32] {
+            guard ids.count <= 1000 else { throw LocalSavedTagsError.batchLimit }
+            guard ids.allSatisfy({ $0.peerId == owner && $0.namespace == 0 && $0.id > 0 }) else {
+                throw LocalSavedTagsError.invalidMessage
+            }
+            return ids.map(\.id)
+        }
+        switch edit {
+        case let .create(text): command = .create(text)
+        case let .rename(tag, text): command = .rename(tag, text)
+        case let .delete(tag): command = .delete(tag)
+        case let .reaction(emoji, tag, ids, toggle): command = .reaction(emoji, tag, try numbers(ids), toggle)
+        case let .createAssigned(text, ids): command = .createAssigned(text, try numbers(ids))
+        case let .assign(tag, ids, value): command = .assign(tag, try numbers(ids), value)
+        case let .refresh(ids): command = .refresh(try numbers(ids))
+        }
+        let result = try table.edit(command, expected: expected, resolve: {
+            self.transaction.resolveTagMessage(owner: owner, id: $0, excludingEmbeddedMedia: excluding)
+        }, allowed: allowed)
+        if let revision = result.2 {
+            self.setPreferencesEntry(key: Transaction.personalTagRevisionKey, value: revision)
+        }
+        return (result.0, result.1)
+    }
+
+    public func mergePersonalTagMetadata(owner: PeerId, payload: PersonalTagPayload, over preview: PersonalTagMerge,
+                                        excludingEmbeddedMedia: @escaping (Media) -> Bool, allowed: () -> Bool) throws -> PersonalTagMerge {
+        self.checkScope()
+        return try self.transaction.mergePersonalTagMetadata(owner: owner, payload: payload, over: preview,
+            excludingEmbeddedMedia: excludingEmbeddedMedia, allowed: allowed, publish: self.setPreferencesEntry)
+    }
 }
 
 public final class Transaction {
@@ -31,6 +133,123 @@ public final class Transaction {
         self.postbox = postbox
     }
 
+    fileprivate func tagSource(_ owner: PeerId) throws -> PersonalTagArchiveTable {
+        guard self.queue.isCurrent(), !self.disposed, let postbox = self.postbox,
+              owner.namespace._internalGetInt32Value() == 0, owner.id._internalGetInt64Value() > 0 else {
+            throw PersonalTagTransfer.Failure.owner
+        }
+        return PersonalTagArchiveTable(box: postbox.valueBox, peer: owner.toInt64())
+    }
+
+    fileprivate func resolveTagMessage(owner: PeerId, id: Int32, excludingEmbeddedMedia: (Media) -> Bool) -> (timestamp: Int32, threadId: Int64?)? {
+        let key = MessageId(peerId: owner, namespace: 0, id: id)
+        // A clear can reuse the top id and timestamp for an embedded service
+        // action. Check that row without loading shared media, attributes,
+        // associated messages or peers.
+        guard id > 0, let postbox = self.postbox, let index = postbox.messageHistoryIndexTable.getIndex(key),
+              let message = postbox.messageHistoryTable.getMessage(index), message.id == key else { return nil }
+        if message.embeddedMediaData.length > 4 {
+            let media = postbox.messageHistoryTable.renderMessageMedia(referencedMedia: [], embeddedMediaData: message.embeddedMediaData)
+            if media.contains(where: excludingEmbeddedMedia) { return nil }
+        }
+        return (message.timestamp, message.threadId)
+    }
+
+    public func localSavedTagsCatalogue(selfPeerId: PeerId) -> Result<LocalSavedTagsCatalogue, LocalSavedTagsError> {
+        do { return .success(try self.tagSource(selfPeerId).liveCatalogue()) }
+        catch { return .failure(.corruptStore) }
+    }
+
+    public func localSavedTagsForMessages(selfPeerId: PeerId, ids: Set<Int32>) -> Result<[Int32: [String]], LocalSavedTagsError> {
+        do { return .success(try self.tagSource(selfPeerId).assignments(ids)) }
+        catch let failure as LocalSavedTagsError { return .failure(failure) }
+        catch { return .failure(.corruptStore) }
+    }
+
+    public func localSavedTagsPage(selfPeerId: PeerId, tagId: String, cursor: LocalSavedTagsCursor?,
+                                   direction: LocalSavedTagsDirection, limit: Int) -> Result<LocalSavedTagsPage, LocalSavedTagsError> {
+        if let cursor, cursor.message.id.peerId != selfPeerId || cursor.tagId != tagId || cursor.message.id.namespace != 0 {
+            return .failure(.invalidPage)
+        }
+        let anchor = cursor.map { PersonalTagTransfer.Link(tagId: $0.tagId, messageId: $0.message.id.id,
+            timestamp: $0.message.timestamp, threadId: $0.message.threadId) }
+        do {
+            let page = try self.tagSource(selfPeerId).page(tag: tagId, anchor: anchor, revision: cursor?.revision,
+                earlier: direction == .earlier, limit: limit)
+            func message(_ link: PersonalTagTransfer.Link) -> LocalSavedTagMessage {
+                LocalSavedTagMessage(id: MessageId(peerId: selfPeerId, namespace: 0, id: link.messageId),
+                    timestamp: link.timestamp, threadId: link.threadId)
+            }
+            func position(_ link: PersonalTagTransfer.Link) -> LocalSavedTagsCursor {
+                LocalSavedTagsCursor(tagId: tagId, message: message(link), revision: page.revision)
+            }
+            return .success(LocalSavedTagsPage(messages: page.links.map(message), earlier: page.earlier.map(position),
+                                               later: page.later.map(position), count: page.count, revision: page.revision))
+        } catch let failure as LocalSavedTagsError { return .failure(failure) }
+        catch { return .failure(.corruptStore) }
+    }
+
+    public func personalTagInventory(owner: PeerId) throws -> PersonalTagInventory {
+        return try self.tagSource(owner).inventory()
+    }
+
+    public func exportPersonalTagPage(owner: PeerId, cursor: inout PersonalTagExport, excludingEmbeddedMedia: (Media) -> Bool, allowed: () -> Bool) throws -> PersonalTagPayload? {
+        return try self.tagSource(owner).exportPage(&cursor, resolve: {
+            self.resolveTagMessage(owner: owner, id: $0, excludingEmbeddedMedia: excludingEmbeddedMedia)
+        }, allowed: allowed)
+    }
+
+    public func mergePersonalTagMetadata(owner: PeerId, payload: PersonalTagPayload, over preview: PersonalTagMerge? = nil, excludingEmbeddedMedia: @escaping (Media) -> Bool, allowed: () -> Bool) throws -> PersonalTagMerge {
+        return try self.mergePersonalTagMetadata(owner: owner, payload: payload, over: preview, excludingEmbeddedMedia: excludingEmbeddedMedia,
+            allowed: allowed, publish: { key, revision in self.setPreferencesEntry(key: key, value: revision) })
+    }
+
+    fileprivate func mergePersonalTagMetadata(owner: PeerId, payload: PersonalTagPayload, over preview: PersonalTagMerge?, excludingEmbeddedMedia: @escaping (Media) -> Bool, allowed: () -> Bool, publish: (ValueBoxKey, PreferencesEntry) -> Void) throws -> PersonalTagMerge {
+        let table = try self.tagSource(owner)
+        var revision: PreferencesEntry?
+        if let preview, preview.names + preview.links != 0 {
+            guard preview.revision < Int64.max - 1,
+                  let entry = PreferencesEntry(PersonalTagArchiveTable.Revision(schema: 1, revision: preview.revision + 1)) else {
+                throw PersonalTagTransfer.Failure.limit
+            }
+            revision = entry
+        }
+        let result = try table.prepare(payload, resolve: {
+            self.resolveTagMessage(owner: owner, id: $0, excludingEmbeddedMedia: excludingEmbeddedMedia)
+        }, applying: preview, allowed: allowed)
+        if let revision { publish(Self.personalTagRevisionKey, revision) }
+        return result
+    }
+
+    fileprivate static var personalTagRevisionKey: ValueBoxKey {
+        let key = ValueBoxKey(length: 4)
+        key.setInt32(0, value: 0x4a470003)
+        return key
+    }
+
+    private func publishPersonalTagRevision(_ revision: PreferencesEntry) {
+        self.setPreferencesEntry(key: Self.personalTagRevisionKey, value: revision)
+    }
+
+    public func pruneClearedPersonalTagLinks(owner: PeerId) throws {
+        let table = try self.tagSource(owner)
+        guard let operations = self.postbox?.historyChanges(for: owner) else { return }
+        if let revision = try table.removeCleared(operations, stillStored: { self.messageExists(id: $0) }) {
+            self.publishPersonalTagRevision(revision)
+        }
+    }
+
+    public func removeDeletedPersonalTagLinks(owner: PeerId, ids: [MessageId]) throws {
+        let deleted = ids.compactMap { id -> Int32? in
+            guard id.peerId == owner, id.namespace == 0, id.id > 0 else { return nil }
+            return id.id
+        }
+        guard !deleted.isEmpty else { return }
+        if let revision = try self.tagSource(owner).removeDeleted(deleted) {
+            self.publishPersonalTagRevision(revision)
+        }
+    }
+
     /// Opaque process-local owner identity for Jerkgram local history capture.
     /// Not a path, persisted identifier, or authorization credential.
     public var jerkgramHistoryOwnerInstance: UUID? {
@@ -42,97 +261,14 @@ public final class Transaction {
     /// by the next transaction and before its own result is delivered. For work that must not be seen before the
     /// writes it reports (TelegramCore: the deletion events of a stored-message confirmation). Actions run in the
     /// order they were added. `f` must stay short: it must not wait for this Postbox, nor start a transaction of it
-    /// synchronously (hand such work to another queue, as a dispatch does). There is no rollback to skip them on:
-    /// `internalTransaction` has no rollback branch, and the actions run once `valueBox.commit()` has returned.
+    /// synchronously (hand such work to another queue, as a dispatch does). A rejected COMMIT discards
+    /// the actions, especially deletion events and removal of retained media.
     public func afterCommit(_ f: @escaping () -> Void) {
         assert(self.queue.isCurrent())
         assert(!self.disposed)
         self.postbox?.addAfterCommitAction(f)
     }
     
-    // BEGIN LOCAL SAVED TAGS TRANSACTION API
-    private func localSavedTagsRead<T>(_ body: (LocalSavedTagsTable) throws -> T) -> Result<T, LocalSavedTagsError> {
-        assert(self.queue.isCurrent()); assert(!self.disposed)
-        guard let postbox = self.postbox else { return .failure(.unavailable) }
-        do { return .success(try body(postbox.localSavedTagsTable)) }
-        catch let error as LocalSavedTagsError { return .failure(error) }
-        catch { return .failure(.corruptStore) }
-    }
-    private func localSavedTagsWrite<T>(selfPeerId: PeerId, _ body: (LocalSavedTagsTable) throws -> T) -> Result<T, LocalSavedTagsError> {
-        return localSavedTagsRead { table in
-            let before = try table.revision(selfPeerId: selfPeerId)
-            let value = try body(table)
-            let after = try table.revision(selfPeerId: selfPeerId)
-            if after != before {
-                // Same enclosing ValueBox transaction. Existing preferences
-                // operations make PostboxTransaction nonempty and update views.
-                guard let entry = PreferencesEntry(LocalSavedTagsRevision(revision: after)) else {
-                    preconditionFailure("supported keyed Int64 revision encoding failed")
-                }
-                self.postbox?.setPreferencesEntry(key: localSavedTagsRevisionKey(), value: entry)
-            }
-            return value
-        }
-    }
-    /// Explicit portable backup actions are independent of the Local Premium
-    /// visibility toggle. Caller must bind exact authorized account owner.
-    public func exportLocalSavedTags(selfPeerId: PeerId, testing: Bool) -> Result<LocalSavedTagsPortableSnapshot, LocalSavedTagsError> {
-        return localSavedTagsRead { try $0.portableSnapshot(selfPeerId: selfPeerId, testing: testing) }
-    }
-    public func importLocalSavedTags(selfPeerId: PeerId, testing: Bool,
-                                    snapshot: LocalSavedTagsPortableSnapshot, stillAuthorized: () -> Bool) -> Result<LocalSavedTagsPortableImportResult, LocalSavedTagsError> {
-        return localSavedTagsWrite(selfPeerId: selfPeerId) { table in
-            try table.importPortable(selfPeerId: selfPeerId, testing: testing, snapshot: snapshot, stillAuthorized: stillAuthorized, resolve: { id in
-                let messageId = MessageId(peerId: selfPeerId, namespace: 0, id: id)
-                guard let message = self.getMessage(messageId) else { return nil }
-                return LocalSavedTagMessage(id: messageId, timestamp: message.timestamp, threadId: message.threadId)
-            })
-        }
-    }
-    public func localSavedTagsCatalogue(selfPeerId: PeerId) -> Result<LocalSavedTagsCatalogue, LocalSavedTagsError> {
-        guard JerkgramLocalPremiumPolicy.savedTagsEnabled(accountPeerId: selfPeerId.toInt64()) else { return .failure(.unavailable) }
-        return localSavedTagsRead { try $0.catalogue(selfPeerId: selfPeerId) }
-    }
-    public func localSavedTagsForMessage(selfPeerId: PeerId, messageId: MessageId) -> Result<[String], LocalSavedTagsError> {
-        guard JerkgramLocalPremiumPolicy.savedTagsEnabled(accountPeerId: selfPeerId.toInt64()) else { return .failure(.unavailable) }
-        return localSavedTagsRead { try $0.tags(selfPeerId: selfPeerId, messageId: messageId) }
-    }
-    public func localSavedTagsPage(selfPeerId: PeerId, tagId: String, cursor: LocalSavedTagsCursor?, direction: LocalSavedTagsDirection, limit: Int = 45) -> Result<LocalSavedTagsPage, LocalSavedTagsError> {
-        guard JerkgramLocalPremiumPolicy.savedTagsEnabled(accountPeerId: selfPeerId.toInt64()) else { return .failure(.unavailable) }
-        return localSavedTagsRead { try $0.page(selfPeerId: selfPeerId, tagId: tagId, cursor: cursor, direction: direction, limit: limit) }
-    }
-    public func createLocalSavedTag(selfPeerId: PeerId, name: String) -> Result<LocalSavedTag, LocalSavedTagsError> {
-        guard JerkgramLocalPremiumPolicy.savedTagsEnabled(accountPeerId: selfPeerId.toInt64()) else { return .failure(.unavailable) }
-        return localSavedTagsWrite(selfPeerId: selfPeerId) { try $0.create(selfPeerId: selfPeerId, name: name) }
-    }
-    public func renameLocalSavedTag(selfPeerId: PeerId, tagId: String, name: String) -> Result<Int64, LocalSavedTagsError> {
-        guard JerkgramLocalPremiumPolicy.savedTagsEnabled(accountPeerId: selfPeerId.toInt64()) else { return .failure(.unavailable) }
-        return localSavedTagsWrite(selfPeerId: selfPeerId) { try $0.rename(selfPeerId: selfPeerId, tagId: tagId, name: name) }
-    }
-    public func deleteLocalSavedTag(selfPeerId: PeerId, tagId: String) -> Result<Int64, LocalSavedTagsError> {
-        guard JerkgramLocalPremiumPolicy.savedTagsEnabled(accountPeerId: selfPeerId.toInt64()) else { return .failure(.unavailable) }
-        return localSavedTagsWrite(selfPeerId: selfPeerId) { try $0.delete(selfPeerId: selfPeerId, tagId: tagId) }
-    }
-    public func setLocalSavedTag(selfPeerId: PeerId, tagId: String, messages: [LocalSavedTagMessage], assigned: Bool) -> Result<Int64, LocalSavedTagsError> {
-        guard JerkgramLocalPremiumPolicy.savedTagsEnabled(accountPeerId: selfPeerId.toInt64()) else { return .failure(.unavailable) }
-        return localSavedTagsWrite(selfPeerId: selfPeerId) { try $0.set(selfPeerId: selfPeerId, tagId: tagId, messages: messages, assigned: assigned) }
-    }
-    public func updateLocalSavedTagsMetadata(selfPeerId: PeerId, messages: [LocalSavedTagMessage]) -> Result<Int64, LocalSavedTagsError> {
-        localSavedTagsWrite(selfPeerId: selfPeerId) { try $0.updateMetadata(selfPeerId: selfPeerId, messages: messages) }
-    }
-    // Semantic deletion owners only; never call these on cache eviction or a
-    // missing/failed message read. All supplied IDs must be stable self/cloud0.
-    public func removeLocalSavedTagsMessages(selfPeerId: PeerId, ids: [MessageId]) -> Result<Int64, LocalSavedTagsError> {
-        localSavedTagsWrite(selfPeerId: selfPeerId) { try $0.removeMessages(selfPeerId: selfPeerId, ids: ids) }
-    }
-    public func removeLocalSavedTagsGlobalIds(selfPeerId: PeerId, ids: [Int32]) -> Result<Int64, LocalSavedTagsError> {
-        localSavedTagsWrite(selfPeerId: selfPeerId) { try $0.removeGlobalIds(selfPeerId: selfPeerId, ids: ids) }
-    }
-    public func removeLocalSavedTagsRange(selfPeerId: PeerId, scope: LocalSavedTagsDeletionScope) -> Result<Int64, LocalSavedTagsError> {
-        localSavedTagsWrite(selfPeerId: selfPeerId) { try $0.removeRange(selfPeerId: selfPeerId, scope: scope) }
-    }
-    // END LOCAL SAVED TAGS TRANSACTION API
-
     public func keychainEntryForKey(_ key: String) -> Data? {
         assert(self.queue.isCurrent())
 
@@ -154,14 +290,12 @@ public final class Transaction {
         }
     }
     
-    /// Sparse historical insertion; bypasses only installed interactive insertion hooks.
-    public func addHistoricalMessagesWithoutInteractiveActions(_ messages: [StoreMessage]) -> [Int64: MessageId] {
+    /// Import previously delivered rows without firing the per-chat actions
+    /// for new messages. Keep the native sparse history and index updates.
+    public func addSparseHistory(_ messages: [StoreMessage]) {
         assert(!self.disposed)
-        if let postbox = self.postbox {
-            return postbox.addMessages(transaction: self, messages: messages, location: .Random, runInstalledActions: false)
-        } else {
-            return [:]
-        }
+        guard !messages.isEmpty else { return }
+        _ = self.postbox?.addMessages(transaction: self, messages: messages, location: .Random, interactive: false)
     }
 
     public func messageExists(id: MessageId) -> Bool {
@@ -170,6 +304,17 @@ public final class Transaction {
         } else {
             return false
         }
+    }
+
+    /// Detect a retained deletion before replay runs any new-message actions.
+    /// New ids need only an index lookup. Existing ids do not render peers,
+    /// associated messages, thread information or shared media.
+    public func hasLocalHistoryDeletion(_ id: MessageId) -> Bool {
+        assert(!self.disposed)
+        guard let postbox = self.postbox,
+              let index = postbox.messageHistoryIndexTable.getIndex(id),
+              let row = postbox.messageHistoryTable.getMessage(index) else { return false }
+        return MessageHistoryTable.renderMessageAttributes(row).contains { $0.keepsLocalHistory }
     }
     
     public func countIncomingMessage(id: MessageId) {
@@ -321,6 +466,13 @@ public final class Transaction {
         self.postbox?.deleteMessagesInRange(peerId: peerId, namespace: namespace, minId: minId, maxId: maxId, forEachMedia: forEachMedia)
     }
     
+    /// The outbox pins only the ordered keys between transactions. The
+    /// caller must read each batch again and reject moved or missing rows.
+    public func retainedHistoryIndices(peerId: PeerId, namespace: MessageId.Namespace) -> [MessageIndex] {
+        assert(!self.disposed)
+        return self.postbox?.messageHistoryTable.allMessageIndices(peerId: peerId, namespace: namespace) ?? []
+    }
+
     public func withAllMessages(peerId: PeerId, namespace: MessageId.Namespace? = nil, _ f: (Message) -> Bool) {
         self.postbox?.withAllMessages(peerId: peerId, namespace: namespace, f)
     }
@@ -1121,9 +1273,36 @@ public final class Transaction {
         return self.postbox?.retrieveItemCacheEntry(id: id)
     }
     
+    /// Request another page using the last returned key. Independent
+    /// transactions see their own current contents, not a frozen snapshot.
     public func itemCacheKeys(collectionId: ItemCacheCollectionId, after: ValueBoxKey?, limit: Int) -> [ValueBoxKey] {
-        assert(!self.disposed)
-        return self.postbox?.itemCacheKeys(collectionId: collectionId, after: after, limit: limit) ?? []
+        guard self.queue.isCurrent(), !self.disposed, let postbox = self.postbox else { return [] }
+        return postbox.itemCacheTable.keys(collectionId: collectionId, after: after, limit: limit)
+    }
+
+    /// nil means a failed read, not an empty or terminal page.
+    public func checkedItemCacheEntries(collectionId: ItemCacheCollectionId, after: ValueBoxKey?, limit: Int) -> [(ValueBoxKey, CodableEntry)]? {
+        guard self.queue.isCurrent(), !self.disposed, let box = self.postbox else { return nil }
+        return box.valueBox.checkedHistoryRead {
+            box.itemCacheTable.reviewPage(collectionId: collectionId, after: after, limit: limit)
+        }
+    }
+
+    /// Distinguish an empty result from a failed SQL statement before changing
+    /// data in the same transaction. The ordinary cache API conflates the two.
+    public func checkedItemCacheEntry(id: ItemCacheEntryId) -> ItemCacheLookup {
+        guard self.queue.isCurrent(), !self.disposed, let box = self.postbox else { return .failed }
+        return box.valueBox.checkedHistoryRead { () -> ItemCacheLookup? in
+            if let entry = box.retrieveItemCacheEntry(id: id) { return .entry(entry) }
+            return .missing
+        } ?? .failed
+    }
+
+    /// Failure to render a message (including failure to read its body) is
+    /// insufficient evidence that its history index has disappeared.
+    public func confirmedMissingHistoryIndex(_ id: MessageId) -> Bool {
+        guard self.queue.isCurrent(), !self.disposed, let box = self.postbox else { return false }
+        return box.valueBox.checkedHistoryRead { !box.messageHistoryIndexTable.exists(id) } == true
     }
 
     public func clearItemCacheCollection(collectionId: ItemCacheCollectionId) {
@@ -1184,6 +1363,11 @@ public final class Transaction {
         self.postbox?.enumeratePreferencesEntries(f)
     }
     
+    public func checkedPreferencesEntry(key: ValueBoxKey) -> PreferencesEntryLookup {
+        guard self.queue.isCurrent(), !self.disposed, let box = self.postbox else { return .failed }
+        return box.preferencesTable.checkedEntry(key: key)
+    }
+
     public func getPreferencesEntry(key: ValueBoxKey) -> PreferencesEntry? {
         assert(!self.disposed)
         return self.postbox?.getPreferencesEntry(key: key)
@@ -1275,12 +1459,6 @@ public final class Transaction {
         return count
     }
     
-    public func scanMessageAttributesPage(after: MessageIndex?, limit: Int,
-                                          matches: (MessageId, [MessageAttribute]) -> Bool) -> (ids: [MessageId], next: MessageIndex?) {
-        assert(!self.disposed)
-        return self.postbox?.messageHistoryTable.scanMessageAttributesPage(after: after, limit: limit, matches: matches) ?? ([], nil)
-    }
-
     public func enumerateMediaMessages(lowerBound: MessageIndex?, upperBound: MessageIndex?, limit: Int) -> (messagesByMediaId: [MediaId: [MessageId]], mediaMap: [MediaId: Media], nextLowerBound: MessageIndex?) {
         assert(!self.disposed)
         if let postbox = self.postbox {
@@ -1591,6 +1769,27 @@ public final class Transaction {
         return postbox.messageHistoryTable.fetch(peerId: peerId, namespace: namespace, tag: nil, customTag: nil, threadId: nil, from: from, includeFrom: includeFrom, to: to, ignoreMessagesInTimestampRange: nil, ignoreMessageIds: Set(), limit: limit).map(postbox.renderIntermediateMessage(_:))
     }
 
+    /// Checked ascending read. Advance by the last raw row even when no
+    /// author matches. Do not resolve peers and media for unrelated rows.
+    public func checkedAuthorHistoryPage(from: MessageIndex, to: MessageIndex, limit: Int,
+                                         authors: Set<PeerId>, threadId: Int64?) -> (rows: [Message], next: MessageIndex?)? {
+        guard self.queue.isCurrent(), !self.disposed, let box = self.postbox, from < to,
+              from.id.peerId == to.id.peerId, from.id.namespace == to.id.namespace,
+              limit > 0, Int32(exactly: limit) != nil else { return nil }
+        return box.valueBox.checkedHistoryRead {
+            let raw = box.messageHistoryTable.fetch(peerId: from.id.peerId, namespace: from.id.namespace, tag: nil,
+                customTag: nil, threadId: nil, from: from, includeFrom: false, to: to,
+                ignoreMessagesInTimestampRange: nil, ignoreMessageIds: [], limit: limit)
+            var rows = [Message]()
+            for entry in raw {
+                guard let author = entry.authorId, authors.contains(author),
+                      threadId == nil || entry.threadId == threadId else { continue }
+                rows.append(box.renderIntermediateMessage(entry))
+            }
+            return (rows, raw.last?.index)
+        }
+    }
+
     public func getMessagesWithThreadId(peerId: PeerId, namespace: MessageId.Namespace, threadId: Int64, from: MessageIndex, includeFrom: Bool, to: MessageIndex, limit: Int) -> [Message] {
         assert(!self.disposed)
         guard let postbox = self.postbox else {
@@ -1622,10 +1821,63 @@ public final class Transaction {
         self.postbox?.scanTopMessages(peerId: peerId, namespace: namespace, limit: limit, f)
     }
     
-    public func scanMessageAttributes(peerId: PeerId, namespace: MessageId.Namespace, limit: Int, _ f: (MessageId, [MessageAttribute]) -> Bool) {
-        self.postbox?.scanMessageAttributes(peerId: peerId, namespace: namespace, limit: limit, f)
+    /// Reads only attributes, newest first. A tag selects the existing
+    /// history index without resolving peers, associated messages or media.
+    public func scanMessageAttributes(peerId: PeerId, namespace: MessageId.Namespace, tag: MessageTags? = nil, limit: Int, _ f: (MessageId, [MessageAttribute]) -> Bool) {
+        assert(!self.disposed)
+        self.postbox?.scanMessageAttributes(peerId: peerId, namespace: namespace, tag: tag, limit: limit, f)
     }
     
+    /// nil denotes a failed scan, distinct from a successfully empty account.
+    public func checkedChatListPeerIds() -> [PeerId]? {
+        precondition(self.queue.isCurrent() && !self.disposed)
+        guard let box = self.postbox else { return nil }
+        return box.valueBox.checkedHistoryRead { box.chatListTable.getAllPeerIds() }
+    }
+
+    /// Collect candidates only. Discard all visits on failure.
+    /// Nothing from a failed page may escape to the writer.
+    public func scanMessageAttributePage(peerId: PeerId, namespace: MessageId.Namespace, tag: MessageTags,
+                                         before: MessageIndex?, visit: (MessageId, [MessageAttribute]) -> Void) -> MessageAttributeScanResult {
+        precondition(self.queue.isCurrent() && !self.disposed)
+        guard let box = self.postbox else { return .failed }
+        let start = before ?? MessageIndex.upperBound(peerId: peerId, namespace: namespace)
+        return box.valueBox.checkedHistoryRead { () -> MessageAttributeScanResult? in
+            let indices = box.messageHistoryTagsTable.earlierIndices(tag: tag, peerId: peerId, namespace: namespace,
+                index: start, includeFrom: false, count: 32)
+            var boundary = start
+            for index in indices {
+                guard index.id.peerId == peerId, index.id.namespace == namespace, index < boundary,
+                      let message = box.messageHistoryTable.getMessage(index), message.index == index,
+                      message.tags.contains(tag) else { return nil }
+                visit(index.id, MessageHistoryTable.renderMessageAttributes(message))
+                boundary = index
+            }
+            return indices.isEmpty ? .end : .page(boundary)
+        } ?? .failed
+    }
+
+    /// Observe only mutations relevant to a paged read, including writes
+    /// made through another connection. Register during the first page.
+    public func observeHistoryScan(through: MessageId, changed: @escaping () -> Void) -> Disposable {
+        precondition(self.queue.isCurrent() && !self.disposed)
+        guard let postbox = self.postbox else { changed(); return EmptyDisposable }
+        return postbox.observeCombinedView(keys: [.historyScan(through: through)], emitInitial: false) { _ in changed() }
+    }
+
+    /// Start watching a summary in the transaction which just read it. No
+    /// synthetic first event and no interval between the read and registration.
+    /// The callback runs on the Postbox queue. Schedule any reread separately.
+    public func observeHistoryChanges(peerIds: Set<PeerId>, cachedPeerIds: Set<PeerId>, changed: @escaping (Set<PeerId>) -> Void) -> Disposable {
+        precondition(self.queue.isCurrent() && !self.disposed)
+        guard let postbox = self.postbox, !peerIds.isEmpty || !cachedPeerIds.isEmpty else { return EmptyDisposable }
+        let key = PostboxViewKey.historyInvalidation(peerIds: peerIds, cachedPeerIds: cachedPeerIds)
+        return postbox.observeCombinedView(keys: [key], emitInitial: false) { view in
+            guard let update = view.views[key] as? HistoryInvalidationView else { return }
+            changed(update.changed)
+        }
+    }
+
     public func getMessagesHistoryViewState(input: MessageHistoryViewInput, ignoreMessagesInTimestampRange: ClosedRange<Int32>?, ignoreMessageIds: Set<MessageId>, count: Int, clipHoles: Bool, anchor: HistoryViewInputAnchor, namespaces: MessageIdNamespaces) -> MessageHistoryView {
         precondition(!self.disposed)
         guard let postbox = self.postbox else {
@@ -1758,6 +2010,11 @@ public final class Transaction {
     public func searchPeers(query: String, predicate: ChatListFilterPredicate?) -> [RenderedPeer] {
         assert(!self.disposed)
         return self.postbox?.searchPeers(transaction: self, query: query, predicate: predicate) ?? []
+    }
+
+    public func isCurrentTimestampBasedAttribute(_ entry: TimestampBasedMessageAttributesEntry) -> Bool {
+        guard self.queue.isCurrent(), !self.disposed, let box = self.postbox else { return false }
+        return box.timestampBasedMessageAttributesIndexTable.get(tag: entry.tag, id: entry.messageId) == entry.timestamp
     }
 
     public func clearTimestampBasedAttribute(id: MessageId, tag: UInt16) {
@@ -2204,6 +2461,10 @@ final class PostboxImpl {
     private var currentUpdatedState: PostboxCoding?
     /// What `Transaction.afterCommit` asked to run once the current transaction has committed.
     private var currentAfterCommitActions: [() -> Void] = []
+    fileprivate func historyChanges(for peerId: PeerId) -> [MessageHistoryOperation]? {
+        return self.currentOperationsByPeerId[peerId]
+    }
+
     private var currentOperationsByPeerId: [PeerId: [MessageHistoryOperation]] = [:]
     private var currentUpdatedChatListInclusions: [PeerId: PeerChatListInclusion] = [:]
     private var currentUnsentOperations: [IntermediateMessageHistoryUnsentOperation] = []
@@ -2452,7 +2713,6 @@ final class PostboxImpl {
     let peerOperationLogTable: PeerOperationLogTable
     let timestampBasedMessageAttributesTable: TimestampBasedMessageAttributesTable
     let timestampBasedMessageAttributesIndexTable: TimestampBasedMessageAttributesIndexTable
-    let localSavedTagsTable: LocalSavedTagsTable
     let preferencesTable: PreferencesTable
     let orderedItemListTable: OrderedItemListTable
     let orderedItemListIndexTable: OrderedItemListIndexTable
@@ -2582,9 +2842,6 @@ final class PostboxImpl {
         self.peerOperationLogMetadataTable = PeerOperationLogMetadataTable(valueBox: self.valueBox, table: PeerOperationLogMetadataTable.tableSpec(29), useCaches: useCaches)
         self.peerMergedOperationLogIndexTable = PeerMergedOperationLogIndexTable(valueBox: self.valueBox, table: PeerMergedOperationLogIndexTable.tableSpec(30), useCaches: useCaches, metadataTable: self.peerOperationLogMetadataTable)
         self.peerOperationLogTable = PeerOperationLogTable(valueBox: self.valueBox, table: PeerOperationLogTable.tableSpec(31), useCaches: useCaches, metadataTable: self.peerOperationLogMetadataTable, mergedIndexTable: self.peerMergedOperationLogIndexTable)
-        // Dedicated Jerkgram allocation, disjoint from pinned Telegram IDs0...85.
-        // Construction is lazy: no catalogue, membership or preferences reads.
-        self.localSavedTagsTable = LocalSavedTagsTable(valueBox: self.valueBox, table: LocalSavedTagsTable.tableSpec(0x4A470001), useCaches: useCaches)
         self.preferencesTable = PreferencesTable(valueBox: self.valueBox, table: PreferencesTable.tableSpec(35), useCaches: useCaches)
         self.orderedItemListIndexTable = OrderedItemListIndexTable(valueBox: self.valueBox, table: OrderedItemListIndexTable.tableSpec(37), useCaches: useCaches)
         self.orderedItemListTable = OrderedItemListTable(valueBox: self.valueBox, table: OrderedItemListTable.tableSpec(38), useCaches: useCaches, indexTable: self.orderedItemListIndexTable)
@@ -2654,7 +2911,6 @@ final class PostboxImpl {
         tables.append(self.peerOperationLogTable)
         tables.append(self.timestampBasedMessageAttributesTable)
         tables.append(self.timestampBasedMessageAttributesIndexTable)
-        tables.append(self.localSavedTagsTable)
         tables.append(self.preferencesTable)
         tables.append(self.orderedItemListTable)
         tables.append(self.orderedItemListIndexTable)
@@ -2834,7 +3090,7 @@ final class PostboxImpl {
         metaDisposable.set(disposable)
     }
     
-    fileprivate func addMessages(transaction: Transaction, messages: [StoreMessage], location: AddMessagesLocation, runInstalledActions: Bool = true) -> [Int64: MessageId] {
+    fileprivate func addMessages(transaction: Transaction, messages: [StoreMessage], location: AddMessagesLocation, interactive: Bool = true) -> [Int64: MessageId] {
         // R2 holes below each new message only: one already stored is where it was, its spaces as they were. Each
         // anchored chat's anchor is read before its batch is stored, so a first read's initial anchor (the seed's hook)
         // sees the store as it was and a first store above the history never takes itself as the anchor. The derived
@@ -2892,13 +3148,14 @@ final class PostboxImpl {
                 }
             }
             
-            if runInstalledActions, let bag = self.installedMessageActionsByPeerId[peerId] {
+            if !interactive { continue }
+            if let bag = self.installedMessageActionsByPeerId[peerId] {
                 for f in bag.copyItems() {
                     f(peerMessages, transaction)
                 }
             }
             
-            if runInstalledActions, let bag = self.installedStoreOrUpdateMessageActionsByPeerId[peerId] {
+            if let bag = self.installedStoreOrUpdateMessageActionsByPeerId[peerId] {
                 for f in bag.copyItems() {
                     f.addOrUpdate(messages: peerMessages, transaction: transaction)
                 }
@@ -3584,7 +3841,7 @@ final class PostboxImpl {
         }
     }
     
-    private func beforeCommit(currentTransaction: Transaction) -> (updatedTransactionStateVersion: Int64?, updatedMasterClientId: Int64?) {
+    private func beforeCommit(currentTransaction: Transaction, deferViews: ((PostboxTransaction) -> Void)? = nil) -> (updatedTransactionStateVersion: Int64?, updatedMasterClientId: Int64?) {
         self.chatListTable.replay(postbox: self, historyOperationsByPeerId: self.currentOperationsByPeerId, updatedPeerChatListEmbeddedStates: self.currentUpdatedPeerChatListEmbeddedStates, updatedPeerCachedData: self.currentUpdatedCachedPeerData, updatedChatListInclusions: self.currentUpdatedChatListInclusions, messageHistoryTable: self.messageHistoryTable, peerChatInterfaceStateTable: self.peerChatInterfaceStateTable, operations: &self.currentChatListOperations)
         
         self.peerChatTopTaggedMessageIdsTable.replay(historyOperationsByPeerId: self.currentOperationsByPeerId)
@@ -3719,9 +3976,14 @@ final class PostboxImpl {
         var updatedTransactionState: Int64?
         var updatedMasterClientId: Int64?
         if !transaction.isEmpty {
-            self.viewTracker.updateViews(postbox: self, currentTransaction: currentTransaction, transaction: transaction)
-            self.transactionStateVersion = self.metadataTable.incrementTransactionStateVersion()
-            updatedTransactionState = self.transactionStateVersion
+            if let deferViews {
+                deferViews(transaction)
+                updatedTransactionState = self.metadataTable.incrementTransactionStateVersion()
+            } else {
+                self.viewTracker.updateViews(postbox: self, currentTransaction: currentTransaction, transaction: transaction)
+                self.transactionStateVersion = self.metadataTable.incrementTransactionStateVersion()
+                updatedTransactionState = self.transactionStateVersion
+            }
             
             if let currentUpdatedMasterClientId = self.currentUpdatedMasterClientId {
                 self.metadataTable.setMasterClientId(currentUpdatedMasterClientId)
@@ -4138,10 +4400,6 @@ final class PostboxImpl {
         return self.itemCacheTable.removeAll(collectionId: collectionId)
     }
     
-    fileprivate func itemCacheKeys(collectionId: ItemCacheCollectionId, after: ValueBoxKey?, limit: Int) -> [ValueBoxKey] {
-        return self.itemCacheTable.keys(collectionId: collectionId, after: after, limit: limit)
-    }
-
     fileprivate func removeItemCacheEntry(id: ItemCacheEntryId) {
         self.itemCacheTable.remove(id: id, metaTable: self.itemCacheMetaTable)
         self.currentUpdatedCacheEntryKeys.insert(id)
@@ -4275,6 +4533,78 @@ final class PostboxImpl {
     
     let isInTransaction: Atomic<Bool>
     
+    // Only the explicit keep-and-revoke path needs this barrier. Flush the
+    // normal tables, but publish neither message views nor the operation log
+    // until SQLite has acknowledged the entire transaction.
+    fileprivate func retainedHistoryTransaction(_ body: @escaping (Transaction) -> Bool, complete: @escaping (Bool) -> Void) {
+        self.queue.justDispatch {
+            self.beginInternalTransaction {
+                let _ = self.isInTransaction.swap(true)
+                let transaction = Transaction(queue: self.queue, postbox: self)
+                var views: PostboxTransaction?
+                var version: Int64?
+                let committed = self.valueBox.withRetainedHistoryWrite {
+                    self.afterBegin(transaction: transaction)
+                    let accepted = body(transaction)
+                    version = self.beforeCommit(currentTransaction: transaction, deferViews: { views = $0 }).updatedTransactionStateVersion
+                    return accepted
+                }
+                if committed {
+                    if let version, let views {
+                        self.transactionStateVersion = version
+                        self.viewTracker.updateViews(postbox: self, currentTransaction: transaction, transaction: views)
+                    }
+                } else {
+                    for table in self.tables { table.clearMemoryCache() }
+                }
+                transaction.disposed = true
+                let actions = self.currentAfterCommitActions
+                self.currentAfterCommitActions = []
+                let state = self.currentUpdatedState
+                self.currentUpdatedState = nil
+                let _ = self.isInTransaction.swap(false)
+                if committed {
+                    if let state { self.statePipe.putNext(state) }
+                    for action in actions { action() }
+                }
+                complete(committed)
+            }
+        }
+    }
+
+    fileprivate func personalImport<T>(allowed: @escaping () -> Bool, _ body: @escaping (PersonalImportTransaction) -> T?, complete: @escaping (T?) -> Void) {
+        self.queue.justDispatch {
+            self.beginInternalTransaction {
+                let _ = self.isInTransaction.swap(true)
+                let transaction = Transaction(queue: self.queue, postbox: self)
+                let batch = PersonalImportTransaction(postbox: self, transaction: transaction)
+                var views: PostboxTransaction?
+                var version: Int64?
+                let result = self.valueBox.withCheckedImport { () -> T? in
+                    // Never refresh unrelated views inside a speculative write.
+                    // A normal transaction handles any external version change.
+                    guard allowed(), self.metadataTable.transactionStateVersion() == self.transactionStateVersion,
+                          let value = body(batch), allowed() else { return nil }
+                    if !batch.operations.isEmpty {
+                        batch.preferences.beforeCommit()
+                        self.currentPreferencesOperations = batch.operations
+                        version = self.beforeCommit(currentTransaction: transaction, deferViews: { views = $0 }).updatedTransactionStateVersion
+                        guard version != nil, views != nil, allowed() else { return nil }
+                    }
+                    return value
+                }
+                if result != nil, let version, let views {
+                    self.transactionStateVersion = version
+                    self.preferencesTable.acceptCommitted(batch.operations)
+                    self.viewTracker.updateViews(postbox: self, currentTransaction: transaction, transaction: views)
+                }
+                transaction.disposed = true
+                let _ = self.isInTransaction.swap(false)
+                complete(result)
+            }
+        }
+    }
+
     private func internalTransaction<T>(_ f: (Transaction) -> T, file: String = #file, line: Int = #line) -> (result: T, updatedTransactionStateVersion: Int64?, updatedMasterClientId: Int64?) {
         let _ = self.isInTransaction.swap(true)
         
@@ -4286,7 +4616,15 @@ final class PostboxImpl {
         let result = f(transaction)
         let (updatedTransactionState, updatedMasterClientId) = self.beforeCommit(currentTransaction: transaction)
         transaction.disposed = true
-        self.valueBox.commit()
+        let committed = self.valueBox.commitAndReport()
+        if !committed {
+            // The next transaction must refresh even if views saw a tentative
+            // value. Never delete retained files on behalf of an aborted write.
+            self.currentAfterCommitActions.removeAll()
+            self.currentUpdatedState = nil
+            self.transactionStateVersion = -1
+            for table in self.tables { table.clearMemoryCache() }
+        }
         let trimmed = self.memoryCacheTrim.run(tables: self.tables, timestamp: ProcessInfo.processInfo.systemUptime)
         if !trimmed.isEmpty {
             postboxLog("Postbox memory caches trimmed: \(trimmed.map { String(describing: type(of: $0)) })")
@@ -4305,7 +4643,7 @@ final class PostboxImpl {
         }
         self.currentUpdatedState = nil
 
-        // Transaction.afterCommit: the transaction has committed.
+        // Only a successful COMMIT can leave actions here.
         if !self.currentAfterCommitActions.isEmpty {
             let actions = self.currentAfterCommitActions
             self.currentAfterCommitActions = []
@@ -4314,7 +4652,7 @@ final class PostboxImpl {
             }
         }
         
-        return (result, updatedTransactionState, updatedMasterClientId)
+        return (result, committed ? updatedTransactionState : nil, committed ? updatedMasterClientId : nil)
     }
     
     public func transactionSignal<T, E>(userInteractive: Bool = false, _ f: @escaping(Subscriber<T, E>, Transaction) -> Disposable, file: String = #file, line: Int = #line) -> Signal<T, E> {
@@ -5261,31 +5599,32 @@ final class PostboxImpl {
     }
     
     public func combinedView(keys: [PostboxViewKey]) -> Signal<CombinedView, NoError> {
-        return self.transactionSignal { [self] subscriber, transaction in
-            var views: [PostboxViewKey: MutablePostboxView] = [:]
-            for key in keys {
-                views[key] = postboxViewForKey(postbox: self, key: key)
-            }
-            let view = CombinedMutableView(views: views)
-            let (index, signal) = self.viewTracker.addCombinedView(view)
-            
-            subscriber.putNext(view.immutableView())
-            
-            let disposable = signal.start(next: { next in
-                subscriber.putNext(next)
-            })
-            
-            return ActionDisposable { [weak self] in
-                disposable.dispose()
-                if let strongSelf = self {
-                    strongSelf.queue.async {
-                        strongSelf.viewTracker.removeCombinedView(index)
-                    }
+        return self.transactionSignal { [self] subscriber, _ in
+            self.observeCombinedView(keys: keys, emitInitial: true, next: subscriber.putNext)
+        }
+    }
+
+    fileprivate func observeCombinedView(keys: [PostboxViewKey], emitInitial: Bool, next: @escaping (CombinedView) -> Void) -> Disposable {
+        var views: [PostboxViewKey: MutablePostboxView] = [:]
+        for key in keys {
+            views[key] = postboxViewForKey(postbox: self, key: key)
+        }
+        let view = CombinedMutableView(views: views)
+        let (index, signal) = self.viewTracker.addCombinedView(view)
+        if emitInitial {
+            next(view.immutableView())
+        }
+        let disposable = signal.start(next: next)
+        return ActionDisposable { [weak self] in
+            disposable.dispose()
+            if let strongSelf = self {
+                strongSelf.queue.async {
+                    strongSelf.viewTracker.removeCombinedView(index)
                 }
             }
         }
     }
-    
+
     fileprivate func enumeratePreferencesEntries(_ f: (PreferencesEntry) -> Bool) {
         self.preferencesTable.enumerateEntries(f)
     }
@@ -5456,15 +5795,26 @@ final class PostboxImpl {
         }
     }
     
-    fileprivate func scanMessageAttributes(peerId: PeerId, namespace: MessageId.Namespace, limit: Int, _ f: (MessageId, [MessageAttribute]) -> Bool) {
+    fileprivate func verifyStoredHistory(_ check: @escaping (PostboxImpl) -> Bool, complete: @escaping (Bool) -> Void) {
+        self.queue.justDispatch {
+            self.beginInternalTransaction {
+                let verified = self.valueBox.withCheckedImport(verifying: true) { () -> Bool? in
+                    return check(self) ? true : nil
+                }
+                complete(verified == true)
+            }
+        }
+    }
+
+    fileprivate func scanMessageAttributes(peerId: PeerId, namespace: MessageId.Namespace, tag: MessageTags?, limit: Int, _ f: (MessageId, [MessageAttribute]) -> Bool) {
         var remainingLimit = limit
         var index = MessageIndex.upperBound(peerId: peerId, namespace: namespace)
         while remainingLimit > 0 {
-            let messages = self.messageHistoryTable.fetch(peerId: peerId, namespace: namespace, tag: nil, customTag: nil, threadId: nil, from: index, includeFrom: false, to: MessageIndex.lowerBound(peerId: peerId, namespace: namespace), ignoreMessagesInTimestampRange: nil, ignoreMessageIds: Set(), limit: 32)
+            let messages = self.messageHistoryTable.fetch(peerId: peerId, namespace: namespace, tag: tag, customTag: nil, threadId: nil, from: index, includeFrom: false, to: MessageIndex.lowerBound(peerId: peerId, namespace: namespace), ignoreMessagesInTimestampRange: nil, ignoreMessageIds: Set(), limit: min(32, remainingLimit))
             for message in messages {
                 let attributes = MessageHistoryTable.renderMessageAttributes(message)
                 if !f(message.id, attributes) {
-                    break
+                    return
                 }
             }
             remainingLimit -= messages.count
@@ -5809,6 +6159,90 @@ public class Postbox {
             }
 
             return disposable
+        }
+    }
+
+    /// Read directly from the history and index tables in a fresh checked
+    /// transaction. An unresolved prior COMMIT or a read error fails the check.
+    private func verifyStoredHistory(_ check: @escaping (PostboxImpl) -> Bool) -> Signal<Bool, NoError> {
+        return Signal { subscriber in
+            self.impl.with { impl in
+                impl.verifyStoredHistory(check, complete: { verified in
+                    subscriber.putNext(verified)
+                    subscriber.putCompletion()
+                })
+            }
+            return EmptyDisposable
+        }
+    }
+
+    public func verifyStoredMessageAttributes(_ ids: [MessageId], expectedStableId: UInt32? = nil, matches: @escaping ([MessageAttribute]) -> Bool) -> Signal<Bool, NoError> {
+        return self.verifyStoredHistory { box in
+            guard !ids.isEmpty, expectedStableId == nil || ids.count == 1 else { return false }
+            for id in ids {
+                guard let index = box.messageHistoryIndexTable.getIndex(id),
+                      let message = box.messageHistoryTable.getMessage(index), message.id == id, message.index == index,
+                      expectedStableId == nil || message.stableId == expectedStableId,
+                      matches(MessageHistoryTable.renderMessageAttributes(message)) else { return false }
+            }
+            return true
+        }
+    }
+
+    public func verifyHistoryRemovals(_ page: [MessageHistoryRemoval], retained: @escaping ([MessageAttribute]) -> Bool) -> Signal<Bool, NoError> {
+        return self.verifyStoredHistory { box in
+            guard !page.isEmpty else { return false }
+            for row in page {
+                guard box.retrieveItemCacheEntry(id: row.item) == nil else { return false }
+                let index = box.messageHistoryIndexTable.getIndex(row.index.id)
+                let stored = box.messageHistoryTable.getMessage(row.index)
+                if row.removesMessage {
+                    guard index == nil, stored == nil else { return false }
+                } else {
+                    guard index == row.index, let stored, stored.index == row.index, stored.stableId == row.stableId,
+                          retained(MessageHistoryTable.renderMessageAttributes(stored)) else { return false }
+                }
+            }
+            return true
+        }
+    }
+
+    #if JERKGRAM_PERF_AUDIT
+    public func interruptHistoryReadForTesting(_ kind: HistoryReadFault, after: Int = 0) {
+        precondition(after >= 0)
+        self.impl.with { impl in impl.valueBox.historyFault = (kind, after) }
+    }
+
+    public func failNextPersonalImportForTesting(_ fault: PersonalImportFault) {
+        self.impl.with { impl in impl.valueBox.nextImportFault = fault }
+    }
+    #endif
+
+    /// Returning false from the body rejects the complete batch. A true
+    /// signal value is emitted only after the history and its log committed.
+    public func retainedHistoryTransaction(_ body: @escaping (Transaction) -> Bool) -> Signal<Bool, NoError> {
+        return Signal { subscriber in
+            self.impl.with { impl in
+                impl.retainedHistoryTransaction(body, complete: { result in
+                    subscriber.putNext(result)
+                    subscriber.putCompletion()
+                })
+            }
+            return EmptyDisposable
+        }
+    }
+
+    /// A nil result means refusal or storage failure. Never interpret it as
+    /// proof that a cross-store operation was committed or rolled back.
+    public func personalImport<T>(allowed: @escaping () -> Bool, _ body: @escaping (PersonalImportTransaction) -> T?) -> Signal<T?, NoError> {
+        return Signal { subscriber in
+            self.impl.with { impl in
+                impl.personalImport(allowed: allowed, body, complete: { result in
+                    subscriber.putNext(result)
+                    subscriber.putCompletion()
+                })
+            }
+            return EmptyDisposable
         }
     }
 

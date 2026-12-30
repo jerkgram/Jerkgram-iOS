@@ -13,6 +13,7 @@ final class CameraRoundLegacyVideoFilter {
     private let ciContext: CIContext
     private let colorSpace: CGColorSpace
     private let simple: Bool
+    private var outputSize = CGSize.zero
     
     private var resizeFilter: CIFilter?
     private var overlayFilter: CIFilter?
@@ -41,15 +42,20 @@ final class CameraRoundLegacyVideoFilter {
         }
         self.inputFormatDescription = formatDescription
         
-        let circleImage = generateImage(videoMessageDimensions.cgSize, opaque: false, scale: 1.0, rotatedContext: { size, context in
+        let dimensions = CMVideoFormatDescriptionGetDimensions(formatDescription)
+        self.outputSize = CGSize(width: Int(dimensions.width), height: Int(dimensions.height))
+        guard let circleImage = generateImage(self.outputSize, opaque: false, scale: 1.0, rotatedContext: { size, context in
             let bounds = CGRect(origin: .zero, size: size)
             context.clear(bounds)
             context.setFillColor(UIColor.white.cgColor)
             context.fill(bounds)
             context.setBlendMode(.clear)
             context.fillEllipse(in: bounds.insetBy(dx: -2.0, dy: -2.0))
-        })!
-                
+        }) else {
+            self.reset()
+            return
+        }
+
         self.resizeFilter = CIFilter(name: "CILanczosScaleTransform")
         self.overlayFilter = CIFilter(name: "CIColorMatrix")
         self.compositeFilter = CIFilter(name: "CISourceOverCompositing")
@@ -70,6 +76,10 @@ final class CameraRoundLegacyVideoFilter {
         self.outputFormatDescription = nil
         self.inputFormatDescription = nil
         self.isPrepared = false
+        self.clearTransition()
+    }
+
+    func clearTransition() {
         self.lastMainSourceImage = nil
         self.lastAdditionalSourceImage = nil
     }
@@ -100,7 +110,8 @@ final class CameraRoundLegacyVideoFilter {
             sourceOrientation = additional ? .leftMirrored : .right
         }
         sourceImage = sourceImage.oriented(sourceOrientation)
-        let scale = CGFloat(videoMessageDimensions.width) / min(sourceImage.extent.width, sourceImage.extent.height)
+        let scale = self.outputSize.width / min(sourceImage.extent.width, sourceImage.extent.height)
+        guard scale.isFinite, scale > 0.0, scale <= 1.0 else { return nil }
         
         if !self.simple {
             resizeFilter.setValue(sourceImage, forKey: kCIInputImageKey)
@@ -156,13 +167,14 @@ final class CameraRoundLegacyVideoFilter {
             return nil
         }
                 
+        guard let pool = self.outputPixelBufferPool else { return nil }
         var pbuf: CVPixelBuffer?
-        CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, outputPixelBufferPool!, &pbuf)
+        CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pbuf)
         guard let outputPixelBuffer = pbuf else {
             return nil
         }
         
-        self.ciContext.render(finalImage, to: outputPixelBuffer, bounds: CGRect(origin: .zero, size: videoMessageDimensions.cgSize), colorSpace: outputColorSpace)
+        self.ciContext.render(finalImage, to: outputPixelBuffer, bounds: CGRect(origin: .zero, size: self.outputSize), colorSpace: outputColorSpace)
         
         return outputPixelBuffer
     }

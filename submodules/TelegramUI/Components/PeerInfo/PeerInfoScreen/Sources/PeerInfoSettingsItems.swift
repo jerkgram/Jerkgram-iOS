@@ -1,12 +1,12 @@
 import Foundation
 import UIKit
 import Display
+import SettingsUI
 import AccountContext
 import TelegramPresentationData
 import TelegramCore
 import PhoneNumberFormat
 import ItemListUI
-import SettingsUI
 import SwiftSignalKit
 import PhotoResources
 import ItemListPeerItem
@@ -23,7 +23,7 @@ enum SettingsSection: Int, CaseIterable {
     case accounts
     case myProfile
     case wallet
-    case ghostbase
+    case jerkgram
     case proxy
     case apps
     case shortcuts
@@ -38,13 +38,14 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
         return []
     }
     
-    let hideOwnPhone = jerkgramOwnPhoneHidden(accountPeerId: context.account.peerId.toInt64())
-    let isBotAccount = jerkgramSettingsIsBotAccount(context: context, peer: data.peer)
     var items: [SettingsSection: [PeerInfoScreenItem]] = [:]
     for section in SettingsSection.allCases {
         items[section] = []
     }
     
+    let isBotAccount = jerkgramSettingsIsBotAccount(context: context, peer: data.peer)
+    let localGram = data.localGramBalance(for: context)
+
     let setPhotoTitle: String
     if let peer = data.peer, !peer.profileImageRepresentations.isEmpty {
         setPhotoTitle = presentationData.strings.Settings_ChangeProfilePhoto
@@ -94,13 +95,14 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
                 interaction.openSettings(.premiumManagement)
             }))
         } else if settings.suggestPhoneNumberConfirmation, case let .user(peer) = data.peer {
-            let phoneNumber = formatPhoneNumber(context: context, number: peer.phone ?? "")
-            items[.phone]!.append(PeerInfoScreenInfoItem(id: 0, title: hideOwnPhone ? presentationData.strings.Settings_PhoneNumber : presentationData.strings.Settings_CheckPhoneNumberTitle(phoneNumber).string, text: .markdown(presentationData.strings.Settings_CheckPhoneNumberText), usesContainerBackground: true, linkAction: { link in
+            let hidden = peer.id == context.account.peerId && JerkgramOwnPhonePreference.isHidden(context)
+            let phoneNumber = hidden ? "" : formatPhoneNumber(context: context, number: peer.phone ?? "")
+            items[.phone]!.append(PeerInfoScreenInfoItem(id: 0, title: hidden ? presentationData.strings.Settings_PhoneNumber : presentationData.strings.Settings_CheckPhoneNumberTitle(phoneNumber).string, text: .markdown(presentationData.strings.Settings_CheckPhoneNumberText), usesContainerBackground: true, linkAction: { link in
                 if case .tap = link {
                     interaction.openFaq(presentationData.strings.Settings_CheckPhoneNumberFAQAnchor)
                 }
             }))
-            items[.phone]!.append(PeerInfoScreenActionItem(id: 1, text: hideOwnPhone ? presentationData.strings.jerkgram.keepCurrentPhoneNumber : presentationData.strings.Settings_KeepPhoneNumber(phoneNumber).string, action: {
+            items[.phone]!.append(PeerInfoScreenActionItem(id: 1, text: hidden ? JerkgramOwnPhonePreference.keepTitle(language: presentationData.strings.baseLanguageCode) : presentationData.strings.Settings_KeepPhoneNumber(phoneNumber).string, action: {
                 let _ = context.engine.notices.dismissServerProvidedSuggestion(suggestion: ServerProvidedSuggestion.validatePhoneNumber.id).startStandalone()
             }))
             items[.phone]!.append(PeerInfoScreenActionItem(id: 2, text: presentationData.strings.Settings_ChangePhoneNumber, action: {
@@ -158,18 +160,17 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
         items[.myProfile]!.append(PeerInfoScreenDisclosureItem(id: 0, text: presentationData.strings.Settings_MyProfile, icon: PresentationResourcesSettings.myProfile, action: {
             interaction.openSettings(.profile)
         }))
-
-        for entry in jerkgramSettingsRootEntries(strings: presentationData.strings, isBotAccount: isBotAccount) {
-            items[.ghostbase]!.append(PeerInfoScreenDisclosureItem(id: entry.id, text: entry.title, icon: entry.icon, action: {
-                UserDefaults.standard.set(entry.page, forKey: "jerkgram.Settings.InitialPage")
-                interaction.openSettings(.ghostbase)
+        
+        for page in JerkgramSettingsPage.visible(isBotAccount: isBotAccount) {
+            items[.jerkgram]!.append(PeerInfoScreenDisclosureItem(id: page.rawValue, text: page.title(language: presentationData.strings.baseLanguageCode), icon: page.icon, action: {
+                interaction.openSettings(.jerkgram(page))
             }))
         }
 
         if WalletConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 }).isAvailable {
             let balanceText: NSAttributedString
-            if let balance = settings.walletBalance, balance > 10_000_000 {
-                var formattedLabel = formatTonAmountText(balance, dateTimeFormat: presentationData.dateTimeFormat)
+            if let balance = settings.walletBalance.map({ localGram ?? $0 }), balance > 10_000_000 {
+                var formattedLabel = formatTonAmountText(balance, dateTimeFormat: presentationData.dateTimeFormat, maxDecimalPositions: localGram == nil ? 2 : nil)
                 if let decimalRange = formattedLabel.range(of: presentationData.dateTimeFormat.decimalSeparator) {
                     let fractionalDigitsCount = formattedLabel[decimalRange.upperBound...].count
                     formattedLabel += String(repeating: "0", count: max(0, 2 - fractionalDigitsCount))
@@ -310,10 +311,10 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
         }))
     }
     if let starsState = data.starsState {
-        if !isPremiumDisabled || abs(starsState.balance.value) > 0 {
+        if !isPremiumDisabled || starsState.displayed.value != 0 {
             let balanceText: NSAttributedString
-            if abs(starsState.balance.value) > 0 {
-                let formattedLabel = formatStarsAmountText(starsState.balance, dateTimeFormat: presentationData.dateTimeFormat)
+            if starsState.displayed.value != 0 {
+                let formattedLabel = formatStarsAmountText(starsState.displayed, dateTimeFormat: presentationData.dateTimeFormat, exact: starsState.local != nil)
                 let smallLabelFont = Font.regular(floor(presentationData.listsFontSize.itemListBaseFontSize / 17.0 * 13.0))
                 let labelFont = Font.regular(presentationData.listsFontSize.itemListBaseFontSize)
                 let labelColor = presentationData.theme.list.itemSecondaryTextColor
@@ -327,17 +328,13 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
         }
     }
     if let tonState = data.tonState {
-        if abs(tonState.balance.value) > 0 {
-            let balanceText: NSAttributedString
-            if abs(tonState.balance.value) > 0 {
-                let formattedLabel = formatTonAmountText(tonState.balance.value, dateTimeFormat: presentationData.dateTimeFormat)
-                let smallLabelFont = Font.regular(floor(presentationData.listsFontSize.itemListBaseFontSize / 17.0 * 13.0))
-                let labelFont = Font.regular(presentationData.listsFontSize.itemListBaseFontSize)
-                let labelColor = presentationData.theme.list.itemSecondaryTextColor
-                balanceText = tonAmountAttributedString(formattedLabel, integralFont: labelFont, fractionalFont: smallLabelFont, color: labelColor, decimalSeparator: presentationData.dateTimeFormat.decimalSeparator)
-            } else {
-                balanceText = NSAttributedString()
-            }
+        let balance = localGram ?? tonState.balance.value
+        if balance != 0 {
+            let formattedLabel = formatTonAmountText(balance, dateTimeFormat: presentationData.dateTimeFormat, maxDecimalPositions: localGram == nil ? 2 : nil)
+            let smallLabelFont = Font.regular(floor(presentationData.listsFontSize.itemListBaseFontSize / 17.0 * 13.0))
+            let labelFont = Font.regular(presentationData.listsFontSize.itemListBaseFontSize)
+            let labelColor = presentationData.theme.list.itemSecondaryTextColor
+            let balanceText = tonAmountAttributedString(formattedLabel, integralFont: labelFont, fractionalFont: smallLabelFont, color: labelColor, decimalSeparator: presentationData.dateTimeFormat.decimalSeparator)
             items[.payment]!.append(PeerInfoScreenDisclosureItem(id: 103, label: .attributedText(balanceText), text: presentationData.strings.Settings_MyTon, icon: PresentationResourcesSettings.gramEarnings, action: {
                 interaction.openSettings(.ton)
             }))
@@ -349,7 +346,7 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
         }))
     }
     if let starsState = data.starsState {
-        if !isPremiumDisabled || starsState.balance > StarsAmount.zero {
+        if !isPremiumDisabled || starsState.displayed > StarsAmount.zero {
             items[.payment]!.append(PeerInfoScreenDisclosureItem(id: 105, label: .text(""), text: presentationData.strings.Settings_SendGift, icon: PresentationResourcesSettings.premiumGift, action: {
                 interaction.openSettings(.premiumGift)
             }))
@@ -497,8 +494,7 @@ func settingsEditingItems(data: PeerInfoScreenData?, state: PeerInfoState, conte
     }
     
     if case let .user(user) = data.peer {
-        let hideOwnPhone = user.id == context.account.peerId && jerkgramOwnPhoneHidden(accountPeerId: context.account.peerId.toInt64())
-        items[.info]!.append(PeerInfoScreenDisclosureItem(id: ItemPhoneNumber, label: .text(hideOwnPhone ? "" : (user.phone.flatMap({ formatPhoneNumber(context: context, number: $0) }) ?? "")), text: presentationData.strings.Settings_PhoneNumber, icon: PresentationResourcesSettings.recentCalls, action: {
+        items[.info]!.append(PeerInfoScreenDisclosureItem(id: ItemPhoneNumber, label: .text(user.id == context.account.peerId && JerkgramOwnPhonePreference.isHidden(context) ? "" : (user.phone.flatMap({ formatPhoneNumber(context: context, number: $0) }) ?? "")), text: presentationData.strings.Settings_PhoneNumber, icon: PresentationResourcesSettings.recentCalls, action: {
             interaction.openSettings(.phoneNumber)
         }))
     }

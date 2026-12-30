@@ -8,6 +8,13 @@ import AccountContext
 import LegacyComponents
 import MediaAssetsContext
 import ChatMediaSend
+import MediaPickerUI
+
+struct ChatMediaEditorRoundVideoRoute {
+    let editingContext: TGMediaEditingContext
+    let resolver: ChatMediaEditorLegacyItemResolver
+    let send: (MediaPickerRoundVideoDraft, @escaping () -> Void) -> Bool
+}
 
 public final class ChatMediaEditorLegacyItemResolver {
     private weak var selectionContext: TGMediaSelectionContext?
@@ -497,7 +504,7 @@ public func makeChatMediaEditorGalleryController(context: AccountContext, parame
     let livePhotos = ChatMediaEditorLegacyLivePhotoAdapter(editingContext: editingContext, resolver: resolver)
 
     let sendSelected = parameters.sendSelected
-    let gallery = ChatMediaEditorGalleryConfiguration(
+    var gallery = ChatMediaEditorGalleryConfiguration(
         doneButton: chatMediaEditorGalleryDoneButton(isScheduledMessages: parameters.isScheduledMessages, isActionButtonDone: parameters.isActionButtonDone),
         hasSendMenu: parameters.hasSendMenu,
         hasTimer: parameters.hasTimer && !parameters.isFilePreview,
@@ -526,6 +533,11 @@ public func makeChatMediaEditorGalleryController(context: AccountContext, parame
         dismissAll: parameters.dismissAll,
         tabPolicy: parameters.isFilePreview ? .filePreview : (parameters.isCropOnly ? .cropOnly : .standard)
     )
+    if editingContext.jgRoundVideoAllowed && !editingContext.inhibitEditing && !parameters.isFilePreview && !parameters.isCropOnly && !parameters.isScheduledMessages && !parameters.isActionButtonDone {
+        gallery.roundVideo = ChatMediaEditorRoundVideoRoute(editingContext: editingContext, resolver: resolver, send: { draft, completion in
+            return sendSelected(draft, false, nil, completion)
+        })
+    }
 
     let getCaptionPanelView = parameters.getCaptionPanelView
     return ChatMediaEditorScreen(

@@ -207,8 +207,9 @@ public struct ProfileSnapshot: Equatable {
     public var hasVerification: Bool = false
     /// The user hides their last seen from the account (`PeerInfoStatusData.isHiddenStatus`).
     public var isHiddenStatus: Bool = false
-    /// `CachedUserData.walletCard.balance`, in nano-TON.
+    /// Balance label in nano-TON. Only My Profile may use a private local value.
     public var walletBalanceNano: Int64?
+    public var walletBalanceExact = false
     /// `CachedUserData.isSuspiciousPeer`: the emoji status and the collectible look are not shown.
     public var isSuspiciousPeer: Bool = false
     /// The user hides their membership of their community: `statusText` carries the prefix, drawn after today's icon.

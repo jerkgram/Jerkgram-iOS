@@ -169,7 +169,7 @@ public class ChatMessageShareButton: ASDisplayNode {
                 if hasMore {
                     updatedBottomIconImage = PresentationResourcesChat.chatFreeMoreButtonIcon(presentationData.theme.theme, wallpaper: presentationData.theme.wallpaper)
                 }
-            } else if case let .customChatContents(contents) = subject, case .hashTagSearch = contents.kind, !contents.ghostBaseSuppressSearchJump {
+            } else if case let .customChatContents(contents) = subject, case .hashTagSearch = contents.kind, !contents.suppressesSourceJump {
                 updatedIconImage = PresentationResourcesChat.chatFreeNavigateButtonIcon(presentationData.theme.theme, wallpaper: presentationData.theme.wallpaper)
                 updatedIconOffset = CGPoint(x: UIScreenPixel, y: 1.0)
             } else if isNavigate {

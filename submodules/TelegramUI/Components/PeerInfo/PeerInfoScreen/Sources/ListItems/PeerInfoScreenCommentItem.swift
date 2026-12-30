@@ -104,7 +104,7 @@ private final class PeerInfoScreenCommentItemNode: PeerInfoScreenItemNode {
         )
         
         let textFont = Font.regular(presentationData.listsFontSize.itemListBaseHeaderFontSize)
-        let textColor = GhostBaseGlassStyle.isEnabled
+        let textColor = context.jerkgramGlass.current
             ? (presentationData.theme.overallDarkAppearance ? UIColor.white.withAlphaComponent(0.82) : UIColor.black.withAlphaComponent(0.72))
             : presentationData.theme.list.freeTextColor
         

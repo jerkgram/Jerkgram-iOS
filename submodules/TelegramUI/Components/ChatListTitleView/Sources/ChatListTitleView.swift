@@ -12,7 +12,7 @@ import TelegramCore
 import ComponentDisplayAdapters
 import AccountContext
 
-private let titleFont = Font.with(size: 17.0, design: .regular, weight: .semibold, traits: [.monospacedNumbers])
+private var titleFont: UIFont { Font.with(size: 17.0, design: .regular, weight: .semibold, traits: [.monospacedNumbers]) }
 
 public struct NetworkStatusTitle: Equatable {
     public enum Status: Equatable {

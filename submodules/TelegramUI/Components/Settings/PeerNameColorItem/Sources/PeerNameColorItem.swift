@@ -32,7 +32,7 @@ private class PeerNameColorIconItem {
     }
 }
 
-private func generateRingImage(color: UIColor, size: CGSize = CGSize(width: 40.0, height: 40.0)) -> UIImage? {
+public func generatePeerNameColorRingImage(color: UIColor, size: CGSize = CGSize(width: 40.0, height: 40.0)) -> UIImage? {
     return generateImage(size, rotatedContext: { size, context in
         let bounds = CGRect(origin: CGPoint(), size: size)
         context.clear(bounds)
@@ -244,7 +244,7 @@ private final class PeerNameColorIconItemNode : ASDisplayNode {
         
         if updatedAccentColor {
             self.fillNode.image = generatePeerNameColorImage(nameColor: item.colors, isDark: item.isDark, isLocked: item.selected && item.isLocked, isEmpty: item.colors == nil, bounds: size, size: size)
-            self.ringNode.image = generateRingImage(color: item.colors?.main ?? UIColor(rgb: 0x798896), size: size)
+            self.ringNode.image = generatePeerNameColorRingImage(color: item.colors?.main ?? UIColor(rgb: 0x798896), size: size)
         }
         
         let center = CGPoint(x: size.width / 2.0, y: size.height / 2.0)

@@ -126,7 +126,7 @@ private final class MediaCropAdjustmentButton: UIControl {
         self.iconView.frame = CGRect(origin: CGPoint(x: (bounds.width - mediaCropAdjustmentIconSize.width) / 2.0, y: (bounds.height - mediaCropAdjustmentIconSize.height) / 2.0), size: mediaCropAdjustmentIconSize)
         self.addSubview(self.iconView)
 
-        self.valueLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 15.0, weight: .regular)
+        self.valueLabel.font = Font.jerkgramDigits(ofSize: 15.0, weight: .regular)
         self.valueLabel.textColor = mediaCropAdjustmentAccentColor
         self.valueLabel.textAlignment = .center
         self.valueLabel.frame = bounds

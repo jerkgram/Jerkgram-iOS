@@ -65,10 +65,10 @@ final class ProfileMessageActions: ProfileActionHandler {
             UIPasteboard.general.string = link
             let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
             self.environment.controller?.present(UndoOverlayController(presentationData: presentationData, content: .linkCopied(title: nil, text: presentationData.strings.Conversation_LinkCopied), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), in: .current)
+        case let .forwardMessagesWithoutAuthor(messages):
+            self.forwardMessages(Set(messages.map(\.messageId)), options: .withoutAuthor)
         case let .forwardMessages(messages):
             self.forwardMessages(Set(messages.map(\.messageId)))
-        case let .forwardMessagesWithoutAuthor(messages):
-            self.forwardMessages(Set(messages.map(\.messageId)), options: ChatInterfaceForwardOptionsState(hideNames: true, hideCaptions: false, unhideNamesOnCaptionChange: false))
         case let .deleteMessages(messages, forEveryone):
             self.router?.perform(.selectionDone)
             let _ = self.context.engine.messages.deleteMessagesInteractively(messageIds: messages.map(\.messageId), type: forEveryone ? .forEveryone : .forLocalPeer).startStandalone()
@@ -102,16 +102,8 @@ final class ProfileMessageActions: ProfileActionHandler {
         default:
             deleteNaming = .other
         }
-        let key = "jerkgram.Messages.ForwardWithoutAuthor"
-        let scopedKey = "jerkgram.account.\(self.context.account.peerId.toInt64()).setting.\(key)"
-        let defaults = UserDefaults.standard
-        let anonymousForwardEnabled = (defaults.object(forKey: scopedKey) as? Bool) ?? (defaults.object(forKey: key) as? Bool) ?? true
-        let canForward = actions.options.contains(.forward) && rawMessage.minAutoremoveOrClearTimeout == nil
-            && !rawMessage.media.contains(where: { $0 is TelegramMediaPaidContent || $0 is TelegramMediaAction || $0 is TelegramMediaExpiredContent })
-        let canForwardWithoutAuthor = anonymousForwardEnabled && canForward && actions.options.contains(.forwardWithoutAuthor)
-        let canForwardProtected = ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true)
-            && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.ChatForward") as? Bool) ?? true)
-        let isCopyProtected = actions.isCopyProtected || rawMessage.isCopyProtected() || isScreenCopyProtected || messagePeer?.isCopyProtectionEnabled == true
+        let isCopyProtected = isScreenCopyProtected || rawMessage.isCopyProtected() || actions.isCopyProtected || messagePeer?.isCopyProtectionEnabled == true
+        let canForward = actions.canForwardFromProfile(rawMessage, screenProtected: isScreenCopyProtected, options: self.context.account.jerkgramOptions)
         return ProfileMessageMenuInput(
             message: ProfileMessageRef(message.id),
             style: style,
@@ -125,8 +117,8 @@ final class ProfileMessageActions: ProfileActionHandler {
             deleteNaming: deleteNaming,
             isSearching: self.environment.isSearching,
             canForward: canForward,
-            canForwardProtected: canForwardProtected,
-            canForwardWithoutAuthor: canForwardWithoutAuthor
+            canForwardWithoutAuthor: actions.options.contains(.forwardWithoutAuthor) && self.context.account.jerkgramOptions.offersForwardWithoutAuthor,
+            canForwardProtected: isCopyProtected && canForward
         )
     }
 
@@ -342,7 +334,7 @@ final class ProfileMessageActions: ProfileActionHandler {
 
             var result: [EnqueueMessage] = []
             if messageText.string.count > 0 {
-                let inputText = convertMarkdownToAttributes(messageText)
+                let inputText = convertMarkdownToAttributes(messageText, enabled: self.context.account.jerkgramOptions.parsesMarkdown)
                 for text in breakChatInputText(trimChatInputText(inputText)) {
                     if text.length != 0 {
                         var attributes: [EngineMessage.Attribute] = []
@@ -356,7 +348,7 @@ final class ProfileMessageActions: ProfileActionHandler {
             }
 
             var attributes: [EngineMessage.Attribute] = []
-            attributes.append(ForwardOptionsMessageAttribute(hideNames: options?.hideNames == true || forwardOptions?.hideNames == true, hideCaptions: options?.hideCaptions == true || forwardOptions?.hideCaptions == true))
+            attributes.append(ChatInterfaceForwardOptionsState.forwardAttribute(requested: options, recipient: forwardOptions))
             result.append(contentsOf: messageIds.map { messageId -> EnqueueMessage in
                 return .forward(source: messageId, threadId: nil, grouping: .auto, attributes: attributes, correlationId: nil)
             })
@@ -427,8 +419,7 @@ final class ProfileMessageActions: ProfileActionHandler {
                 self.router?.perform(.selectionDone)
 
                 let _ = (enqueueMessages(account: context.account, peerId: peerId, messages: messageIds.map { id -> EnqueueMessage in
-                    let attributes: [EngineMessage.Attribute] = options.map { [ForwardOptionsMessageAttribute(hideNames: $0.hideNames, hideCaptions: $0.hideCaptions)] } ?? []
-                    return .forward(source: id, threadId: nil, grouping: .auto, attributes: attributes, correlationId: nil)
+                    return .forward(source: id, threadId: nil, grouping: .auto, attributes: options.map { [ChatInterfaceForwardOptionsState.forwardAttribute(requested: $0)] } ?? [], correlationId: nil)
                 })
                 |> deliverOnMainQueue).startStandalone(next: { [weak self] messageIds in
                     guard let self else {
@@ -440,8 +431,8 @@ final class ProfileMessageActions: ProfileActionHandler {
                 peerSelectionController?.dismiss()
             } else {
                 let _ = (ChatInterfaceState.update(engine: context.engine, peerId: peerId, threadId: threadId, { currentState in
-                    let withMessages = currentState.withUpdatedForwardMessageIds(Array(messageIds))
-                    return options.map { withMessages.withUpdatedForwardOptionsState($0) } ?? withMessages
+                    let draft = currentState.withUpdatedForwardMessageIds(Array(messageIds))
+                    return options.map { draft.withUpdatedForwardOptionsState($0) } ?? draft
                 })
                 |> deliverOnMainQueue).startStandalone(completed: { [weak self] in
                     guard let self else {

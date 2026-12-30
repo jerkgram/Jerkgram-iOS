@@ -2277,7 +2277,7 @@ private final class InteractiveStickerButtonContent: Component {
                     transition: .immediate,
                     component: AnyComponent(Text(
                         text: title.uppercased(),
-                        font: Font.with(size: 23.0, design: .camera),
+                        font: Font.cameraLabel(size: 23.0),
                         color: .white
                     )),
                     environment: {},

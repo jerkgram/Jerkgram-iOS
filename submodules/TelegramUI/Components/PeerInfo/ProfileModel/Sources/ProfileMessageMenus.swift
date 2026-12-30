@@ -34,10 +34,13 @@ public struct ProfileMessageMenuInput: Equatable {
     /// The in-profile search is open: a list row offers no Select.
     public var isSearching: Bool
     public var canForward: Bool
+    /// The action layer explicitly authorized forwarding despite copy protection.
+    /// Keeping this separate preserves the model's legacy safety default for
+    /// callers that only provide `canForward`.
     public var canForwardProtected: Bool
     public var canForwardWithoutAuthor: Bool
 
-    public init(message: ProfileMessageRef, style: ProfileMessageMenuStyle, linkForCopying: String?, isCopyProtected: Bool, isSecretChat: Bool, hasAutoremoveTimeout: Bool, containsSecretMedia: Bool, canDeleteGlobally: Bool, canDeleteLocally: Bool, deleteNaming: ProfileDeleteNaming?, isSearching: Bool, canForward: Bool = true, canForwardProtected: Bool = false, canForwardWithoutAuthor: Bool = false) {
+    public init(message: ProfileMessageRef, style: ProfileMessageMenuStyle, linkForCopying: String?, isCopyProtected: Bool, isSecretChat: Bool, hasAutoremoveTimeout: Bool, containsSecretMedia: Bool, canDeleteGlobally: Bool, canDeleteLocally: Bool, deleteNaming: ProfileDeleteNaming?, isSearching: Bool, canForward: Bool, canForwardWithoutAuthor: Bool, canForwardProtected: Bool = false) {
         self.message = message
         self.style = style
         self.linkForCopying = linkForCopying
@@ -63,17 +66,10 @@ public func profileMessageMenu(_ input: ProfileMessageMenuInput) -> [ProfileMenu
         .item(ProfileMenuItem(kind: .viewInChat, action: .viewMessageInChat(message)))
     ]
 
-    let canForward: Bool
-    switch input.style {
-    case .listRow:
-        if let link = input.linkForCopying {
-            entries.append(.item(ProfileMenuItem(kind: .copyLink, action: .copyLink(link))))
-        }
-        canForward = !input.isSecretChat && !input.hasAutoremoveTimeout
-    case .gridPreview:
-        canForward = !input.containsSecretMedia && !input.isSecretChat
+    if case .listRow = input.style, let link = input.linkForCopying {
+        entries.append(.item(ProfileMenuItem(kind: .copyLink, action: .copyLink(link))))
     }
-    if canForward && input.canForward && (!input.isCopyProtected || input.canForwardProtected) {
+    if input.canForward && (!input.isCopyProtected || input.canForwardProtected) && !input.isSecretChat && !input.hasAutoremoveTimeout && !input.containsSecretMedia {
         entries.append(.item(ProfileMenuItem(kind: .forward, action: .forwardMessages([message]))))
         if input.canForwardWithoutAuthor {
             entries.append(.item(ProfileMenuItem(kind: .forwardWithoutAuthor, action: .forwardMessagesWithoutAuthor([message]))))

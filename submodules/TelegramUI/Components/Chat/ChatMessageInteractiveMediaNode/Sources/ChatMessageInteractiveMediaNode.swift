@@ -938,8 +938,12 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
             var nativeSize: CGSize
             
             var isSecretMedia = message.containsSecretMedia
-            let ghostBaseOneTimeVisualBypass = (((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true) && ((((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeScreenshots") as? Bool) ?? false) || ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeScreenRecording") as? Bool) ?? false) || ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeSave") as? Bool) ?? false))) && message.minAutoremoveOrClearTimeout != nil && message.id.peerId.namespace != Namespaces.Peer.SecretChat)
-            if ghostBaseOneTimeVisualBypass {
+            let jerkgramOneTimeVisualBypass = message.minAutoremoveOrClearTimeout != nil
+                && message.id.peerId.namespace != Namespaces.Peer.SecretChat
+                && (JerkgramProtectedContentPolicy.isEnabled(.oneTimeScreenshots, options: context.account.jerkgramOptions)
+                    || JerkgramProtectedContentPolicy.isEnabled(.oneTimeScreenRecording, options: context.account.jerkgramOptions)
+                    || JerkgramProtectedContentPolicy.isEnabled(.oneTimeSave, options: context.account.jerkgramOptions))
+            if jerkgramOneTimeVisualBypass {
                 isSecretMedia = false
             }
             var secretBeginTimeAndTimeout: (Double, Double)?
@@ -2063,7 +2067,10 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                             autoFetchFullSizeThumbnail: true,
                                             // The node made here is the one the gallery takes over: protect it as the
                                             // gallery would.
-                                            captureProtected: associatedData.isCopyProtectionEnabled || message.isCopyProtected() || isExtendedMedia || message.paidContent != nil || message.containsSecretMedia || message.minAutoremoveOrClearTimeout == viewOnceTimeout,
+                                            captureProtected: isExtendedMedia || message.paidContent != nil || message.containsSecretMedia
+                                                || message.minAutoremoveOrClearTimeout == viewOnceTimeout
+                                                || (!(JerkgramProtectedContentPolicy.allowsCapture(options: context.account.jerkgramOptions) && JerkgramProtectedContentPolicy.isOrdinaryMessage(message))
+                                                    && (associatedData.isCopyProtectionEnabled || message.isCopyProtected())),
                                             codecConfiguration: HLSCodecConfiguration(context: context),
                                             // These three reach only the base-file player used when no quality is
                                             // playable.
@@ -2090,7 +2097,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                             autoFetchFullSizeThumbnail: true,
                                             continuePlayingWithoutSoundOnLostAudioSession: isInlinePlayableVideo,
                                             placeholderColor: emptyColor,
-                                            captureProtected: isExtendedMedia || (!(JerkgramProtectedContentPolicy.allowsCapture && JerkgramProtectedContentPolicy.isOrdinaryMessage(message)) && (associatedData.isCopyProtectionEnabled || message.isCopyProtected())),
+                                            captureProtected: isExtendedMedia || (!(JerkgramProtectedContentPolicy.allowsCapture(options: context.account.jerkgramOptions) && JerkgramProtectedContentPolicy.isOrdinaryMessage(message)) && (associatedData.isCopyProtectionEnabled || message.isCopyProtected())),
                                             storeAfterDownload: { [weak context] in
                                                 guard let context, let peerId else {
                                                     return
@@ -2392,7 +2399,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                             }
                             
                             if let updateImageSignal = updateImageSignal {
-                                strongSelf.imageNode.captureProtected = isExtendedMedia || (!(JerkgramProtectedContentPolicy.allowsCapture && JerkgramProtectedContentPolicy.isOrdinaryMessage(message)) && (associatedData.isCopyProtectionEnabled || message.isCopyProtected()))
+                                strongSelf.imageNode.captureProtected = isExtendedMedia || (!(JerkgramProtectedContentPolicy.allowsCapture(options: context.account.jerkgramOptions) && JerkgramProtectedContentPolicy.isOrdinaryMessage(message)) && (associatedData.isCopyProtectionEnabled || message.isCopyProtected()))
                                 strongSelf.imageNode.setSignal(updateImageSignal(synchronousLoads, false), attemptSynchronously: synchronousLoads)
 
                                 var imageDimensions: CGSize?
@@ -3091,26 +3098,10 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
             }
                         
             if let remainingTime {
-                let jerkgramOutgoingTimedMediaViewed = (
-                    ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true)
-                    && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeSave") as? Bool) ?? false)
-                    && message.id.peerId.namespace != Namespaces.Peer.SecretChat
-                    && (context.map { !message.effectivelyIncoming($0.account.peerId) } ?? false)
-                    && message.attributes.contains(where: { attribute in
-                        if let attribute = attribute as? ConsumableContentMessageAttribute {
-                            return attribute.consumed
-                        }
-                        return false
-                    })
-                )
                 if remainingTime == viewOnceTimeout {
-                    // Preserve Telegram's one-time badge and add a compact viewed state only
-                    // when the real consumable-content state says the recipient opened it.
-                    let jerkgramOneTimeBadgeText = jerkgramOutgoingTimedMediaViewed ? "1 ✓" : "1"
-                    badgeContent = .text(inset: 10.0, backgroundColor: messageTheme.mediaDateAndStatusFillColor, foregroundColor: messageTheme.mediaDateAndStatusTextColor, text: NSAttributedString(string: jerkgramOneTimeBadgeText), iconName: "Chat/Message/SecretMediaOnce")
+                    badgeContent = .text(inset: 10.0, backgroundColor: messageTheme.mediaDateAndStatusFillColor, foregroundColor: messageTheme.mediaDateAndStatusTextColor, text: NSAttributedString(string: "1"), iconName: "Chat/Message/SecretMediaOnce")
                 } else {
-                    let jerkgramTimedBadgeText = strings.MessageTimer_ShortSeconds(Int32(remainingTime)) + (jerkgramOutgoingTimedMediaViewed ? " ✓" : "")
-                    badgeContent = .text(inset: 10.0, backgroundColor: messageTheme.mediaDateAndStatusFillColor, foregroundColor: messageTheme.mediaDateAndStatusTextColor, text: NSAttributedString(string: jerkgramTimedBadgeText), iconName: "Chat/Message/SecretMediaPlay")
+                    badgeContent = .text(inset: 10.0, backgroundColor: messageTheme.mediaDateAndStatusFillColor, foregroundColor: messageTheme.mediaDateAndStatusTextColor, text: NSAttributedString(string: strings.MessageTimer_ShortSeconds(Int32(remainingTime))), iconName: "Chat/Message/SecretMediaPlay")
                 }
             }
         }

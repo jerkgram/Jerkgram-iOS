@@ -283,12 +283,14 @@ private func chatListFilterPresetListControllerEntries(presentationData: Present
                 entries.append(.preset(index: PresetIndex(value: entries.count), title: ChatFolderTitle(text: "", entities: [], enableAnimations: true), label: "", preset: filter, canBeReordered: filters.count > 1, canBeDeleted: false, isEditing: state.isEditing, isAllChats: true, isDisabled: false, displayTags: effectiveDisplayTags == true))
             }
             if case let .filter(_, title, _, _) = filter {
-                if !filter.isJerkgramLocal { folderCount += 1 }
-                let countLabel = chatCount == 0 ? "" : "\(chatCount)"
-                let label = filter.isJerkgramLocal
-                    ? [presentationData.strings.jerkgram.localChatFolder, countLabel].filter { !$0.isEmpty }.joined(separator: " · ")
-                    : countLabel
-                entries.append(.preset(index: PresetIndex(value: entries.count), title: title, label: label, preset: filter, canBeReordered: filters.count > 1, canBeDeleted: true, isEditing: state.isEditing, isAllChats: false, isDisabled: !filter.isJerkgramLocal && !isPremium && folderCount > limits.maxFoldersCount, displayTags: effectiveDisplayTags == true))
+                if !filter.isPersonalFolder {
+                    folderCount += 1
+                }
+                let count = chatCount == 0 ? "" : "\(chatCount)"
+                let label = filter.isPersonalFolder
+                    ? [presentationData.strings.jerkgram.localChatFolder, count].filter { !$0.isEmpty }.joined(separator: " · ")
+                    : count
+                entries.append(.preset(index: PresetIndex(value: entries.count), title: title, label: label, preset: filter, canBeReordered: filters.count > 1, canBeDeleted: true, isEditing: state.isEditing, isAllChats: false, isDisabled: !filter.isPersonalFolder && !isPremium && folderCount > limits.maxFoldersCount, displayTags: effectiveDisplayTags == true))
             }
         }
         
@@ -336,13 +338,7 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
     var pushControllerImpl: ((ViewController) -> Void)?
     var presentControllerImpl: ((ViewController) -> Void)?
     
-    let presentationSnapshot = Promise<JerkgramChatListFilterSnapshot>()
-    presentationSnapshot.set(context.engine.peers.updatedJerkgramChatListFilters())
-    var latestSnapshot: JerkgramChatListFilterSnapshot?
-    var reorderProposal: JerkgramChatListFilterProposal?
-    var reorderSessionStarted = false
-    let filtersWithCountsSignal = presentationSnapshot.get()
-    |> map { $0.filters }
+    let filtersWithCountsSignal = context.engine.peers.updatedChatListFilters()
     |> distinctUntilChanged
     |> mapToSignal { filters -> Signal<[(ChatListFilter, Int)], NoError> in
         return .single(filters.map { filter -> (ChatListFilter, Int) in
@@ -357,7 +353,15 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
     
     let arguments = ChatListFilterPresetListControllerArguments(context: context,
     addSuggestedPressed: { title, data in
-        let _ = context.engine.peers.createJerkgramChatFolder(title: title, emoticon: nil, data: data).start()
+        let _ = (context.engine.peers.saveChatFolder(original: nil, title: title, data: data)
+        |> deliverOnMainQueue).start(next: { result in
+            if result == nil {
+                let strings = context.sharedContext.currentPresentationData.with { $0.strings }
+                presentControllerImpl?(textAlertController(context: context, title: nil, text: strings.Login_UnknownError, actions: [
+                    TextAlertAction(type: .defaultAction, title: strings.Common_OK, action: {})
+                ]))
+            }
+        })
     }, openPreset: { preset in
         pushControllerImpl?(chatListFilterPresetController(context: context, currentPreset: preset, updated: { _ in }))
     }, addNew: {
@@ -458,7 +462,7 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
                     TextAlertAction(type: .destructiveAction, title: presentationData.strings.ChatList_RemoveFolderAction, action: {
                         let _ = (context.engine.peers.updateChatListFiltersInteractively { filters in
                             var filters = filters
-                            if let index = filters.firstIndex(where: { $0.id == id }) {
+                            if let index = filters.firstIndex(where: { filter.isPersonalFolder ? $0 == filter : $0.id == id }) {
                                 filters.remove(at: index)
                             }
                             return filters
@@ -498,27 +502,27 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
     
     let previousDisplayTags = Atomic<Bool?>(value: nil)
     
+    let limits = context.engine.data.get(TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false))
     let signal = combineLatest(queue: .mainQueue(),
         context.sharedContext.presentationData,
         statePromise.get(),
-        presentationSnapshot.get(),
+        filtersWithCounts.get(),
         preferences,
         updatedFilterOrder.get(),
         featuredFilters,
+        context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)),
+        limits,
         context.engine.data.subscribe(
             TelegramEngine.EngineData.Item.ChatList.FiltersDisplayTags()
         )
     )
-    |> map { presentationData, state, snapshot, preferences, updatedFilterOrderValue, suggestedFilters, displayTags -> (ItemListControllerState, (ItemListNodeState, Any)) in
+    |> map { presentationData, state, filtersWithCountsValue, preferences, updatedFilterOrderValue, suggestedFilters, peer, limits, displayTags -> (ItemListControllerState, (ItemListNodeState, Any)) in
         var presentationData = presentationData
 
         let updatedTheme = presentationData.theme.withModalBlocksBackground()
         presentationData = presentationData.withUpdated(theme: updatedTheme)
         
-        latestSnapshot = snapshot
-        let filtersWithCountsValue = snapshot.filters.map { ($0, 0) }
-        let isPremium = snapshot.isPremium ?? false
-        let limits = snapshot.limits
+        let isPremium = peer?.isPremium ?? false
         
         let leftNavigationButton: ItemListNavigationButton?
         switch mode {
@@ -535,20 +539,7 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
                 let _ = (updatedFilterOrder.get()
                 |> take(1)
                 |> deliverOnMainQueue).startStandalone(next: { [weak updatedFilterOrder] updatedFilterOrderValue in
-                    if let updatedFilterOrderValue = updatedFilterOrderValue, let proposal = reorderProposal {
-                        let _ = (context.engine.peers.updateJerkgramChatListFilterOrder(ids: updatedFilterOrderValue, proposal: proposal)
-                        |> deliverOnMainQueue).start(next: { _ in
-                            updatedFilterOrder?.set(.single(nil))
-                            reorderProposal = nil
-                            reorderSessionStarted = false
-                            filtersWithCounts.set(filtersWithCountsSignal)
-                            updateState { state in
-                                var state = state
-                                state.isEditing = false
-                                return state
-                            }
-                        })
-                    } else if let updatedFilterOrderValue = updatedFilterOrderValue {
+                    if let updatedFilterOrderValue = updatedFilterOrderValue {
                         let _ = (context.engine.peers.updateChatListFiltersInteractively { filters in
                             var updatedFilters: [ChatListFilter] = []
                             for id in updatedFilterOrderValue {
@@ -574,14 +565,11 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
                                 updateState { state in
                                     var state = state
                                     state.isEditing = false
-                                    reorderSessionStarted = false
                                     return state
                                 }
                             })
                         })
                     } else {
-                        reorderProposal = nil
-                        reorderSessionStarted = false
                         updateState { state in
                             var state = state
                             state.isEditing = false
@@ -608,9 +596,7 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
         }
         
         let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(presentationData.strings.ChatListFolderSettings_Title), leftNavigationButton: leftNavigationButton, rightNavigationButton: rightNavigationButton, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back), animateChanges: false)
-        // Revalidate tentative state on policy/hidden/count changes before native ordinal gates see it.
-        let effectiveUpdatedOrder = reorderProposal != nil ? updatedFilterOrderValue.map(snapshot.normalizedOrder) : updatedFilterOrderValue
-        let entries = chatListFilterPresetListControllerEntries(presentationData: presentationData, state: state, filters: filtersWithCountsValue, updatedFilterOrder: effectiveUpdatedOrder, suggestedFilters: suggestedFilters, displayTags: displayTags, isPremium: isPremium, limits: limits)
+        let entries = chatListFilterPresetListControllerEntries(presentationData: presentationData, state: state, filters: filtersWithCountsValue, updatedFilterOrder: updatedFilterOrderValue, suggestedFilters: suggestedFilters, displayTags: displayTags, isPremium: isPremium, limits: limits)
         let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: entries, style: .blocks, ensureVisibleItemTag: focusOnItemTag, initialScrollToItem: scrollToTags ? ListViewScrollToItem(index: entries.count - 1, position: .center(.bottom), animated: true, curve: .Spring(duration: 0.4), directionHint: .Down) : nil, animateChanges: true)
         
         return (controllerState, (listState, arguments))
@@ -642,10 +628,6 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
         controller?.dismiss()
     }
     controller.setReorderEntry({ (fromIndex: Int, toIndex: Int, entries: [ChatListFilterPresetListEntry]) -> Signal<Bool, NoError> in
-        if !reorderSessionStarted {
-            reorderSessionStarted = true
-            reorderProposal = latestSnapshot?.proposal
-        }
         let fromEntry = entries[fromIndex]
         guard case let .preset(_, _, _, fromPreset, _, _, _, _, _, _) = fromEntry else {
             return .single(false)
@@ -701,13 +683,7 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
                 filters.append(fromPreset)
             }
             
-            let proposedOrder = filters.map { $0.id }
-            let updatedOrder: [Int32]
-            if reorderProposal != nil, let snapshot = latestSnapshot {
-                updatedOrder = snapshot.normalizedOrder(proposedOrder)
-            } else {
-                updatedOrder = proposedOrder
-            }
+            let updatedOrder = filters.map { $0.id }
             if initialOrder != updatedOrder {
                 updatedFilterOrder.set(.single(updatedOrder))
                 return .single(true)
@@ -723,7 +699,7 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
         )
         |> deliverOnMainQueue).start(next: { order, peer in
             let isPremium = peer?.isPremium ?? false
-            if !isPremium, reorderProposal == nil, let order = order, order.first != 0 {
+            if !isPremium, let order = order, order.first != 0 {
                 updatedFilterOrder.set(.single(previousOrder))
 
                 let presentationData = context.sharedContext.currentPresentationData.with { $0 }

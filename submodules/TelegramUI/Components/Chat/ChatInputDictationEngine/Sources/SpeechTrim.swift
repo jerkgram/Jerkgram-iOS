@@ -55,13 +55,15 @@ public struct SpeechTrim {
         return Double(end - last.upperBound) / Double(DictationAudioStore.sampleRate)
     }
 
-    /// The kept ranges of a whole recording (its full frames).
-    public static func keptRanges(of samples: [Float], limitSamples: Int? = nil) -> [Range<Int>] {
+    /// Full frames in the recording or its prefix. The input bound applies
+    /// before the energy percentile, the output limit after trimming.
+    public static func keptRanges(of samples: [Float], prefixSamples: Int? = nil, limitSamples: Int? = nil) -> [Range<Int>] {
         let frame = SpeechTrim.frameSamples
+        let count = max(0, min(prefixSamples ?? samples.count, samples.count))
         var energies: [Double] = []
-        energies.reserveCapacity(samples.count / frame)
+        energies.reserveCapacity(count / frame)
         var offset = 0
-        while samples.count - offset >= frame {
+        while count - offset >= frame {
             energies.append(SpeechTrim.energy(samples[offset ..< offset + frame]))
             offset += frame
         }

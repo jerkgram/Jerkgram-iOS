@@ -146,9 +146,36 @@ private func extractTextFileHeader(path: String) -> String? {
     return nil
 }
 
+/// The native share screen and the optional import flow finish the same
+/// extension request. Consume its callback before invoking UIKit, including
+/// when dismissal re-enters a completion handler synchronously.
+final class ShareRequestCompletion {
+    private var resolve: (() -> (() -> Void)?)?
+
+    init(resolve: @escaping () -> (() -> Void)?) {
+        self.resolve = resolve
+    }
+
+    func finish() {
+        if !Thread.isMainThread {
+            Queue.mainQueue().async { self.finish() }
+            return
+        }
+        guard let resolve = self.resolve else { return }
+        // Resolving an extension context can itself invoke a dismissal.
+        self.resolve = nil
+        guard let callback = resolve() else {
+            self.resolve = resolve
+            return
+        }
+        callback()
+    }
+}
+
 public class ShareRootControllerImpl {
     private let initializationData: ShareRootControllerInitializationData
     private let getExtensionContext: () -> NSExtensionContext?
+    private let completion: ShareRequestCompletion
     
     private var mainWindow: Window1?
     private var currentShareController: ShareScreen?
@@ -167,6 +194,10 @@ public class ShareRootControllerImpl {
     public init(initializationData: ShareRootControllerInitializationData, getExtensionContext: @escaping () -> NSExtensionContext?) {
         self.initializationData = initializationData
         self.getExtensionContext = getExtensionContext
+        self.completion = ShareRequestCompletion(resolve: {
+            guard let request = getExtensionContext() else { return nil }
+            return { request.completeRequest(returningItems: nil, completionHandler: nil) }
+        })
         
         defaultNavigationBarImpl = { presentationData in
             return NavigationBarNode(presentationData: presentationData)
@@ -226,8 +257,11 @@ public class ShareRootControllerImpl {
             view.addSubview(mainWindow.hostView.containerView)
             mainWindow.hostView.containerView.frame = bounds
             
-            let rootPath = rootPathForBasePath(self.initializationData.appGroupPath)
-            performAppGroupUpgrades(appGroupPath: self.initializationData.appGroupPath, rootPath: rootPath)
+            guard case let .success(rootPath) = preparedAppGroupRoot(self.initializationData.appGroupPath) else {
+                self.isDismissed = true
+                self.getExtensionContext()?.cancelRequest(withError: CocoaError(.fileReadUnknown))
+                return
+            }
             
             EngineTempBox.initializeShared(basePath: rootPath, processType: "share", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
             
@@ -266,7 +300,11 @@ public class ShareRootControllerImpl {
             }, forceOrientation: { _ in
             })
             
-            let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: true, isReadOnly: false, useCaches: false, removeDatabaseOnError: false)
+            guard let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManagerPreservingData(basePath: rootPath + "/accounts-metadata", useCaches: false) else {
+                self.isDismissed = true
+                self.getExtensionContext()?.cancelRequest(withError: CocoaError(.fileReadUnknown))
+                return
+            }
             initializeAccountManagement()
             
             do {
@@ -545,7 +583,7 @@ public class ShareRootControllerImpl {
                         shareController.presentationArguments = ViewControllerPresentationArguments(presentationAnimation: .modalSheet)
                         shareController.dismissed = {
                             //inForeground.set(false)
-                            self?.getExtensionContext()?.completeRequest(returningItems: nil, completionHandler: nil)
+                            self?.completion.finish()
                         }
                         
                         var canShareToStory = true
@@ -633,7 +671,7 @@ public class ShareRootControllerImpl {
                             let controller: ViewController? = shareController
                             controller?.dismiss(completion: { [weak self] in
                                 //inForeground.set(false)
-                                self?.getExtensionContext()?.completeRequest(returningItems: nil, completionHandler: nil)
+                                self?.completion.finish()
                             })
                         }
                         
@@ -815,7 +853,7 @@ public class ShareRootControllerImpl {
                                             if let mainWindow = strongSelf.mainWindow {
                                                 attemptChatImport(
                                                     context: context,
-                                                    getExtensionContext: strongSelf.getExtensionContext,
+                                                    requestCompletion: strongSelf.completion,
                                                     accountManager: accountManager,
                                                     appLockContext: appLockContext,
                                                     applicationBindings: applicationBindings,
@@ -887,7 +925,7 @@ public class ShareRootControllerImpl {
                         } else {
                             Queue.mainQueue().after(0.5, { [weak self] in
                                 //inForeground.set(false)
-                                self?.getExtensionContext()?.completeRequest(returningItems: nil, completionHandler: nil)
+                                self?.completion.finish()
                             })
                         }
                     }
@@ -911,7 +949,7 @@ public class ShareRootControllerImpl {
                 let controller = AlertScreen(title: presentationData.strings.Share_AuthTitle, text: presentationData.strings.Share_AuthDescription, actions: [
                     .init(title: presentationData.strings.Common_OK, type: .default, action: {
                         //inForeground.set(false)
-                        self?.getExtensionContext()?.completeRequest(returningItems: nil, completionHandler: nil)
+                        self?.completion.finish()
                     })
                 ], updatedPresentationData: (initial: presentationData, signal: .single(presentationData)))
                 strongSelf.mainWindow?.present(controller, on: .root)
@@ -934,7 +972,7 @@ private func chatImportErrorAlertScreen(presentationData: PresentationData, text
 
 private func attemptChatImport(
     context: ShareControllerAccountContext,
-    getExtensionContext: @escaping () -> NSExtensionContext?,
+    requestCompletion: ShareRequestCompletion,
     accountManager: AccountManager<TelegramAccountManagerTypes>,
     appLockContext: AppLockContext,
     applicationBindings: TelegramApplicationBindings,
@@ -976,7 +1014,7 @@ private func attemptChatImport(
                 
                 controller.customDismiss = {
                     //inForeground.set(false)
-                    getExtensionContext()?.completeRequest(returningItems: nil, completionHandler: nil)
+                    requestCompletion.finish()
                 }
                 
                 controller.peerSelected = { peer, _ in
@@ -989,7 +1027,7 @@ private func attemptChatImport(
                     navigationController.view.endEditing(true)
                     navigationController.pushViewController(ChatImportActivityScreen(context: context, cancel: {
                         //inForeground.set(false)
-                        getExtensionContext()?.completeRequest(returningItems: nil, completionHandler: nil)
+                        requestCompletion.finish()
                     }, peerId: peerId, archivePath: archivePathValue, mainEntry: mainFile, otherEntries: otherEntries))
                 }
                 
@@ -1139,7 +1177,7 @@ private func attemptChatImport(
                 
                 controller.customDismiss = {
                     //inForeground.set(false)
-                    getExtensionContext()?.completeRequest(returningItems: nil, completionHandler: nil)
+                    requestCompletion.finish()
                 }
                 
                 controller.peerSelected = { peer, _ in
@@ -1152,7 +1190,7 @@ private func attemptChatImport(
                     navigationController.view.endEditing(true)
                     navigationController.pushViewController(ChatImportActivityScreen(context: context, cancel: {
                         //inForeground.set(false)
-                        getExtensionContext()?.completeRequest(returningItems: nil, completionHandler: nil)
+                        requestCompletion.finish()
                     }, peerId: peerId, archivePath: archivePathValue, mainEntry: mainFile, otherEntries: otherEntries))
                 }
                 
@@ -1215,7 +1253,7 @@ private func attemptChatImport(
                 
                 controller.customDismiss = {
                     //inForeground.set(false)
-                    getExtensionContext()?.completeRequest(returningItems: nil, completionHandler: nil)
+                    requestCompletion.finish()
                 }
                 
                 controller.peerSelected = { peer, _ in
@@ -1228,7 +1266,7 @@ private func attemptChatImport(
                     navigationController.view.endEditing(true)
                     navigationController.pushViewController(ChatImportActivityScreen(context: context, cancel: {
                         //inForeground.set(false)
-                        getExtensionContext()?.completeRequest(returningItems: nil, completionHandler: nil)
+                        requestCompletion.finish()
                     }, peerId: peerId, archivePath: archivePathValue, mainEntry: mainFile, otherEntries: otherEntries))
                 }
                 

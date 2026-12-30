@@ -1,65 +1,23 @@
-# Source Transparency
+# Source transparency
 
-Jerkgram's public-source policy is release-oriented.
+The [release record](../JERKGRAM_RELEASE.json) ties Jerkgram 2.0.0, Build 243, to one [Telegram revision](../UPSTREAM.md), the unsigned IPA and the public source files.
 
-## The contract
+### What matches the app
 
-For every Stable release, the project should be able to answer one question without ambiguity:
+- The application sources and resources come from the snapshot selected for Build 243. Swift and Objective-C sources are exported unchanged.
+- The [dependency list](submodules.tsv) records the exact 14 Git submodule revisions. The public checkout resolves the relative tgcalls URL against its original Telegram organization.
+- The root build files describe the native Xcode build. The release host used Linux-specific build rules and a compatibility header. The [build host patch](build243/host.patch) documents those differences relative to this tree. It does not include an SDK, a toolchain or a signing configuration.
+- Private development logs, release automation, signing credentials and machine-specific settings are outside this snapshot. Upstream example files, public certificates and test fixtures remain where the upstream tree uses them.
 
-> **Which exact source snapshot corresponds to this exact released IPA?**
+### Verify the files
 
-The release record binds together:
+1. Compare the downloaded files with [SHA256SUMS.txt](https://github.com/jerkgram/Jerkgram-iOS/releases/download/v2.0.0/SHA256SUMS.txt) as described in the [release guide](RELEASES.md).
+2. The source archive includes [public-source-manifest.json](../public-source-manifest.json). Each regular file has a size, an executable flag and a SHA-256 digest. A symbolic link is hashed as the UTF-8 bytes of its target string.
+3. The manifest excludes itself and the release record. The release record is attached separately and is also in the tagged tree. This lets it include the hash of the archive without a circular dependency.
+4. Submodule checkouts are separate repositories. Their commits are listed in the manifest and in the tagged Git tree. The archive carries the pin list, without the contents of those external repositories.
 
-- Jerkgram version;
-- public Git tag;
-- exact Telegram upstream tag and commit;
-- Stable IPA SHA-256;
-- public source archive SHA-256;
-- deterministic source manifest.
+### Что входит в снимок
 
-## Release-source flow
+Исходники приложения и ресурсы взяты из снимка сборки 243. В корне сохранены правила сборки для Xcode. Отличия файлов сборки на Linux записаны в [отдельном файле](build243/host.patch). Версии внешних зависимостей приведены в [списке подмодулей](submodules.tsv). Чтобы получить зависимости, клонируйте тег вместе с подмодулями по [инструкции](BUILDING.md).
 
-```text
-Official Telegram for iOS
-          ↓
-Jerkgram development pipeline
-          ↓
-final materialized Jerkgram source
-          ├──→ Stable IPA
-          └──→ verified public source snapshot
-```
-
-The public snapshot is exported from the final materialized release tree. It is not a separately maintained showcase fork.
-
-## Export invariants
-
-A release-source exporter should follow these rules:
-
-1. **Release tree only.** Export runs only after the canonical release tree is fully materialized.
-2. **Production bytes stay unchanged.** Export does not cosmetically rewrite runtime/build source.
-3. **Explicit exclusions only.** Non-production exclusions are narrow, reviewed and deterministic.
-4. **Fail closed on sensitive data.** Signing material, secrets or ambiguous unsafe files stop the export rather than being silently redacted.
-5. **Manifest everything published.** The final snapshot gets deterministic per-file hashes.
-6. **Verify correspondence.** Non-excluded production files must match the materialized release tree byte-for-byte.
-
-## Internal development history
-
-The public source repository does not need to contain every historical development transformation used to arrive at the final source tree. Development-only orchestration, temporary diagnostics and internal release-engineering records remain separate when they are not part of the corresponding production/build source.
-
-The important invariant is not the visibility of every historical step. It is that the public snapshot contains the **real source corresponding to the released application**.
-
-## Signing and secrets
-
-Never publish:
-
-- personal signing certificates or private keys;
-- provisioning profiles containing private signing identity data;
-- session credentials or auth material;
-- tokens or private secrets;
-- private developer identities that are not required as public source constants.
-
-The exporter should fail if such material is found in export scope.
-
-## Stable release record
-
-Release metadata is stored in `JERKGRAM_RELEASE.json` and completed only after the final Stable IPA and source snapshot exist.
+Архив содержит манифест файлов. Описание релиза приложено отдельно и входит в тег. Контрольные суммы проверяют целостность скачанных файлов. Они не гарантируют побайтовое совпадение при самостоятельной сборке или повторной подписи.

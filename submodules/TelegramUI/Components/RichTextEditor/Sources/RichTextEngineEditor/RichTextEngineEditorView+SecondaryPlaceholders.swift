@@ -102,14 +102,14 @@ extension RichTextEngineEditorView {
                                         styleSheet: StyleSheet) -> UIFont {
         switch kind {
         case .pullQuoteAuthor, .blockQuoteAuthor:
-            let base = UIFont.systemFont(ofSize: styleSheet.metrics.caption.size)
+            let base = FontResolver.interfaceFont(ofSize: styleSheet.metrics.caption.size)
             let emphasis: UIFontDescriptor.SymbolicTraits =
                 kind == .pullQuoteAuthor ? [.traitBold, .traitItalic] : [.traitBold]
             let traits = base.fontDescriptor.symbolicTraits.union(emphasis)
             guard let descriptor = base.fontDescriptor.withSymbolicTraits(traits) else { return base }
             return UIFont(descriptor: descriptor, size: base.pointSize)
         case .codeLanguage:
-            return UIFont.systemFont(ofSize: styleSheet.metrics.body.size, weight: .semibold)
+            return FontResolver.interfaceFont(ofSize: styleSheet.metrics.body.size, weight: .semibold)
         case .mediaCaption:
             return styleSheet.font(for: .caption, attributes: .plain)
         case .detailsTitle:

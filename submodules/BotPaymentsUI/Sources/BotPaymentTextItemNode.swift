@@ -4,7 +4,7 @@ import AsyncDisplayKit
 import Display
 import TelegramPresentationData
 
-private let textFont = Font.regular(14.0)
+private var textFont: UIFont { Font.regular(14.0) }
 
 final class BotPaymentTextItemNode: BotPaymentItemNode {
     private let text: String

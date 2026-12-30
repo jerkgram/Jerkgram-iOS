@@ -47,6 +47,53 @@ final class MediaViewTimerTests: XCTestCase {
         return tags.contains(.photoOrVideo) || tags.contains(.photo) || tags.contains(.video)
     }
 
+    func testBurnTargetsOnlyIncomingUnopenedCloudMedia() {
+        let owner = PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(12))
+        let voice = TelegramMediaFile(fileId: MediaId(namespace: Namespaces.Media.CloudFile, id: 2), partialReference: nil, resource: LocalFileMediaResource(fileId: 2), previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: nil, mimeType: "audio/ogg", size: nil, attributes: [.Audio(isVoice: true, duration: 5, title: nil, performer: nil, waveform: nil)], alternativeRepresentations: [])
+        let round = TelegramMediaFile(fileId: MediaId(namespace: Namespaces.Media.CloudFile, id: 3), partialReference: nil, resource: LocalFileMediaResource(fileId: 3), previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: nil, mimeType: "video/mp4", size: nil, attributes: [.Video(duration: 30, size: PixelDimensions(width: 480, height: 480), flags: [.instantRoundVideo], preloadSize: nil, coverTime: nil, videoCodec: nil)], alternativeRepresentations: [])
+        let media: [Media] = [self.photo(), self.video(duration: 140), voice, round]
+        let unread = ConsumableContentMessageAttribute(consumed: false)
+        let read = ConsumableContentMessageAttribute(consumed: true)
+        let purge = AutoremoveTimeoutMessageAttribute(timeout: self.chatAutoDeletePeriod, countdownBeginTime: self.date)
+        for file in media {
+            XCTAssertNil(JerkgramBurnTarget(message: self.message([unread], media: [file]), accountPeerId: owner))
+            XCTAssertNil(JerkgramBurnTarget(message: self.message([purge, unread], media: [file]), accountPeerId: owner))
+            for timeout in self.mediaTimers + [viewOnceTimeout] {
+                let clear = AutoclearTimeoutMessageAttribute(timeout: timeout, countdownBeginTime: nil)
+                let row = self.message([purge, clear, unread], media: [file])
+                let target = JerkgramBurnTarget(message: row, accountPeerId: owner)
+                XCTAssertEqual(target?.isViewOnce, timeout == viewOnceTimeout)
+                XCTAssertNotEqual(target, JerkgramBurnTarget(message: row.withUpdatedStableVersion(stableVersion: 2), accountPeerId: owner))
+                XCTAssertNil(JerkgramBurnTarget(message: self.opened(row), accountPeerId: owner))
+                XCTAssertNil(JerkgramBurnTarget(message: row, accountPeerId: self.peerId))
+                XCTAssertNil(JerkgramBurnTarget(message: self.message([clear, unread], media: [file], incoming: false), accountPeerId: owner))
+                if timeout == viewOnceTimeout, let recording = file as? TelegramMediaFile, recording.isInstantVideo || recording.isVoice {
+                    XCTAssertNotNil(JerkgramBurnTarget(message: self.message([clear, read], media: [file]), accountPeerId: owner))
+                    XCTAssertNotNil(JerkgramBurnTarget(message: self.message([clear], media: [file]), accountPeerId: owner))
+                    let marker = AutoremoveTimeoutMessageAttribute(timeout: viewOnceTimeout, countdownBeginTime: nil)
+                    for flags: [MessageAttribute] in [[], [unread], [read]] {
+                        let incoming = self.message([marker] + flags, media: [file])
+                        XCTAssertEqual(incoming.minAutoremoveOrClearTimeout, viewOnceTimeout)
+                        XCTAssertEqual(JerkgramBurnTarget(message: incoming, accountPeerId: owner)?.isViewOnce, true)
+                        XCTAssertNil(JerkgramBurnTarget(message: self.opened(incoming), accountPeerId: owner))
+                        XCTAssertNil(JerkgramBurnTarget(message: self.message([marker] + flags, media: [file], incoming: false), accountPeerId: owner))
+                    }
+                    XCTAssertNil(JerkgramBurnTarget(message: self.message([clear, marker, unread], media: [file]), accountPeerId: owner))
+                    XCTAssertNil(JerkgramBurnTarget(message: self.message([marker, marker, unread], media: [file]), accountPeerId: owner))
+                    let ack = ConsumableContentMessageAttribute(consumed: true, playbackAcknowledged: true)
+                    let encoder = PostboxEncoder()
+                    ack.encode(encoder)
+                    let persisted = ConsumableContentMessageAttribute(decoder: PostboxDecoder(buffer: encoder.makeReadBufferAndReset()))
+                    XCTAssertNil(JerkgramBurnTarget(message: self.message([clear, persisted], media: [file]), accountPeerId: owner))
+                    XCTAssertNil(JerkgramBurnTarget(message: self.message([marker, persisted], media: [file]), accountPeerId: owner))
+                } else {
+                    XCTAssertNil(JerkgramBurnTarget(message: self.message([clear, read], media: [file]), accountPeerId: owner))
+                }
+                XCTAssertNil(JerkgramBurnTarget(message: self.message([clear, unread], media: [TelegramMediaExpiredContent(data: .file)]), accountPeerId: owner))
+            }
+        }
+    }
+
     func testTimedVideoInCloudChatIsSecretBeforeAndAfterOpeningWhateverItsDuration() {
         for timer in self.mediaTimers {
             for duration in self.videoDurations {

@@ -4,27 +4,10 @@ import Display
 import AsyncDisplayKit
 import SwiftSignalKit
 import TelegramCore
-import Postbox
 import TelegramPresentationData
 import ItemListUI
 import PresentationDataUtils
 import AppBundle
-
-// Jerkgram capability: App Icons only; never changes account Premium status.
-enum JerkgramAppIconAccess {
-    static let preferenceKey = "jerkgram.LocalPremium.AppIcons"
-
-    static var storedUnlockEnabled: Bool { UserDefaults.standard.bool(forKey: self.preferenceKey) }
-    static var unlockEnabled: Bool { JerkgramLocalPremiumPolicy.effective(storedUnlockEnabled) }
-
-    static func isLocked(iconIsPremium: Bool, accountIsPremium: Bool) -> Bool {
-        return iconIsPremium && !accountIsPremium && !self.unlockEnabled
-    }
-
-    static func title(languageCode: String) -> String {
-        return languageCode == "ru" ? "Разблокировать Premium-иконки" : "Unlock Premium App Icons"
-    }
-}
 
 private func generateBorderImage(theme: PresentationTheme, bordered: Bool, selected: Bool) -> UIImage? {
     return generateImage(CGSize(width: 30.0, height: 30.0), rotatedContext: { size, context in
@@ -51,6 +34,15 @@ private func generateBorderImage(theme: PresentationTheme, bordered: Bool, selec
     })?.stretchableImage(withLeftCapWidth: 15, topCapHeight: 15)
 }
 
+// Alternative preview content. The native item still owns grouping, spacing,
+// label, selection, tap handling and the accessibility area. No app icon IDs.
+struct ThemeSettingsIconPreview {
+    let title: String
+    let selected: Bool
+    let content: (ASDisplayNode?, CGSize) -> ASDisplayNode
+    let action: () -> Void
+}
+
 class ThemeSettingsAppIconItem: ListViewItem, ItemListItem {
     var sectionId: ItemListSectionId
     
@@ -58,6 +50,9 @@ class ThemeSettingsAppIconItem: ListViewItem, ItemListItem {
     let strings: PresentationStrings
     let systemStyle: ItemListSystemStyle
     let icons: [PresentationAppIcon]
+    private(set) var previews: [ThemeSettingsIconPreview]?
+    private(set) var previewFontSize: CGFloat = 12.0
+    private(set) var followsProfile = false
     let isPremium: Bool
     let currentIconName: String?
     let updated: (PresentationAppIcon) -> Void
@@ -75,6 +70,14 @@ class ThemeSettingsAppIconItem: ListViewItem, ItemListItem {
         self.sectionId = sectionId
     }
     
+    convenience init(presentationData: ItemListPresentationData, sectionId: ItemListSectionId, previews: [ThemeSettingsIconPreview], followsProfile: Bool) {
+        self.init(theme: presentationData.theme, strings: presentationData.strings, systemStyle: .glass,
+                  sectionId: sectionId, icons: [], isPremium: false, currentIconName: nil, updated: { _ in })
+        self.previews = previews
+        self.followsProfile = followsProfile
+        self.previewFontSize = max(12, floor(presentationData.fontSize.itemListBaseFontSize * 0.75))
+    }
+
     func nodeConfiguredForParams(async: @escaping (@escaping () -> Void) -> Void, params: ListViewItemLayoutParams, synchronousLoads: Bool, neighbors: ListViewItemNeighbors, completion: @escaping (ListViewItemNode, @escaping () -> (Signal<Void, NoError>?, (ListViewItemApply) -> Void)) -> Void) {
         async {
             let node = ThemeSettingsAppIconItemNode()
@@ -113,6 +116,7 @@ private let badgeSize = CGSize(width: 24.0, height: 24.0)
 private let badgeStrokeSize: CGFloat = 2.0
 
 private final class ThemeSettingsAppIconNode : ASDisplayNode {
+    private var previewNode: ASDisplayNode?
     private let iconNode: ASImageNode
     private let overlayNode: ASImageNode
     fileprivate let lockNode: ASImageNode
@@ -152,10 +156,24 @@ private final class ThemeSettingsAppIconNode : ASDisplayNode {
         self.addSubnode(self.overlayNode)
         self.addSubnode(self.textNode)
         self.addSubnode(self.lockNode)
+        self.activateAreaNode.activate = { [weak self] in
+            guard let self, !self.locked, !self.isHidden, let action = self.action else { return false }
+            action()
+            return true
+        }
         self.addSubnode(self.activateAreaNode)
     }
     
+    func clearPreview() {
+        self.isHidden = true
+        self.action = nil
+        self.iconNode.image = nil
+        self.activateAreaNode.isAccessibilityElement = false
+    }
+
     func setup(theme: PresentationTheme, icon: UIImage, title: NSAttributedString, locked: Bool, color: UIColor, bordered: Bool, selected: Bool, action: @escaping () -> Void) {
+        self.isHidden = false
+        self.activateAreaNode.isAccessibilityElement = true
         self.locked = locked
         self.iconNode.image = icon
         self.textNode.attributedText = title
@@ -179,6 +197,34 @@ private final class ThemeSettingsAppIconNode : ASDisplayNode {
         self.setNeedsLayout()
     }
     
+    func setupPreview(_ preview: ThemeSettingsIconPreview, theme: PresentationTheme, size: CGSize, fontSize: CGFloat) {
+        let area = CGSize(width: size.width, height: 84)
+        let content = preview.content(self.previewNode, area)
+        if content !== self.previewNode {
+            self.previewNode?.removeFromSupernode()
+            self.previewNode = content
+            self.insertSubnode(content, at: 0)
+        }
+        content.frame = CGRect(origin: .zero, size: area)
+        self.iconNode.isHidden = true
+        self.overlayNode.isHidden = true
+        self.lockNode.isHidden = true
+        self.textNode.maximumNumberOfLines = 0
+        self.textNode.attributedText = NSAttributedString(string: preview.title,
+            font: preview.selected ? Font.medium(fontSize) : Font.regular(fontSize),
+            textColor: preview.selected ? theme.list.itemAccentColor : theme.list.itemPrimaryTextColor,
+            paragraphAlignment: .center)
+        self.activateAreaNode.accessibilityLabel = preview.title
+        self.activateAreaNode.accessibilityTraits = preview.selected ? [.button, .selected] : [.button]
+        self.action = preview.action
+        self.activateAreaNode.activate = { [weak self] in
+            guard let action = self?.action else { return false }
+            action()
+            return true
+        }
+        self.setNeedsLayout()
+    }
+
     override func didLoad() {
         super.didLoad()
         
@@ -195,6 +241,13 @@ private final class ThemeSettingsAppIconNode : ASDisplayNode {
         super.layout()
         
         let bounds = self.bounds
+        if let previewNode = self.previewNode {
+            let textSize = self.textNode.updateLayout(CGSize(width: bounds.width - 4.0, height: bounds.height - previewNode.frame.maxY))
+            self.textNode.frame = CGRect(x: floorToScreenPixels((bounds.width - textSize.width) / 2.0),
+                y: previewNode.frame.maxY, width: textSize.width, height: textSize.height)
+            self.activateAreaNode.frame = bounds
+            return
+        }
         let iconSize = CGSize(width: 63.0, height: 63.0)
         
         self.iconNode.frame = CGRect(origin: CGPoint(x: floorToScreenPixels((bounds.width - iconSize.width) / 2.0), y: 13.0), size: iconSize)
@@ -212,8 +265,8 @@ private final class ThemeSettingsAppIconNode : ASDisplayNode {
 }
 
 
-private let textFont = Font.regular(12.0)
-private let selectedTextFont = Font.medium(12.0)
+private var textFont: UIFont { Font.regular(12.0) }
+private var selectedTextFont: UIFont { Font.medium(12.0) }
 
 class ThemeSettingsAppIconItemNode: ListViewItemNode, ItemListItemNode {
     private let backgroundNode: ASDisplayNode
@@ -276,16 +329,25 @@ class ThemeSettingsAppIconItemNode: ListViewItemNode, ItemListItemNode {
             let insets: UIEdgeInsets
             let separatorHeight = UIScreenPixel
             
-            let nodeSize = CGSize(width: 74.0, height: 102.0)
+            let nodeSize: CGSize
             let sideInset: CGFloat = 8.0
             let availableWidth = params.width - sideInset * 2.0 - params.leftInset - params.rightInset
             let columnCount: Int
-            if UIDevice.current.userInterfaceIdiom == .pad && availableWidth >= nodeSize.width * 5.0 + 4.0 * 8.0 {
-                columnCount = 5
+            if let previews = item.previews {
+                let font = Font.medium(item.previewFontSize)
+                columnCount = max(1, min(5, previews.count, Int(availableWidth / max(94, ceil(font.pointSize * 7)))))
+                let width = floor(availableWidth / CGFloat(columnCount))
+                let constraint = CGSize(width: max(1, width - 6), height: CGFloat.greatestFiniteMagnitude)
+                let labelHeight = previews.map { preview in
+                    ceil((preview.title as NSString).boundingRect(with: constraint, options: [.usesLineFragmentOrigin, .usesFontLeading],
+                        attributes: [.font: font], context: nil).height)
+                }.max() ?? font.lineHeight
+                nodeSize = CGSize(width: width, height: 84 + labelHeight + 10)
             } else {
-                columnCount = 4
+                nodeSize = CGSize(width: 74.0, height: 102.0)
+                columnCount = UIDevice.current.userInterfaceIdiom == .pad && availableWidth >= nodeSize.width * 5.0 + 4.0 * 8.0 ? 5 : 4
             }
-            let height: CGFloat = nodeSize.height * ceil(CGFloat(item.icons.count) / CGFloat(columnCount)) + 12.0
+            let height: CGFloat = nodeSize.height * ceil(CGFloat(item.previews?.count ?? item.icons.count) / CGFloat(columnCount)) + 12.0
             
             contentSize = CGSize(width: params.width, height: height)
             insets = itemListNeighborsGroupedInsets(neighbors, params)
@@ -346,7 +408,7 @@ class ThemeSettingsAppIconItemNode: ListViewItemNode, ItemListItemNode {
                         case .sameSection(false):
                             strongSelf.topStripeNode.isHidden = true
                         default:
-                            hasTopCorners = true
+                            hasTopCorners = !item.followsProfile
                             strongSelf.topStripeNode.isHidden = hasCorners
                     }
                     let bottomStripeInset: CGFloat
@@ -373,14 +435,18 @@ class ThemeSettingsAppIconItemNode: ListViewItemNode, ItemListItemNode {
                     
                     strongSelf.containerNode.frame = CGRect(origin: CGPoint(x: params.leftInset, y: 2.0), size: CGSize(width: layoutSize.width - params.leftInset - params.rightInset, height: layoutSize.height))
                     
-                    let spacing: CGFloat = floorToScreenPixels((availableWidth - nodeSize.width * CGFloat(columnCount)) / CGFloat(columnCount - 1))
+                    let spacing: CGFloat = floorToScreenPixels((availableWidth - nodeSize.width * CGFloat(columnCount)) / CGFloat(max(1, columnCount - 1)))
                     let verticalSpacing: CGFloat = 0.0
                     
                     var x: CGFloat = sideInset
                     var y: CGFloat = 0.0
                     
                     var i = 0
-                    for icon in item.icons {
+                    let count = item.previews?.count ?? item.icons.count
+                    while strongSelf.nodes.count > count {
+                        strongSelf.nodes.removeLast().removeFromSupernode()
+                    }
+                    while i < count {
                         if i > 0 && i % columnCount == 0 {
                             x = sideInset
                             y += nodeSize.height + verticalSpacing
@@ -398,17 +464,20 @@ class ThemeSettingsAppIconItemNode: ListViewItemNode, ItemListItemNode {
                         }
                         imageNode.lockNode.image = strongSelf.lockImage
                         
-                        if let image = UIImage(named: icon.imageName, in: getAppBundle(), compatibleWith: nil) {
+                        if let previews = item.previews {
+                            imageNode.setupPreview(previews[i], theme: item.theme, size: nodeSize, fontSize: item.previewFontSize)
+                        } else if let image = UIImage(named: item.icons[i].imageName, in: getAppBundle(), compatibleWith: nil) {
+                            let icon = item.icons[i]
                             let selected = icon.name == item.currentIconName
 
                             var name = "Icon"
                             var bordered = true
                             switch icon.name {
-        case "JerkgramGlassReveal":
-            name = "Glass Reveal"
-        case "JerkgramGlassSolid":
-            name = "Glass Solid"
-        case "JerkGramSteelReveal":
+                                case "JerkgramGlassReveal":
+                                    name = "Glass Reveal"
+                                case "JerkgramGlassSolid":
+                                    name = "Glass Solid"
+                                case "JerkGramSteelReveal":
                                     name = "Steel"
                                 case "JerkGramSteelSolid":
                                     name = "Steel Solid"
@@ -454,14 +523,19 @@ class ThemeSettingsAppIconItemNode: ListViewItemNode, ItemListItemNode {
                                     name = icon.name
                             }
                         
-                            imageNode.setup(theme: item.theme, icon: image, title: NSAttributedString(string: name, font: selected ? selectedTextFont : textFont, textColor: selected  ? item.theme.list.itemAccentColor : item.theme.list.itemPrimaryTextColor, paragraphAlignment: .center), locked: JerkgramAppIconAccess.isLocked(iconIsPremium: icon.isPremium, accountIsPremium: item.isPremium), color: item.theme.list.itemPrimaryTextColor, bordered: bordered, selected: selected, action: {
+                            imageNode.setup(theme: item.theme, icon: image, title: NSAttributedString(string: name, font: selected ? selectedTextFont : textFont, textColor: selected  ? item.theme.list.itemAccentColor : item.theme.list.itemPrimaryTextColor, paragraphAlignment: .center), locked: !item.isPremium && icon.isPremium, color: item.theme.list.itemPrimaryTextColor, bordered: bordered, selected: selected, action: {
                                 item.updated(icon)
                             })
+                        } else {
+                            imageNode.clearPreview()
                         }
                         
                         imageNode.frame = nodeFrame
                         
                         i += 1
+                    }
+                    while strongSelf.nodes.count > i {
+                        strongSelf.nodes.removeLast().removeFromSupernode()
                     }
                 }
             })

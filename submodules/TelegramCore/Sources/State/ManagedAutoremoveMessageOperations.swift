@@ -37,7 +37,7 @@ private final class ManagedAutoremoveMessageOperationsHelper {
     }
 }
 
-func managedAutoremoveMessageOperations(network: Network, postbox: Postbox, isRemove: Bool) -> Signal<Void, NoError> {
+func managedAutoremoveMessageOperations(network: Network, postbox: Postbox, isRemove: Bool, jerkgramOptions: JerkgramOptions? = nil) -> Signal<Void, NoError> {
     return Signal { _ in
         let helper = Atomic(value: ManagedAutoremoveMessageOperationsHelper())
         
@@ -81,7 +81,9 @@ func managedAutoremoveMessageOperations(network: Network, postbox: Postbox, isRe
                 |> then(postbox.transaction { transaction -> Void in
                     Logger.shared.log("Autoremove", "Performing autoremove for \(entry.messageId), isRemove: \(isRemove)")
 
+                    guard entry.tag == tag, transaction.isCurrentTimestampBasedAttribute(entry) else { return }
                     if let message = transaction.getMessage(entry.messageId) {
+                        let keepProtectedTimedMedia = JerkgramProtectedContentPolicy.keepsConsumedTimedMedia(message, options: jerkgramOptions)
                         if message.id.peerId.namespace == Namespaces.Peer.SecretChat || isRemove {
                             _internal_deleteMessages(transaction: transaction, mediaBox: postbox.mediaBox, ids: [entry.messageId])
                         } else {
@@ -90,15 +92,7 @@ func managedAutoremoveMessageOperations(network: Network, postbox: Postbox, isRe
                                 if let forwardInfo = currentMessage.forwardInfo {
                                     storeForwardInfo = StoreMessageForwardInfo(authorId: forwardInfo.author?.id, sourceId: forwardInfo.source?.id, sourceMessageId: forwardInfo.sourceMessageId, date: forwardInfo.date, authorSignature: forwardInfo.authorSignature, psaType: forwardInfo.psaType, flags: forwardInfo.flags)
                                 }
-                                // Decide before Telegram replaces one-time media with ExpiredContent.
-                                // Secret chats deliberately remain on Telegram's native lifecycle.
-                                let jerkgramKeepOneTimeIdentity = (
-                                    ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true)
-                                    && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeSave") as? Bool) ?? false)
-                                    && currentMessage.id.peerId.namespace != Namespaces.Peer.SecretChat
-                                    && currentMessage.minAutoremoveOrClearTimeout == viewOnceTimeout
-                                    && currentMessage.attributes.contains(where: { $0 is ConsumableContentMessageAttribute })
-                                )
+                                let jerkgramKeepOneTimeIdentity = keepProtectedTimedMedia
                                 var updatedMedia = currentMessage.media
                                 if !jerkgramKeepOneTimeIdentity {
                                     for i in 0 ..< updatedMedia.count {
@@ -116,8 +110,6 @@ func managedAutoremoveMessageOperations(network: Network, postbox: Postbox, isRe
                                     }
                                 }
                                 var updatedAttributes = currentMessage.attributes
-                                // Preserve the cloud view-once identity for retained media, but disarm the
-                                // timestamp operation. countdownBeginTime == nil does not schedule another pass.
                                 for i in 0 ..< updatedAttributes.count {
                                     if let attribute = updatedAttributes[i] as? AutoclearTimeoutMessageAttribute {
                                         if jerkgramKeepOneTimeIdentity {

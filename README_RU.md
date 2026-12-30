@@ -1,119 +1,52 @@
-<p align="center"><a href="README.md">English</a> · <a href="README_RU.md">Русский</a></p>
+<p align="center"><a href="README.md">English</a>　·　<strong>Русский</strong></p>
 
-<img src="assets/readme/hero.svg" alt="Jerkgram — Telegram, with more control." width="100%">
+<p align="center"><img src="assets/readme/hero.png" width="100%" alt="Jerkgram 2.0.0 для iOS"></p>
 
 <p align="center">
-  <a href="https://jerkgram.github.io/"><strong>Сайт</strong></a> ·
-  <a href="https://github.com/jerkgram/Jerkgram-iOS/releases"><strong>Релизы</strong></a> ·
-  <a href="https://t.me/JerkgramApp"><strong>Stable-канал</strong></a> ·
-  <a href="https://t.me/JerkgramCommunity"><strong>Сообщество</strong></a> ·
-  <a href="docs/SOURCE_TRANSPARENCY.md"><strong>Прозрачность исходников</strong></a>
+  <strong>Независимый клиент Telegram для iPhone и iPad.</strong><br>
+  <a href="https://jerkgram.app/ru/">Сайт</a> ·
+  <a href="CHANGELOG_RU.md">Что нового</a> ·
+  <a href="https://t.me/JerkgramiOS">Релизы iOS</a> ·
+  <a href="https://t.me/JerkgramCommunity">Сообщество</a>
 </p>
 
-# Jerkgram
+## Установка
 
-**Jerkgram — независимый альтернативный Telegram-клиент для iOS с упором на восстановление, контекст сообщений, кастомизацию и дополнительный контроль.**
+**[Скачать IPA](https://github.com/jerkgram/Jerkgram-iOS/releases/download/v2.0.0/Jerkgram-2.0.0.ipa)** · [О релизе](https://github.com/jerkgram/Jerkgram-iOS/releases/tag/v2.0.0) · [Проверить файл](docs/RELEASES.md)
 
-Он сохраняет нативный опыт Telegram для iOS как основу и добавляет недостающий слой: **что изменилось, что исчезло и что всё ещё относится к разговору.**
+**2.0.0** · Сборка 243 · На базе Telegram для iOS 13.5 · Требуется iOS 15 или новее
 
-> [!NOTE]
-> Jerkgram 1.3.1 / Build203 — текущий Stable-релиз с публичными исходниками. Канонический source tag — `v1.3.1`; контрольные суммы артефактов зафиксированы в `JERKGRAM_RELEASE.json`.
+> [!IMPORTANT]
+> Перед установкой подпишите IPA. В этой сборке нет push-уведомлений. Для них можно оставить официальный Telegram на том же устройстве.
 
-## Контекст остаётся
+Воспользуйтесь привычным способом подписи или добавьте [официальный источник](https://jerkgram.app/altstore-source.json) в AltStore Classic или SideStore. [Инструкция по установке ↗](https://jerkgram.app/ru/#install)
 
-Jerkgram строится вокруг простой идеи: удаление или изменение на сервере не всегда должно стирать весь контекст, который клиент уже успел локально увидеть.
+## Что попробовать в 2.0
 
-- **Восстановление удалённых сообщений** — сохранение поддерживаемого контекста, который Jerkgram уже получил.
-- **История правок** — просмотр ранее наблюдавшихся состояний изменённого сообщения.
-- **Ответы на восстановленные сообщения** — сохранение полезного контекста цитаты.
-- **Восстановленное медиа** — сохранение поддерживаемых уже загруженных медиа и контекста вокруг них.
-- **Контроль приватности** — дополнительные настройки read / typing / presence поведения.
-- **Расширенные инструменты** — транскрибация, профиль, медиа и другие power-user возможности поверх нативной архитектуры Telegram.
+**Музыка** · Нажмите на строку синхронизированного текста, чтобы перейти к этому месту в песне. Очередь и мини-плеер всегда под рукой.
 
-Набор функций зависит от конкретного релиза. Source tag и release notes Stable-версии являются авторитетным описанием именно этой версии.
+**Сообщения** · Выделите сообщения одного автора. Отключите автоматический Markdown и отправляйте `**` как обычный текст. Форматирование с панели над клавиатурой останется доступным.
 
-## Основан на Official Telegram for iOS
+**Локальная история** · Выберите, что хранить на устройстве. Для удалённых сообщений, правок и загруженных вложений есть отдельные настройки.
 
-```text
-Upstream repository   TelegramMessenger/Telegram-iOS
-Upstream tag          release-13.5
-Upstream commit       4334a025cfdfcbf10ed5d98d5f07914797e7c19f
-```
+**Экспорт чата** · В профиле поддерживаемого чата выберите даты и типы вложений, затем выгрузите переписку в HTML или JSON.
 
-Jerkgram — независимый проект и **не является официальным приложением Telegram**. Для него предполагаются собственные Telegram API credentials и собственная application/signing identity.
+**Оформление** · Импортируйте шрифты из «Файлов», настройте нижнюю панель и посмотрите, как выглядят зимние эффекты на ваших обоях.
 
-Подробнее: [`UPSTREAM.md`](UPSTREAM.md).
+Откройте **Настройки → Jerkgram** и выберите нужные функции. На чистой установке плеер и локальная история выключены. Поиск текстов и автоподбор обложек включаются отдельно. Локальная копия не восстановит сообщения, которые клиент не получал.
 
-## Посмотреть Jerkgram вживую
+## Исходный код
 
-На [сайте Jerkgram](https://jerkgram.github.io/) находятся актуальная продуктовая история и реальные интерфейсные captures, включая before/after восстановление. В самом репозитории мы не подменяем их искусственными скриншотами, которые могут разойтись с будущим Stable UI.
+| Материал | Что внутри |
+| --- | --- |
+| [Сборка из исходников](docs/BUILDING.md) | Инструменты, зависимости и локальная конфигурация |
+| [Описание релиза](JERKGRAM_RELEASE.json) | Контрольные суммы IPA, архива исходников и манифеста |
+| [Состав исходников](docs/SOURCE_TRANSPARENCY.md) | Что входит в публичный снимок и как его проверить |
+| [База Telegram](UPSTREAM.md) | Версия, тег и коммит |
+| [Участие в проекте](CONTRIBUTING.md) · [Безопасность](SECURITY.md) | Как сообщить об ошибке или предложить изменение |
 
-## Прозрачность исходников
-
-<img src="assets/readme/provenance.svg" alt="Связь Official Telegram, точного исходного дерева Jerkgram, Stable IPA и публичного snapshot исходников." width="100%">
-
-Для каждого Stable-релиза должно быть однозначно понятно:
-
-> **Какой именно публичный snapshot исходников соответствует этой конкретной выпущенной IPA?**
-
-Stable release record связывает:
-
-```text
-Версию Jerkgram
-Public source tag
-Telegram upstream tag + commit
-SHA-256 Stable IPA
-SHA-256 source snapshot
-Source manifest
-```
-
-Публичный репозиторий содержит **реальный финальный production source**, соответствующий Stable-релизам, а не вручную переписанную красивую копию проекта.
-
-<img src="assets/readme/integrity.svg" alt="Принципы исходников: точное соответствие, проверенный экспорт и привязка к релизу." width="100%">
-
-Полный контракт: [`docs/SOURCE_TRANSPARENCY.md`](docs/SOURCE_TRANSPARENCY.md).
-
-## Релизы
-
-Stable-релизы распространяются через **[GitHub Releases](https://github.com/jerkgram/Jerkgram-iOS/releases)** и **[@JerkgramApp](https://t.me/JerkgramApp)**.
-
-Страница конкретного Stable-релиза на GitHub является канонической страницей этой версии и предназначена для IPA, release notes, данных о соответствии релиза исходникам и ссылок на соответствующий public source.
-
-Кнопка **Download IPA** на сайте Jerkgram может вести напрямую на IPA asset соответствующего GitHub Release, а **View on GitHub** — на полную страницу релиза.
-
-**AltStore Classic** и **SideStore** используют единый официальный AltStore source Jerkgram: [`https://jerkgram.github.io/altstore-source.json`](https://jerkgram.github.io/altstore-source.json). Этот JSON содержит только metadata: обе системы устанавливают и обновляют тот же canonical IPA из GitHub Release, отдельного Jerkgram JSON для SideStore нет.
-
-Beta-тестирование, баг-репорты и обратная связь: [@JerkgramCommunity](https://t.me/JerkgramCommunity).
-
-Подробнее о связи релиза и исходников: [`docs/RELEASES.md`](docs/RELEASES.md).
-
-## Сборка из исходников
-
-Stable snapshot исходников использует release tree, зафиксированный в `JERKGRAM_RELEASE.json`; требования к публичной сборке описаны для соответствующего source tag.
-
-Публичный source не должен содержать личные сертификаты подписи, provisioning profiles, private keys, пользовательские сессии, токены или private signing identities. Сборщик предоставляет свои:
-
-- Telegram `api_id` / `api_hash`;
-- Apple signing identity;
-- provisioning и bundle configuration.
-
-Подробнее: [`docs/BUILDING.md`](docs/BUILDING.md).
-
-## Вклад и поддержка
-
-- Баги и воспроизводимые runtime-проблемы: [`CONTRIBUTING.md`](CONTRIBUTING.md)
-- Security-sensitive вопросы: [`SECURITY.md`](SECURITY.md)
-- Поддержка проекта: [`SUPPORT.md`](SUPPORT.md)
-- Сообщество: [@JerkgramCommunity](https://t.me/JerkgramCommunity)
-
-## Лицензия
-
-Jerkgram основан на Telegram for iOS и распространяется по **GNU General Public License, version 2 or later**, с учётом лицензий включённых сторонних компонентов.
-
-См. [`LICENSE`](LICENSE), [`UPSTREAM.md`](UPSTREAM.md) и [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
-
-Jerkgram — независимый проект, не связанный с Telegram, не одобренный и не выпускаемый Telegram. Telegram является товарным знаком соответствующего правообладателя.
+Здесь опубликован клиент для iOS. [Новости проекта](https://t.me/JerkgramApp) · [Релизы Android](https://t.me/JerkgramAndroid) · [Бета-тестирование](https://t.me/JerkgramCommunity)
 
 ---
 
-<p align="center"><strong>Jerkgram</strong><br><sub>Telegram, with more control.</sub></p>
+Jerkgram развивается независимо от Telegram. [Лицензия](LICENSE) · [Сторонние компоненты](THIRD_PARTY_NOTICES.md) · [Поддержать проект](SUPPORT.md)

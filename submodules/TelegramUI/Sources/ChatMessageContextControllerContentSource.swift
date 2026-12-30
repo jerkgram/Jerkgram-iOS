@@ -18,9 +18,12 @@ final class ChatMessageContextLocationContentSource: ContextLocationContentSourc
     private let controller: ViewController
     private let location: CGPoint
     
-    init(controller: ViewController, location: CGPoint) {
+    let shouldBeDismissed: Signal<Bool, NoError>
+
+    init(controller: ViewController, location: CGPoint, shouldBeDismissed: Signal<Bool, NoError> = .single(false)) {
         self.controller = controller
         self.location = location
+        self.shouldBeDismissed = shouldBeDismissed
     }
     
     func transitionInfo() -> ContextControllerLocationViewInfo? {
@@ -40,6 +43,8 @@ final class ChatMessageContextExtractedContentSource: ContextExtractedContentSou
     private let engine: TelegramEngine
     private let message: EngineMessage
     private let selectAll: Bool
+    private let directTransition: (() -> Bool)?
+    private var usingDirectTransition = false
     private let snapshot: Bool
     
     var shouldBeDismissed: Signal<Bool, NoError> {
@@ -76,7 +81,7 @@ final class ChatMessageContextExtractedContentSource: ContextExtractedContentSou
         return style.isBubbleless ? .left : .default
     }
     
-    init(chatController: ChatControllerImpl, chatNode: ChatControllerNode, engine: TelegramEngine, message: EngineMessage, selectAll: Bool, centerVertically: Bool = false, keepDefaultContentTouches: Bool = false, snapshot: Bool = false) {
+    init(chatController: ChatControllerImpl, chatNode: ChatControllerNode, engine: TelegramEngine, message: EngineMessage, selectAll: Bool, centerVertically: Bool = false, keepDefaultContentTouches: Bool = false, snapshot: Bool = false, directTransition: (() -> Bool)? = nil) {
         self.chatController = chatController
         self.chatNode = chatNode
         self.engine = engine
@@ -85,6 +90,7 @@ final class ChatMessageContextExtractedContentSource: ContextExtractedContentSou
         self.centerVertically = centerVertically
         self.keepDefaultContentTouches = keepDefaultContentTouches
         self.snapshot = snapshot
+        self.directTransition = directTransition
     }
     
     private(set) var snapshotView: UIView?
@@ -104,7 +110,8 @@ final class ChatMessageContextExtractedContentSource: ContextExtractedContentSou
             }
             if item.content.contains(where: { $0.0.stableId == self.message.stableId }), let contentNode = itemNode.getMessageContextSourceNode(stableId: self.selectAll ? nil : self.message.stableId) {
                 let sourceTransitionSurface: UIView?
-                if self.snapshot {
+                self.usingDirectTransition = self.directTransition?() == true
+                if self.snapshot || self.usingDirectTransition {
                     sourceTransitionSurface = nil
                 } else {
                     sourceTransitionSurface = chatNode.ensureContextTransitionContainer()
@@ -135,7 +142,7 @@ final class ChatMessageContextExtractedContentSource: ContextExtractedContentSou
             }
             if item.content.contains(where: { $0.0.stableId == self.message.stableId }) {
                 let sourceTransitionSurface: UIView?
-                if self.snapshot {
+                if self.snapshot || self.usingDirectTransition {
                     sourceTransitionSurface = nil
                 } else {
                     sourceTransitionSurface = chatNode.ensureContextTransitionContainer()

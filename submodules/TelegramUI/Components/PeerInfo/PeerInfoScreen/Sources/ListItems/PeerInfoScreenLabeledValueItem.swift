@@ -130,22 +130,6 @@ final class PeerInfoScreenLabeledValueItem: PeerInfoScreenItem {
     }
 }
 
-private func generateExpandBackground(size: CGSize, color: UIColor) -> UIImage? {
-    return generateImage(size, rotatedContext: { size, context in
-        context.clear(CGRect(origin: CGPoint(), size: size))
-        
-        var locations: [CGFloat] = [0.0, 1.0]
-        let colors: [CGColor] = [color.withAlphaComponent(0.0).cgColor, color.cgColor]
-        
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let gradient = CGGradient(colorsSpace: colorSpace, colors: colors as CFArray, locations: &locations)!
-        
-        context.drawLinearGradient(gradient, start: CGPoint(x: 0.0, y: 0.0), end: CGPoint(x: 40.0, y: size.height), options: CGGradientDrawingOptions())
-        context.setFillColor(color.cgColor)
-        context.fill(CGRect(origin: CGPoint(x: 40.0, y: 0.0), size: CGSize(width: size.width - 40.0, height: size.height)))
-    })
-}
-
 private final class PeerInfoScreenLabeledValueItemNode: PeerInfoScreenItemNode {
     private weak var context: AccountContext?
     
@@ -167,7 +151,6 @@ private final class PeerInfoScreenLabeledValueItemNode: PeerInfoScreenItemNode {
     private let measureTextNode: ImmediateTextNode
     private let bottomSeparatorNode: ASDisplayNode
     
-    private let expandBackgroundNode: ASImageNode
     private let expandNode: ImmediateTextNode
     private let expandButonNode: HighlightTrackingButtonNode
     
@@ -231,8 +214,6 @@ private final class PeerInfoScreenLabeledValueItemNode: PeerInfoScreenItemNode {
         self.bottomSeparatorNode = ASDisplayNode()
         self.bottomSeparatorNode.isLayerBacked = true
         
-        self.expandBackgroundNode = ASImageNode()
-        self.expandBackgroundNode.displaysAsynchronously = false
         
         self.expandNode = ImmediateTextNode()
         self.expandNode.displaysAsynchronously = false
@@ -270,7 +251,6 @@ private final class PeerInfoScreenLabeledValueItemNode: PeerInfoScreenItemNode {
         self.contextSourceNode.contentNode.addSubnode(self.textNode)
         self.contextSourceNode.contentNode.addSubnode(self.additionalTextNode)
         
-        self.contextSourceNode.contentNode.addSubnode(self.expandBackgroundNode)
         self.contextSourceNode.contentNode.addSubnode(self.expandNode)
         self.contextSourceNode.contentNode.addSubnode(self.expandButonNode)
         
@@ -720,12 +700,10 @@ private final class PeerInfoScreenLabeledValueItemNode: PeerInfoScreenItemNode {
             ))
             textLayout = self.textNode.updateLayoutInfo(CGSize(width: width - sideInset * 2.0 - additionalSideInset, height: .greatestFiniteMagnitude))
             textSize = textLayout.size
-            self.expandBackgroundNode.isHidden = false
             self.expandNode.isHidden = false
             self.expandButonNode.isHidden = false
         } else {
             self.textNode.cutout = nil
-            self.expandBackgroundNode.isHidden = true
             self.expandNode.isHidden = true
             self.expandButonNode.isHidden = true
         }
@@ -778,11 +756,6 @@ private final class PeerInfoScreenLabeledValueItemNode: PeerInfoScreenItemNode {
         let expandFrame = CGRect(origin: CGPoint(x: width - safeInsets.right - expandSize.width - 14.0 - UIScreenPixel, y: textFrame.maxY - expandSize.height), size: expandSize)
         self.expandNode.frame = expandFrame
         self.expandButonNode.frame = expandFrame.insetBy(dx: -8.0, dy: -8.0)
-        
-        // The text cutout above reserves the exact "more" footprint. Do not
-        // paint Telegram's historical 50 pt cover over adjacent glyphs.
-        self.expandBackgroundNode.isHidden = true
-        self.expandBackgroundNode.image = nil
         
         transition.updateFrame(node: self.labelNode, frame: labelFrame)
         transition.updateFrame(node: self.rightLabelNode, frame: rightLabelFrame)
@@ -909,7 +882,7 @@ private final class PeerInfoScreenLabeledValueItemNode: PeerInfoScreenItemNode {
         let hasTopCorners = hasCorners && topItem == nil
         let hasBottomCorners = hasCorners && bottomItem == nil
         
-        self.maskNode.image = hasCorners ? PresentationResourcesItemList.cornersImage(presentationData.theme, top: hasTopCorners, bottom: hasBottomCorners, glass: true) : nil
+        self.maskNode.image = hasCorners && !self.sectionOwnsBackground ? PresentationResourcesItemList.cornersImage(presentationData.theme, top: hasTopCorners, bottom: hasBottomCorners, glass: true) : nil
         self.maskNode.frame = CGRect(origin: CGPoint(x: safeInsets.left, y: 0.0), size: CGSize(width: width - safeInsets.left - safeInsets.right, height: height))
         self.bottomSeparatorNode.isHidden = hasBottomCorners
         

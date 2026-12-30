@@ -29,6 +29,7 @@ typedef enum {
 
 @interface TGCameraController : TGOverlayController
 
+@property (nonatomic, assign) bool prefersBuiltInMicrophone;
 @property (nonatomic, assign) bool liveUploadEnabled;
 @property (nonatomic, assign) bool shouldStoreCapturedAssets;
 

@@ -570,6 +570,10 @@ public func makeChatRichTextInputNode(disableTiling: Bool = false) -> ChatRichTe
 
 final class ChatRichTextInputNodeImpl: ASDisplayNode, ChatRichTextInputNode {
     private let textInputNodeImpl: ChatInputTextNode
+    private var decoratedFontRevision = Font.jerkgramRevision
+    private var deferringTypeface: Bool {
+        self.textInputNodeImpl.textView.markedTextRange != nil && self.decoratedFontRevision != Font.jerkgramRevision
+    }
 
     private var dustNode: InvisibleInkDustNode?
     private var customEmojiContainerView: CustomEmojiContainerView?
@@ -934,12 +938,17 @@ final class ChatRichTextInputNodeImpl: ASDisplayNode, ChatRichTextInputNode {
         availableEmojis: Set<String>,
         emojiViewProvider: ((ChatTextInputTextCustomEmojiAttribute) -> UIView)?
     ) {
+        // A provisional keystroke also reaches this path, outside the panel's theme update.
+        // Leave the attributed storage under the keyboard's control until it commits.
+        guard !self.deferringTypeface else { return }
+        self.decoratedFontRevision = Font.jerkgramRevision
         refreshChatTextInputAttributes(context: context, textView: self.textInputNodeImpl.textView, primaryTextColor: primaryTextColor, accentTextColor: accentTextColor, baseFontSize: baseFontSize, spoilersRevealed: spoilersRevealed, availableEmojis: availableEmojis, emojiViewProvider: emojiViewProvider, makeCollapsedQuoteAttachment: { text, attributes in
             return ChatInputTextCollapsedQuoteAttachmentImpl(text: text, attributes: attributes)
         })
     }
 
     func refreshTextInputTypingAttributes(textColor: UIColor, baseFontSize: CGFloat) {
+        guard !self.deferringTypeface else { return }
         refreshChatTextInputTypingAttributes(self.textInputNodeImpl.textView, textColor: textColor, baseFontSize: baseFontSize)
     }
 
@@ -958,6 +967,10 @@ final class ChatRichTextInputNodeImpl: ASDisplayNode, ChatRichTextInputNode {
         guard let cfg = self.renderingConfig, let context = cfg.context else {
             return
         }
+        // A provisional keystroke also reaches this path, outside the panel's theme update.
+        // Leave the attributed storage under the keyboard's control until it commits.
+        guard !self.deferringTypeface else { return }
+        self.decoratedFontRevision = Font.jerkgramRevision
         refreshChatTextInputAttributes(context: context, textView: self.textInputNodeImpl.textView, primaryTextColor: cfg.primaryTextColor, accentTextColor: cfg.accentTextColor, baseFontSize: cfg.baseFontSize, spoilersRevealed: cfg.spoilersRevealed, availableEmojis: cfg.availableEmojis, emojiViewProvider: cfg.emojiViewProvider, makeCollapsedQuoteAttachment: { text, attributes in
             return ChatInputTextCollapsedQuoteAttachmentImpl(text: text, attributes: attributes)
         })
@@ -968,6 +981,15 @@ final class ChatRichTextInputNodeImpl: ASDisplayNode, ChatRichTextInputNode {
         // (fonts/colors/spoiler-clear/collapsed-quote attachments). `attributedString(from:)` round-trips the
         // chat currency for the carried attribute set, so this is byte-identical to the former host path.
         let semantic = attributedString(from: content)
+        // Only a presentation-identical echo may bypass the setter while the keyboard owns
+        // marked text. Compare the undecorated values, including literal UTF-16 (String ==
+        // alone treats canonically equivalent spellings as equal). Accept real external edits.
+        if self.deferringTypeface, self.selectedRange == selection.nsRange(in: content) {
+            let live = stateAttributedStringForText(self.attributedText ?? NSAttributedString(string: ""))
+            if live.string.utf16.elementsEqual(semantic.string.utf16), chatInputContent(from: live) == content {
+                return
+            }
+        }
         if let cfg = self.renderingConfig, let context = cfg.context {
             self.attributedText = textAttributedStringForStateText(context: context, stateText: semantic, fontSize: cfg.baseFontSize, textColor: cfg.textColor, accentTextColor: cfg.accentTextColor, writingDirection: nil, spoilersRevealed: cfg.spoilersRevealed, availableEmojis: cfg.availableEmojis, emojiViewProvider: cfg.emojiViewProvider, makeCollapsedQuoteAttachment: { text, attributes in
                 return ChatInputTextCollapsedQuoteAttachmentImpl(text: text, attributes: attributes)
@@ -1012,7 +1034,7 @@ final class ChatRichTextInputNodeImpl: ASDisplayNode, ChatRichTextInputNode {
     func measuredTextFieldHeight(forWidth width: CGFloat, lineCount: Int) -> CGFloat {
         let count = max(1, lineCount)
         let text = Array(repeating: "A", count: count).joined(separator: "\n")
-        let attributed = NSAttributedString(string: text, attributes: [.font: UIFont.systemFont(ofSize: 17.0)])
+        let attributed = NSAttributedString(string: text, attributes: [.font: Font.jerkgram(ofSize: 17.0)])
         let storage = NSTextStorage(attributedString: attributed)
         let layoutManager = NSLayoutManager()
         let container = NSTextContainer(size: CGSize(width: max(1.0, width), height: .greatestFiniteMagnitude))

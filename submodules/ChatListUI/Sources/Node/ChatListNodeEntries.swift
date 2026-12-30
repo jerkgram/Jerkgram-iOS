@@ -97,8 +97,7 @@ public enum ChatListNodeEntryPromoInfo: Equatable {
 public enum ChatListNodeEntry: Comparable, Identifiable {
     public struct PeerEntryData: Equatable {
         public internal(set) var index: EngineChatList.Item.Index
-        // Presentation-only ordering; native index unchanged.
-        public internal(set) var jerkgramBuild136PresentationSortIndex: EngineChatList.Item.Index?
+        fileprivate var previousPreviewOrder: EngineChatList.Item.Index?
         public internal(set) var presentationData: ChatListPresentationData
         public internal(set) var messages: [EngineMessage]
         public internal(set) var readState: EnginePeerReadCounters?
@@ -129,7 +128,6 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
         
         init(
             index: EngineChatList.Item.Index,
-            jerkgramBuild136PresentationSortIndex: EngineChatList.Item.Index? = nil,
             presentationData: ChatListPresentationData,
             messages: [EngineMessage],
             readState: EnginePeerReadCounters?,
@@ -159,7 +157,6 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
             displayAsTopicList: Bool
         ) {
             self.index = index
-            self.jerkgramBuild136PresentationSortIndex = jerkgramBuild136PresentationSortIndex
             self.presentationData = presentationData
             self.messages = messages
             self.readState = readState
@@ -200,7 +197,7 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
         public internal(set) var isSpam: Bool = false
         
         public static func ==(lhs: PeerEntryData, rhs: PeerEntryData) -> Bool {
-            if lhs.index != rhs.index {
+            if lhs.index != rhs.index || lhs.previousPreviewOrder != rhs.previousPreviewOrder {
                 return false
             }
             if lhs.isSideListAllThreadsItem != rhs.isSideListAllThreadsItem {
@@ -210,9 +207,6 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
                 return false
             }
             if lhs.isSpam != rhs.isSpam {
-                return false
-            }
-            if lhs.jerkgramBuild136PresentationSortIndex != rhs.jerkgramBuild136PresentationSortIndex {
                 return false
             }
             if lhs.presentationData !== rhs.presentationData {
@@ -417,7 +411,7 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
             if lhs.peers != rhs.peers {
                 return false
             }
-            if lhs.message?.stableId != rhs.message?.stableId {
+            if lhs.message?.stableId != rhs.message?.stableId || lhs.message?.index != rhs.message?.index || lhs.message?.stableVersion != rhs.message?.stableVersion {
                 return false
             }
             if lhs.editing != rhs.editing {
@@ -459,7 +453,7 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
         case .HeaderEntry:
             return .index(.chatList(.absoluteUpperBound))
         case let .PeerEntry(peerEntry):
-            return .index(peerEntry.jerkgramBuild136PresentationSortIndex ?? peerEntry.index)
+            return .index(peerEntry.previousPreviewOrder ?? peerEntry.index)
         case let .HoleEntry(holeIndex, _):
             return .index(.chatList(EngineChatList.Item.Index.ChatList(pinningIndex: nil, messageIndex: holeIndex)))
         case let .GroupReferenceEntry(groupReferenceEntry):
@@ -710,6 +704,8 @@ public func chatListNodeEntriesForView(view: EngineChatList, state: ChatListNode
     var savedMessagesItem: EngineChatList.Item?
     var foundPeerItems: [EnginePeer.Id: EngineChatList.Item] = [:]
     
+    let firstPeerRow = result.count
+    var needsPreviewOrdering = false
     loop: for entry in view.items {
         var peerId: EnginePeer.Id?
         var threadId: Int64?
@@ -782,7 +778,6 @@ public func chatListNodeEntriesForView(view: EngineChatList, state: ChatListNode
 
         var peerEntryData = ChatListNodeEntry.PeerEntryData(
             index: offsetPinnedIndex(entry.index, offset: pinnedIndexOffset),
-            jerkgramBuild136PresentationSortIndex: entry.jerkgramPresentationIndex,
             presentationData: state.presentationData,
             messages: updatedMessages,
             readState: updatedCombinedReadState,
@@ -816,6 +811,10 @@ public func chatListNodeEntriesForView(view: EngineChatList, state: ChatListNode
             displayAsTopicList: entry.displayAsTopicList
         )
         peerEntryData.isSpam = entry.isSpam
+        if !updatedMessages.isEmpty, let order = entry.previousPreviewOrder {
+            peerEntryData.previousPreviewOrder = order
+            needsPreviewOrdering = true
+        }
         let entry: ChatListNodeEntry = .PeerEntry(peerEntryData)
         
         if let threadInfo, threadInfo.isHidden {
@@ -825,6 +824,10 @@ public func chatListNodeEntriesForView(view: EngineChatList, state: ChatListNode
         }
     }
     
+    if needsPreviewOrdering {
+        // Keep view.items in native index order for both pagination anchors.
+        result[firstPeerRow...].sort()
+    }
     if let hiddenGeneralThread {
         result.append(hiddenGeneralThread)
     }
@@ -1071,6 +1074,7 @@ public func chatListSideListAllThreadsEntry(entries: [ChatListNodeEntry], parent
         return nil
     }
     data.index = .chatList(EngineChatList.Item.Index.ChatList.absoluteUpperBound.predecessor)
+    data.previousPreviewOrder = nil
     data.peer = parentPeer
     data.avatarPeer = nil
     data.readState = nil

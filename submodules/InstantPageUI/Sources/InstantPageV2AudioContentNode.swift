@@ -36,6 +36,7 @@ final class InstantPageV2AudioContentNode: ASDisplayNode {
     private let context: AccountContext
     private let message: MessageReference?
     private let file: TelegramMediaFile
+    private let musicLabel: JerkgramMusicMetadata
     private let incoming: Bool
     // nil → chat-bubble palette (real messages); non-nil → editor accent/text override (see the struct).
     private let colorOverride: InstantPageAudioColorOverride?
@@ -92,11 +93,8 @@ final class InstantPageV2AudioContentNode: ASDisplayNode {
 
         let controlColors = InstantPageV2AudioContentNode.controlColors(mediaActiveControlColor: messageTheme.mediaActiveControlColor, incoming: incoming, colorOverride: colorOverride)
 
-        var title: String?
-        var performer: String?
-        for attribute in file.attributes {
-            if case let .Audio(_, _, t, p, _) = attribute { title = t; performer = p; break }
-        }
+        let label = file.jerkgramMusicMetadata
+        self.musicLabel = label
         let albumArtImage: Signal<(TransformImageArguments) -> DrawingContext?, NoError>?
         if file.isMusic, file.fileName?.lowercased().hasSuffix(".ogg") != true, let message = message {
             let fileRef: FileMediaReference = .message(message: message, media: file)
@@ -104,8 +102,8 @@ final class InstantPageV2AudioContentNode: ASDisplayNode {
                 engine: context.engine,
                 fileReference: fileRef,
                 albumArt: SharedMediaPlaybackAlbumArt(
-                    thumbnailResource: ExternalMusicAlbumArtResource(file: fileRef, title: title ?? "", performer: performer ?? "", isThumbnail: true),
-                    fullSizeResource: ExternalMusicAlbumArtResource(file: fileRef, title: title ?? "", performer: performer ?? "", isThumbnail: false)
+                    thumbnailResource: ExternalMusicAlbumArtResource(file: fileRef, title: label.documentTitle ?? "", performer: label.documentArtist ?? "", isThumbnail: true),
+                    fullSizeResource: ExternalMusicAlbumArtResource(file: fileRef, title: label.documentTitle ?? "", performer: label.documentArtist ?? "", isThumbnail: false)
                 ),
                 thumbnail: true,
                 overlayColor: UIColor(white: 0.0, alpha: 0.3),
@@ -134,8 +132,8 @@ final class InstantPageV2AudioContentNode: ASDisplayNode {
 
         super.init()
 
-        self.titleAttributedString = InstantPageV2AudioContentNode.titleString(file: file, incoming: incoming, presentationData: presentationData, overrideColor: colorOverride?.title)
-        self.descriptionAttributedString = InstantPageV2AudioContentNode.descriptionString(file: file, incoming: incoming, presentationData: presentationData, overrideColor: colorOverride?.description)
+        self.titleAttributedString = InstantPageV2AudioContentNode.titleString(label: label, incoming: incoming, presentationData: presentationData, overrideColor: colorOverride?.title)
+        self.descriptionAttributedString = InstantPageV2AudioContentNode.descriptionString(label: label, file: file, incoming: incoming, presentationData: presentationData, overrideColor: colorOverride?.description)
 
         self.addSubnode(self.statusNode)
         self.addSubnode(self.titleNode)
@@ -254,8 +252,8 @@ final class InstantPageV2AudioContentNode: ASDisplayNode {
         if self.presentationData.theme === presentationData.theme && self.incomingValue == incoming { return }
         self.presentationData = presentationData
         self.incomingValue = incoming
-        self.titleAttributedString = InstantPageV2AudioContentNode.titleString(file: self.file, incoming: incoming, presentationData: presentationData, overrideColor: self.colorOverride?.title)
-        self.descriptionAttributedString = InstantPageV2AudioContentNode.descriptionString(file: self.file, incoming: incoming, presentationData: presentationData, overrideColor: self.colorOverride?.description)
+        self.titleAttributedString = InstantPageV2AudioContentNode.titleString(label: self.musicLabel, incoming: incoming, presentationData: presentationData, overrideColor: self.colorOverride?.title)
+        self.descriptionAttributedString = InstantPageV2AudioContentNode.descriptionString(label: self.musicLabel, file: self.file, incoming: incoming, presentationData: presentationData, overrideColor: self.colorOverride?.description)
         let controlColors = self.currentControlColors()
         self.statusNode.backgroundNodeColor = controlColors.background
         // foreground/overlay also depend on incoming + theme (set at construction) — refresh them
@@ -356,26 +354,22 @@ final class InstantPageV2AudioContentNode: ASDisplayNode {
     }
 
     // Line 1: track title at 17pt (= baseDisplaySize at the default font setting; scales with it).
-    private static func titleString(file: TelegramMediaFile, incoming: Bool, presentationData: PresentationData, overrideColor: UIColor? = nil) -> NSAttributedString {
+    private static func titleString(label: JerkgramMusicMetadata, incoming: Bool, presentationData: PresentationData, overrideColor: UIColor? = nil) -> NSAttributedString {
         let messageTheme = incoming ? presentationData.theme.chat.message.incoming : presentationData.theme.chat.message.outgoing
         let titleFont = Font.regular(floor(presentationData.chatFontSize.baseDisplaySize * 17.0 / 17.0))
-        var title = file.fileName ?? "Unknown Track"
-        for attribute in file.attributes {
-            if case let .Audio(false, _, t, _, _) = attribute { title = t ?? title; break }
-        }
+        let title = label.title ?? presentationData.strings.MediaPlayer_UnknownTrack
         return NSAttributedString(string: title, font: titleFont, textColor: overrideColor ?? messageTheme.fileTitleColor)
     }
 
     // Line 2: "<duration> · <performer>" at 15pt (omits the "· performer" tail when there's no
     // performer; omits the duration when it's absent).
-    private static func descriptionString(file: TelegramMediaFile, incoming: Bool, presentationData: PresentationData, overrideColor: UIColor? = nil) -> NSAttributedString {
+    private static func descriptionString(label: JerkgramMusicMetadata, file: TelegramMediaFile, incoming: Bool, presentationData: PresentationData, overrideColor: UIColor? = nil) -> NSAttributedString {
         let messageTheme = incoming ? presentationData.theme.chat.message.incoming : presentationData.theme.chat.message.outgoing
         let descriptionFont = Font.with(size: floor(presentationData.chatFontSize.baseDisplaySize * 15.0 / 17.0), design: .regular, weight: .regular, traits: [.monospacedNumbers])
-        var performer = ""
+        let performer = label.artist ?? ""
         var durationSeconds: Int = 0
         for attribute in file.attributes {
-            if case let .Audio(false, duration, _, p, _) = attribute {
-                performer = (p ?? "").trimmingCharacters(in: .whitespaces)
+            if case let .Audio(false, duration, _, _, _) = attribute {
                 durationSeconds = duration
                 break
             }

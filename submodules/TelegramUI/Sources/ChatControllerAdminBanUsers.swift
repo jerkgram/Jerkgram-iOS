@@ -421,7 +421,7 @@ extension ChatControllerImpl {
         }))
     }
         
-    func beginDeleteMessagesWithUndo(messageIds: Set<EngineMessage.Id>, type: InteractiveMessagesDeletionType) {
+    func beginDeleteMessagesWithUndo(messageIds: Set<EngineMessage.Id>, type: InteractiveMessagesDeletionType, localCopies: [JerkgramLocalDeletion]? = nil) {
         var deleteImmediately = false
         if case .forEveryone = type {
             deleteImmediately = true
@@ -431,39 +431,79 @@ extension ChatControllerImpl {
             deleteImmediately = true
         }
         
-        if deleteImmediately {
+        if deleteImmediately && localCopies == nil {
             let _ = self.context.engine.messages.deleteMessagesInteractively(messageIds: Array(messageIds), type: type).startStandalone()
             return
         }
         
-        self.chatDisplayNode.historyNode.ignoreMessageIds = Set(messageIds)
+        self.chatDisplayNode.historyNode.ignoreMessageIds.formUnion(messageIds)
         
         let undoTitle = self.presentationData.strings.Chat_MessagesDeletedToast_Text(Int32(messageIds.count))
-        self.present(UndoOverlayController(presentationData: self.context.sharedContext.currentPresentationData.with { $0 }, content: .removedChat(context: self.context, title: NSAttributedString(string: undoTitle), text: nil), elevatedLayout: false, position: .top, action: { [weak self] value in
+        let overlay = UndoOverlayController(presentationData: self.context.sharedContext.currentPresentationData.with { $0 }, content: .removedChat(context: self.context, title: NSAttributedString(string: undoTitle), text: nil), elevatedLayout: false, position: .top, action: { [weak self] value in
             guard let self else {
                 return false
             }
             if value == .commit {
-                let _ = self.context.engine.messages.deleteMessagesInteractively(messageIds: Array(messageIds), type: type).startStandalone()
+                let engine = self.context.engine
+                let finish: (Set<EngineMessage.Id>) -> Void = { [weak self] ids in
+                    guard !ids.isEmpty else { return }
+                    let _ = (engine.messages.deleteMessagesInteractively(messageIds: Array(ids), type: type)
+                    |> deliverOnMainQueue).startStandalone(completed: { [weak self] in
+                        self?.chatDisplayNode.historyNode.ignoreMessageIds.subtract(ids)
+                    })
+                }
+                if let localCopies {
+                    let liveIds = messageIds.subtracting(localCopies.map { $0.id })
+                    let _ = (self.context.account.jerkgramDeleteLocalCopies(localCopies)
+                    |> deliverOnMainQueue).startStandalone(next: { [weak self] success in
+                        if success {
+                            self?.chatDisplayNode.historyNode.ignoreMessageIds.subtract(localCopies.map { $0.id })
+                            finish(liveIds)
+                            return
+                        }
+                        guard let self else { return }
+                        self.chatDisplayNode.historyNode.ignoreMessageIds.subtract(messageIds)
+                        let ru = self.presentationData.strings.baseLanguageCode.lowercased().hasPrefix("ru")
+                        self.present(textAlertController(context: self.context, title: nil,
+                            text: ru ? "Не удалось подтвердить удаление локальных копий. Выберите сообщения снова." : "Could not verify local removal. Select the messages again.",
+                            actions: [TextAlertAction(type: .defaultAction, title: self.presentationData.strings.Common_OK, action: {})]), in: .window(.root))
+                    })
+                    return true
+                }
+                finish(messageIds)
                 return true
             } else if value == .undo {
-                self.chatDisplayNode.historyNode.ignoreMessageIds = Set()
+                self.chatDisplayNode.historyNode.ignoreMessageIds.subtract(messageIds)
                 return true
             }
             return false
-        }), in: .current)
+        })
+        overlay.cancelOnInterruption = localCopies != nil
+        self.present(overlay, in: .current)
     }
     
-    func presentDeleteMessageOptions(messageIds: Set<EngineMessage.Id>, options: ChatAvailableMessageActionOptions, contextController: ContextControllerProtocol?, sourceView: UIView? = nil, completion: @escaping (ContextMenuActionResult) -> Void) {
+    func presentDeleteMessageOptions(messageIds: Set<EngineMessage.Id>, options: ChatAvailableMessageActionOptions, localHistoryIds: Set<EngineMessage.Id>, contextController: ContextControllerProtocol?, sourceView: UIView? = nil, completion: @escaping (ContextMenuActionResult) -> Void) {
         let _ = (self.context.engine.data.get(
-            EngineDataMap(messageIds.map(TelegramEngine.EngineData.Item.Messages.Message.init(id:)))
+            TelegramEngine.EngineData.Item.Messages.Messages(ids: messageIds)
         )
         |> deliverOnMainQueue).start(next: { [weak self] messages in
             guard let self else {
                 return
             }
             
-            if let message = messages.values.compactMap({ $0 }).first(where: { message in message.attributes.contains(where: { $0 is PublishedSuggestedPostMessageAttribute }) }), let attribute = message.attributes.first(where: { $0 is PublishedSuggestedPostMessageAttribute }) as? PublishedSuggestedPostMessageAttribute, message.timestamp > Int32(Date().timeIntervalSince1970) - 60 * 60 * 24 {
+            let saved = messages.values.filter { JerkgramAuthorSelection.isRetained($0._asMessage()) }
+            let targets = saved.compactMap { self.context.account.jerkgramLocalDeletion($0._asMessage()) }
+            guard messages.count == messageIds.count, Set(saved.map { $0.id }) == localHistoryIds,
+                  targets.count == saved.count, !options.contains(.deleteLocalHistory) || targets.count == messageIds.count else {
+                completion(.default)
+                let ru = self.presentationData.strings.baseLanguageCode.lowercased().hasPrefix("ru")
+                self.present(textAlertController(context: self.context, title: nil,
+                    text: ru ? "Не удалось проверить выбранные сообщения. Выберите их снова." : "Could not verify the selected messages. Select them again.",
+                    actions: [TextAlertAction(type: .defaultAction, title: self.presentationData.strings.Common_OK, action: {})]), in: .window(.root))
+                return
+            }
+            let localCopies = targets.isEmpty ? nil : targets
+            if let message = messages.values.first(where: { message in !localHistoryIds.contains(message.id) && message.attributes.contains(where: { $0 is PublishedSuggestedPostMessageAttribute }) }), let attribute = message.attributes.first(where: { $0 is PublishedSuggestedPostMessageAttribute }) as? PublishedSuggestedPostMessageAttribute, message.timestamp > Int32(Date().timeIntervalSince1970) - 60 * 60 * 24 {
                 let commit = { [weak self] in
                     guard let self else {
                         return
@@ -487,7 +527,7 @@ extension ChatControllerImpl {
                                 guard let self else {
                                     return
                                 }
-                                self.beginDeleteMessagesWithUndo(messageIds: messageIds, type: .forEveryone)
+                                self.beginDeleteMessagesWithUndo(messageIds: messageIds, type: .forEveryone, localCopies: localCopies)
                             }),
                             TextAlertAction(type: .genericAction, title: self.presentationData.strings.Common_Cancel, action: {})
                         ],
@@ -504,7 +544,7 @@ extension ChatControllerImpl {
             }
             
             
-            if messageIds.count == 1, let message = messages.values.compactMap({ $0 }).first, let repeatAttribute = message.attributes.first(where: { $0 is ScheduledRepeatAttribute }) as? ScheduledRepeatAttribute {
+            if localCopies == nil, messageIds.count == 1, let message = messages.values.first, let repeatAttribute = message.attributes.first(where: { $0 is ScheduledRepeatAttribute }) as? ScheduledRepeatAttribute {
                 let commit = { [weak self] in
                     guard let self else {
                         return
@@ -551,7 +591,7 @@ extension ChatControllerImpl {
                                 guard let self else {
                                     return
                                 }
-                                self.beginDeleteMessagesWithUndo(messageIds: messageIds, type: .forEveryone)
+                                self.beginDeleteMessagesWithUndo(messageIds: messageIds, type: .forEveryone, localCopies: localCopies)
                             }),
                             TextAlertAction(type: .genericAction, title: self.presentationData.strings.Common_Cancel, action: {})
                         ],
@@ -586,13 +626,13 @@ extension ChatControllerImpl {
                     f(.dismissWithoutContent)
                     if let strongSelf = self {
                         strongSelf.updateChatPresentationInterfaceState(animated: true, interactive: true, { $0.updatedInterfaceState { $0.withoutSelectionState() } })
-                        strongSelf.beginDeleteMessagesWithUndo(messageIds: messageIds, type: .forEveryone)
+                        strongSelf.beginDeleteMessagesWithUndo(messageIds: messageIds, type: .forEveryone, localCopies: localCopies)
                     }
                 })))
                 alertActions.append(AlertScreen.Action(title: self.presentationData.strings.Conversation_ContextMenuCancelSending, type: .destructive, action: { [weak self] in
                     if let strongSelf = self {
                         strongSelf.updateChatPresentationInterfaceState(animated: true, interactive: true, { $0.updatedInterfaceState { $0.withoutSelectionState() } })
-                        strongSelf.beginDeleteMessagesWithUndo(messageIds: messageIds, type: .forEveryone)
+                        strongSelf.beginDeleteMessagesWithUndo(messageIds: messageIds, type: .forEveryone, localCopies: localCopies)
                     }
                 }))
             }
@@ -627,7 +667,7 @@ extension ChatControllerImpl {
                         let commit = {
                             strongSelf.updateChatPresentationInterfaceState(animated: true, interactive: true, { $0.updatedInterfaceState { $0.withoutSelectionState() } })
                             
-                            strongSelf.beginDeleteMessagesWithUndo(messageIds: messageIds, type: .forEveryone)
+                            strongSelf.beginDeleteMessagesWithUndo(messageIds: messageIds, type: .forEveryone, localCopies: localCopies)
                         }
                         if let giveaway {
                             let currentTime = Int32(CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970)
@@ -662,16 +702,18 @@ extension ChatControllerImpl {
                     if let strongSelf = self {
                         strongSelf.updateChatPresentationInterfaceState(animated: true, interactive: true, { $0.updatedInterfaceState { $0.withoutSelectionState() } })
                         
-                        strongSelf.beginDeleteMessagesWithUndo(messageIds: messageIds, type: .forEveryone)
+                        strongSelf.beginDeleteMessagesWithUndo(messageIds: messageIds, type: .forEveryone, localCopies: localCopies)
                     }
                 }))
             }
             if options.contains(.deleteLocally) {
                 var localOptionText = self.presentationData.strings.Conversation_DeleteMessagesForMe
-                if self.chatLocation.peerId == self.context.account.peerId {
+                if localCopies?.count == messageIds.count {
+                    localOptionText = self.presentationData.strings.baseLanguageCode.lowercased().hasPrefix("ru") ? "Удалить локальные копии" : "Delete local copies"
+                } else if self.chatLocation.peerId == self.context.account.peerId {
                     if case .scheduledMessages = self.presentationInterfaceState.subject {
                         localOptionText = messageIds.count > 1 ? self.presentationData.strings.ScheduledMessages_Reminder_DeleteMany : self.presentationData.strings.ScheduledMessages_Reminder_Delete
-                    } else if case .peer(self.context.account.peerId) = self.chatLocation, messages.values.allSatisfy({ message in message?._asMessage().effectivelyIncoming(self.context.account.peerId) ?? false }) {
+                    } else if case .peer(self.context.account.peerId) = self.chatLocation, messages.count == messageIds.count, messages.values.allSatisfy({ $0._asMessage().effectivelyIncoming(self.context.account.peerId) }) {
                         localOptionText = self.presentationData.strings.Chat_ConfirmationRemoveFromSavedMessages
                     } else {
                         localOptionText = self.presentationData.strings.Chat_ConfirmationDeleteFromSavedMessages
@@ -697,7 +739,7 @@ extension ChatControllerImpl {
                             guard let strongSelf = self else {
                                 return
                             }
-                            strongSelf.beginDeleteMessagesWithUndo(messageIds: messageIds, type: unsendPersonalMessagesState.value ? .forEveryone : .forLocalPeer)
+                            strongSelf.beginDeleteMessagesWithUndo(messageIds: messageIds, type: unsendPersonalMessagesState.value ? .forEveryone : .forLocalPeer, localCopies: localCopies)
                         }
                         
                         if "".isEmpty {
@@ -716,7 +758,7 @@ extension ChatControllerImpl {
                     if let strongSelf = self {
                         strongSelf.updateChatPresentationInterfaceState(animated: true, interactive: true, { $0.updatedInterfaceState { $0.withoutSelectionState() } })
                         
-                        strongSelf.beginDeleteMessagesWithUndo(messageIds: messageIds, type: unsendPersonalMessagesState.value ? .forEveryone : .forLocalPeer)
+                        strongSelf.beginDeleteMessagesWithUndo(messageIds: messageIds, type: unsendPersonalMessagesState.value ? .forEveryone : .forLocalPeer, localCopies: localCopies)
                     }
                 }))
             }

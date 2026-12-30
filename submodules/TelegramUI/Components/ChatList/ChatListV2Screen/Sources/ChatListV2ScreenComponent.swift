@@ -128,6 +128,7 @@ final class ChatListV2ScreenShared {
 
     func setSelectedFolder(_ id: ChatListV2FolderId) {
         self.selectedFolder = id
+        JerkgramAmbientPlane.invalidate()
         // Made here on first selection, and a changed definition applied (`updateFolders` reaches here too).
         let data = self.pageData(for: id) ?? self.rootPageData
         self.currentHost.set(.single(data.interactionHost))
@@ -361,12 +362,15 @@ final class ChatListV2ScreenComponent: Component {
 
         /// Stories vanished (CLC:2092-2094, CLCN:2666-2671): with the strip open, its inset goes and the list scrolls to
         /// its top. The inset first, so that the scroll's target is taken against the edge it ends at.
-        func storiesVanished() {
+        func storiesVanished(hidden: Bool) {
             guard let page = self.page else {
                 return
             }
-            if self.storiesPull.storiesVanished(offset: page.listView.offset) {
+            let scrollToTop = self.storiesPull.storiesVanished(offset: page.listView.offset, hidden: hidden)
+            if scrollToTop || hidden {
                 self.applyStoriesPull(listView: page.listView)
+            }
+            if scrollToTop {
                 page.scrollToTop()
             }
         }
@@ -402,6 +406,10 @@ final class ChatListV2ScreenComponent: Component {
         }
 
         /// The current page.
+        var jerkgramListCanvas: UIView? {
+            return (self.inlinePage ?? self.page)?.listView.coreList
+        }
+
         private var page: ChatListV2PageView? {
             guard let component = self.component else {
                 return nil
@@ -631,6 +639,7 @@ final class ChatListV2ScreenComponent: Component {
                 }
             }
             self.pages[id] = page
+            JerkgramAmbientPlane.invalidate()
             self.pagesContainer.addSubview(page)
             if case .all = id {
                 self.rootPreloadItems.set(page.preloadItems.get())
@@ -702,6 +711,7 @@ final class ChatListV2ScreenComponent: Component {
                 return
             }
             let previous = explicitPrevious ?? self.page
+            previous?.data.interactionHost.interaction?.closeRevealedOptions()
             if let bake = self.headerHost?.bake, bake.isBaked, let previous {
                 bake.end(at: chatListV2HeaderInput(previous.listView.offset))
             }
@@ -830,6 +840,7 @@ final class ChatListV2ScreenComponent: Component {
             }
             if let previous = self.inlinePage {
                 self.inlinePage = nil
+                JerkgramAmbientPlane.invalidate()
                 self.departingInlinePage = previous
                 previous.setIsShown(false)
                 previous.selectionRecognizer.cancel()
@@ -874,6 +885,7 @@ final class ChatListV2ScreenComponent: Component {
                 self.insertSubview(page, aboveSubview: self.pagesContainer)
                 page.frame = CGRect(origin: CGPoint(x: size.width, y: 0.0), size: size)
                 self.inlinePage = page
+                JerkgramAmbientPlane.invalidate()
                 page.setIsShown(self.isShown)
                 self.inlineFraction = 1.0
                 self.inlineAwaitsPinnedFraction = true
@@ -930,6 +942,8 @@ final class ChatListV2ScreenComponent: Component {
                 return
             }
             switch recognizer.state {
+            case .began:
+                inlinePage.data.interactionHost.interaction?.closeRevealedOptions()
             case .changed:
                 let translation = recognizer.translation(in: self).x
                 self.inlineFraction = 1.0 - max(0.0, min(1.0, translation / inlinePage.bounds.width))
@@ -1065,9 +1079,10 @@ final class ChatListV2ScreenComponent: Component {
                 storyPostingAvailable: screen.isStoryPostingAvailable,
                 hasActiveCall: component.context.sharedContext.callManager?.hasActiveCall ?? false
             )
-            let hasLiveStream = canOpenStoryCamera && screen.chatListHeaderView()?.storyPeerListView()?.isLiveStreaming == true
+            let hasLiveStream = canOpenStoryCamera && screen.hasLiveStoryStream
             switch recognizer.state {
             case .began:
+                self.page?.data.interactionHost.interaction?.closeRevealedOptions()
                 screen.dismissAllUndoControllers()
                 self.pagerFractionOffset = 0.0
                 let presentedFraction = self.page?.layer.presentation().flatMap { $0.frame.minX / size.width } ?? 0.0
@@ -1465,7 +1480,7 @@ final class ChatListV2ScreenComponent: Component {
             }
             var allowed = false
             var overscrollSelectedId: EnginePeer.Id?
-            if let headerView = self.headerHost?.headerView, let componentView = headerView.headerContent.view as? ChatListHeaderComponent.View, let storyPeerListView = componentView.storyPeerListView() {
+            if component.shared.storiesShown, let headerView = self.headerHost?.headerView, let componentView = headerView.headerContent.view as? ChatListHeaderComponent.View, let storyPeerListView = componentView.storyPeerListView() {
                 overscrollSelectedId = storyPeerListView.overscrollSelectedId
                 allowed = storyPeerListView.overscrollHiddenChatItemsAllowed
             }

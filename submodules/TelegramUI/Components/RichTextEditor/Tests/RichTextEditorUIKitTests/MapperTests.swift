@@ -7,6 +7,40 @@ import RichTextEditorCore
 final class MapperTests: XCTestCase {
     private let mapper = AttributedStringMapper()
 
+    func testLogicalSizeSurvivesFontSubstitutionAndRepeatedRebuilds() {
+        for sheet in [StyleSheet.default, .tableCells] {
+            let mapper = AttributedStringMapper(styleSheet: sheet)
+            for size: Double in [15, 17, 19.5] {
+                var run = CharacterAttributes(fontSize: size)
+                for pass in 0..<32 {
+                    var attrs = mapper.attributes(for: run, style: .body)
+                    let face = UIFont.systemFont(ofSize: CGFloat(size) * (pass.isMultiple(of: 2) ? 0.92 : 1.07))
+                    attrs.setEditorFont(face, size: CGFloat(size))
+                    let value = NSAttributedString(string: "Текст مرحبا", attributes: attrs)
+                    let rebuilt = mapper.runs(from: value, style: .body)
+                    XCTAssertEqual(rebuilt.count, 1)
+                    guard let next = rebuilt.first else { return }
+                    run = next.attributes
+                    XCTAssertEqual(run.fontSize, size)
+                }
+            }
+        }
+    }
+
+    func testRegularFaceWithItalicIntentAndExternalRTF() throws {
+        let regular = UIFont.systemFont(ofSize: 13)
+        let attrs: [NSAttributedString.Key: Any] = [.font: regular, .rtItalic: true, .rtLogicalFontSize: NSNumber(value: 15)]
+        XCTAssertTrue(mapper.characterAttributes(from: attrs).italic)
+        XCTAssertFalse(mapper.characterAttributes(from: attrs, style: .pullQuote).italic)
+        let external = NSAttributedString(string: "Text", attributes: [.font: UIFont.italicSystemFont(ofSize: 13)])
+        let data = try external.data(from: NSRange(location: 0, length: external.length),
+                                     documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+        let imported = try NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil)
+        let model = try XCTUnwrap(mapper.runs(from: imported, style: .body).first)
+        XCTAssertTrue(model.attributes.italic)
+        XCTAssertEqual(model.attributes.fontSize, 13)
+    }
+
     private func formulaRenderResult(size: CGSize = CGSize(width: 28.0, height: 12.0)) -> RichTextFormulaRenderResult {
         let image = UIGraphicsImageRenderer(size: size).image { _ in }
         return RichTextFormulaRenderResult(image: image, size: size, ascent: 9.0, descent: 3.0)

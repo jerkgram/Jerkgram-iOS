@@ -1,5 +1,4 @@
 import Foundation
-import Postbox
 import UIKit
 import AsyncDisplayKit
 import TelegramCore
@@ -32,16 +31,15 @@ func chatInputFormulaRenderResult(context: RichTextFormulaRenderContext) -> Rich
     )
 }
 
-private func configureJerkgramLocalTagsPanel(_ panel: ChatMessageSelectionInputPanelNode, state: ChatPresentationInterfaceState, context: AccountContext, interaction: ChatControllerInteraction?) {
-    let strings = JerkgramSavedTagsStrings(state.strings)
-    panel.localTagsTitle = strings.title
-    panel.localTagsCaption = strings.text("Local", "Лок.")
-    if JerkgramLocalPremiumPolicy.savedTagsEnabled(accountPeerId: context.account.peerId.toInt64()), state.chatLocation.peerId == context.account.peerId, state.subject != .scheduledMessages {
-        panel.localTagsAction = { ids in
-            jerkgramPresentSavedTagsController(context: context, selectedMessageIds: ids)
-        }
-    } else {
+private func configureJerkgramLocalTagsPanel(_ panel: ChatMessageSelectionInputPanelNode, state: ChatPresentationInterfaceState, context: AccountContext, interaction: ChatPanelInterfaceInteraction?) {
+    guard !context.isPremium, !state.isPremium, state.supportsLocalSavedTags, context.account.jerkgramOptions.localFeature(.savedTags) else {
         panel.localTagsAction = nil
+        return
+    }
+    let generation = context.account.jerkgramOptions.tagsGeneration
+    panel.localTagsAction = { [weak interaction] ids, reaction, success in
+        guard let controller = interaction?.chatController() as? ChatControllerImpl, controller.usesLocalSavedTagPicker else { return }
+        controller.applyLocalReactionTag(reaction, ids: ids, toggle: true, generation: generation, success: success)
     }
 }
 
@@ -49,15 +47,15 @@ func inputPanelForChatPresentationIntefaceState(_ chatPresentationInterfaceState
     if let renderedPeer = chatPresentationInterfaceState.renderedPeer, renderedPeer.peer?.restrictionText(platform: "ios", contentSettings: context.currentContentSettings.with { $0 }) != nil {
         return (nil, nil)
     }
-    if jerkgramIsRetainedExcludedChat(chatPresentationInterfaceState.renderedPeer?.peer) && chatPresentationInterfaceState.interfaceState.selectionState == nil {
-        if let panel = currentPanel as? JerkgramExcludedChatInputPanelNode { return (panel, nil) }
-        let panel = JerkgramExcludedChatInputPanelNode()
-        return (panel, nil)
-    }
     if chatPresentationInterfaceState.isNotAccessible && !canJoinInaccessibleCommunityChat(chatPresentationInterfaceState) {
         return (nil, nil)
     }
 
+    if jerkgramIsRetainedExcludedChat(chatPresentationInterfaceState.renderedPeer?.peer)
+        && chatPresentationInterfaceState.interfaceState.selectionState == nil {
+        if let panel = currentPanel as? JerkgramExcludedChatInputPanelNode { return (panel, nil) }
+        return (JerkgramExcludedChatInputPanelNode(), nil)
+    }
     if chatPresentationInterfaceState.focusedPollAddOptionMessageId != nil {
         return (nil, nil)
     }
@@ -95,12 +93,12 @@ func inputPanelForChatPresentationIntefaceState(_ chatPresentationInterfaceState
                 currentPanel.selectedMessages = selectionState.selectedIds
                 currentPanel.chatControllerInteraction = chatControllerInteraction
                 currentPanel.interfaceInteraction = interfaceInteraction
-                configureJerkgramLocalTagsPanel(currentPanel, state: chatPresentationInterfaceState, context: context, interaction: chatControllerInteraction)
+                configureJerkgramLocalTagsPanel(currentPanel, state: chatPresentationInterfaceState, context: context, interaction: interfaceInteraction)
                 currentPanel.updateTheme(theme: chatPresentationInterfaceState.theme)
                 selectionPanel = currentPanel
             } else {
                 let panel = ChatMessageSelectionInputPanelNode(theme: chatPresentationInterfaceState.theme, strings: chatPresentationInterfaceState.strings)
-                configureJerkgramLocalTagsPanel(panel, state: chatPresentationInterfaceState, context: context, interaction: chatControllerInteraction)
+                configureJerkgramLocalTagsPanel(panel, state: chatPresentationInterfaceState, context: context, interaction: interfaceInteraction)
                 panel.context = context
                 panel.selectedMessages = selectionState.selectedIds
                 panel.chatControllerInteraction = chatControllerInteraction
@@ -152,12 +150,12 @@ func inputPanelForChatPresentationIntefaceState(_ chatPresentationInterfaceState
                 currentPanel.selectedMessages = selectionState.selectedIds
                 currentPanel.chatControllerInteraction = chatControllerInteraction
                 currentPanel.interfaceInteraction = interfaceInteraction
-                configureJerkgramLocalTagsPanel(currentPanel, state: chatPresentationInterfaceState, context: context, interaction: chatControllerInteraction)
+                configureJerkgramLocalTagsPanel(currentPanel, state: chatPresentationInterfaceState, context: context, interaction: interfaceInteraction)
                 currentPanel.updateTheme(theme: chatPresentationInterfaceState.theme)
                 return (currentPanel, nil)
             } else {
                 let panel = ChatMessageSelectionInputPanelNode(theme: chatPresentationInterfaceState.theme, strings: chatPresentationInterfaceState.strings)
-                configureJerkgramLocalTagsPanel(panel, state: chatPresentationInterfaceState, context: context, interaction: chatControllerInteraction)
+                configureJerkgramLocalTagsPanel(panel, state: chatPresentationInterfaceState, context: context, interaction: interfaceInteraction)
                 panel.context = context
                 panel.selectedMessages = selectionState.selectedIds
                 panel.chatControllerInteraction = chatControllerInteraction

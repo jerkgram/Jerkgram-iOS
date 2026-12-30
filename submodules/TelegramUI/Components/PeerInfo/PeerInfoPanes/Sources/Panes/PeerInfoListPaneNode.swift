@@ -6,6 +6,8 @@ import SwiftSignalKit
 import TelegramPresentationData
 import PresentationDataUtils
 import AccountContext
+import JerkgramTide
+import class MediaPlaybackHeaderPanelComponent.MusicTabAccessory
 import ContextUI
 import PhotoResources
 import TelegramUIPreferences
@@ -20,6 +22,10 @@ import PeerInfoVisualMediaPaneNode
 import ChatMessageItemView
 import PeerInfoPaneNode
 
+func peerInfoListGlassColor(dark: Bool) -> UIColor {
+    return UIColor(white: dark ? 0.0 : 1.0, alpha: dark ? 0.26 : 0.18)
+}
+
 public final class PeerInfoListPaneNode: ASDisplayNode, PeerInfoPaneNode {
     private let context: AccountContext
     private let peerId: EnginePeer.Id
@@ -30,10 +36,10 @@ public final class PeerInfoListPaneNode: ASDisplayNode, PeerInfoPaneNode {
     
     public weak var parentController: ViewController?
     
-    private var ghostBaseGlassEnabled: Bool
-    private var jerkgramVisualRevision: UInt64 = 0
-    private var ghostBaseGlassMaterialIsDark: Bool?
-    private let glassBackgroundView: UIView
+    private var jerkgramGlassEnabled: Bool
+    private var jerkgramAllowsBlur = false
+    private var jerkgramGlassMaterialIsDark: Bool?
+    private var glassBackgroundView: UIView?
     private let listNode: ChatHistoryListNode
     
     private var currentParams: (size: CGSize, topInset: CGFloat, sideInset: CGFloat, bottomInset: CGFloat, deviceMetrics: DeviceMetrics, visibleHeight: CGFloat, isScrollingLockedAtTop: Bool, expandProgress: CGFloat, navigationHeight: CGFloat, presentationData: PresentationData)?
@@ -59,6 +65,10 @@ public final class PeerInfoListPaneNode: ASDisplayNode, PeerInfoPaneNode {
     
     private var playlistStateAndType: (SharedMediaPlaylistItem, SharedMediaPlaylistItem?, SharedMediaPlaylistItem?, MusicPlaybackSettingsOrder, MediaManagerPlayerType, Account)?
     private var playlistLocation: SharedMediaPlaylistLocation?
+    private var musicHeader: MusicTabAccessory?
+    var isCurrentMusicPane: Bool = false {
+        didSet { self.musicHeader?.setPaneCurrent(self.isCurrentMusicPane) }
+    }
     private var mediaAccessoryPanelContainer: PassthroughContainerNode
     private var mediaAccessoryPanel: (MediaNavigationAccessoryPanel, MediaManagerPlayerType)?
     private var dismissingPanel: ASDisplayNode?
@@ -73,11 +83,9 @@ public final class PeerInfoListPaneNode: ASDisplayNode, PeerInfoPaneNode {
         return 0.0
     }
     
-    public init(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil, chatControllerInteraction: ChatControllerInteraction, peerId: EnginePeer.Id, chatLocation: ChatLocation, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>, tagMask: EngineMessage.Tags, ghostBaseGlassEnabled: Bool = false) {
+    public init(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil, chatControllerInteraction: ChatControllerInteraction, peerId: EnginePeer.Id, chatLocation: ChatLocation, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>, tagMask: EngineMessage.Tags, jerkgramGlassEnabled: Bool = false) {
         self.context = context
-        self.ghostBaseGlassEnabled = ghostBaseGlassEnabled
-        self.glassBackgroundView = UIView()
-        self.glassBackgroundView.clipsToBounds = true
+        self.jerkgramGlassEnabled = jerkgramGlassEnabled
         self.peerId = peerId
         self.chatLocation = chatLocation
         self.chatLocationContextHolder = chatLocationContextHolder
@@ -99,7 +107,6 @@ public final class PeerInfoListPaneNode: ASDisplayNode, PeerInfoPaneNode {
         super.init()
         
         self.listNode.preloadPages = true
-        self.view.addSubview(self.glassBackgroundView)
         self.addSubnode(self.listNode)
         self.addSubnode(self.mediaAccessoryPanelContainer)
         
@@ -143,7 +150,8 @@ public final class PeerInfoListPaneNode: ASDisplayNode, PeerInfoPaneNode {
                 guard let strongSelf = self else {
                     return
                 }
-                if !arePlaylistItemsEqual(strongSelf.playlistStateAndType?.0, playlistStateAndType?.1.item) ||
+                if strongSelf.playlistStateAndType?.5 !== playlistStateAndType?.0 ||
+                    !arePlaylistItemsEqual(strongSelf.playlistStateAndType?.0, playlistStateAndType?.1.item) ||
                     !arePlaylistItemsEqual(strongSelf.playlistStateAndType?.1, playlistStateAndType?.1.previousItem) ||
                     !arePlaylistItemsEqual(strongSelf.playlistStateAndType?.2, playlistStateAndType?.1.nextItem) ||
                     strongSelf.playlistStateAndType?.3 != playlistStateAndType?.1.order || strongSelf.playlistStateAndType?.4 != playlistStateAndType?.2 {
@@ -212,94 +220,96 @@ public final class PeerInfoListPaneNode: ASDisplayNode, PeerInfoPaneNode {
         }
     }
     
-    public func updateJerkgramVisualState(glassEnabled: Bool, revision: UInt64) {
-        guard self.ghostBaseGlassEnabled != glassEnabled || self.jerkgramVisualRevision != revision else {
+    public func updateJerkgramVisualState(glassEnabled: Bool, allowsBlur: Bool) {
+        guard self.jerkgramGlassEnabled != glassEnabled || self.jerkgramAllowsBlur != allowsBlur else {
             return
         }
-        self.ghostBaseGlassEnabled = glassEnabled
-        self.jerkgramVisualRevision = revision
-        self.ghostBaseGlassMaterialIsDark = nil
+        self.jerkgramGlassEnabled = glassEnabled
+        self.jerkgramAllowsBlur = allowsBlur
+        self.jerkgramGlassMaterialIsDark = nil
+        if !glassEnabled {
+            self.glassBackgroundView?.removeFromSuperview()
+            self.glassBackgroundView = nil
+        } else if !allowsBlur {
+            self.glassBackgroundView?.subviews.first?.removeFromSuperview()
+        }
     }
 
     public func update(size: CGSize, topInset: CGFloat, sideInset: CGFloat, bottomInset: CGFloat, deviceMetrics: DeviceMetrics, visibleHeight: CGFloat, isScrollingLockedAtTop: Bool, expandProgress: CGFloat, navigationHeight: CGFloat, presentationData: PresentationData, synchronous: Bool, transition: ContainedViewLayoutTransition) {
         self.currentParams = (size, topInset, sideInset, bottomInset, deviceMetrics, visibleHeight, isScrollingLockedAtTop, expandProgress, navigationHeight, presentationData)
-        // Links already owns a luminance-aware row surface. Never place its
-        // variable-height results inside a viewport-height plate.
-        if self.ghostBaseGlassEnabled && !self.jerkgramLinksReadabilityEnabled {
-            let frame = CGRect(x: sideInset + 16.0, y: topInset, width: max(1.0, size.width - (sideInset + 16.0) * 2.0), height: max(1.0, size.height - topInset - bottomInset))
-            transition.updateFrame(view: self.glassBackgroundView, frame: frame)
-            self.glassBackgroundView.backgroundColor = UIColor(
-                white: presentationData.theme.overallDarkAppearance ? 0.0 : 1.0,
-                alpha: presentationData.theme.overallDarkAppearance ? 0.26 : 0.18
-            )
-            self.glassBackgroundView.layer.cornerRadius = 16.0
-            self.glassBackgroundView.layer.borderWidth = 0.5
-            self.glassBackgroundView.layer.borderColor = presentationData.theme.list.itemPlainSeparatorColor
-                .withAlphaComponent(presentationData.theme.overallDarkAppearance ? 0.30 : 0.20).cgColor
-            self.glassBackgroundView.isHidden = false
-            self.listNode.backgroundColor = .clear
-        } else if !self.jerkgramLinksReadabilityEnabled {
-            self.glassBackgroundView.isHidden = true
-            transition.updateFrame(view: self.glassBackgroundView, frame: self.jerkgramLinksReadabilityEnabled ? .zero : self.glassBackgroundView.frame)
-        }
-
-        // The Links pane itself must remain transparent. A pane-sized color
-        // layer darkens the whole profile; the material belongs only behind
-        // the loaded Links list, exactly like Groups in Common.
         if self.jerkgramLinksReadabilityEnabled {
-            self.backgroundColor = self.ghostBaseGlassEnabled ? .clear : presentationData.theme.list.blocksBackgroundColor
-            self.listNode.backgroundColor = self.ghostBaseGlassEnabled ? .clear : presentationData.theme.list.blocksBackgroundColor
-            if self.ghostBaseGlassEnabled {
-                let effectView: UIVisualEffectView
-                if let current = self.glassBackgroundView.subviews.first as? UIVisualEffectView {
-                    effectView = current
-                } else {
-                    let created = UIVisualEffectView()
-                    created.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                    self.glassBackgroundView.addSubview(created)
-                    effectView = created
+            let background: UIColor = self.jerkgramGlassEnabled ? .clear : presentationData.theme.list.blocksBackgroundColor
+            self.backgroundColor = background
+            self.listNode.backgroundColor = background
+        }
+        if self.jerkgramGlassEnabled {
+            let glass: UIView
+            if let mounted = self.glassBackgroundView {
+                glass = mounted
+            } else {
+                glass = UIView()
+                glass.isUserInteractionEnabled = false
+                glass.clipsToBounds = true
+                glass.layer.cornerRadius = 16.0
+                glass.layer.borderWidth = 0.5
+                self.view.insertSubview(glass, at: 0)
+                self.glassBackgroundView = glass
+            }
+            let dark = presentationData.theme.overallDarkAppearance
+            glass.layer.borderColor = presentationData.theme.list.itemPlainSeparatorColor.withAlphaComponent(dark ? 0.30 : 0.20).cgColor
+            let frame: CGRect
+            if self.jerkgramLinksReadabilityEnabled {
+                // In 203 the link rows own their fill. The leading strip is
+                // one point high regardless of the viewport or row count.
+                var offset: CGFloat = -100.0
+                if case let .known(top) = self.listNode.visibleContentOffset() {
+                    offset = max(-100.0, -CGFloat(top) + self.listNode.insets.top)
                 }
-                if GhostBaseGlassStyle.allowsMaterial {
-                    let isDark = presentationData.theme.overallDarkAppearance
-                    if self.ghostBaseGlassMaterialIsDark != isDark || effectView.effect == nil {
-                        self.ghostBaseGlassMaterialIsDark = isDark
-                        JerkgramWave1Instrumentation.add("materialEffectCreations")
-                        effectView.effect = UIBlurEffect(style: isDark ? .systemMaterialDark : .systemMaterialLight)
+                frame = CGRect(x: sideInset + 16.0, y: offset,
+                    width: max(1.0, self.listNode.bounds.width - (sideInset + 16.0) * 2.0), height: 1.0)
+                if self.jerkgramAllowsBlur {
+                    if self.jerkgramGlassMaterialIsDark != dark {
+                        self.jerkgramGlassMaterialIsDark = dark
+                        let effect = (glass.subviews.first as? UIVisualEffectView) ?? UIVisualEffectView(effect: nil)
+                        effect.effect = UIBlurEffect(style: dark ? .systemMaterialDark : .systemMaterialLight)
+                        effect.frame = glass.bounds
+                        effect.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                        if effect.superview == nil { glass.addSubview(effect) }
                     }
                 } else {
-                    self.ghostBaseGlassMaterialIsDark = nil
-                    effectView.effect = nil
+                    self.jerkgramGlassMaterialIsDark = nil
+                    glass.subviews.first?.removeFromSuperview()
                 }
-                effectView.frame = self.glassBackgroundView.bounds
-
-                var distanceToTop: CGFloat = -100.0
-                if case let .known(topOffset) = self.listNode.visibleContentOffset() {
-                    distanceToTop = -CGFloat(topOffset) + self.listNode.insets.top
-                }
-                distanceToTop = max(-100.0, distanceToTop)
-                let linksFrame = CGRect(
-                    x: sideInset + 16.0,
-                    y: distanceToTop,
-                    width: max(1.0, self.listNode.bounds.size.width - (sideInset + 16.0) * 2.0),
-                    // This owner sits behind *every* ChatHistory cell; it cannot
-                    // be used as a per-link glass card. Keeping it visible turns
-                    // a variable-length list into one giant dark rectangle.
-                    height: 1.0
-                )
-                transition.updateFrame(view: self.glassBackgroundView, frame: linksFrame)
-                self.glassBackgroundView.layer.cornerRadius = 16.0
-                self.glassBackgroundView.layer.borderWidth = 0.5
-                self.glassBackgroundView.layer.borderColor = presentationData.theme.list.itemPlainSeparatorColor.withAlphaComponent(presentationData.theme.overallDarkAppearance ? 0.30 : 0.20).cgColor
-                self.glassBackgroundView.isHidden = false
             } else {
-                self.glassBackgroundView.isHidden = true
-                self.ghostBaseGlassMaterialIsDark = nil
-                (self.glassBackgroundView.subviews.first as? UIVisualEffectView)?.effect = nil
+                self.listNode.backgroundColor = .clear
+                frame = CGRect(x: sideInset + 16.0, y: topInset, width: max(1.0, size.width - (sideInset + 16.0) * 2.0),
+                    height: max(1.0, size.height - topInset - bottomInset))
+                glass.backgroundColor = peerInfoListGlassColor(dark: dark)
             }
+            transition.updateFrame(view: glass, frame: frame)
         }
-        
+
+        if self.musicHeader != nil || self.playlistStateAndType != nil {
+            self.musicHeader = MusicTabAccessory.header(self.musicHeader, in: self.mediaAccessoryPanelContainer.view,
+                context: self.context, source: self.playlistStateAndType.map { ($0.0, $0.4, $0.5) }, embedded: false, changed: { [weak self] in
+                    guard let self, let (size, topInset, sideInset, bottomInset, deviceMetrics, visibleHeight, isScrollingLockedAtTop, expandProgress, navigationHeight, presentationData) = self.currentParams else { return }
+                    self.update(size: size, topInset: topInset, sideInset: sideInset, bottomInset: bottomInset, deviceMetrics: deviceMetrics, visibleHeight: visibleHeight, isScrollingLockedAtTop: isScrollingLockedAtTop, expandProgress: expandProgress, navigationHeight: navigationHeight, presentationData: presentationData, synchronous: true, transition: .immediate)
+                })
+        }
+        transition.updateFrame(node: self.mediaAccessoryPanelContainer, frame: CGRect(origin: CGPoint(x: 0.0, y: topInset), size: CGSize(width: size.width, height: self.musicHeader?.isAvailable == true ? 56.0 : MediaNavigationAccessoryHeaderNode.minimizedHeight)))
         var topPanelHeight: CGFloat = 0.0
-        if let (item, previousItem, nextItem, order, type, _) = self.playlistStateAndType {
+        if let musicHeader = self.musicHeader, musicHeader.isAvailable {
+            self.playlistPreloadDisposable?.dispose()
+            self.playlistPreloadDisposable = nil
+            self.dismissingPanel?.removeFromSupernode()
+            self.dismissingPanel = nil
+            self.mediaAccessoryPanel?.0.removeFromSupernode()
+            self.mediaAccessoryPanel = nil
+            topPanelHeight = floor(56.0 * expandProgress)
+            musicHeader.layoutHeader(frame: CGRect(x: sideInset + 14.0, y: topPanelHeight - 52.0,
+                width: max(0.0, size.width - sideInset - sideInset - 28.0), height: 48.0),
+                visible: visibleHeight > topInset && topPanelHeight > 0.0, current: self.isCurrentMusicPane, transition: transition)
+        } else if let (item, previousItem, nextItem, order, type, _) = self.playlistStateAndType {
             let panelHeight = MediaNavigationAccessoryHeaderNode.minimizedHeight
             topPanelHeight = floor(panelHeight * expandProgress)
             let panelFrame = CGRect(origin: CGPoint(x: 0.0, y: topPanelHeight - panelHeight), size: CGSize(width: size.width, height: panelHeight))
@@ -462,63 +472,87 @@ public final class PeerInfoListPaneNode: ASDisplayNode, PeerInfoPaneNode {
                     guard let strongSelf = self, let _ = strongSelf.chatControllerInteraction.navigationController(), let (state, _, _, order, type, account) = strongSelf.playlistStateAndType else {
                         return
                     }
-                    if let id = state.id as? PeerMessagesMediaPlaylistItemId, let playlistLocation = strongSelf.playlistLocation as? PeerMessagesPlaylistLocation, case let .messages(chatLocation, _, _) = playlistLocation {
-                        if type == .music {
-                            let signal = strongSelf.context.sharedContext.messageFromPreloadedChatHistoryViewForLocation(id: id.messageId, location: ChatHistoryLocationInput(content: .InitialSearch(subject: MessageHistoryInitialSearchSubject(location: .id(id.messageId)), count: 60, highlight: true, setupReply: false), id: 0), context: strongSelf.context, chatLocation: .peer(id: id.messageId.peerId), subject: nil, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>(value: nil), tag: .tag(EngineMessage.Tags.music))
-                            
-                            var cancelImpl: (() -> Void)?
-                            let presentationData = strongSelf.context.sharedContext.currentPresentationData.with { $0 }
-                            let progressSignal = Signal<Never, NoError> { subscriber in
-                                let controller = OverlayStatusController(theme: presentationData.theme, type: .loading(cancelled: {
-                                    cancelImpl?()
-                                }))
-                                self?.chatControllerInteraction.presentController(controller, nil)
-                                return ActionDisposable { [weak controller] in
-                                    Queue.mainQueue().async() {
-                                        controller?.dismiss()
+                    let native = { [weak self] in
+                        guard let strongSelf = self, let current = strongSelf.playlistStateAndType,
+                              current.5 === account, current.0.id.isEqual(to: state.id),
+                              TideHeader.sameMusicItem(current.0, state) else { return }
+                        if let id = state.id as? PeerMessagesMediaPlaylistItemId, let playlistLocation = strongSelf.playlistLocation as? PeerMessagesPlaylistLocation, case let .messages(chatLocation, _, _) = playlistLocation {
+                            if type == .music {
+                                let signal = strongSelf.context.sharedContext.messageFromPreloadedChatHistoryViewForLocation(id: id.messageId, location: ChatHistoryLocationInput(content: .InitialSearch(subject: MessageHistoryInitialSearchSubject(location: .id(id.messageId)), count: 60, highlight: true, setupReply: false), id: 0), context: strongSelf.context, chatLocation: .peer(id: id.messageId.peerId), subject: nil, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>(value: nil), tag: .tag(EngineMessage.Tags.music))
+
+                                var cancelImpl: (() -> Void)?
+                                let presentationData = strongSelf.context.sharedContext.currentPresentationData.with { $0 }
+                                let progressSignal = Signal<Never, NoError> { subscriber in
+                                    let controller = OverlayStatusController(theme: presentationData.theme, type: .loading(cancelled: {
+                                        cancelImpl?()
+                                    }))
+                                    self?.chatControllerInteraction.presentController(controller, nil)
+                                    return ActionDisposable { [weak controller] in
+                                        Queue.mainQueue().async() {
+                                            controller?.dismiss()
+                                        }
                                     }
                                 }
-                            }
-                            |> runOn(Queue.mainQueue())
-                            |> delay(0.15, queue: Queue.mainQueue())
-                            let progressDisposable = MetaDisposable()
-                            var progressStarted = false
-                            strongSelf.playlistPreloadDisposable?.dispose()
-                            strongSelf.playlistPreloadDisposable = (signal
-                            |> afterDisposed {
-                                Queue.mainQueue().async {
-                                    progressDisposable.dispose()
-                                }
-                            }
-                            |> deliverOnMainQueue).startStandalone(next: { index in
-                                guard let strongSelf = self else {
-                                    return
-                                }
-                                if let _ = index.0 {
-                                    let controllerContext: AccountContext
-                                    if account.id == strongSelf.context.account.id {
-                                        controllerContext = strongSelf.context
-                                    } else {
-                                        controllerContext = strongSelf.context.sharedContext.makeTempAccountContext(account: account)
-                                    }
-                                    let controller = strongSelf.context.sharedContext.makeOverlayAudioPlayerController(context: controllerContext, chatLocation: chatLocation, type: type, initialMessageId: id.messageId, initialOrder: order, playlistLocation: nil, parentNavigationController: strongSelf.chatControllerInteraction.navigationController())
-                                    strongSelf.view.window?.endEditing(true)
-                                    strongSelf.chatControllerInteraction.presentController(controller, nil)
-                                } else if index.1 {
-                                    if !progressStarted {
-                                        progressStarted = true
-                                        progressDisposable.set(progressSignal.startStandalone())
+                                |> runOn(Queue.mainQueue())
+                                |> delay(0.15, queue: Queue.mainQueue())
+                                let progressDisposable = MetaDisposable()
+                                var progressStarted = false
+                                strongSelf.playlistPreloadDisposable?.dispose()
+                                strongSelf.playlistPreloadDisposable = (signal
+                                |> afterDisposed {
+                                    Queue.mainQueue().async {
+                                        progressDisposable.dispose()
                                     }
                                 }
-                            }, completed: {
-                            })
-                            cancelImpl = {
-                                self?.playlistPreloadDisposable?.dispose()
+                                |> deliverOnMainQueue).startStandalone(next: { index in
+                                    guard let strongSelf = self else {
+                                        return
+                                    }
+                                    guard !JerkgramMusicPlayer.isEnabled, !TideHeader.hasPresentedPlayer, let current = strongSelf.playlistStateAndType,
+                                          current.5 === account, current.0.id.isEqual(to: state.id),
+                                          TideHeader.sameMusicItem(current.0, state) else { return }
+                                    if let _ = index.0 {
+                                        let controllerContext: AccountContext
+                                        if account.id == strongSelf.context.account.id {
+                                            controllerContext = strongSelf.context
+                                        } else {
+                                            controllerContext = strongSelf.context.sharedContext.makeTempAccountContext(account: account)
+                                        }
+                                        let controller = strongSelf.context.sharedContext.makeOverlayAudioPlayerController(context: controllerContext, chatLocation: chatLocation, type: type, initialMessageId: id.messageId, initialOrder: order, playlistLocation: nil, parentNavigationController: strongSelf.chatControllerInteraction.navigationController())
+                                        strongSelf.view.window?.endEditing(true)
+                                        strongSelf.chatControllerInteraction.presentController(controller, nil)
+                                    } else if index.1 {
+                                        if !progressStarted {
+                                            progressStarted = true
+                                            progressDisposable.set(progressSignal.startStandalone())
+                                        }
+                                    }
+                                }, completed: {
+                                })
+                                cancelImpl = {
+                                    self?.playlistPreloadDisposable?.dispose()
+                                }
+                            } else {
+                                strongSelf.context.sharedContext.navigateToChat(accountId: strongSelf.context.account.id, peerId: id.messageId.peerId, messageId: id.messageId)
                             }
-                        } else {
-                            strongSelf.context.sharedContext.navigateToChat(accountId: strongSelf.context.account.id, peerId: id.messageId.peerId, messageId: id.messageId)
                         }
                     }
+                    guard TideHeader.supports(type, item: state) else {
+                        native()
+                        return
+                    }
+                    guard account === strongSelf.context.account else {
+                        if !JerkgramMusicPlayer.isEnabled { native() }
+                        return
+                    }
+                    strongSelf.playlistPreloadDisposable?.dispose()
+                    strongSelf.playlistPreloadDisposable = nil
+                    let window = strongSelf.view.window
+                    TideHeader.presentMusic(context: strongSelf.context, item: state, in: window, isCurrent: { [weak self, weak window] in
+                        guard let self, let window, self.view.window === window,
+                              let current = self.playlistStateAndType else { return false }
+                        return current.5 === account && TideHeader.sameMusicItem(current.0, state)
+                    }, native: native)
                 }
                 mediaAccessoryPanel.frame = panelFrame
                 if let dismissingPanel = self.dismissingPanel {
@@ -556,8 +590,6 @@ public final class PeerInfoListPaneNode: ASDisplayNode, PeerInfoPaneNode {
                 }
             })
         }
-        
-        transition.updateFrame(node: self.mediaAccessoryPanelContainer, frame: CGRect(origin: CGPoint(x: 0.0, y: topInset), size: CGSize(width: size.width, height: MediaNavigationAccessoryHeaderNode.minimizedHeight)))
         
         transition.updateFrame(node: self.listNode, frame: CGRect(origin: CGPoint(), size: size))
         let (duration, curve) = listViewAnimationDurationAndCurve(transition: transition)

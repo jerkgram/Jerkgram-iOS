@@ -234,7 +234,9 @@ extension ProfileSnapshot {
         }
         self.hasVerification = cachedUserData?.verification != nil
         self.isHiddenStatus = data.status?.isHiddenStatus ?? false
-        self.walletBalanceNano = cachedUserData?.walletCard?.balance
+        let localGram = isMyProfile && user.id == context.account.peerId ? data.localGramBalance(for: context) : nil
+        self.walletBalanceNano = localGram ?? cachedUserData?.walletCard?.balance
+        self.walletBalanceExact = localGram != nil
         self.isSuspiciousPeer = cachedUserData?.isSuspiciousPeer ?? false
         self.hasHiddenCommunityPrefix = hasHiddenCommunityPrefix
         self.emojiStatusFileId = badges.emojiStatusFileId

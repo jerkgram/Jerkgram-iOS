@@ -855,7 +855,7 @@ final class ContextControllerExtractedPresentationNode: ASDisplayNode, ContextCo
         var contentTopInset: CGFloat = topInset
         var removedReactionContextNode: ReactionContextNode?
         
-        if let reactionItems = self.actionsStackNode.topReactionItems, !reactionItems.reactionItems.isEmpty, let controller = self.getController() as? ContextControllerImpl {
+        if let reactionItems = self.actionsStackNode.topReactionItems, reactionItems.localTagUpdates != nil || !reactionItems.reactionItems.isEmpty, let controller = self.getController() as? ContextControllerImpl {
             let reactionContextNode: ReactionContextNode
             if let current = self.reactionContextNode {
                 reactionContextNode = current
@@ -876,6 +876,7 @@ final class ContextControllerExtractedPresentationNode: ASDisplayNode, ContextCo
                     reactionsLocked: reactionItems.reactionsLocked,
                     alwaysAllowPremiumReactions: reactionItems.alwaysAllowPremiumReactions,
                     allPresetReactionsAreAvailable: reactionItems.allPresetReactionsAreAvailable,
+                    localTagUpdates: reactionItems.localTagUpdates,
                     getEmojiContent: reactionItems.getEmojiContent,
                     isExpandedUpdated: { [weak self] transition in
                         guard let strongSelf = self else {
@@ -918,7 +919,7 @@ final class ContextControllerExtractedPresentationNode: ASDisplayNode, ContextCo
                         return
                     }
                     
-                    if let reactionItems = strongSelf.actionsStackNode.topReactionItems, !reactionItems.reactionItems.isEmpty {
+                    if let reactionItems = strongSelf.actionsStackNode.topReactionItems, reactionItems.localTagUpdates != nil || !reactionItems.reactionItems.isEmpty {
                         if reactionItems.allPresetReactionsAreAvailable {
                             controller.premiumReactionsSelected?()
                             return

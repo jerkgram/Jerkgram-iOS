@@ -43,7 +43,7 @@ private func renderLastAnimationFrame(path: String, size: CGSize) -> UIImage? {
 public final class GiftItemComponent: Component {
     public enum Style {
         case glass
-        case ghostBase
+        case jerkgram
         case legacy
     }
     
@@ -612,7 +612,7 @@ public final class GiftItemComponent: Component {
                 }
                 iconSize = CGSize(width: 88.0, height: 88.0)
                 switch component.style {
-                case .glass, .ghostBase:
+                case .glass, .jerkgram:
                     cornerRadius = 16.0
                 case .legacy:
                     cornerRadius = 10.0
@@ -622,7 +622,7 @@ public final class GiftItemComponent: Component {
                 let side = floor(88.0 * availableSize.height / 116.0)
                 iconSize = CGSize(width: side, height: side)
                 switch component.style {
-                case .glass, .ghostBase:
+                case .glass, .jerkgram:
                     cornerRadius = 16.0
                 case .legacy:
                     cornerRadius = 10.0
@@ -635,7 +635,7 @@ public final class GiftItemComponent: Component {
                 size = CGSize(width: availableSize.width, height: availableSize.width)
                 iconSize = CGSize(width: floor(size.width * 0.7), height: floor(size.width * 0.7))
                 switch component.style {
-                case .glass, .ghostBase:
+                case .glass, .jerkgram:
                     cornerRadius = 16.0
                 case .legacy:
                     cornerRadius = 10.0
@@ -676,7 +676,7 @@ public final class GiftItemComponent: Component {
             
             self.backgroundLayer.cornerRadius = cornerRadius
             // Cells stay lightweight: no live blur, lens, transform or shadow per item.
-            if case .glass = component.style, GhostBaseGlassStyle.isEnabled {
+            if case .glass = component.style, component.context.jerkgramGlass.current {
                 self.backgroundLayer.borderWidth = UIScreenPixel
                 self.backgroundLayer.borderColor = (component.theme.overallDarkAppearance ? UIColor.white.withAlphaComponent(0.14) : UIColor.white.withAlphaComponent(0.34)).cgColor
             } else {
@@ -1567,27 +1567,27 @@ public final class GiftItemComponent: Component {
             // A translucent V2 profile tile uses its existing rounded backing.
             // The native coloured glass effect has its own material over that backing.
             let usesTranslucentProfileBacking: Bool
-            if case .ghostBase = component.style {
+            if case .jerkgram = component.style {
                 usesTranslucentProfileBacking = component.glassBackground
             } else {
                 usesTranslucentProfileBacking = false
             }
             if usesTranslucentProfileBacking {
                 if let backgroundColor, let secondBackgroundColor {
-                    setBackground(secondBackgroundColor.mixedWith(backgroundColor, alpha: 0.35).withAlphaComponent(GhostBaseGlassStyle.usesReducedEffects ? 0.86 : 0.54))
+                    setBackground(secondBackgroundColor.mixedWith(backgroundColor, alpha: 0.35).withAlphaComponent((UIAccessibility.isReduceTransparencyEnabled || ProcessInfo.processInfo.isLowPowerModeEnabled) ? 0.86 : 0.54))
                 } else {
                     let isDark = component.theme.overallDarkAppearance
                     setBackground(UIColor(white: isDark ? 0.0 : 1.0, alpha: isDark ? 0.42 : 0.34))
                 }
             } else if component.glassBackground {
                 setBackground(.clear)
-            } else if case .glass = component.style, GhostBaseGlassStyle.isEnabled {
+            } else if case .glass = component.style, component.context.jerkgramGlass.current {
                 if let backgroundColor, let _ = secondBackgroundColor {
-                    setBackground(backgroundColor.withAlphaComponent(GhostBaseGlassStyle.usesReducedEffects ? 0.86 : 0.54))
+                    setBackground(backgroundColor.withAlphaComponent((UIAccessibility.isReduceTransparencyEnabled || ProcessInfo.processInfo.isLowPowerModeEnabled) ? 0.86 : 0.54))
                 } else if ![.buttonIcon, .tableIcon].contains(component.mode) {
                     // Theme-derived neutral surface. Never inherit a stale peer tint.
                     let base = component.theme.list.itemBlocksBackgroundColor
-                    setBackground(base.withAlphaComponent(GhostBaseGlassStyle.usesReducedEffects ? 0.92 : 0.58))
+                    setBackground(base.withAlphaComponent((UIAccessibility.isReduceTransparencyEnabled || ProcessInfo.processInfo.isLowPowerModeEnabled) ? 0.92 : 0.58))
                 }
             } else if let backgroundColor, let _ = secondBackgroundColor {
                 setBackground(backgroundColor)
@@ -1598,7 +1598,7 @@ public final class GiftItemComponent: Component {
                     setBackground(component.theme.list.itemModalBlocksBackgroundColor)
                 } else {
                     switch component.style {
-                    case .ghostBase:
+                    case .jerkgram:
                         //
                         // No per-card blur and no shared masked blur.
                         // A stable translucent scrim keeps text readable
@@ -1886,7 +1886,7 @@ public final class GiftItemComponent: Component {
                 
                 var cornerRadius: CGFloat
                 switch component.style {
-                case .glass, .ghostBase:
+                case .glass, .jerkgram:
                     cornerRadius = 14.0
                 case .legacy:
                     cornerRadius = 6.0

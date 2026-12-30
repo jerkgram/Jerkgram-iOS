@@ -573,6 +573,7 @@ func updateChatPresentationInterfaceStateImpl(
             dateTimeFormat: selfController.presentationData.dateTimeFormat,
             nameDisplayOrder: selfController.presentationData.nameDisplayOrder,
             content: chatTitleContent,
+            isSelectionTitle: selfController.contentData?.state.selectionTitle != nil,
             labelsWithoutGlass: !selfController.presentationData.chatBubbleCorners.bubbleMode,
             leadingIcon: leadingIcon,
             transition: titleTransition,

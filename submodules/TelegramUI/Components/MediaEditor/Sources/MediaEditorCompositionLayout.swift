@@ -33,7 +33,18 @@ private func mediaEditorCompositionTail(dimensions: CGSize, outputDimensions: CG
         let scaledCropRect = mediaEditorNonStoryScaledCropRect(values: values, dimensions: dimensions)
         transform = transform.concatenating(CGAffineTransformMakeTranslation(-scaledCropRect.minX, -scaledCropRect.minY))
         cropSize = scaledCropRect.size
+        if values.jgRoundTrack != nil && values.cropMirroring {
+            // The gallery mirrors the selected square (including drawing
+            // and entities), not the full source before the crop.
+            transform = transform.concatenating(CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: cropSize.width, ty: 0))
+        }
         let roundedSize = mediaEditorCompositionRoundedSize(cropSize)
+        if values.jgRoundTrack != nil && cropSize.width > 0 {
+            // Avoid an uncovered fractional pixel on the upper/right edge.
+            let scale = roundedSize.width / cropSize.width
+            transform = transform.concatenating(CGAffineTransformMakeScale(scale, scale))
+            cropSize = roundedSize
+        }
         if let orientation = values.cropOrientation, orientation != .up {
             let orientationTransform = mediaEditorOrientationTransform(orientation, size: roundedSize)
             transform = transform.concatenating(orientationTransform)
@@ -91,7 +102,7 @@ func mediaEditorCompositionScene(
     if !(values.isStory || values.isSticker || values.isAvatar || values.isCover) {
         let initialScale = dimensions.width / inputWidth
         var horizontalScale = initialScale
-        if values.cropMirroring {
+        if values.jgRoundTrack?.mirrored ?? values.cropMirroring {
             horizontalScale *= -1.0
         }
         mediaTransform = mediaTransform.concatenating(CGAffineTransformMakeScale(horizontalScale, initialScale))

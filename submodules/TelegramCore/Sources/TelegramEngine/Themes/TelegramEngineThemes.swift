@@ -9,6 +9,15 @@ public extension TelegramEngine {
             self.account = account
         }
 
+        /// Observe the account manager's current themes and later updates
+        /// without turning an empty cache into a refresh request.
+        public func observeCachedChatThemes(accountManager: AccountManager<TelegramAccountManagerTypes>) -> Signal<[TelegramTheme], NoError> {
+            return accountManager.sharedData(keys: [SharedDataKeys.chatThemes])
+            |> map { view in
+                view.entries[SharedDataKeys.chatThemes]?.get(ChatThemes.self)?.chatThemes ?? []
+            }
+        }
+
         public func getChatThemes(accountManager: AccountManager<TelegramAccountManagerTypes>, forceUpdate: Bool = false, onlyCached: Bool = false) -> Signal<[TelegramTheme], NoError> {
             return _internal_getChatThemes(accountManager: accountManager, network: self.account.network, forceUpdate: forceUpdate, onlyCached: onlyCached)
         }

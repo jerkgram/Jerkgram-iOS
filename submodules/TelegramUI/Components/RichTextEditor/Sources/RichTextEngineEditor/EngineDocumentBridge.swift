@@ -142,7 +142,7 @@ public struct EngineDocumentBridge {
 
     /// The face the prompt is drawn in — bold + italic caption, matching the author line itself.
     internal static func authorPromptFont(styleSheet: StyleSheet) -> UIFont {
-        let base = UIFont.systemFont(ofSize: styleSheet.metrics.caption.size)
+        let base = FontResolver.interfaceFont(ofSize: styleSheet.metrics.caption.size)
         let traits = base.fontDescriptor.symbolicTraits.union([.traitBold, .traitItalic])
         guard let descriptor = base.fontDescriptor.withSymbolicTraits(traits) else { return base }
         return UIFont(descriptor: descriptor, size: base.pointSize)
@@ -564,9 +564,7 @@ public struct EngineDocumentBridge {
                 run.text = formula
             }
             if let size = run.attributes.fontSize {
-                var ambient = run.attributes
-                ambient.fontSize = nil
-                if abs(mapper.styleSheet.font(for: style, attributes: ambient).pointSize - CGFloat(size)) < 0.01 {
+                if abs(mapper.styleSheet.metrics.spec(for: style).size - CGFloat(size)) < 0.01 {
                     run.attributes.fontSize = nil
                 }
             }
@@ -749,6 +747,7 @@ public struct EngineDocumentBridge {
     /// as drift against a fallback face that cannot carry it.
     internal static func withCarriedTraitsOnFallbackFaces(_ source: NSAttributedString) -> NSAttributedString {
         var faces: [(NSRange, UIFont)] = []
+        var missingTraits: [(NSRange, UIFontDescriptor.SymbolicTraits)] = []
         source.enumerateAttributes(in: NSRange(location: 0, length: source.length), options: []) { attributes, range, _ in
             guard let font = attributes[.font] as? UIFont,
                   let base = attributes[NSAttributedString.Key.IDInlineTextBaseFontAttributeName] as? UIFont else { return }
@@ -787,12 +786,20 @@ public struct EngineDocumentBridge {
                 guard !missing.isEmpty else { return }
                 traits = baseTraits.subtracting(emphasis).union(rendered).union(missing)
             }
-            guard let descriptor = base.fontDescriptor.withSymbolicTraits(traits) else { return }
-            faces.append((range, UIFont(descriptor: descriptor, size: font.pointSize)))
+            let resolved = base.fontDescriptor.withSymbolicTraits(traits).map { UIFont(descriptor: $0, size: font.pointSize) }
+            if let resolved { faces.append((range, resolved)) }
+            // Imported regular-only faces may be unable to realize an engine
+            // marker. Preserve that intent in this read-back copy only.
+            let missing = carried.subtracting((resolved ?? font).fontDescriptor.symbolicTraits)
+            if !missing.isEmpty { missingTraits.append((range, missing)) }
         }
-        guard !faces.isEmpty else { return source }
+        guard !faces.isEmpty || !missingTraits.isEmpty else { return source }
         let result = NSMutableAttributedString(attributedString: source)
         for (range, face) in faces { result.addAttribute(.font, value: face, range: range) }
+        for (range, traits) in missingTraits {
+            if traits.contains(.traitItalic) { result.addAttribute(.rtItalic, value: true, range: range) }
+            if traits.contains(.traitBold) { result.addAttribute(.rtBold, value: true, range: range) }
+        }
         return result
     }
 
@@ -1108,7 +1115,9 @@ public struct EngineDocumentBridge {
             // user's marker away from text whose slant was never theirs.
             let baseIsItalic = (attributes[.IDInlineTextBaseFontAttributeName] as? UIFont)?
                 .fontDescriptor.symbolicTraits.contains(.traitItalic) ?? false
-            if traits.contains(.traitItalic), !baseIsItalic { added[.IDInlineTextItalicAttributeName] = true }
+            if (attributes[.rtItalic] as? Bool) ?? traits.contains(.traitItalic), !baseIsItalic {
+                added[.IDInlineTextItalicAttributeName] = true
+            }
             // Nothing renders a link underlined, so an underline on a linked run is the user's and
             // carries the marker like any other (`withLinkUnderlines` reads it back).
             if ((attributes[.underlineStyle] as? Int) ?? 0) != 0 {
@@ -1148,6 +1157,7 @@ public struct EngineDocumentBridge {
         // is what keeps the system "Bold Text" setting from leaking bold into the model. The engine
         // keeps that face in lockstep with its marker, so the fallback reads the engine's answer.
         result.removeAttribute(.rtBold, range: NSRange(location: 0, length: result.length))
+        result.removeAttribute(.rtItalic, range: NSRange(location: 0, length: result.length))
     }
 
     /// A code block's language line: bold sans at the BODY size, lowercased — the same derivation
@@ -1443,11 +1453,11 @@ public struct EngineDocumentBridge {
     private static func languageLine(text: String, using mapper: AttributedStringMapper) -> NSAttributedString {
         let size = mapper.styleSheet.metrics.body.size
         return Self.engineReadable(NSAttributedString(string: oneLineText(text), attributes: [
-            .font: UIFont.systemFont(ofSize: size, weight: .semibold),
+            .font: FontResolver.interfaceFont(ofSize: size, weight: .semibold),
             .foregroundColor: mapper.theme.primaryText,
             .paragraphStyle: mapper.styleSheet.paragraphStyle(for: .body, attributes: ParagraphAttributes()),
             NSAttributedString.Key.IDInlineTextBaseFontAttributeName:
-                UIFont.systemFont(ofSize: size, weight: .semibold),
+                FontResolver.interfaceFont(ofSize: size, weight: .semibold),
         ]))
     }
 

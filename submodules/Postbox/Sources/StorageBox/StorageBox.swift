@@ -936,58 +936,65 @@ public final class StorageBox {
                 
                 self.valueBox.begin()
                 
-                var scannedIds: [Data: Data] = [:]
-                
-                self.valueBox.scan(self.hashIdToInfoTable, values: { key, value in
-                    let info = ItemInfo(buffer: value)
-                    if !contentTypes.contains(info.contentType) {
-                        return true
-                    }
-                    scannedIds[key.getData(0, length: 16)] = info.id
-                    return true
-                })
-                
-                for id in includeIds {
-                    scannedIds[md5Hash(id).data] = id
-                }
-                
-                let excludeIds = Set(excludeIds)
-                
-                if let peerId = peerId {
-                    var filteredHashIds: [Data] = []
-                    self.valueBox.scan(self.idToReferenceTable, keys: { key in
-                        let id = key.getData(0, length: 16)
-                        guard let realId = scannedIds[id] else {
-                            return true
-                        }
-                        if excludeIds.contains(realId) {
-                            return true
-                        }
-                        
-                        let itemPeerId = key.getInt64(16)
-                        
-                        if itemPeerId == peerId {
-                            filteredHashIds.append(id)
-                        }
-                        
-                        return true
-                    })
-                    for hashId in filteredHashIds {
-                        if let id = scannedIds[hashId] {
-                            self.internalRemove(hashId: hashId)
+                let excluded = Set(excludeIds)
+                if contentTypes.isEmpty, let peerId {
+                    // A frozen ID selection needs no global scan. Check the
+                    // actual reference and the full resource ID before removal.
+                    let prefix = ValueBoxKey(length: 16 + 8)
+                    let infoKey = ValueBoxKey(length: 16)
+                    prefix.setInt64(16, value: peerId)
+                    for id in Set(includeIds) where !excluded.contains(id) {
+                        let hash = md5Hash(id).data
+                        prefix.setData(0, value: hash)
+                        infoKey.setData(0, value: hash)
+                        guard let value = self.valueBox.get(self.hashIdToInfoTable, key: infoKey),
+                              ItemInfo(buffer: value).id == id else { continue }
+                        var referenced = false
+                        self.valueBox.range(self.idToReferenceTable, start: prefix, end: prefix.successor, keys: { key in
+                            referenced = key.getInt64(16) == peerId && key.getData(0, length: 16) == hash
+                            return false
+                        }, limit: 1)
+                        if referenced {
+                            self.internalRemove(hashId: hash)
                             resultIds.append(id)
                         }
                     }
                 } else {
-                    for (hashId, id) in scannedIds {
-                        if excludeIds.contains(id) {
-                            continue
+                    var scannedIds: [Data: Data] = [:]
+                    if !contentTypes.isEmpty {
+                        self.valueBox.scan(self.hashIdToInfoTable, values: { key, value in
+                            let info = ItemInfo(buffer: value)
+                            if contentTypes.contains(info.contentType) {
+                                scannedIds[key.getData(0, length: 16)] = info.id
+                            }
+                            return true
+                        })
+                    }
+                    for id in includeIds { scannedIds[md5Hash(id).data] = id }
+                    if let peerId {
+                        var filteredHashIds = Set<Data>()
+                        self.valueBox.scan(self.idToReferenceTable, keys: { key in
+                            guard key.getInt64(16) == peerId else { return true }
+                            let id = key.getData(0, length: 16)
+                            if let realId = scannedIds[id], !excluded.contains(realId) {
+                                filteredHashIds.insert(id)
+                            }
+                            return true
+                        })
+                        for hashId in filteredHashIds {
+                            if let id = scannedIds[hashId] {
+                                self.internalRemove(hashId: hashId)
+                                resultIds.append(id)
+                            }
                         }
-                        self.internalRemove(hashId: hashId)
-                        resultIds.append(id)
+                    } else {
+                        for (hashId, id) in scannedIds where !excluded.contains(id) {
+                            self.internalRemove(hashId: hashId)
+                            resultIds.append(id)
+                        }
                     }
                 }
-                
+
                 self.valueBox.commit()
                 
                 self.incrementalUpdateTotalSize()

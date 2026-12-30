@@ -116,11 +116,8 @@ final class ProfileMyProfileHandler: ProfileActionHandler {
                 let _ = context.engine.accountData.updatePersonalChannel(personalChannel: mappedChannel).startStandalone()
                 environment.toast(.actionSucceeded(title: nil, text: toastText, cancel: nil, destructive: false))
             })
-            if let controller = environment.controller {
-                picker.jerkgramSettingsBackdropProvider = { [weak controller] existing in
-                    return controller?.makeJerkgramPersonalChannelBackdrop(existing: existing)
-                }
-                picker.jerkgramSettingsScope = true
+            if let controller = environment.controller, let surface = picker.jerkgramSettingsSurface {
+                controller.configurePersonalChannelBackground(surface)
             }
             environment.push(picker)
         })

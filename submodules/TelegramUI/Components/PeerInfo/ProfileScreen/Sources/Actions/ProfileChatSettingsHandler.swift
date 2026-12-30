@@ -10,6 +10,7 @@ import TelegramNotices
 import AlertComponent
 import ChatTimerScreen
 import ProfileModel
+import PresentationDataUtils
 
 /// The chat's own settings from the More menu (report I §3, items 7, 8, 10): auto-delete, sharing, clearing the history.
 /// Ported from today's `setAutoremove`, `openAutoremove`, the sharing item and `openChatWithClearedHistory`.
@@ -34,6 +35,12 @@ final class ProfileChatSettingsHandler: ProfileActionHandler {
             } else {
                 self.enableSharing()
             }
+        case .retainAndRevokeHistory:
+            let environment = self.environment
+            guard let peer = environment.userPeer, peer.id == environment.chatPeerId else { return true }
+            retainedConversationAction(context: environment.context, peer: peer, peerName: peer.compactDisplayTitle, present: { [weak environment] screen in
+                environment?.present(screen, in: .window(.root))
+            }, finish: {})?.action()
         case let .clearHistory(forEveryone):
             self.openChatWithClearedHistory(type: forEveryone ? .forEveryone : .forLocalPeer)
         default:

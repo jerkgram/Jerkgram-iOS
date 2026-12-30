@@ -132,12 +132,6 @@ import UIKitRuntimeUtils
 import ChatHistoryListViewBackend
 import PeerInfoCommon
 
-
-private func ghostBaseV10NSaveSourcePeerId(_ peerId: EnginePeer.Id, source: String) {
-    // Retired source-peer diagnostics; no persistence on chat entry.
-}
-
-
 extension ChatControllerImpl {
     func reloadChatLocation(chatLocation: ChatLocation, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>, historyNode: ChatHistoryListNodeImpl, apply: @escaping ((ContainedViewLayoutTransition?) -> Void) -> Void) {
         self.contentDataReady.set(false)
@@ -152,7 +146,8 @@ extension ChatControllerImpl {
             return ChatControllerImpl.ContentData.Configuration(
                 subject: presentationInterfaceState.subject,
                 selectionState: presentationInterfaceState.interfaceState.selectionState,
-                reportReason: presentationInterfaceState.reportReason
+                reportReason: presentationInterfaceState.reportReason,
+                strings: presentationInterfaceState.strings
             )
         }
         |> distinctUntilChanged
@@ -875,7 +870,6 @@ extension ChatControllerImpl {
         }
         
         if let peerId = self.chatLocation.peerId {
-            ghostBaseV10NSaveSourcePeerId(peerId, source: "ChatControllerLoadDisplayNode")
             self.chatThemePromise.set(self.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.ChatTheme(id: peerId)))
             let chatWallpaper = self.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Wallpaper(id: peerId))
             |> take(1)
@@ -1421,9 +1415,11 @@ extension ChatControllerImpl {
         
         self.chatDisplayNode.navigateButtons.mentionsPressed = { [weak self] in
             if let strongSelf = self, strongSelf.isNodeLoaded, let peerId = strongSelf.chatLocation.peerId {
-                let signal = strongSelf.context.engine.messages.earliestUnseenPersonalMentionMessage(peerId: peerId, threadId: strongSelf.chatLocation.threadId)
+                let visibility = groupJumpVisibility(strongSelf.context)
+                let signal = strongSelf.context.engine.messages.earliestUnseenPersonalMentionMessage(peerId: peerId, threadId: strongSelf.chatLocation.threadId, visibility: visibility)
                 strongSelf.navigationActionDisposable.set((signal |> deliverOnMainQueue).startStrict(next: { result in
                     if let strongSelf = self {
+                        guard visibility == groupJumpVisibility(strongSelf.context) else { return }
                         switch result {
                             case let .result(messageId):
                                 if let messageId = messageId {
@@ -1478,9 +1474,11 @@ extension ChatControllerImpl {
         
         self.chatDisplayNode.navigateButtons.reactionsPressed = { [weak self] in
             if let strongSelf = self, strongSelf.isNodeLoaded, let peerId = strongSelf.chatLocation.peerId {
-                let signal = strongSelf.context.engine.messages.earliestUnseenPersonalReactionMessage(peerId: peerId, threadId: strongSelf.chatLocation.threadId)
+                let visibility = groupJumpVisibility(strongSelf.context)
+                let signal = strongSelf.context.engine.messages.earliestUnseenPersonalReactionMessage(peerId: peerId, threadId: strongSelf.chatLocation.threadId, visibility: visibility)
                 strongSelf.navigationActionDisposable.set((signal |> deliverOnMainQueue).startStrict(next: { result in
                     if let strongSelf = self {
+                        guard visibility == groupJumpVisibility(strongSelf.context) else { return }
                         switch result {
                             case let .result(messageId):
                                 if let messageId = messageId {
@@ -1545,9 +1543,11 @@ extension ChatControllerImpl {
         
         self.chatDisplayNode.navigateButtons.pollVotesPressed = { [weak self] in
             if let strongSelf = self, strongSelf.isNodeLoaded, let peerId = strongSelf.chatLocation.peerId {
-                let signal = strongSelf.context.engine.messages.earliestUnseenPollVoteMessage(peerId: peerId, threadId: strongSelf.chatLocation.threadId)
+                let visibility = groupJumpVisibility(strongSelf.context)
+                let signal = strongSelf.context.engine.messages.earliestUnseenPollVoteMessage(peerId: peerId, threadId: strongSelf.chatLocation.threadId, visibility: visibility)
                 strongSelf.navigationActionDisposable.set((signal |> deliverOnMainQueue).startStrict(next: { result in
                     if let strongSelf = self {
+                        guard visibility == groupJumpVisibility(strongSelf.context) else { return }
                         switch result {
                             case let .result(messageId):
                                 if let messageId = messageId {
@@ -1787,7 +1787,7 @@ extension ChatControllerImpl {
                                 if actions.options.intersection([.deleteLocally, .deleteGlobally]).isEmpty {
                                     strongSelf.presentClearCacheSuggestion()
                                 } else {
-                                    strongSelf.presentDeleteMessageOptions(messageIds: messageIds, options: actions.options, contextController: nil, sourceView: sourceView, completion: { _ in })
+                                    strongSelf.presentDeleteMessageOptions(messageIds: messageIds, options: actions.options, localHistoryIds: actions.localHistoryIds, contextController: nil, sourceView: sourceView, completion: { _ in })
                                 }
                             }
                         }
@@ -1884,7 +1884,7 @@ extension ChatControllerImpl {
                     return
                 }
                 
-                if actions.options.contains(.deleteGlobally), let message = messages.first(where: { message in message.attributes.contains(where: { $0 is PublishedSuggestedPostMessageAttribute }) }), let attribute = message.attributes.first(where: { $0 is PublishedSuggestedPostMessageAttribute }) as? PublishedSuggestedPostMessageAttribute, message.timestamp > Int32(Date().timeIntervalSince1970) - 60 * 60 * 24 {
+                if actions.localHistoryIds.isEmpty, actions.options.contains(.deleteGlobally), let message = messages.first(where: { message in message.attributes.contains(where: { $0 is PublishedSuggestedPostMessageAttribute }) }), let attribute = message.attributes.first(where: { $0 is PublishedSuggestedPostMessageAttribute }) as? PublishedSuggestedPostMessageAttribute, message.timestamp > Int32(Date().timeIntervalSince1970) - 60 * 60 * 24 {
                     let commit = { [weak self] in
                         guard let self else {
                             return
@@ -1949,7 +1949,7 @@ extension ChatControllerImpl {
                     if isAction && (actions.options == .deleteGlobally || actions.options == .deleteLocally) {
                         let _ = self.context.engine.messages.deleteMessagesInteractively(messageIds: Array(messageIds), type: actions.options == .deleteLocally ? .forLocalPeer : .forEveryone).startStandalone()
                         completion(.dismissWithoutContent)
-                    } else if (messages.first?.flags.isSending ?? false) {
+                    } else if actions.localHistoryIds.isEmpty, messages.first?.flags.isSending == true {
                         let _ = self.context.engine.messages.deleteMessagesInteractively(messageIds: Array(messageIds), type: .forEveryone, deleteAllInGroup: true).startStandalone()
                         completion(.dismissWithoutContent)
                     } else {
@@ -1964,20 +1964,20 @@ extension ChatControllerImpl {
                                     break
                                 }
                             }
-                            self.presentDeleteMessageOptions(messageIds: messageIds, options: isScheduled ? [.deleteLocally] : actions.options, contextController: contextController, completion: completion)
+                            self.presentDeleteMessageOptions(messageIds: messageIds, options: isScheduled ? [.deleteLocally] : actions.options, localHistoryIds: actions.localHistoryIds, contextController: contextController, completion: completion)
                         }
                     }
                 }
             }))
-        }, forwardSelectedMessages: { [weak self] in
+        }, forwardSelectedMessages: { [weak self] options in
             if let strongSelf = self {
+                if options?.hideNames == true && strongSelf.presentAccountFrozenInfoIfNeeded(delay: true) {
+                    return
+                }
                 strongSelf.commitPurposefulAction()
                 if let forwardMessageIdsSet = strongSelf.presentationInterfaceState.interfaceState.selectionState?.selectedIds {
                     let forwardMessageIds = Array(forwardMessageIdsSet).sorted()
-                    strongSelf.forwardMessages(
-                        messageIds: forwardMessageIds,
-                        options: strongSelf.presentationInterfaceState.interfaceState.forwardOptionsState
-                    )
+                    strongSelf.forwardMessages(messageIds: forwardMessageIds, options: options)
                 }
             }
         }, forwardCurrentForwardMessages: { [weak self] in
@@ -2140,7 +2140,7 @@ extension ChatControllerImpl {
                     }
                 }
                 
-                let text = trimChatInputText(convertMarkdownToAttributes(expandedInputStateAttributedString(editMessage.inputState.inputText)))
+                let text = trimChatInputText(convertMarkdownToAttributes(expandedInputStateAttributedString(editMessage.inputState.inputText), enabled: strongSelf.context.account.jerkgramOptions.parsesMarkdown))
 
                 let content = editMessage.inputState.content
                 // A media message's caption is text + entities only (`chatComposerEditRoute`): content only a rich
@@ -5041,45 +5041,6 @@ extension ChatControllerImpl {
         self.displayNodeDidLoad()
     }
     
-
-private func jerkgramBuild135VisibleUnreadCount(
-    account: Account,
-    peerId: EnginePeer.Id?,
-    stockCount: Int
-) -> Signal<Int, NoError> {
-    guard stockCount > 0, let peerId else {
-        return .single(stockCount)
-    }
-    return account.postbox.transaction { transaction -> Int in
-        guard let chatPeer = transaction.getPeer(peerId),
-              JerkgramBlockedReactionPolicy.isGroupChat(chatPeer),
-              JerkgramBlockedReactionPolicy.hideBlockedMessages(accountPeerId: account.peerId) else {
-            return stockCount
-        }
-        let requestedCount = min(512, max(64, stockCount + 32))
-        let historyView = transaction.getMessagesHistoryViewState(
-            input: .single(peerId: peerId, threadId: nil),
-            ignoreMessagesInTimestampRange: nil,
-            ignoreMessageIds: Set(),
-            count: requestedCount,
-            clipHoles: true,
-            anchor: .upperBound,
-            namespaces: .just(Set([Namespaces.Message.Cloud]))
-        )
-        var hiddenUnreadCount = 0
-        for entry in historyView.entries where !entry.isRead && entry.message.flags.contains(.Incoming) {
-            if JerkgramBlockedReactionPolicy.isMessageHidden(
-                accountPeerId: account.peerId,
-                chatPeer: chatPeer,
-                message: entry.message
-            ) {
-                hiddenUnreadCount += 1
-            }
-        }
-        return max(0, stockCount - hiddenUnreadCount)
-    }
-}
-
     func setupChatHistoryNode(historyNode: ChatHistoryListNodeImpl) {
         historyNode.feedRecommendationVisit = self.feedRecommendationVisit
         self.historyStateDisposable?.dispose()
@@ -5102,20 +5063,23 @@ private func jerkgramBuild135VisibleUnreadCount(
             let peerId = self.chatLocation.peerId
             if let subject = self.subject, case .scheduledMessages = subject {
             } else {
-                let throttledUnreadCountSignal = combineLatest(
-                    self.context.chatLocationUnreadCount(for: self.chatLocation, contextHolder: self.chatLocationContextHolder),
-                    JerkgramBlockedReactionPolicy.presentationUpdates
-                )
-                |> mapToSignal { [weak self] count, _ -> Signal<Int, NoError> in
-                    guard let self else {
-                        return .single(count)
+                let nativeCount = self.context.chatLocationUnreadCount(for: self.chatLocation, contextHolder: self.chatLocationContextHolder)
+                let visibleCount: Signal<Int, NoError>
+                if let peerId, JerkgramAuthorRules.supports(peerId) {
+                    let engine = self.context.engine
+                    let thread = self.chatLocation.threadId
+                    let settings = (self.context as? JerkgramGroupVisibilityProviding)?.jerkgramGroupVisibility
+                    let hide = (settings?.changes ?? .single(.none)) |> map { $0.messages } |> distinctUntilChanged
+                    let hidden = JerkgramAuthorRules.hidden(account: self.context.account, chatId: peerId)
+                    visibleCount = combineLatest(nativeCount, hide, hidden)
+                    |> mapToSignal { count, hide, authors -> Signal<Int, NoError> in
+                        guard (hide && peerId.namespace != Namespaces.Peer.CloudUser) || !authors.isEmpty else { return .single(count) }
+                        return engine.visibleGroupUnreadCount(peerId: peerId, threadId: thread, count: count, hideBlocked: hide, hidden: authors)
                     }
-                    return jerkgramBuild135VisibleUnreadCount(
-                        account: self.context.account,
-                        peerId: self.chatLocation.peerId,
-                        stockCount: count
-                    )
+                } else {
+                    visibleCount = nativeCount
                 }
+                let throttledUnreadCountSignal = visibleCount
                 |> mapToThrottled { value -> Signal<Int, NoError> in
                     return .single(value) |> then(.complete() |> delay(0.2, queue: Queue.mainQueue()))
                 }
@@ -5835,4 +5799,9 @@ extension ChatControllerImpl {
             return nil
         }))
     }
+}
+
+private func groupJumpVisibility(_ context: AccountContext) -> GroupJumpVisibility {
+    guard let settings = (context as? JerkgramGroupVisibilityProviding)?.jerkgramGroupVisibility.current else { return .all }
+    return GroupJumpVisibility(hideMessages: settings.messages, hideReactions: settings.reactions)
 }

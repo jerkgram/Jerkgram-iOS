@@ -26,11 +26,18 @@ final class MessageTranscriberTests: XCTestCase {
         configure(&configuration)
         let transcriber = MessageTranscriber(store: store ?? DictationModelStore(locations: DictationModelStoreTests.embeddedLocations()), routing: {
             SpeechRouting(packs: TestResources.allPacks, downloaded: [], candidates: ["en", "ru"], systemLanguages: [], siblingRule: false)
-        }, prepare: { need, progress in
+        }, prepare: { need, progress, completion in
             needsLock.lock()
             needs.append(need)
             needsLock.unlock()
-            return prepare?(need, progress) ?? true
+            if let prepare {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    completion(prepare(need, progress))
+                }
+            } else {
+                completion(true)
+            }
+            return {}
         }, configuration: configuration, log: { line in
             queue.async {
                 run.logs.append(line)

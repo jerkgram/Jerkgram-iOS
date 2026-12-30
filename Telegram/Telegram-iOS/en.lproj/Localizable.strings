@@ -7910,6 +7910,7 @@ Sorry for the inconvenience.";
 "Message.AudioTranscription.ErrorLanguage" = "%@ can't be transcribed on this phone yet.";
 "Message.AudioTranscription.ErrorLanguageUnknown" = "This language can't be transcribed on this phone yet.";
 "Message.AudioTranscription.ErrorOnDevice" = "Couldn't transcribe this on your phone.";
+"Message.AudioTranscription.Interrupted" = "Transcription interrupted";
 
 "WebApp.SelectChat" = "Select Chat";
 

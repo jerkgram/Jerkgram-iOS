@@ -110,7 +110,7 @@ final class StickerPackEmojisItem: GridItem {
     }
 }
 
-private let textFont = Font.regular(20.0)
+private var textFont: UIFont { Font.regular(20.0) }
 
 final class StickerPackEmojisItemNode: GridItemNode {
     private var item: StickerPackEmojisItem?

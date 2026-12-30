@@ -291,8 +291,6 @@ public final class EmojiStatusSelectionComponent: Component {
 }
 
 public final class EmojiStatusSelectionController: ViewController {
-    // This anchored popup keeps the presenting settings screen visible.
-    override public var jerkgramAcceptsSettingsSurface: Bool { return false }
 
     private final class Node: ViewControllerTracingNode {
         private struct EmojiSearchResult {

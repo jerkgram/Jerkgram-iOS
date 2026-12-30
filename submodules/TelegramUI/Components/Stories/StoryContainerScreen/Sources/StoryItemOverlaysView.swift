@@ -231,9 +231,9 @@ private protocol ItemView: UIView {
 }
 
 final class StoryItemOverlaysView: UIView {
-    static let counterFont: UIFont = {
-        return Font.with(size: 17.0, design: .camera, weight: .semibold, traits: .monospacedNumbers)
-    }()
+    static var counterFont: UIFont {
+        return Font.cameraLabel(size: 17.0, weight: .semibold, traits: .monospacedNumbers)
+    }
     
     private final class ReactionView: HighlightTrackingButton, ItemView {
         private let shadowView: UIImageView
@@ -612,7 +612,7 @@ final class StoryItemOverlaysView: UIView {
             if let current = self.textFont {
                 textFont = current
             } else {
-                textFont = Font.with(size: floorToScreenPixels(size.height * 0.69), design: .camera, weight: .semibold, traits: .monospacedNumbers)
+                textFont = Font.cameraLabel(size: floorToScreenPixels(size.height * 0.69), weight: .semibold, traits: .monospacedNumbers)
                 self.textFont = textFont
             }
             

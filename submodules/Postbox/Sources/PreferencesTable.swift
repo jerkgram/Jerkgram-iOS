@@ -4,6 +4,12 @@ enum PreferencesOperation {
     case update(ValueBoxKey, PreferencesEntry?)
 }
 
+public enum PreferencesEntryLookup {
+    case failed
+    case missing
+    case entry(PreferencesEntry)
+}
+
 private struct CachedEntry {
     let entry: PreferencesEntry?
 }
@@ -37,6 +43,20 @@ final class PreferencesTable: Table {
         }
     }
     
+    // A caller verifying a reservation needs the stored row, not the last
+    // value handed to set(). Honour only changes staged in this transaction.
+    func checkedEntry(key: ValueBoxKey) -> PreferencesEntryLookup {
+        if self.updatedEntryKeys.contains(key) {
+            guard let staged = self.cachedEntries[key] else { return .failed }
+            return staged.entry.map(PreferencesEntryLookup.entry) ?? .missing
+        }
+        guard let database = self.valueBox as? SqliteValueBox else { return .failed }
+        return database.checkedHistoryRead { () -> PreferencesEntryLookup? in
+            guard let buffer = database.get(self.table, key: key) else { return .missing }
+            return .entry(PreferencesEntry(data: buffer.makeData()))
+        } ?? .failed
+    }
+
     func getKeysWithPrefix(keyPrefix: ValueBoxKey) -> [ValueBoxKey] {
         var result: [ValueBoxKey] = []
         
@@ -54,6 +74,12 @@ final class PreferencesTable: Table {
         operations.append(.update(key, value))
     }
     
+    func acceptCommitted(_ operations: [PreferencesOperation]) {
+        for case let .update(key, value) in operations {
+            self.cachedEntries[key] = CachedEntry(entry: value)
+        }
+    }
+
     override func clearMemoryCache() {
         assert(self.updatedEntryKeys.isEmpty)
     }

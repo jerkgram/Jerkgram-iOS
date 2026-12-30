@@ -199,7 +199,7 @@ public final class ChatMessageWidgetBubbleContentNode: ChatMessageBubbleContentN
                 // another unnoticed. Where the chat forbids copying (the widget's text selection's rule), nothing is
                 // copied and the chat says why.
                 let copyAllowed = (!item.associatedData.isCopyProtectionEnabled && !item.message.isCopyProtected()) || item.message.id.peerId.isVerificationCodes
-                    || JerkgramProtectedContentPolicy.allows(.chatCopy, for: item.message)
+                    || JerkgramProtectedContentPolicy.allows(.chatCopy, for: item.message, options: item.context.account.jerkgramOptions)
                 if copyAllowed {
                     UIPasteboard.general.string = text
                     item.controllerInteraction.displayUndo(.copy(text: text))
@@ -837,7 +837,7 @@ public final class ChatMessageWidgetBubbleContentNode: ChatMessageBubbleContentN
         }
         // Copy is the only action, so where the chat forbids copying nothing selects.
         let copyAllowed = (!item.associatedData.isCopyProtectionEnabled && !item.message.isCopyProtected()) || item.message.id.peerId.isVerificationCodes
-            || JerkgramProtectedContentPolicy.allows(.chatCopy, for: item.message)
+            || JerkgramProtectedContentPolicy.allows(.chatCopy, for: item.message, options: item.context.account.jerkgramOptions)
         guard copyAllowed, let text = widgetView.selectableText, !text.isEmpty, let rootNode = item.controllerInteraction.chatControllerNode() else {
             self.tearDownTextSelection(animated: true)
             return

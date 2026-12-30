@@ -515,7 +515,7 @@ private func contentNodeMessagesAndClassesForItem(_ item: ChatMessageItem) -> ([
         }
     }
     
-    if !reactionsAreInline && !hideAllAdditionalInfo, let reactionsAttribute = jerkgramVisibleMessageReactions(accountPeerId: item.context.account.peerId, message: firstMessage), !reactionsAttribute.reactions.isEmpty {
+    if !reactionsAreInline && !hideAllAdditionalInfo, let reactionsAttribute = mergedMessageReactions(attributes: firstMessage.attributes, isTags: firstMessage.areReactionsTags(accountPeerId: item.context.account.peerId)), !reactionsAttribute.reactions.isEmpty {
         if result.last?.1 == ChatMessageTextBubbleContentNode.self {
         } else if item.bubbleStyle == .bubblelessCard && result.last?.1 != ChatMessageCommentFooterContentNode.self {
             // Without bubbles a card keeps its reactions under its outline, as a message without a card does.
@@ -2097,7 +2097,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
         var needsShareButton = false
         var needsSummarizeButton = false
     
-        if incoming, case let .customChatContents(contents) = item.associatedData.subject, case .hashTagSearch = contents.kind, !contents.ghostBaseSuppressSearchJump {
+        if incoming, case let .customChatContents(contents) = item.associatedData.subject, case .hashTagSearch = contents.kind, !contents.suppressesSourceJump {
             needsShareButton = true
         } else if case .pinnedMessages = item.associatedData.subject {
             needsShareButton = true
@@ -2181,7 +2181,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
             }
             
             if (item.associatedData.isCopyProtectionEnabled || item.message.isCopyProtected() || item.message.containsSecretMedia)
-                && !JerkgramProtectedContentPolicy.allows(.chatForward, for: item.message) {
+                && !JerkgramProtectedContentPolicy.allows(.chatForward, for: item.message, options: item.context.account.jerkgramOptions) {
                 if mayHaveSeparateCommentsButton && hasCommentButton(item: item) {
                 } else {
                     needsShareButton = false
@@ -2239,17 +2239,29 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
             needsShareButton = false
         }
 
+        // A round video's side button can open comments. A summary still
+        // needs its own space even when the forwarding arrow is hidden.
+        var reservesSideColumn = needsShareButton && !isSidePanelOpen
+        if item.presentationData.wideChannelPosts, bubbleStyle == .bubble, !isAd, !isPreview,
+           !item.content.isInSelection, case let .peer(peerId) = item.chatLocation, peerId == firstMessage.id.peerId,
+           let channel = firstMessage.peers[peerId] as? TelegramChannel, case .broadcast = channel.info,
+           !item.message.media.contains(where: { ($0 as? TelegramMediaFile)?.isInstantVideo == true }) {
+            needsShareButton = false
+            reservesSideColumn = needsSummarizeButton && !isSidePanelOpen
+            allowFullWidth = true
+        }
+
         var tmpWidth: CGFloat
         if allowFullWidth {
             tmpWidth = baseWidth
-            if (needsShareButton && !isSidePanelOpen) || isAd {
+            if reservesSideColumn || isAd {
                 tmpWidth -= 45.0
             } else {
                 tmpWidth -= 3.0
             }
         } else {
             tmpWidth = layoutConstants.bubble.maximumWidthFill.widthFor(baseWidth)
-            if ((needsShareButton && !isSidePanelOpen) || isAd) && tmpWidth + 32.0 > baseWidth {
+            if (reservesSideColumn || isAd) && tmpWidth + 32.0 > baseWidth {
                 tmpWidth = baseWidth - 32.0
             }
         }
@@ -2264,7 +2276,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
         tmpWidth -= deliveryFailedInset
 
         var maximumContentWidth = floor(tmpWidth - layoutConstants.bubble.edgeInset * 3.0 - layoutConstants.bubble.contentInsets.left - layoutConstants.bubble.contentInsets.right - avatarInset)
-        if (needsShareButton && !isSidePanelOpen) {
+        if reservesSideColumn {
             maximumContentWidth -= 10.0
         }
         
@@ -2687,7 +2699,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
         
         let bubbleReactions: ReactionsMessageAttribute
         if needReactions || forceReactionsOutside {
-            bubbleReactions = jerkgramVisibleMessageReactions(accountPeerId: item.context.account.peerId, message: item.message) ?? ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [], recentPeers: [], topPeers: [])
+            bubbleReactions = mergedMessageReactions(attributes: item.message.attributes, isTags: item.message.areReactionsTags(accountPeerId: item.context.account.peerId)) ?? ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [], recentPeers: [], topPeers: [])
         } else {
             bubbleReactions = ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [], recentPeers: [], topPeers: [])
         }
@@ -6528,12 +6540,12 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
         if strongSelf.bubblelessContextLiftView != nil {
             strongSelf.updateBubblelessContextLiftLayout(backgroundFrame: backgroundFrame, item: item, animation: animation)
         }
-        
-        let ghostBaseDeletedBubbleAlpha: CGFloat = (((item.message.attributes.first(where: { $0 is GhostBaseMessageAttribute }) as? GhostBaseMessageAttribute)?.isDeleted) ?? false) ? 0.55 : 1.0
-        strongSelf.backgroundNode.alpha = ghostBaseDeletedBubbleAlpha
-        strongSelf.backgroundWallpaperNode.alpha = ghostBaseDeletedBubbleAlpha
+
+        let jerkgramDeletedBubbleAlpha: CGFloat = (((item.message.attributes.first(where: { $0 is JerkgramMessageAttribute }) as? JerkgramMessageAttribute)?.isDeleted) ?? false) ? 0.55 : 1.0
+        strongSelf.backgroundNode.alpha = jerkgramDeletedBubbleAlpha
+        strongSelf.backgroundWallpaperNode.alpha = jerkgramDeletedBubbleAlpha
         for contentNode in strongSelf.contentNodes {
-            contentNode.alpha = ghostBaseDeletedBubbleAlpha
+            contentNode.alpha = jerkgramDeletedBubbleAlpha
         }
 
         // Without bubbles the pressed message lifts on a card sized to its content, from the frames laid out above (spec
@@ -6712,6 +6724,9 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
                     case let .optionalAction(f):
                         f()
                     case let .openContextMenu(openContextMenu):
+                        if case .doubleTap = gesture, item.controllerInteraction.editOwnMessageOnDoubleTap(openContextMenu.tapMessage) {
+                            return
+                        }
                         if canAddMessageReactions(message: EngineMessage(openContextMenu.tapMessage)) {
                             item.controllerInteraction.updateMessageReaction(openContextMenu.tapMessage, .default, false, nil)
                         } else {

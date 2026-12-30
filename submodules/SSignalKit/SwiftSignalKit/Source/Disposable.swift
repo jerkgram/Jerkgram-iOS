@@ -88,6 +88,15 @@ public final class MetaDisposable : Disposable {
     public init() {
         pthread_mutex_init(&self.lock, nil)
     }
+
+    // A snapshot for queued work. Disposal can still race with starting the
+    // work, so its return value must always go through set(_:).
+    var isDisposed: Bool {
+        pthread_mutex_lock(&self.lock)
+        let result = self.disposed
+        pthread_mutex_unlock(&self.lock)
+        return result
+    }
     
     deinit {
         var freeDisposable: Disposable?

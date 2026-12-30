@@ -341,8 +341,8 @@ private final class ChatMessageTaskOptionRadioNode: ASDisplayNode {
     }
 }
 
-private let percentageFont = Font.bold(14.5)
-private let percentageSmallFont = Font.bold(12.5)
+private var percentageFont: UIFont { Font.bold(14.5) }
+private var percentageSmallFont: UIFont { Font.bold(12.5) }
 
 private func generatePercentageImage(presentationData: ChatPresentationData, incoming: Bool, value: Int, targetValue: Int) -> UIImage {
     return generateImage(CGSize(width: 42.0, height: 20.0), rotatedContext: { size, context in
@@ -1006,7 +1006,7 @@ private final class ChatMessageTodoItemNode: ASDisplayNode {
     }
 }
 
-private let labelsFont = Font.regular(14.0)
+private var labelsFont: UIFont { Font.regular(14.0) }
 
 
 public class ChatMessageTodoBubbleContentNode: ChatMessageBubbleContentNode {
@@ -1212,7 +1212,7 @@ public class ChatMessageTodoBubbleContentNode: ChatMessageBubbleContentNode {
                 if let todo, let translateToLanguage = item.associatedData.translateToLanguage, !todo.text.isEmpty && incoming {
                     isTranslating = true
                     for attribute in item.message.attributes {
-                        if let attribute = attribute as? TranslationMessageAttribute, !attribute.text.isEmpty, attribute.toLang == translateToLanguage {
+                        if let attribute = attribute as? TranslationMessageAttribute, !attribute.text.isEmpty, attribute.toLang == translateToLanguage, attribute.isValidForMessage(item.message, options: item.context.account.jerkgramOptions) {
                             todoTitleText = attribute.text
                             todoTitleEntities = attribute.entities
                             pollOptions = attribute.additional

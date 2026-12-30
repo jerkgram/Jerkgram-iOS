@@ -256,6 +256,57 @@ final class SqliteValueBoxRecoveryPolicyTests: XCTestCase {
 
     // MARK: - Encrypted databases (SQLCipher upgrade regression guards)
 
+    func testRetainedHistoryRefusalAndRetryAreAtomicAfterReopen() throws {
+        let parameters = self.makeEncryptionParameters(seed: 9)
+        let writer = try XCTUnwrap(self.open(isTemporary: false, isReadOnly: false, removeDatabaseOnError: false, encryptionParameters: parameters))
+        self.writeRow(writer, key: 1, value: [7])
+        self.queue.sync {
+            XCTAssertFalse(writer.withRetainedHistoryWrite {
+                writer.set(self.table, key: self.key(1), value: MemoryBuffer(data: Data([2])))
+                writer.set(self.table, key: self.key(2), value: MemoryBuffer(data: Data([3])))
+                return false
+            })
+        }
+        XCTAssertEqual(self.readRow(writer, key: 1), [7])
+        XCTAssertNil(self.readRow(writer, key: 2))
+        self.queue.sync {
+            XCTAssertTrue(writer.withRetainedHistoryWrite {
+                writer.set(self.table, key: self.key(1), value: MemoryBuffer(data: Data([8])))
+                writer.set(self.table, key: self.key(3), value: MemoryBuffer(data: Data([9])))
+                return true
+            })
+        }
+        self.close(writer)
+        let reader = try XCTUnwrap(self.open(isTemporary: true, isReadOnly: false, removeDatabaseOnError: false, encryptionParameters: parameters))
+        XCTAssertEqual(self.readRow(reader, key: 1), [8])
+        XCTAssertNil(self.readRow(reader, key: 2))
+        XCTAssertEqual(self.readRow(reader, key: 3), [9])
+        self.close(reader)
+    }
+
+    func testRetainedHistoryRejectsImplicitAndFailedCommits() throws {
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(":memory:", &handle), SQLITE_OK)
+        let db = try XCTUnwrap(handle)
+        defer { sqlite3_close(db) }
+        func execute(_ text: String) -> Int32 { sqlite3_exec(db, text, nil, nil, nil) }
+        XCTAssertEqual(execute("PRAGMA foreign_keys=ON; CREATE TABLE messages(id INTEGER PRIMARY KEY); CREATE TABLE sends(id INTEGER REFERENCES messages(id) DEFERRABLE INITIALLY DEFERRED)"), SQLITE_OK)
+        XCTAssertFalse(RetainedHistorySQL.run(db) {
+            XCTAssertEqual(execute("INSERT INTO messages VALUES (1)"), SQLITE_OK)
+            XCTAssertNotEqual(execute("INSERT OR ROLLBACK INTO messages VALUES (1)"), SQLITE_OK)
+            XCTAssertNotEqual(execute("INSERT INTO messages VALUES (2)"), SQLITE_OK)
+            return true
+        })
+        XCTAssertFalse(RetainedHistorySQL.run(db) {
+            XCTAssertEqual(execute("INSERT INTO sends VALUES (5)"), SQLITE_OK)
+            return true
+        })
+        XCTAssertTrue(RetainedHistorySQL.run(db) {
+            execute("INSERT INTO messages VALUES (1),(2); INSERT INTO sends VALUES (1)") == SQLITE_OK
+        })
+        XCTAssertEqual(sqlite3_get_autocommit(db), 1)
+    }
+
     func testEncryptedDatabaseRoundTripsThroughCloseAndReopen() {
         let parameters = self.makeEncryptionParameters(seed: 7)
 
@@ -295,25 +346,26 @@ final class SqliteValueBoxRecoveryPolicyTests: XCTestCase {
         XCTAssertNil(rekeyedOwner.flatMap { self.readRow($0, key: 1) }, "the recreated database is empty")
     }
 
-    func testArchiveBearingOwnerPreservesDatabaseAfterWrongAndMissingKey() {
+    func testArchiveBearingOwnerPreservesDatabaseAfterWrongAndMissingKey() throws {
         let original = self.makeEncryptionParameters(seed: 7)
-        let writer = self.open(isTemporary: false, isReadOnly: false, removeDatabaseOnError: true, encryptionParameters: original)
-        XCTAssertNotNil(writer)
-        self.writeRow(writer!, key: 1, value: [4, 5, 6])
+        func openOwner(_ key: ValueBoxEncryptionParameters?) -> SqliteValueBox? {
+            return self.open(isTemporary: false, isReadOnly: false, removeDatabaseOnError: true,
+                             encryptionParameters: key, preserveEncryptedDatabaseOnKeyFailure: true)
+        }
+        let writer = try XCTUnwrap(openOwner(original))
+        self.writeRow(writer, key: 1, value: [4, 5, 6])
         self.close(writer)
 
-        let unavailable = self.open(isTemporary: false, isReadOnly: false, removeDatabaseOnError: true,
-            encryptionParameters: self.makeEncryptionParameters(seed: 99), preserveEncryptedDatabaseOnKeyFailure: true)
-        XCTAssertNil(unavailable)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: self.databasePath))
-        let missing = self.open(isTemporary: false, isReadOnly: false, removeDatabaseOnError: true,
-            encryptionParameters: nil, preserveEncryptedDatabaseOnKeyFailure: true)
-        XCTAssertNil(missing)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: self.databasePath))
-        let reopened = self.open(isTemporary: false, isReadOnly: false, removeDatabaseOnError: true,
-            encryptionParameters: original, preserveEncryptedDatabaseOnKeyFailure: true)
-        XCTAssertEqual(reopened.flatMap { self.readRow($0, key: 1) }, [4, 5, 6])
-        self.close(reopened)
+        // Exercise the preservation branch used by account storage. Existence
+        // alone cannot distinguish the original file from an empty replacement.
+        let unavailable: [ValueBoxEncryptionParameters?] = [self.makeEncryptionParameters(seed: 99), nil]
+        for key in unavailable {
+            XCTAssertNil(openOwner(key))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: self.databasePath))
+            let restored = try XCTUnwrap(openOwner(original))
+            XCTAssertEqual(self.readRow(restored, key: 1), [4, 5, 6])
+            self.close(restored)
+        }
     }
 
     func testNonOwnerNeverReencryptsAPlaintextDatabaseInPlace() {

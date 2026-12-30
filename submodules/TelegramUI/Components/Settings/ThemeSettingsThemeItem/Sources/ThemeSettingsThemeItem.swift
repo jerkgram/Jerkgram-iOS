@@ -132,8 +132,8 @@ private class ThemeSettingsThemeIconItem: ListViewItem {
 }
 
 
-private let textFont = Font.regular(12.0)
-private let selectedTextFont = Font.bold(12.0)
+private var textFont: UIFont { Font.regular(12.0) }
+private var selectedTextFont: UIFont { Font.bold(12.0) }
 
 private var cachedBorderImages: [String: UIImage] = [:]
 private func generateBorderImage(theme: PresentationTheme, bordered: Bool, selected: Bool) -> UIImage? {

@@ -604,6 +604,8 @@ final class MessageHistoryMetadataTable: Table {
         self.updatedPeerNextMessageIdByNamespace.removeAll()
         self.nextMessageStableId = nil
         self.nextMessageStableIdUpdated = false
+        self.nextPeerOperationLogIndex = nil
+        self.nextPeerOperationLogIndexUpdated = false
         self.chatListTotalUnreadStates.removeAll()
         self.updatedChatListTotalUnreadStates.removeAll()
     }

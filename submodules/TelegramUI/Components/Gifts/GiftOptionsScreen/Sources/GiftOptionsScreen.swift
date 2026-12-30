@@ -30,9 +30,6 @@ import EdgeEffect
 import GlassBarButtonComponent
 import AlertComponent
 
-
-
-
 final class GiftOptionsScreenComponent: Component {
     typealias EnvironmentType = ViewControllerComponentContainer.Environment
     
@@ -66,7 +63,7 @@ final class GiftOptionsScreenComponent: Component {
     }
 
     static func ==(lhs: GiftOptionsScreenComponent, rhs: GiftOptionsScreenComponent) -> Bool {
-        if lhs.context !== rhs.context {
+        if lhs.context !== rhs.context || lhs.starsContext !== rhs.starsContext {
             return false
         }
         if lhs.peerId != rhs.peerId {
@@ -142,7 +139,8 @@ final class GiftOptionsScreenComponent: Component {
         
         init(rawValue: Int64) {
             switch rawValue {
-            case 0:
+            case 0, -5:
+                // The retired category opens the regular catalogue.
                 self = .all
             case -1:
                 self = .limited
@@ -152,8 +150,6 @@ final class GiftOptionsScreenComponent: Component {
                 self = .transfer
             case -4:
                 self = .resale
-            case -5:
-                self = .all // Retired category links fall back to the normal catalogue.
             default:
                 self = .stars(rawValue)
             }
@@ -284,7 +280,7 @@ final class GiftOptionsScreenComponent: Component {
         private var isUpdating: Bool = false
         
         private var starsStateDisposable: Disposable?
-        private var starsState: StarsContext.State?
+        private var starsState: JerkgramLocalStarsBalance.Presentation?
         
         private let optionsPromise = Promise<[StarsTopUpOption]?>(nil)
         
@@ -693,7 +689,6 @@ final class GiftOptionsScreenComponent: Component {
                         var isLoading = false
                         switch gift {
                         case let .generic(gift):
-
                             if let _ = gift.soldOut {
                                 if let availability = gift.availability, availability.resale > 0 {
                                     ribbon = GiftItemComponent.Ribbon(
@@ -1070,7 +1065,7 @@ final class GiftOptionsScreenComponent: Component {
                     }
                     
                     if let self, let transferStars = gift.transferStars, transferStars > 0, let starsContext = context.starsContext, let starsState = self.starsState {
-                        if starsState.balance < StarsAmount(value: transferStars, nanos: 0) {
+                        if starsState.native < StarsAmount(value: transferStars, nanos: 0) {
                             let _ = (self.optionsPromise.get()
                             |> filter { $0 != nil }
                             |> take(1)
@@ -1119,9 +1114,13 @@ final class GiftOptionsScreenComponent: Component {
             let previousStarsFilter = self.appliedStarsFilter
             self.appliedStarsFilter = self.starsFilter
             
-            if self.component == nil {
-                self.starsStateDisposable = (component.starsContext.state
-                |> deliverOnMainQueue).start(next: { [weak self] state in
+            if self.component?.context !== component.context || self.component?.starsContext !== component.starsContext {
+                self.starsStateDisposable?.dispose()
+                self.starsState = nil
+                self.starsStateDisposable = (JerkgramLocalStarsBalance.presentation(
+                    accountPeerId: component.context.account.jerkgramPreferenceId,
+                    native: component.starsContext.state |> map { $0?.balance }
+                ) |> deliverOnMainQueue).start(next: { [weak self] state in
                     guard let self else {
                         return
                     }
@@ -1337,7 +1336,7 @@ final class GiftOptionsScreenComponent: Component {
                 containerSize: availableSize
             )
             
-            let formattedBalance = formatStarsAmountText(self.starsState?.balance ?? StarsAmount.zero, dateTimeFormat: environment.dateTimeFormat)
+            let formattedBalance = formatStarsAmountText(self.starsState?.displayed ?? StarsAmount.zero, dateTimeFormat: environment.dateTimeFormat, exact: self.starsState?.local != nil)
             let smallLabelFont = Font.regular(11.0)
             let labelFont = Font.semibold(14.0)
             let balanceText = tonAmountAttributedString(formattedBalance, integralFont: labelFont, fractionalFont: smallLabelFont, color: theme.actionSheet.primaryTextColor, decimalSeparator: environment.dateTimeFormat.decimalSeparator)
@@ -1504,7 +1503,7 @@ final class GiftOptionsScreenComponent: Component {
             let optionSpacing: CGFloat = 10.0
             let optionWidth = (availableSize.width - sideInset - rightSideInset - optionSpacing * 2.0) / 3.0
             
-            let showStarPrice = (self.starsState?.balance.value ?? 0) > 10
+            let showStarPrice = (self.starsState?.displayed.value ?? 0) > 10
             
             var hasGenericGifts = false
             var hasTransferGifts = false
@@ -1756,7 +1755,6 @@ final class GiftOptionsScreenComponent: Component {
                     title: strings.Gift_Options_Gift_Filter_AllGifts
                 ))
                 
-                
                 if hasTransferGifts {
                     tabSelectorItems.append(TabSelectorComponent.Item(
                         id: AnyHashable(StarsFilter.transfer.rawValue),
@@ -1924,13 +1922,7 @@ final class GiftOptionsScreenComponent: Component {
                 availableProducts,
                 context.engine.payments.cachedStarGifts(),
                 self.starGiftsContext.state
-            ).start(next: {
-                [weak self]
-                peer,
-                disallowedGifts,
-                availableProducts,
-                starGifts,
-                profileGiftsState in
+            ).start(next: { [weak self] peer, disallowedGifts, availableProducts, starGifts, profileGiftsState in
                 guard let self else {
                     return
                 }
@@ -2007,14 +1999,7 @@ final class GiftOptionsScreenComponent: Component {
                     }
                 }
                 
-                var filteredStarGifts: [StarGift]?
-
-                if let starGifts {
-                    filteredStarGifts = starGifts
-                } else {
-                    filteredStarGifts = nil
-                }
-
+                var filteredStarGifts = starGifts
                 if peerId.namespace == Namespaces.Peer.CloudChannel {
                     filteredStarGifts = filteredStarGifts?.filter { gift in
                         if case let .generic(gift) = gift, let availability = gift.availability, availability.resale == 0 {

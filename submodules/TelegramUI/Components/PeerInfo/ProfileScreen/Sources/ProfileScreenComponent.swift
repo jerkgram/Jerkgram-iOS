@@ -1,3 +1,4 @@
+import SettingsUI
 import Foundation
 import UIKit
 import Display
@@ -17,8 +18,6 @@ import EncryptionKeyVisualization
 import PeerInfoData
 import PeerInfoPaneNode
 import PeerInfoPanes
-import PeerInfoScreen
-import SettingsUI
 import WallpaperBackgroundNode
 import AsyncDisplayKit
 import NavigationExpansionTransition
@@ -244,8 +243,9 @@ final class ProfileScreenComponent: Component {
     }
 
     /// The info card's rows with what each does (`profileRowInteraction`).
-    static func infoRows(_ rows: [ProfileInfoRow], rowContext: ProfileRowContext, textContext: RowTextContext, strings: PresentationStrings, colors: ProfileInfoCardView.Colors) -> [(row: ProfileInfoCardView.Row, interaction: ProfileRowInteraction)] {
+    static func infoRows(_ rows: [ProfileInfoRow], rowContext: ProfileRowContext, textContext: RowTextContext, strings: PresentationStrings, colors: ProfileInfoCardView.Colors, hideOwnPhone: Bool = false) -> [(row: ProfileInfoCardView.Row, interaction: ProfileRowInteraction)] {
         return rows.compactMap { row -> (row: ProfileInfoCardView.Row, interaction: ProfileRowInteraction)? in
+            if hideOwnPhone, case .phone = row { return nil }
             let interaction = profileRowInteraction(row, context: rowContext)
             let label: String
             var rightLabel: String?
@@ -584,12 +584,6 @@ final class ProfileScreenComponent: Component {
         var isShowingPaneNavigationContent: Bool {
             return self.appliedNavigationContentNode != nil
         }
-        private var jerkgramProfileMetricsSettings = GhostBaseProfileMetricsSettings.load()
-
-        func refreshJerkgramProfileMetadata() {
-            self.jerkgramProfileMetricsSettings = GhostBaseProfileMetricsSettings.load()
-        }
-
         private var backdropView: ProfileBackdropView {
             return self.core.backdropView
         }
@@ -1140,7 +1134,26 @@ final class ProfileScreenComponent: Component {
             fatalError("init(coder:) has not been implemented")
         }
 
+        private var ownPhoneObservation: Disposable?
+        private var materialPageVisible = false
+        private var materialNeedsRefresh = false
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            self.updateProfileMaterial()
+        }
+
+        func updateProfileMaterial() {
+            let presenting = self.controller?.presentsProfileMaterial == true && self.window != nil && self.snapshot?.isMediaOnly != true
+            if !presenting {
+                self.paneContainer?.updateJerkgramVisualState(glassEnabled: false, allowsBlur: false)
+            }
+            self.core.updateMaterial(presenting: presenting, visible: presenting && self.materialPageVisible, settings: false) { [weak self] in
+                self?.component?.data?.cachedData
+            }
+        }
+
         deinit {
+            self.ownPhoneObservation?.dispose()
             self.paneStatusDisposable?.dispose()
         }
 
@@ -1151,6 +1164,25 @@ final class ProfileScreenComponent: Component {
         }
 
         private func layOutPage(component: ProfileScreenComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<EnvironmentType>, transition: ComponentTransition) -> CGSize {
+            let pageVisible = environment[EnvironmentType.self].value.isVisible
+            // A borrowed header can defer layout. Carry dirty inputs to its
+            // return, but never wait to detach an offscreen material.
+            if self.materialPageVisible != pageVisible {
+                self.materialPageVisible = pageVisible
+                self.materialNeedsRefresh = pageVisible
+                if !pageVisible { self.updateProfileMaterial() }
+            }
+            let profileController = environment[EnvironmentType.self].value.controller() as? ProfileScreen
+            if profileController?.presentsProfileMaterial == true && (self.controller !== profileController || self.component?.context !== component.context || self.component?.data !== component.data || self.component?.presentationData.theme !== component.presentationData.theme) {
+                self.materialNeedsRefresh = true
+            }
+            if self.component?.context !== component.context || self.component?.peerId != component.peerId {
+                self.ownPhoneObservation?.dispose()
+                let preference = component.peerId == component.context.account.peerId ? JerkgramOwnPhonePreference.preference(component.context) : nil
+                self.ownPhoneObservation = preference?.observeChanges { [weak self] in
+                    self?.state?.updated(transition: .immediate)
+                }
+            }
             self.component = component
             self.core.headerView.markFiles.merge(component.markFiles, uniquingKeysWith: { _, new in new })
             self.core.context = component.context
@@ -1158,8 +1190,18 @@ final class ProfileScreenComponent: Component {
             self.core.peer = component.data?.peer
             self.core.peerId = component.peerId
             self.state = state
-            self.controller = environment[EnvironmentType.self].value.controller() as? ProfileScreen
+            self.controller = profileController
             self.core.controller = self.controller
+            // Only the profile host opts in. SettingsScreen also uses ProfilePageCore.
+            if let controller = self.controller, self.core.winterTrio == nil, controller.chatLocation.threadId == nil {
+                let trio = controller.trioView
+                self.core.winterTrio = trio
+                self.headerView.decorationOverlay = trio
+                trio.occupied = { [weak self, weak trio] point in
+                    guard let orbits = self?.core.giftOrbits, let trio else { return false }
+                    return orbits.canGrab(at: trio.convert(point, to: orbits.frontContainer))
+                }
+            }
             // The status bar's style waits for the page's layout to end (`ProfileScreen.applyStatusBarStyle`).
             self.controller?.isPageLayingOut = { [weak self] in
                 return !(self?.layoutGate.shouldRelayOutNow() ?? true)
@@ -1192,27 +1234,29 @@ final class ProfileScreenComponent: Component {
                 self.snapshot?.editPhoto.isUploadingCustom = true
             }
             // The pattern behind the avatar: only on a coloured page (a profile colour or a collectible), as today's cover.
+            self.core.updateHeaderPattern(peer: component.data?.peer, isSuspiciousPeer: (component.data?.cachedData as? CachedUserData)?.isSuspiciousPeer ?? false)
             // A forum root's topic exceptions (the controller subscribes; Mute's menu lists them, slice 5b).
             if let count = self.controller?.actionEnvironment.forumTopicNotificationExceptions.count, count > 0 {
                 self.snapshot?.notification.topicExceptionCount = count
             }
 
             let theme = environment.theme
-            let showsJerkgramBackdrop = self.core.updateJerkgramBackdrop(size: availableSize, cachedData: component.data?.cachedData, isSettings: false, visible: self.controller?.jerkgramBackdropVisible == true)
-            self.core.updateHeaderPattern(peer: component.data?.peer, isSuspiciousPeer: (component.data?.cachedData as? CachedUserData)?.isSuspiciousPeer ?? false)
-            if showsJerkgramBackdrop, case let .colorful(colors) = self.snapshot?.look {
-                self.core.headerPatternGradient = ProfileGradient(colors)
-            } else {
-                self.core.headerPatternGradient = nil
-            }
             // The profile's own look at all times (a coloured profile stays coloured with its tabs pinned: the user,
             // 2026-11-16). The page's colour: the grouped background, or the plain one while a standard profile's tabs are
             // pinned, so the bar over them is white as today's pinned header (2026-11-12).
             // On a pinned chat tab the page shows the standard look over the chat's wallpaper, a coloured profile's too
             // (`profileShownLook`, the user's decision of 2026-11-17); a tab change this layout sees first runs its switch.
             self.syncChatTab()
-            let usesGlassCards = showsJerkgramBackdrop && !(self.areTabsPinned && self.shownPaneIsChat)
-            self.paneContainer?.updateJerkgramVisualState(glassEnabled: usesGlassCards, revision: GhostBaseGlassStyle.visualRevision)
+            if self.materialNeedsRefresh {
+                self.materialNeedsRefresh = false
+                self.updateProfileMaterial()
+            }
+            let showsJerkgramBackdrop = self.core.materialForLayout()
+            if showsJerkgramBackdrop, case let .colorful(colors) = self.snapshot?.look {
+                self.core.headerPatternGradient = ProfileGradient(colors)
+            } else {
+                self.core.headerPatternGradient = nil
+            }
             var look = profileShownLook(self.snapshot?.look ?? .standard, tabsPinned: self.areTabsPinned, onChatTab: self.shownPaneIsChat)
             // A profile coloured in its header only turns standard once its colours have left the bar as the page
             // scrolled (`updateHeaderColorLook`): the bar, the title, the status bar and what is left of the colours.
@@ -1317,7 +1361,7 @@ final class ProfileScreenComponent: Component {
                     }
                     self.controller?.setPaneLook(.standard)
                     cardColors = ProfileInfoCardView.Colors(label: theme.list.itemSecondaryTextColor, value: theme.list.itemPrimaryTextColor, extra: theme.list.itemSecondaryTextColor, accentAction: theme.list.itemAccentColor, destructiveAction: theme.list.itemDestructiveColor, icon: theme.list.itemAccentColor, separator: theme.list.itemBlocksSeparatorColor, highlight: theme.list.itemHighlightedBackgroundColor, linkHighlight: theme.list.itemAccentColor.withAlphaComponent(0.2))
-                    let cellColor = usesGlassCards ? jerkgramProfileCardTint(isDark: theme.overallDarkAppearance) : theme.list.itemBlocksBackgroundColor
+                    let cellColor = self.core.cardFill(theme: theme, pinnedChat: self.areTabsPinned && self.shownPaneIsChat)
                     cardBackground = { _, _ in
                         return cellColor
                     }
@@ -1374,15 +1418,9 @@ final class ProfileScreenComponent: Component {
                 }
                 // The rows' text is built in the sentinel colours, the same in both looks; the cards draw it in `cardColors`
                 // as layers whose colours animate on the look switch (`ProfileInfoRowView.tinted`).
-                let visibleRows = content.infoRows.filter { row in
-                    if case .phone = row, component.peerId == component.context.account.peerId, jerkgramOwnPhoneHidden(accountPeerId: component.context.account.peerId.toInt64()) {
-                        return false
-                    }
-                    return true
-                }
-                var infoRows = ProfileScreenComponent.infoRows(visibleRows, rowContext: snapshot.rowContext, textContext: textContext, strings: environment.strings, colors: .textSentinels)
+                var infoRows = ProfileScreenComponent.infoRows(content.infoRows, rowContext: snapshot.rowContext, textContext: textContext, strings: environment.strings, colors: .textSentinels, hideOwnPhone: component.peerId == component.context.account.peerId && JerkgramOwnPhonePreference.isHidden(component.context))
                 if !snapshot.isMediaOnly, let data = component.data, let peer = data.peer {
-                    let metricRows = jerkgramProfileMetrics(settings: self.jerkgramProfileMetricsSettings, peer: peer, cachedData: data.cachedData, accountPeerId: component.context.account.peerId, strings: environment.strings).map { metric in
+                    let metricRows = jerkgramProfileMetrics(options: component.context.account.jerkgramOptions.current, peer: peer, cachedData: data.cachedData, accountPeerId: component.context.account.peerId, strings: environment.strings).map { metric in
                         let menu: [ProfileMenuEntry] = metric.copyable ? [.item(ProfileMenuItem(kind: .copyJerkgramProfileValue, action: .copyJerkgramProfileValue(metric.value)))] : []
                         let row = ProfileInfoCardView.Row(id: "jerkgram.\(metric.id)", label: metric.label, value: NSAttributedString(string: metric.value, attributes: ProfileInfoCardView.valueAttributes(color: ProfileInfoCardView.textSentinels.value)), hasTap: false, hasMenu: metric.copyable, accessibilityLabel: "\(metric.label), \(metric.value)", accessibilityMoreLabel: environment.strings.Common_More)
                         return (row: row, interaction: ProfileRowInteraction(tap: .none, menu: menu))
@@ -1740,6 +1778,8 @@ final class ProfileScreenComponent: Component {
                 contentHeight = profileContentHeight(contentBottom: contentBottom, panesMaxY: panesMaxY, viewportHeight: availableSize.height, collapsedScroll: collapsedScroll, hiddenScroll: hiddenScroll)
 
                 self.headerView.isHidden = false
+                self.core.winterTrio?.setFocused(self.controller?.trioFocused == true && !snapshot.isMediaOnly,
+                                                visibleBehindOverlay: self.controller?.trioAppeared == true && !snapshot.isMediaOnly)
                 self.buttonsView.isHidden = false
 
                 // Edit mode (slice 3a, Decision 2): the avatar at rest, the fields at the name's place, the edit cards
@@ -1759,6 +1799,7 @@ final class ProfileScreenComponent: Component {
                 self.headerColorGradient = nil
                 self.headerColorFade = nil
                 self.headerView.isHidden = true
+                self.core.winterTrio?.setFocused(false)
                 self.buttonsView.isHidden = true
                 self.infoCardView.isHidden = true
                 self.sectionStackView.isHidden = true
@@ -3955,7 +3996,7 @@ final class ProfileScreenComponent: Component {
         /// The other buttons dim while the menu is open, as today's header does.
         private func presentButtonMenu(_ entries: [ProfileMenuEntry], kind: ProfileButtonKind, view: UIView, gesture: ContextGesture?, controller: ProfileScreen) {
             self.buttonsView.setHighlighted(kind)
-            controller.menuPresenter.present(entries, anchor: .button(view), gesture: gesture, dismissed: { [weak self] in
+            controller.menuPresenter.present(entries, anchor: .button(view), gesture: gesture, decoration: kind == .more, dismissed: { [weak self] in
                 self?.buttonsView.setHighlighted(nil)
             })
         }
@@ -4762,6 +4803,8 @@ final class ProfileScreenComponent: Component {
             // The tabs' rows draw their avatars, thumbnails and icons in the base theme in both looks (no redraw on the
             // switch).
             paneContainer.paneBaseTheme = self.component?.presentationData.theme
+            let glass = self.core.mountedAtLayout && !(self.areTabsPinned && self.shownPaneIsChat)
+            paneContainer.updateJerkgramVisualState(glassEnabled: glass, allowsBlur: glass && self.core.paneBlurAtLayout)
             paneContainer.update(size: paneContainer.view.bounds.size, sideInset: paneParams.sideInset, topInset: paneParams.topInset, bottomInset: paneParams.bottomInset, deviceMetrics: paneParams.deviceMetrics, visibleHeight: visibleHeight, expansionFraction: expansionFraction, presentationData: paneParams.presentationData, data: paneParams.data, areTabsHidden: paneParams.areTabsHidden, disableTabSwitching: self.controller?.selection.holdsTabs ?? false, navigationHeight: paneParams.paneNavigationHeight, transition: transition)
             // The bar's keys only now: the container's update can switch the open tab (`072170f1fc`, Review Focus 1).
             if let controller = self.controller {
@@ -4854,7 +4897,9 @@ final class ProfileScreenComponent: Component {
         /// The page's side of the chat → profile expansion (`PeerInfoExpansionDestination`'s, for this page): the avatar,
         /// the name and the status lent live, the buttons appearing on their own, the cards and the tabs riding the page.
         func lendExpansionDestination(in screenView: UIView, screenCornerRadii: CornerRadii, backButtonFrame: CGRect?) -> NavigationExpansionDestinationLoan? {
-            guard !self.isLentToExpansion, self.snapshot != nil, !self.headerView.isHidden, let restColors = self.restColors else {
+            guard !self.isLentToExpansion else { return nil }
+            self.core.prepareMaterialForExpansion()
+            guard self.snapshot != nil, !self.headerView.isHidden, let restColors = self.restColors else {
                 return nil
             }
             // The gifts spring in with the expansion, timed on its own open spring (over the push's intro, started in this
@@ -4886,7 +4931,9 @@ final class ProfileScreenComponent: Component {
             let buttons = self.buttonsView.buttonViews
             let buttonLabels = self.buttonsView.labelViews
 
+            let decoration = isPhotoPath ? nil : self.core.winterTrio?.lendDecoration(avatar: avatarFrame, in: screenView)
             self.isLentToExpansion = true
+            self.core.winterTrio?.suspended = true
             self.contentOffsetWhenLent = self.pageScroller.offset
 
             // The page's colour as a view of its own, so it can fade in under the card while the page's own is clear.
@@ -4983,6 +5030,7 @@ final class ProfileScreenComponent: Component {
                 photo: photoFrame,
                 avatarView: lentAvatarView,
                 avatarRestFrame: lentAvatarFrame,
+                avatarDecorationView: decoration,
                 labels: labels,
                 labelColors: [restColors.name, restColors.status],
                 // The card's edge carries the status 67 pt above it, as the prototype's titles ride the drop's bottom
@@ -5034,6 +5082,8 @@ final class ProfileScreenComponent: Component {
                 self.expansionBackgroundView = nil
             }
             self.isLentToExpansion = false
+            self.core.winterTrio?.suspended = false
+            self.core.winterTrio?.returnDecoration()
             self.contentOffsetWhenLent = nil
             self.state?.updated(transition: .immediate)
             // The expansion has landed: the live orbit takes over in the next turn, after this layout (about 100 ms on K2,

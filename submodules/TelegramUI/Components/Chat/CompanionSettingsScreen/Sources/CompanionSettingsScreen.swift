@@ -57,11 +57,11 @@ private final class CompanionSettingsContentComponent: Component {
         override init(frame: CGRect) {
             super.init(frame: frame)
             self.genderControl.addTarget(self, action: #selector(self.genderChanged), for: .valueChanged)
-            self.genderControl.setTitleTextAttributes([.font: UIFont.systemFont(ofSize: 20.0)], for: .normal)
+            self.genderControl.setTitleTextAttributes([.font: Font.jerkgram(ofSize: 20.0)], for: .normal)
             self.genderControl.accessibilityLabel = "Boy or girl"
             for (label, text) in [(self.figureLabel, "FIGURE"), (self.hairLabel, "HAIRSTYLE")] {
                 label.text = text
-                label.font = UIFont.systemFont(ofSize: 13.0, weight: .regular)
+                label.font = Font.jerkgram(ofSize: 13.0, weight: .regular)
             }
             self.figureRow.selected = { [weak self] id in
                 guard let self, let look = self.look else { return }

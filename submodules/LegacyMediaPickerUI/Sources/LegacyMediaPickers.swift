@@ -481,7 +481,7 @@ public func legacyAssetPickerEnqueueMessages(
                                                 attributes.append(MediaSpoilerMessageAttribute())
                                             }
                                                                                         
-                                            let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString()))
+                                            let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString(), enabled: account.jerkgramOptions.parsesMarkdown))
                                             let entities = generateTextEntities(text.string, enabledTypes: .all, currentEntities: generateChatInputTextEntities(text))
                                             if !entities.isEmpty {
                                                 attributes.append(TextEntitiesMessageAttribute(entities: entities))
@@ -572,7 +572,7 @@ public func legacyAssetPickerEnqueueMessages(
                                                         attributes.append(MediaSpoilerMessageAttribute())
                                                     }
                                                     
-                                                    let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString()))
+                                                    let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString(), enabled: account.jerkgramOptions.parsesMarkdown))
                                                     let entities = generateTextEntities(text.string, enabledTypes: .all, currentEntities: generateChatInputTextEntities(text))
                                                     if !entities.isEmpty {
                                                         attributes.append(TextEntitiesMessageAttribute(entities: entities))
@@ -640,7 +640,7 @@ public func legacyAssetPickerEnqueueMessages(
                                             attributes.append(MediaSpoilerMessageAttribute())
                                         }
                                     
-                                        let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString()))
+                                        let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString(), enabled: account.jerkgramOptions.parsesMarkdown))
                                         let entities = generateTextEntities(text.string, enabledTypes: .all, currentEntities: generateChatInputTextEntities(text))
                                         if !entities.isEmpty {
                                             attributes.append(TextEntitiesMessageAttribute(entities: entities))
@@ -710,7 +710,7 @@ public func legacyAssetPickerEnqueueMessages(
                                     let media = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: randomId), partialReference: nil, resource: resource, previewRepresentations: previewRepresentations, videoThumbnails: [], immediateThumbnailData: nil, mimeType: mimeType, size: engineFileSize(path), attributes: [.FileName(fileName: name)], alternativeRepresentations: [])
                                     
                                     var attributes: [EngineMessage.Attribute] = []
-                                    let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString()))
+                                    let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString(), enabled: account.jerkgramOptions.parsesMarkdown))
                                     let entities = generateTextEntities(text.string, enabledTypes: .all, currentEntities: generateChatInputTextEntities(text))
                                     if !entities.isEmpty {
                                         attributes.append(TextEntitiesMessageAttribute(entities: entities))
@@ -763,7 +763,7 @@ public func legacyAssetPickerEnqueueMessages(
                                     let media = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: randomId), partialReference: nil, resource: resource, previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: nil, mimeType: mimeType, size: nil, attributes: [.FileName(fileName: name)], alternativeRepresentations: [])
                                     
                                     var attributes: [EngineMessage.Attribute] = []
-                                    let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString()))
+                                    let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString(), enabled: account.jerkgramOptions.parsesMarkdown))
                                     let entities = generateTextEntities(text.string, enabledTypes: .all, currentEntities: generateChatInputTextEntities(text))
                                     if !entities.isEmpty {
                                         attributes.append(TextEntitiesMessageAttribute(entities: entities))
@@ -812,7 +812,17 @@ public func legacyAssetPickerEnqueueMessages(
                                 default:
                                     break
                             }
-                        case let .video(data, thumbnail, cover, adjustments, caption, asFile, asAnimation, stickers):
+                        case let .video(data, thumbnail, cover, initialAdjustments, caption, asFile, asAnimation, stickers):
+                            var adjustments = initialAdjustments
+                            let round = !asFile && !asAnimation && initialAdjustments?.preset == TGMediaVideoConversionPresetVideoMessage
+                            if round, let source = initialAdjustments {
+                                let rect = source.cropRect
+                                let side = min(rect.width, rect.height)
+                                // Preserve the gallery square verbatim. The centered fallback
+                                // handles a rectangular result from the ordinary crop tab.
+                                let square = rect.width == rect.height ? rect : CGRect(x: rect.midX - side / 2, y: rect.midY - side / 2, width: side, height: side)
+                                adjustments = TGVideoEditAdjustments(originalSize: source.originalSize, cropRect: square, cropOrientation: source.cropOrientation, cropRotation: source.cropRotation, cropLockedAspectRatio: 1.0, cropMirrored: source.cropMirrored, trimStartValue: source.trimStartValue, trimEndValue: min(source.trimEndValue, source.trimStartValue + 60.0), toolValues: source.toolValues, paintingData: source.paintingData, sendAsGif: false, preset: TGMediaVideoConversionPresetVideoMessage)
+                            }
                             var finalDimensions: CGSize
                             var finalDuration: Double
                             switch data {
@@ -844,11 +854,29 @@ public func legacyAssetPickerEnqueueMessages(
                                 finalDimensions = TGFitSize(finalDimensions, CGSize(width: 848.0, height: 848.0))
                             }*/
                             
+                            if round {
+                                guard let crop = adjustments?.cropRect, crop.width >= 16, crop.width.isFinite, crop.minX.isFinite, crop.minY.isFinite else {
+                                    subscriber.putError(Void())
+                                    return
+                                }
+                                finalDimensions = crop.size
+                            }
                             var previewRepresentations: [TelegramMediaImageRepresentation] = []
                             if let thumbnail = thumbnail {
                                 let resource = LocalFileMediaResource(fileId: Int64.random(in: Int64.min ... Int64.max))
                                 let thumbnailSize = finalDimensions.aspectFitted(CGSize(width: 320.0, height: 320.0))
-                                let thumbnailImage = TGScaleImageToPixelSize(thumbnail, thumbnailSize)!
+                                let thumbnailImage: UIImage
+                                if round {
+                                    let scale = max(thumbnailSize.width / thumbnail.size.width, thumbnailSize.height / thumbnail.size.height)
+                                    let drawSize = CGSize(width: thumbnail.size.width * scale, height: thumbnail.size.height * scale)
+                                    let format = UIGraphicsImageRendererFormat()
+                                    format.scale = 1
+                                    thumbnailImage = UIGraphicsImageRenderer(size: thumbnailSize, format: format).image { _ in
+                                        thumbnail.draw(in: CGRect(x: (thumbnailSize.width - drawSize.width) / 2, y: (thumbnailSize.height - drawSize.height) / 2, width: drawSize.width, height: drawSize.height))
+                                    }
+                                } else {
+                                    thumbnailImage = TGScaleImageToPixelSize(thumbnail, thumbnailSize)!
+                                }
                                 if let thumbnailData = thumbnailImage.jpegData(compressionQuality: 0.4) {
                                     TelegramEngine(account: account).resources.storeResourceData(id: EngineMediaResource.Id(resource.id), data: thumbnailData)
                                     previewRepresentations.append(TelegramMediaImageRepresentation(dimensions: PixelDimensions(thumbnailSize), resource: resource, progressiveSizes: [], immediateThumbnailData: nil, hasVideo: false, isPersonal: false))
@@ -887,7 +915,13 @@ public func legacyAssetPickerEnqueueMessages(
                                 preset = TGMediaVideoConversionPresetAnimation
                             }
                             if !asAnimation {
-                                finalDimensions = TGMediaVideoConverter.dimensions(for: finalDimensions, adjustments: adjustments, preset: TGMediaVideoConversionPresetCompressedMedium)
+                                if round, let crop = adjustments?.cropRect {
+                                    // Match VideoMessageExportSettings (480 ceiling, 16 px blocks).
+                                    let side = floor(min(480.0, crop.width) / 16.0) * 16.0
+                                    finalDimensions = CGSize(width: side, height: side)
+                                } else {
+                                    finalDimensions = TGMediaVideoConverter.dimensions(for: finalDimensions, adjustments: adjustments, preset: TGMediaVideoConversionPresetCompressedMedium)
+                                }
                             }
                             
                             var resourceAdjustments: VideoMediaResourceAdjustments?
@@ -896,13 +930,22 @@ public func legacyAssetPickerEnqueueMessages(
                                     finalDuration = adjustments.trimEndValue - adjustments.trimStartValue
                                 }
                                 
-                                if let dict = adjustments.dictionary(), let data = try? NSKeyedArchiver.archivedData(withRootObject: dict, requiringSecureCoding: false) {
-                                    let adjustmentsData = EngineMemoryBuffer(data: data)
-                                    let digest = EngineMemoryBuffer(data: adjustmentsData.md5Digest())
-                                    resourceAdjustments = VideoMediaResourceAdjustments(data: adjustmentsData, digest: digest, isStory: false)
+                                if var dict = adjustments.dictionary() {
+                                    if round {
+                                        dict["jgRoundCrop"] = true
+                                    }
+                                    if let data = try? NSKeyedArchiver.archivedData(withRootObject: dict, requiringSecureCoding: false) {
+                                        let adjustmentsData = EngineMemoryBuffer(data: data)
+                                        let digest = EngineMemoryBuffer(data: adjustmentsData.md5Digest())
+                                        resourceAdjustments = VideoMediaResourceAdjustments(data: adjustmentsData, digest: digest, isStory: false)
+                                    }
                                 }
                             }
-                            
+                            if round && resourceAdjustments == nil {
+                                subscriber.putError(Void())
+                                return
+                            }
+
                             let resource: TelegramMediaResource
                             var fileName: String = "video.mp4"
                             switch data {
@@ -938,7 +981,7 @@ public func legacyAssetPickerEnqueueMessages(
                                 fileAttributes.append(.Animated)
                             }
                             if !asFile {
-                                let flags: TelegramMediaVideoFlags = [.supportsStreaming]
+                                let flags: TelegramMediaVideoFlags = round ? [.instantRoundVideo] : [.supportsStreaming]
                                 fileAttributes.append(.Video(duration: finalDuration, size: PixelDimensions(finalDimensions), flags: flags, preloadSize: nil, coverTime: nil, videoCodec: nil))
                                 if let adjustments = adjustments {
                                     if adjustments.sendAsGif {
@@ -989,7 +1032,7 @@ public func legacyAssetPickerEnqueueMessages(
                                 attributes.append(MediaSpoilerMessageAttribute())
                             }
                             
-                            let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString()))
+                            let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString(), enabled: account.jerkgramOptions.parsesMarkdown))
                             let entities = generateTextEntities(text.string, enabledTypes: .all, currentEntities: generateChatInputTextEntities(text))
                             if !entities.isEmpty {
                                 attributes.append(TextEntitiesMessageAttribute(entities: entities))

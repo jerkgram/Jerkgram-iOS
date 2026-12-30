@@ -4,7 +4,7 @@ import AsyncDisplayKit
 import Display
 import TelegramPresentationData
 
-private let titleFont = Font.regular(17.0)
+private var titleFont: UIFont { Font.regular(17.0) }
 
 private func formatDate(_ value: Int32) -> String {
     let formatter = DateFormatter()

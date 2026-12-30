@@ -70,7 +70,7 @@ private final class SignpostContextImpl: SignpostContext {
         }
     }
     
-    private let signpost = OSSignposter(subsystem: "ph.telegra.Telegraph", category: "StorageUsageScreen")
+    private let signpost = OSSignposter(subsystem: "org.telegram.Telegram-iOS", category: "StorageUsageScreen")
     private let id: OSSignpostID
     
     override init() {
@@ -81,13 +81,13 @@ private final class SignpostContextImpl: SignpostContext {
     
     override func begin(name: StaticString) -> OpaqueData {
         let result = self.signpost.beginInterval(name, id: self.id)
-        return OpaqueDataImpl(state: result, timestamp: CFAbsoluteTimeGetCurrent())
+        return OpaqueDataImpl(state: result, timestamp: CACurrentMediaTime())
     }
     
     override func end(name: StaticString, data: OpaqueData) {
         if let data = data as? OpaqueDataImpl {
             self.signpost.endInterval(name, data.state)
-            print("Signpost \(name): \((CFAbsoluteTimeGetCurrent() - data.timestamp) * 1000.0) ms")
+            print("Signpost \(name): \((CACurrentMediaTime() - data.timestamp) * 1000.0) ms")
         }
     }
 }
@@ -189,86 +189,20 @@ final class StorageUsageScreenComponent: Component {
     
     final class SelectionState: Equatable {
         let selectedPeers: Set<EnginePeer.Id>
-        let selectedMessages: Set<EngineMessage.Id>
-        
-        var isEmpty: Bool {
-            if !self.selectedPeers.isEmpty {
-                return false
-            }
-            if !self.selectedMessages.isEmpty {
-                return false
-            }
-            return true
-        }
-        
-        init(
-            selectedPeers: Set<EnginePeer.Id>,
-            selectedMessages: Set<EngineMessage.Id>
-        ) {
+        let selectedMessages: StorageMessageSelection<EngineMessage.Id>
+
+        var isEmpty: Bool { self.selectedPeers.isEmpty && self.selectedMessages.isEmpty }
+
+        init(selectedPeers: Set<EnginePeer.Id>, selectedMessages: StorageMessageSelection<EngineMessage.Id>) {
             self.selectedPeers = selectedPeers
             self.selectedMessages = selectedMessages
         }
-        
-        convenience init() {
-            self.init(
-                selectedPeers: Set(),
-                selectedMessages: Set()
-            )
-        }
-        
-        static func ==(lhs: SelectionState, rhs: SelectionState) -> Bool {
-            if lhs.selectedPeers != rhs.selectedPeers {
-                return false
-            }
-            if lhs.selectedMessages != rhs.selectedMessages {
-                return false
-            }
-            return true
-        }
-        
-        func togglePeer(id: EnginePeer.Id, availableMessages: [EngineMessage.Id: EngineMessage]) -> SelectionState {
-            var selectedPeers = self.selectedPeers
-            var selectedMessages = self.selectedMessages
-            
-            if selectedPeers.contains(id) {
-                selectedPeers.remove(id)
-                
-                for (messageId, _) in availableMessages {
-                    if messageId.peerId == id {
-                        selectedMessages.remove(messageId)
-                    }
-                }
-            } else {
-                selectedPeers.insert(id)
-                
-                for (messageId, _) in availableMessages {
-                    if messageId.peerId == id {
-                        selectedMessages.insert(messageId)
-                    }
-                }
-            }
-            
-            return SelectionState(
-                selectedPeers: selectedPeers,
-                selectedMessages: selectedMessages
-            )
-        }
-        
-        func toggleMessage(id: EngineMessage.Id) -> SelectionState {
-            var selectedMessages = self.selectedMessages
-            if selectedMessages.contains(id) {
-                selectedMessages.remove(id)
-            } else {
-                selectedMessages.insert(id)
-            }
-            
-            return SelectionState(
-                selectedPeers: self.selectedPeers,
-                selectedMessages: selectedMessages
-            )
+
+        static func == (lhs: SelectionState, rhs: SelectionState) -> Bool {
+            return lhs === rhs || (lhs.selectedPeers == rhs.selectedPeers && lhs.selectedMessages == rhs.selectedMessages)
         }
     }
-    
+
     enum Category: Hashable {
         case photos
         case videos
@@ -360,21 +294,62 @@ final class StorageUsageScreenComponent: Component {
         private(set) var selectionState: SelectionState
 
         let existingCategories: Set<Category>
-        private(set) var selectedCategories: Set<Category>
+        let availableBytes: [Category: Int64]
+        private var categories: StorageCategorySelection<Category, EngineMessage.Id>
+        var selectedCategories: Set<Category> { self.categories.checked }
+        var clearCategories: Set<Category> { self.categories.authorized }
+        var categoryBytes: StorageSelectionBytes<Category> { self.categories.bytes }
 
         let peerItems: StoragePeerListPanelComponent.Items?
         let imageItems: StorageMediaGridPanelComponent.Items?
         let fileItems: StorageFileListPanelComponent.Items?
         let musicItems: StorageFileListPanelComponent.Items?
 
-        private let allPhotos: Set<EngineMessage.Id>
-        private let allVideos: Set<EngineMessage.Id>
-        private let allFiles: Set<EngineMessage.Id>
-        private let allMusic: Set<EngineMessage.Id>
-
         private(set) var selectedSize: Int64 = 0
-        private(set) var clearIncludeMessages: [EngineMessage] = []
-        private(set) var clearExcludeMessages: [EngineMessage] = []
+
+        // A selected peer contributes its full size less the excluded rows.
+        // Otherwise only individually selected rows contribute. Keep the two
+        // terms separate when visible sizes exceed the recorded peer total.
+        private struct PeerSelection {
+            var full: Int64?
+            var rows: Int64 = 0
+
+            var bytes: Int64 {
+                if let full = self.full { return max(0, full - self.rows) }
+                return self.rows
+            }
+        }
+        private let messagesByPeer: [EnginePeer.Id: [EngineMessage.Id]]
+        private var contributions: [EnginePeer.Id: PeerSelection] = [:]
+
+        struct ClearSnapshot {
+            let peerId: EnginePeer.Id?
+            let selection: SelectionState
+            let messages: [EngineMessage.Id: EngineMessage]
+            let categories: StorageCategorySelection<Category, EngineMessage.Id>
+
+            func clearExceptions() -> (include: [EngineMessage], exclude: [EngineMessage]) {
+                if self.peerId != nil {
+                    let ids = self.categories.exceptions(selected: self.selection.selectedMessages)
+                    return (ids.include.compactMap { self.messages[$0] }, ids.exclude.compactMap { self.messages[$0] })
+                }
+                var include: [EngineMessage] = []
+                var exclude: [EngineMessage] = []
+                for (id, message) in self.messages {
+                    let selected = self.selection.selectedMessages.contains(id)
+                    if self.selection.selectedPeers.contains(id.peerId) {
+                        if !selected { exclude.append(message) }
+                    } else if selected {
+                        include.append(message)
+                    }
+                }
+                return (include, exclude)
+            }
+        }
+
+        func clearSnapshot() -> ClearSnapshot {
+            return ClearSnapshot(peerId: self.peerId, selection: self.selectionState, messages: self.messages, categories: self.categories)
+        }
 
         init(
             peerId: EnginePeer.Id?,
@@ -395,332 +370,130 @@ final class StorageUsageScreenComponent: Component {
             
             self.messages = messages
             
-            self.selectionState = SelectionState()
+            self.messagesByPeer = peerId == nil ? Dictionary(grouping: messages.keys, by: { $0.peerId }) : [:]
             
             self.peerItems = peerItems
             self.imageItems = imageItems
             self.fileItems = fileItems
             self.musicItems = musicItems
             
-            var allPhotos = Set<EngineMessage.Id>()
-            var allVideos = Set<EngineMessage.Id>()
-            if let imageItems = self.imageItems {
-                for item in imageItems.items {
-                    var isImage = false
-                    for media in item.message.media {
-                        if media is TelegramMediaImage {
-                            isImage = true
-                            break
-                        }
-                    }
-                    if isImage {
-                        allPhotos.insert(item.message.id)
-                    } else {
-                        allVideos.insert(item.message.id)
-                    }
-                }
-            }
-            self.allPhotos = allPhotos
-            self.allVideos = allVideos
-            
-            var allFiles = Set<EngineMessage.Id>()
-            if let fileItems = self.fileItems {
-                for item in fileItems.items {
-                    allFiles.insert(item.message.id)
-                }
-            }
-            self.allFiles = allFiles
-            
-            var allMusic = Set<EngineMessage.Id>()
-            if let musicItems = self.musicItems {
-                for item in musicItems.items {
-                    allMusic.insert(item.message.id)
-                }
-            }
-            self.allMusic = allMusic
-            
-            var existingCategories = Set<Category>()
+            var availableBytes: [Category: Int64] = [:]
             for (category, value) in self.contextStats.categories {
-                if value.size != 0 {
-                    existingCategories.insert(StorageUsageScreenComponent.Category(category))
+                if value.size > 0 {
+                    availableBytes[Category(category)] = value.size
                 }
             }
-            self.existingCategories = existingCategories
-            self.selectedCategories = existingCategories
-            
-            if self.peerId != nil {
-                var selectedMessages = self.selectionState.selectedMessages
-                selectedMessages.formUnion(self.allPhotos)
-                selectedMessages.formUnion(self.allVideos)
-                selectedMessages.formUnion(self.allFiles)
-                selectedMessages.formUnion(self.allMusic)
-                
-                self.selectionState = SelectionState(selectedPeers: self.selectionState.selectedPeers, selectedMessages: selectedMessages)
-            }
-            
-            self.refreshSelectionStats()
-        }
-        
-        func setIsCategorySelected(category: Category, isSelected: Bool) {
-            if isSelected {
-                self.selectedCategories.insert(category)
-            } else {
-                self.selectedCategories.remove(category)
-            }
-            
-            if self.peerId != nil {
-                var selectedMessages = self.selectionState.selectedMessages
-                switch category {
-                case .photos:
-                    if isSelected {
-                        selectedMessages.formUnion(self.allPhotos)
-                    } else {
-                        selectedMessages.subtract(self.allPhotos)
+            self.availableBytes = availableBytes
+            self.existingCategories = Set(availableBytes.keys)
+            var rows: [Category: [EngineMessage.Id: Int64]] = [:]
+            var complete = Set<Category>()
+            var selected = StorageMessageSelection(messages.keys)
+            if peerId != nil {
+                // Match the renderer's precedence for media carrying both types.
+                let videos = self.contextStats.categories[.videos]?.messages
+                if let imageItems {
+                    for item in imageItems.items {
+                        let category: Category = videos?[item.message.id] != nil ? .videos : .photos
+                        rows[category, default: [:]][item.message.id] = item.size
                     }
-                case .videos:
-                    if isSelected {
-                        selectedMessages.formUnion(self.allVideos)
-                    } else {
-                        selectedMessages.subtract(self.allVideos)
-                    }
-                case .files:
-                    if let fileItems = self.fileItems {
-                        for item in fileItems.items {
-                            if isSelected {
-                                selectedMessages.insert(item.message.id)
-                            } else {
-                                selectedMessages.remove(item.message.id)
-                            }
-                        }
-                    }
-                case .music:
-                    if let fileItems = self.musicItems {
-                        for item in fileItems.items {
-                            if isSelected {
-                                selectedMessages.insert(item.message.id)
-                            } else {
-                                selectedMessages.remove(item.message.id)
-                            }
-                        }
-                    }
-                default:
-                    break
                 }
-                self.selectionState = SelectionState(selectedPeers: self.selectionState.selectedPeers, selectedMessages: selectedMessages)
+                if let fileItems {
+                    for item in fileItems.items { rows[.files, default: [:]][item.message.id] = item.size }
+                }
+                if let musicItems {
+                    for item in musicItems.items { rows[.music, default: [:]][item.message.id] = item.size }
+                }
+                for (key, stats) in self.contextStats.categories {
+                    let category = Category(key)
+                    guard let sizes = rows[category] else { continue }
+                    let ids = Set(sizes.keys)
+                    for id in ids { selected.set(id, selected: true) }
+                    if StorageUsagePresentation.coversCategory(visible: ids, selected: ids, sizes: stats.messages, total: stats.size) {
+                        complete.insert(category)
+                    }
+                }
             }
-            
-            self.refreshSelectionStats()
+            self.selectionState = SelectionState(selectedPeers: [], selectedMessages: selected)
+            self.categories = StorageCategorySelection(totals: availableBytes, rows: rows, complete: complete)
+            if peerId != nil { self.selectedSize = self.categoryBytes.total }
         }
-        
+
+        func toggleCategories(_ categories: Set<Category>) {
+            guard !categories.isEmpty else { return }
+            var selected = self.selectionState.selectedMessages
+            self.categories.toggle(categories, selected: &selected)
+            self.selectionState = SelectionState(selectedPeers: self.selectionState.selectedPeers, selectedMessages: selected)
+            if self.peerId != nil { self.selectedSize = self.categoryBytes.total }
+        }
+
         func clearPeerSelection() {
-            self.selectionState = SelectionState(selectedPeers: Set(), selectedMessages: Set())
-            
-            self.refreshSelectionStats()
+            guard self.peerId == nil else { return }
+            var messages = self.selectionState.selectedMessages
+            messages.clear()
+            self.selectionState = SelectionState(selectedPeers: [], selectedMessages: messages)
+            self.contributions.removeAll()
+            self.selectedSize = 0
         }
-        
-        func togglePeerSelection(id: EnginePeer.Id) {
-            self.selectionState = self.selectionState.togglePeer(id: id, availableMessages: self.messages)
-            
-            self.refreshSelectionStats()
-        }
-        
-        func toggleMessageSelection(id: EngineMessage.Id) {
-            self.selectionState = self.selectionState.toggleMessage(id: id)
-            
-            if self.peerId != nil {
-                if self.allPhotos.contains(id) {
-                    if !self.selectionState.selectedMessages.contains(id) {
-                        if self.allPhotos.intersection(self.selectionState.selectedMessages).isEmpty {
-                            self.selectedCategories.remove(.photos)
-                        }
-                    } else {
-                        if self.allPhotos.intersection(self.selectionState.selectedMessages) == self.allPhotos {
-                            self.selectedCategories.insert(.photos)
-                        }
-                    }
-                } else if self.allVideos.contains(id) {
-                    if !self.selectionState.selectedMessages.contains(id) {
-                        if self.allVideos.intersection(self.selectionState.selectedMessages).isEmpty {
-                            self.selectedCategories.remove(.videos)
-                        }
-                    } else {
-                        if self.allVideos.intersection(self.selectionState.selectedMessages) == self.allVideos {
-                            self.selectedCategories.insert(.videos)
-                        }
-                    }
-                } else if self.allFiles.contains(id) {
-                    if !self.selectionState.selectedMessages.contains(id) {
-                        if self.allFiles.intersection(self.selectionState.selectedMessages).isEmpty {
-                            self.selectedCategories.remove(.files)
-                        }
-                    } else {
-                        if self.allFiles.intersection(self.selectionState.selectedMessages) == self.allFiles {
-                            self.selectedCategories.insert(.files)
-                        }
-                    }
-                } else if self.allMusic.contains(id) {
-                    if !self.selectionState.selectedMessages.contains(id) {
-                        if self.allMusic.intersection(self.selectionState.selectedMessages).isEmpty {
-                            self.selectedCategories.remove(.music)
-                        }
-                    } else {
-                        if self.allMusic.intersection(self.selectionState.selectedMessages) == self.allMusic {
-                            self.selectedCategories.insert(.music)
-                        }
-                    }
-                }
-            }
-            
-            self.refreshSelectionStats()
-        }
-        
-        private func refreshSelectionStats() {
-            if let _ = self.peerId {
-                var selectedSize: Int64 = 0
-                for (category, value) in self.contextStats.categories {
-                    let mappedCategory = StorageUsageScreenComponent.Category(category)
-                    if self.selectedCategories.contains(mappedCategory) {
-                        selectedSize += value.size
-                    }
-                }
-                
-                var clearIncludeMessages: [EngineMessage] = []
-                var clearExcludeMessages: [EngineMessage] = []
 
-                if self.selectedCategories.contains(.photos) {
-                    let deselectedPhotos = self.allPhotos.subtracting(self.selectionState.selectedMessages)
-                    if !deselectedPhotos.isEmpty, let imageItems = self.imageItems {
-                        for item in imageItems.items {
-                            if deselectedPhotos.contains(item.message.id) {
-                                selectedSize -= item.size
-                                clearExcludeMessages.append(item.message)
-                            }
-                        }
-                    }
-                } else {
-                    let selectedPhotos = self.allPhotos.intersection(self.selectionState.selectedMessages)
-                    if !selectedPhotos.isEmpty, let imageItems = self.imageItems {
-                        for item in imageItems.items {
-                            if selectedPhotos.contains(item.message.id) {
-                                selectedSize += item.size
-                                clearIncludeMessages.append(item.message)
-                            }
-                        }
-                    }
-                }
-
-                if self.selectedCategories.contains(.videos) {
-                    let deselectedVideos = self.allVideos.subtracting(self.selectionState.selectedMessages)
-                    if !deselectedVideos.isEmpty, let imageItems = self.imageItems {
-                        for item in imageItems.items {
-                            if deselectedVideos.contains(item.message.id) {
-                                selectedSize -= item.size
-                                clearExcludeMessages.append(item.message)
-                            }
-                        }
-                    }
-                } else {
-                    let selectedVideos = self.allVideos.intersection(self.selectionState.selectedMessages)
-                    if !selectedVideos.isEmpty, let imageItems = self.imageItems {
-                        for item in imageItems.items {
-                            if selectedVideos.contains(item.message.id) {
-                                selectedSize += item.size
-                                clearIncludeMessages.append(item.message)
-                            }
-                        }
-                    }
-                }
-
-                if self.selectedCategories.contains(.files) {
-                    let deselectedFiles = self.allFiles.subtracting(self.selectionState.selectedMessages)
-                    if !deselectedFiles.isEmpty, let fileItems = self.fileItems {
-                        for item in fileItems.items {
-                            if deselectedFiles.contains(item.message.id) {
-                                selectedSize -= item.size
-                                clearExcludeMessages.append(item.message)
-                            }
-                        }
-                    }
-                } else {
-                    let selectedFiles = self.allFiles.intersection(self.selectionState.selectedMessages)
-                    if !selectedFiles.isEmpty, let fileItems = self.fileItems {
-                        for item in fileItems.items {
-                            if selectedFiles.contains(item.message.id) {
-                                selectedSize += item.size
-                                clearIncludeMessages.append(item.message)
-                            }
-                        }
-                    }
-                }
-
-                if self.selectedCategories.contains(.music) {
-                    let deselectedMusic = self.allMusic.subtracting(self.selectionState.selectedMessages)
-                    if !deselectedMusic.isEmpty, let musicItems = self.musicItems {
-                        for item in musicItems.items {
-                            if deselectedMusic.contains(item.message.id) {
-                                selectedSize -= item.size
-                                clearExcludeMessages.append(item.message)
-                            }
-                        }
-                    }
-                } else {
-                    let selectedMusic = self.allMusic.intersection(self.selectionState.selectedMessages)
-                    if !selectedMusic.isEmpty, let musicItems = self.musicItems {
-                        for item in musicItems.items {
-                            if selectedMusic.contains(item.message.id) {
-                                selectedSize += item.size
-                                clearIncludeMessages.append(item.message)
-                            }
-                        }
-                    }
-                }
-                
-                self.selectedSize = selectedSize
-                self.clearExcludeMessages = clearExcludeMessages
-                self.clearIncludeMessages = clearIncludeMessages
+        private func updateContribution(_ value: PeerSelection?, for peer: EnginePeer.Id) {
+            let previous = self.contributions[peer]?.bytes ?? 0
+            self.contributions[peer] = value
+            if self.selectedSize == .max {
+                self.selectedSize = self.contributions.values.reduce(0) { StorageUsagePresentation.addBytes($0, $1.bytes) }
             } else {
-                var selectedSize: Int64 = 0
-                    
-                for peerId in self.selectionState.selectedPeers {
-                    if let stats = self.stats.peers[peerId] {
-                        let peerSize = stats.stats.categories.values.reduce(0, {
-                            $0 + $1.size
-                        })
-                        selectedSize += peerSize
-                        
-                        for (messageId, _) in self.messages {
-                            if messageId.peerId == peerId {
-                                if !self.selectionState.selectedMessages.contains(messageId) {
-                                    inner: for (_, category) in stats.stats.categories {
-                                        if let messageSize = category.messages[messageId] {
-                                            selectedSize -= messageSize
-                                            break inner
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                
-                for messageId in self.selectionState.selectedMessages {
-                    for (_, category) in self.contextStats.categories {
-                        if let messageSize = category.messages[messageId] {
-                            if !self.selectionState.selectedPeers.contains(messageId.peerId) {
-                                selectedSize += messageSize
-                            }
-                            break
-                        }
-                    }
-                }
-                
-                self.selectedSize = selectedSize
-                self.clearIncludeMessages = []
-                self.clearExcludeMessages = []
+                self.selectedSize = StorageUsagePresentation.addBytes(self.selectedSize - previous, value?.bytes ?? 0)
             }
+        }
+
+        func togglePeerSelection(id: EnginePeer.Id) {
+            guard self.peerId == nil, let stats = self.stats.peers[id]?.stats else { return }
+            var peers = self.selectionState.selectedPeers
+            var messages = self.selectionState.selectedMessages
+            let selecting = peers.insert(id).inserted
+            if !selecting { peers.remove(id) }
+            if let ids = self.messagesByPeer[id] {
+                for message in ids { messages.set(message, selected: selecting) }
+            }
+            self.selectionState = SelectionState(selectedPeers: peers, selectedMessages: messages)
+            let total = stats.categories.values.reduce(Int64(0)) { StorageUsagePresentation.addBytes($0, $1.size) }
+            self.updateContribution(selecting ? PeerSelection(full: total) : nil, for: id)
+        }
+
+        func toggleMessageSelection(id: EngineMessage.Id) {
+            guard self.messages[id] != nil else { return }
+            var messages = self.selectionState.selectedMessages
+            let selecting = !messages.contains(id)
+            messages.set(id, selected: selecting)
+            self.selectionState = SelectionState(selectedPeers: self.selectionState.selectedPeers, selectedMessages: messages)
+            if self.peerId != nil {
+                self.categories.changed(id, selected: messages)
+                self.selectedSize = self.categoryBytes.total
+                return
+            }
+            let peer = id.peerId
+            var contribution = self.contributions[peer] ?? PeerSelection()
+            let wholePeer = contribution.full != nil
+            let stats = wholePeer ? self.stats.peers[peer]?.stats : self.contextStats
+            func bytes(_ message: EngineMessage.Id) -> Int64 {
+                return stats?.categories.values.reduce(Int64(0)) {
+                    StorageUsagePresentation.addBytes($0, $1.messages[message, default: 0])
+                } ?? 0
+            }
+            if selecting != wholePeer {
+                contribution.rows = StorageUsagePresentation.addBytes(contribution.rows, bytes(id))
+            } else if contribution.rows == .max {
+                // Saturation lost information. Recover only this peer.
+                contribution.rows = 0
+                for other in self.messagesByPeer[peer] ?? [] where messages.contains(other) != wholePeer {
+                    contribution.rows = StorageUsagePresentation.addBytes(contribution.rows, bytes(other))
+                }
+            } else {
+                contribution.rows = max(0, contribution.rows - bytes(id))
+            }
+            self.updateContribution(wholePeer || contribution.rows > 0 ? contribution : nil, for: peer)
         }
     }
-    
+
     class View: UIView, UIScrollViewDelegate {
         private let scrollView: ScrollViewImpl
         
@@ -733,23 +506,52 @@ final class StorageUsageScreenComponent: Component {
         private var currentSelectedPanelId: AnyHashable?
         
         private var clearingDisplayTimestamp: Double?
-        private var isClearing: Bool = false {
+        private weak var pendingClear: AnyObject?
+        private var reloading = false
+        private var clearForegroundDisposable: Disposable?
+        private var clearInForeground = false
+        private var showClearEffects: Bool {
+            return self.isClearing && self.screenVisible && self.window != nil && self.clearInForeground
+        }
+        private var activeClear: StorageClearProgress? {
             didSet {
-                if self.isClearing != oldValue {
-                    if self.isClearing {
-                        if self.keepScreenActiveDisposable == nil {
-                            self.keepScreenActiveDisposable = self.component?.context.sharedContext.applicationBindings.pushIdleTimerExtension()
-                        }
-                    } else {
-                        if let keepScreenActiveDisposable = self.keepScreenActiveDisposable {
-                            self.keepScreenActiveDisposable = nil
-                            keepScreenActiveDisposable.dispose()
-                        }
-                    }
+                self.clearForegroundDisposable?.dispose()
+                self.clearForegroundDisposable = nil
+                self.clearInForeground = false
+                if let operation = self.activeClear, let component = self.component {
+                    self.clearForegroundDisposable = (component.context.sharedContext.applicationBindings.applicationInForeground
+                    |> distinctUntilChanged
+                    |> deliverOnMainQueue).startStrict(next: { [weak self] foreground in
+                        guard let self, self.activeClear === operation else { return }
+                        self.clearInForeground = foreground
+                        self.updateClearActivity()
+                    })
                 }
+                self.updateClearActivity()
             }
         }
-        
+        private var isClearing: Bool { self.activeClear != nil }
+        private var isBusy: Bool { self.isClearing || self.reloading }
+        private let clearDisposable = MetaDisposable()
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            self.updateClearActivity()
+        }
+
+        private func updateClearActivity() {
+            let active = self.showClearEffects
+            if active {
+                if self.keepScreenActiveDisposable == nil {
+                    self.keepScreenActiveDisposable = self.component?.context.sharedContext.applicationBindings.pushIdleTimerExtension()
+                }
+            } else {
+                self.keepScreenActiveDisposable?.dispose()
+                self.keepScreenActiveDisposable = nil
+            }
+            self.clearingNode?.setAnimationVisible(active)
+        }
+
         private var isOtherCategoryExpanded: Bool = false
         
         private let navigationRightButtonsBackground: GlassBackgroundView
@@ -798,6 +600,7 @@ final class StorageUsageScreenComponent: Component {
         
         private var component: StorageUsageScreenComponent?
         private weak var state: EmptyComponentState?
+        private var screenVisible = false
         private var navigationMetrics: (navigationHeight: CGFloat, statusBarHeight: CGFloat)?
         private var controller: (() -> ViewController?)?
         
@@ -868,6 +671,9 @@ final class StorageUsageScreenComponent: Component {
         }
         
         deinit {
+            self.clearForegroundDisposable?.dispose()
+            self.clearDisposable.dispose()
+            self.cacheSettingsDisposable?.dispose()
             self.statsDisposable?.dispose()
             self.messagesDisposable?.dispose()
             self.keepScreenActiveDisposable?.dispose()
@@ -875,9 +681,12 @@ final class StorageUsageScreenComponent: Component {
         
         // VoiceOver order: the header that floats over the content (title, total, which live in a zero-size container
         // VoiceOver does not walk into on its own), Edit/Done, the scrolling content, the selection panel. The
-        // edge-effect and progress decorations are not elements.
+        // progress overlay temporarily replaces controls blocked by the operation.
         override var accessibilityElements: [Any]? {
             get {
+                if self.showClearEffects, let clearingNode = self.clearingNode {
+                    return [clearingNode.view]
+                }
                 var elements: [Any] = []
                 let headerViews = self.headerOffsetContainer.subviews.filter { !$0.isHidden && $0.alpha > 0.01 && !$0.accessibilityElementsHidden }.sorted { lhs, rhs in
                     if abs(lhs.frame.minY - rhs.frame.minY) > 1.0 {
@@ -1020,6 +829,7 @@ final class StorageUsageScreenComponent: Component {
                 if let chartAvatarNode = self.chartAvatarNode {
                     transition.setAlpha(view: chartAvatarNode.view, alpha: chartContentsAlpha)
                 }
+                (self.pieChartView.view as? PieChartComponent.View)?.setChartVisible(self.screenVisible && headerContentsAlpha > 0.0 && !self.isClearing)
                 if let pieChartComponentView = self.pieChartView.view {
                     transition.setAlpha(view: pieChartComponentView, alpha: headerContentsAlpha)
                 }
@@ -1044,6 +854,10 @@ final class StorageUsageScreenComponent: Component {
             self.state = state
             
             let environment = environment[ViewControllerComponentContainer.Environment.self].value
+            if self.screenVisible != environment.isVisible {
+                self.screenVisible = environment.isVisible
+                self.updateClearActivity()
+            }
             
             if self.aggregatedData == nil {
                 let loadingView: UIActivityIndicatorView
@@ -1083,7 +897,7 @@ final class StorageUsageScreenComponent: Component {
                 }
             }
             
-            if self.statsDisposable == nil {
+            if component.peer == nil && self.cacheSettingsDisposable == nil {
                 let context = component.context
                 let cacheSettingsExceptionCount: Signal<[CacheStorageSettings.PeerStorageCategory: Int32], NoError> = context.engine.data.subscribe(
                     TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.accountSpecificCacheStorageSettings)
@@ -1141,14 +955,16 @@ final class StorageUsageScreenComponent: Component {
                     guard let self else {
                         return
                     }
+                    guard self.cacheSettings != cacheSettings || self.cacheSettingsExceptionCount != cacheSettingsExceptionCount else { return }
                     self.cacheSettings = cacheSettings
                     self.cacheSettingsExceptionCount = cacheSettingsExceptionCount
                     if self.aggregatedData != nil {
                         self.state?.updated(transition: .immediate)
                     }
                 })
-                
-                self.reloadStats(firstTime: true, completion: {})
+            }
+            if self.statsDisposable == nil {
+                self.reloadStats(firstTime: true, completion: { _ in })
             }
             
             if self.headerOffsetContainer.superview == nil {
@@ -1312,8 +1128,8 @@ final class StorageUsageScreenComponent: Component {
                     component: AnyComponent(BottomButtonPanelComponent(
                         theme: environment.theme,
                         title: bottomPanelSelectionData.isComplete ? environment.strings.StorageManagement_ClearCache : environment.strings.StorageManagement_ClearSelected,
-                        label: bottomPanelSelectionData.size == 0 ? nil : dataSizeString(Int(bottomPanelSelectionData.size), formatting: DataSizeStringFormatting(strings: environment.strings, decimalSeparator: ".")),
-                        isEnabled: bottomPanelSelectionData.size != 0,
+                        label: bottomPanelSelectionData.size == 0 ? nil : dataSizeString(Int(bottomPanelSelectionData.size), formatting: DataSizeStringFormatting(strings: environment.strings, decimalSeparator: environment.dateTimeFormat.decimalSeparator)),
+                        isEnabled: !self.isBusy && bottomPanelSelectionData.size > 0,
                         insets: UIEdgeInsets(top: 0.0, left: 16.0 + selectionPanelSideInsets.left, bottom: environment.safeInsets.bottom, right: 16.0 + selectionPanelSideInsets.right),
                         action: { [weak self] in
                             guard let self else {
@@ -1361,54 +1177,19 @@ final class StorageUsageScreenComponent: Component {
             
             var listCategories: [StorageCategoriesComponent.CategoryData] = []
             
-            var totalSize: Int64 = 0
-            var totalSelectedCategorySize: Int64 = 0
+            let availableBytes = self.aggregatedData?.availableBytes ?? [:]
+            let selection = self.aggregatedData?.categoryBytes ?? StorageSelectionBytes<Category>()
+            let selectedTotal = selection.total
+            let overview = selectedTotal == 0
+            let totalStatsSize = availableBytes.values.reduce(Int64(0), StorageUsagePresentation.addBytes)
+            let totalSelectedCategorySize = overview ? totalStatsSize : selectedTotal
             if let aggregatedData = self.aggregatedData {
-                for (key, value) in aggregatedData.contextStats.categories {
-                    totalSize += value.size
-                    if aggregatedData.selectedCategories.isEmpty || aggregatedData.selectedCategories.contains(Category(key)) {
-                        totalSelectedCategorySize += value.size
-                    }
-                }
-                
                 for category in allCategories {
-                    let mappedCategory: StorageUsageStats.CategoryKey
-                    switch category {
-                    case .photos:
-                        mappedCategory = .photos
-                    case .videos:
-                        mappedCategory = .videos
-                    case .files:
-                        mappedCategory = .files
-                    case .music:
-                        mappedCategory = .music
-                    case .stickers:
-                        mappedCategory = .stickers
-                    case .avatars:
-                        mappedCategory = .avatars
-                    case .misc:
-                        mappedCategory = .misc
-                    case .stories:
-                        mappedCategory = .stories
-                    case .other:
-                        continue
-                    }
-                    
-                    var categorySize: Int64 = 0
-                    if let categoryData = aggregatedData.contextStats.categories[mappedCategory] {
-                        categorySize = categoryData.size
-                    }
-                    
-                    let categoryFraction: Double
-                    if !aggregatedData.selectedCategories.isEmpty && !aggregatedData.selectedCategories.contains(category) {
-                        categoryFraction = 0.0
-                    } else if categorySize == 0 || totalSelectedCategorySize == 0 {
-                        categoryFraction = 0.0
-                    } else {
-                        categoryFraction = Double(categorySize) / Double(totalSelectedCategorySize)
-                    }
-                    
-                    if categorySize != 0 {
+                    let available = availableBytes[category, default: 0]
+                    let contribution = overview ? available : selection[category]
+                    let categorySize = contribution > 0 ? contribution : available
+                    let categoryFraction = totalSelectedCategorySize == 0 ? 0.0 : Double(contribution) / Double(totalSelectedCategorySize)
+                    if available > 0 {
                         listCategories.append(StorageCategoriesComponent.CategoryData(
                             key: category, color: category.color, title: category.title(strings: environment.strings), size: categorySize, sizeFraction: categoryFraction, isSelected: aggregatedData.selectedCategories.contains(category), subcategories: []))
                     }
@@ -1416,7 +1197,8 @@ final class StorageUsageScreenComponent: Component {
             }
             
             self.chartHasData = !listCategories.isEmpty
-            listCategories.sort(by: { $0.size > $1.size })
+            // Group membership must stay stable as individual messages are toggled.
+            listCategories.sort { availableBytes[$0.key, default: 0] > availableBytes[$1.key, default: 0] }
             
             var otherListCategories: [StorageCategoriesComponent.CategoryData] = []
             if listCategories.count > 5 {
@@ -1429,50 +1211,19 @@ final class StorageUsageScreenComponent: Component {
             
             var chartItems: [PieChartComponent.ChartData.Item] = []
             for listCategory in listCategories {
-                var categoryChartFraction: CGFloat = listCategory.sizeFraction
-                if let aggregatedData = self.aggregatedData, !aggregatedData.selectedCategories.isEmpty && !aggregatedData.selectedCategories.contains(listCategory.key) {
-                    categoryChartFraction = 0.0
-                }
-                chartItems.append(PieChartComponent.ChartData.Item(id: listCategory.key, displayValue: listCategory.sizeFraction, displaySize: listCategory.size, value: categoryChartFraction, color: listCategory.color, particle: listCategory.key.particle, title: listCategory.key.title(strings: environment.strings), mergeable: false, mergeFactor: 1.0))
+                chartItems.append(PieChartComponent.ChartData.Item(id: listCategory.key, displayValue: listCategory.sizeFraction, displaySize: listCategory.size, value: listCategory.sizeFraction, color: listCategory.color, particle: listCategory.key.particle, title: listCategory.title, mergeable: false, mergeFactor: 1.0, decimalSeparator: environment.dateTimeFormat.decimalSeparator))
             }
-            
-            var totalOtherSize: Int64 = 0
-            for listCategory in otherListCategories {
-                totalOtherSize += listCategory.size
-            }
-            
-            if !otherListCategories.isEmpty {
-                let categoryFraction: Double = otherListCategories.reduce(0.0, { $0 + $1.sizeFraction })
-                let isSelected = otherListCategories.allSatisfy { item in
-                    return self.aggregatedData?.selectedCategories.contains(item.key) ?? false
-                }
-                
-                let listColor: UIColor
-                if self.isOtherCategoryExpanded {
-                    listColor = Category.other.color
-                } else {
-                    listColor = Category.misc.color
-                }
-                
-                listCategories.append(StorageCategoriesComponent.CategoryData(
-                    key: Category.other, color: listColor, title: Category.other.title(strings: environment.strings), size: totalOtherSize, sizeFraction: categoryFraction, isSelected: isSelected, subcategories: otherListCategories))
-            }
-            
+
+            var group = StorageCategoryGroup()
             var otherSum: CGFloat = 0.0
-            var otherRealSum: CGFloat = 0.0
             for listCategory in otherListCategories {
-                var categoryChartFraction: CGFloat = listCategory.sizeFraction
-                if let aggregatedData = self.aggregatedData, !aggregatedData.selectedCategories.isEmpty, !aggregatedData.selectedCategories.contains(listCategory.key) {
-                    categoryChartFraction = 0.0
-                }
-                
-                var chartItem = PieChartComponent.ChartData.Item(id: listCategory.key, displayValue: listCategory.sizeFraction, displaySize: listCategory.size, value: categoryChartFraction, color: listCategory.color, particle: listCategory.key.particle, title: listCategory.key.title(strings: environment.strings), mergeable: false, mergeFactor: 1.0)
-                
+                group.add(bytes: availableBytes[listCategory.key, default: 0], selectedBytes: selection[listCategory.key])
+                var chartItem = PieChartComponent.ChartData.Item(id: listCategory.key, displayValue: listCategory.sizeFraction, displaySize: listCategory.size, value: listCategory.sizeFraction, color: listCategory.color, particle: listCategory.key.particle, title: listCategory.title, mergeable: false, mergeFactor: 1.0, decimalSeparator: environment.dateTimeFormat.decimalSeparator)
+
                 if chartItem.value > 0.00001 {
                     chartItem.value = max(chartItem.value, 0.01)
                 }
                 otherSum += chartItem.value
-                otherRealSum += chartItem.displayValue
                 
                 if !self.isOtherCategoryExpanded {
                     chartItem.value = 0.0
@@ -1481,10 +1232,16 @@ final class StorageUsageScreenComponent: Component {
                 chartItems.append(chartItem)
             }
             
-            if !listCategories.isEmpty {
-                chartItems.append(PieChartComponent.ChartData.Item(id: AnyHashable(Category.other), displayValue: otherRealSum, displaySize: totalOtherSize, value: self.isOtherCategoryExpanded ? 0.0 : otherSum, color: Category.misc.color, particle: Category.misc.particle, title: Category.misc.title(strings: environment.strings), mergeable: false, mergeFactor: 1.0))
+            if !otherListCategories.isEmpty {
+                let display = group.display(overview: overview, chartBytes: totalSelectedCategorySize)
+                let title = Category.other.title(strings: environment.strings)
+                let listColor = self.isOtherCategoryExpanded ? Category.other.color : Category.misc.color
+                listCategories.append(StorageCategoriesComponent.CategoryData(
+                    key: Category.other, color: listColor, title: title, size: display.bytes, sizeFraction: display.fraction,
+                    isSelected: otherListCategories.allSatisfy { $0.isSelected }, subcategories: otherListCategories))
+                chartItems.append(PieChartComponent.ChartData.Item(id: AnyHashable(Category.other), displayValue: display.fraction, displaySize: display.bytes, value: self.isOtherCategoryExpanded ? 0.0 : otherSum, color: Category.misc.color, particle: Category.misc.particle, title: title, mergeable: false, mergeFactor: 1.0, decimalSeparator: environment.dateTimeFormat.decimalSeparator))
             }
-            
+
             let chartData = PieChartComponent.ChartData(items: chartItems)
             self.pieChartView.parentState = state
             
@@ -1608,54 +1365,20 @@ final class StorageUsageScreenComponent: Component {
             if listCategories.isEmpty {
                 totalUsageText = environment.strings.StorageManagement_DescriptionCleared
             } else if let aggregatedData = self.aggregatedData {
-                var totalStatsSize: Int64 = 0
-                for (_, value) in aggregatedData.contextStats.categories {
-                    totalStatsSize += value.size
-                }
-                
-                if let _ = component.peer {
-                    var allStatsSize: Int64 = 0
-                    for (_, value) in aggregatedData.stats.totalStats.categories {
-                        allStatsSize += value.size
-                    }
-                    
-                    let fraction: Double
-                    if allStatsSize != 0 {
-                        fraction = Double(totalStatsSize) / Double(allStatsSize)
-                    } else {
-                        fraction = 0.0
-                    }
-                    usageFraction = fraction
-                    let fractionValue: Double = floor(fraction * 100.0 * 10.0) / 10.0
-                    let fractionString: String
-                    if fractionValue < 0.1 {
-                        fractionString = "<0.1"
-                    } else if abs(Double(Int(fractionValue)) - fractionValue) < 0.001 {
-                        fractionString = "\(Int(fractionValue))"
-                    } else {
-                        fractionString = "\(fractionValue)"
-                    }
-                        
-                    totalUsageText = environment.strings.StorageManagement_DescriptionChatUsage(fractionString).string
+                let denominator: Double
+                if component.peer != nil {
+                    denominator = Double(aggregatedData.stats.totalStats.categories.values.reduce(Int64(0)) { StorageUsagePresentation.addBytes($0, $1.size) })
+                } else if aggregatedData.stats.deviceAvailableSpace > 0 || aggregatedData.stats.deviceFreeSpace > 0 {
+                    denominator = Double(totalStatsSize) + Double(max(0, aggregatedData.stats.deviceFreeSpace))
                 } else {
-                    let fraction: Double
-                    if aggregatedData.stats.deviceFreeSpace != 0 && totalStatsSize != 0 {
-                        fraction = Double(totalStatsSize) / Double(aggregatedData.stats.deviceFreeSpace + totalStatsSize)
-                    } else {
-                        fraction = 0.0
-                    }
-                    usageFraction = fraction
-                    let fractionValue: Double = floor(fraction * 100.0 * 10.0) / 10.0
-                    let fractionString: String
-                    if fractionValue < 0.1 {
-                        fractionString = "<0.1"
-                    } else if abs(Double(Int(fractionValue)) - fractionValue) < 0.001 {
-                        fractionString = "\(Int(fractionValue))"
-                    } else {
-                        fractionString = "\(fractionValue)"
-                    }
-                        
-                    totalUsageText = environment.strings.StorageManagement_DescriptionAppUsage(fractionString).string
+                    denominator = 0.0
+                }
+                if denominator > 0 && totalStatsSize > 0 {
+                    usageFraction = min(1.0, Double(totalStatsSize) / denominator)
+                    let number = StorageUsagePresentation.percentageNumber(usageFraction, decimalSeparator: environment.dateTimeFormat.decimalSeparator)
+                    totalUsageText = component.peer != nil ? environment.strings.StorageManagement_DescriptionChatUsage(number).string : environment.strings.StorageManagement_DescriptionAppUsage(number).string
+                } else {
+                    totalUsageText = " "
                 }
             } else {
                 totalUsageText = " "
@@ -1719,14 +1442,14 @@ final class StorageUsageScreenComponent: Component {
                     }
                 }
             } else {
-                let sizeText = dataSizeString(Int(totalSelectedCategorySize), forceDecimal: true, formatting: DataSizeStringFormatting(strings: environment.strings, decimalSeparator: "."))
+                let sizeText = dataSizeString(Int(totalSelectedCategorySize), forceDecimal: true, formatting: DataSizeStringFormatting(strings: environment.strings, decimalSeparator: environment.dateTimeFormat.decimalSeparator))
                 
                 var animatedTextItems: [AnimatedTextComponent.Item] = []
                 var remainingSizeText = sizeText
-                if let index = remainingSizeText.firstIndex(of: ".") {
-                    animatedTextItems.append(AnimatedTextComponent.Item(id: "n-full", content: .text(String(remainingSizeText[remainingSizeText.startIndex ..< index]))))
-                    animatedTextItems.append(AnimatedTextComponent.Item(id: "dot", content: .text(".")))
-                    remainingSizeText = String(remainingSizeText[remainingSizeText.index(after: index)...])
+                if let separator = remainingSizeText.range(of: environment.dateTimeFormat.decimalSeparator) {
+                    animatedTextItems.append(AnimatedTextComponent.Item(id: "n-full", content: .text(String(remainingSizeText[..<separator.lowerBound]))))
+                    animatedTextItems.append(AnimatedTextComponent.Item(id: "dot", content: .text(environment.dateTimeFormat.decimalSeparator)))
+                    remainingSizeText = String(remainingSizeText[separator.upperBound...])
                 }
                 if let index = remainingSizeText.firstIndex(of: " ") {
                     animatedTextItems.append(AnimatedTextComponent.Item(id: "n-fract", content: .text(String(remainingSizeText[remainingSizeText.startIndex ..< index]))))
@@ -1739,7 +1462,7 @@ final class StorageUsageScreenComponent: Component {
                 let chartTotalLabelSize = self.chartTotalLabel.update(
                     transition: transition,
                     /*component: AnyComponent(Text(
-                        text: dataSizeString(Int(totalSelectedCategorySize), formatting: DataSizeStringFormatting(strings: environment.strings, decimalSeparator: ".")),
+                        text: dataSizeString(Int(totalSelectedCategorySize), formatting: DataSizeStringFormatting(strings: environment.strings, decimalSeparator: environment.dateTimeFormat.decimalSeparator)),
                         font: Font.with(size: 20.0, design: .round, weight: .bold), color: environment.theme.list.itemPrimaryTextColor
                     )),*/
                     component: AnyComponent(AnimatedTextComponent(
@@ -1766,37 +1489,22 @@ final class StorageUsageScreenComponent: Component {
                     component: AnyComponent(StorageCategoriesComponent(
                         theme: environment.theme,
                         strings: environment.strings,
+                        decimalSeparator: environment.dateTimeFormat.decimalSeparator,
+                        isBusy: self.isBusy,
                         categories: listCategories,
                         isOtherExpanded: self.isOtherCategoryExpanded,
+                        selectedBytes: selectedTotal,
                         displayAction: component.peer == nil,
                         toggleCategorySelection: { [weak self] key in
-                            guard let self, let aggregatedData = self.aggregatedData else {
+                            guard let self, !self.isBusy, let aggregatedData = self.aggregatedData else {
                                 return
                             }
-                            if key == Category.other {
-                                let otherCategories = self.otherCategories.filter(aggregatedData.existingCategories.contains)
-                                if !otherCategories.isEmpty {
-                                    if otherCategories.allSatisfy(aggregatedData.selectedCategories.contains) {
-                                        for item in otherCategories {
-                                            aggregatedData.setIsCategorySelected(category: item, isSelected: false)
-                                        }
-                                    } else {
-                                        for item in otherCategories {
-                                            aggregatedData.setIsCategorySelected(category: item, isSelected: true)
-                                        }
-                                    }
-                                }
-                            } else {
-                                if aggregatedData.selectedCategories.contains(key) {
-                                    aggregatedData.setIsCategorySelected(category: key, isSelected: false)
-                                } else {
-                                    aggregatedData.setIsCategorySelected(category: key, isSelected: true)
-                                }
-                            }
+                            let categories: Set<Category> = key == .other ? self.otherCategories.intersection(aggregatedData.existingCategories) : [key]
+                            aggregatedData.toggleCategories(categories)
                             self.state?.updated(transition: ComponentTransition(animation: .curve(duration: 0.4, curve: .spring)))
                         },
                         toggleOtherExpanded: { [weak self] in
-                            guard let self else {
+                            guard let self, !self.isBusy else {
                                 return
                             }
                             
@@ -1804,7 +1512,7 @@ final class StorageUsageScreenComponent: Component {
                             self.state?.updated(transition: ComponentTransition(animation: .curve(duration: 0.4, curve: .spring)))
                         },
                         clearAction: { [weak self] in
-                            guard let self else {
+                            guard let self, !self.isBusy else {
                                 return
                             }
                             self.requestClear(fromCategories: true)
@@ -2308,7 +2016,7 @@ final class StorageUsageScreenComponent: Component {
             
             self.updateScrolling(transition: transition)
             
-            if self.isClearing {
+            if let activeClear = self.activeClear {
                 let clearingNode: StorageUsageClearProgressOverlayNode
                 var animateIn = false
                 if let current = self.clearingNode {
@@ -2318,11 +2026,13 @@ final class StorageUsageScreenComponent: Component {
                     clearingNode = StorageUsageClearProgressOverlayNode(presentationData: component.context.sharedContext.currentPresentationData.with { $0 })
                     self.clearingNode = clearingNode
                     self.addSubnode(clearingNode)
-                    self.clearingDisplayTimestamp = CFAbsoluteTimeGetCurrent()
+                    self.clearingDisplayTimestamp = CACurrentMediaTime()
                 }
                 
                 let clearingSize = CGSize(width: availableSize.width, height: availableSize.height)
                 clearingNode.frame = CGRect(origin: CGPoint(x: floor((availableSize.width - clearingSize.width) / 2.0), y: floor((availableSize.height - clearingSize.height) / 2.0)), size: clearingSize)
+                clearingNode.setAnimationVisible(self.showClearEffects)
+                clearingNode.setProgress(activeClear.percent)
                 clearingNode.updateLayout(size: clearingSize, bottomInset: environment.safeInsets.bottom, transition: .immediate)
                 
                 if animateIn {
@@ -2330,25 +2040,17 @@ final class StorageUsageScreenComponent: Component {
                 }
             } else {
                 if let clearingNode = self.clearingNode {
+                    clearingNode.setAnimationVisible(false)
                     self.clearingNode = nil
                     
-                    var delay: Double = 0.0
-                    if let clearingDisplayTimestamp = self.clearingDisplayTimestamp {
-                        let timeDelta = CFAbsoluteTimeGetCurrent() - clearingDisplayTimestamp
-                        if timeDelta < 0.4 {
-                            delay = 0.0
-                        } else if timeDelta < 1.0 {
-                            delay = 1.0
-                        }
-                    }
-                    
-                    if delay == 0.0 {
-                        let animationTransition = ComponentTransition(animation: .curve(duration: 0.25, curve: .easeInOut))
-                        animationTransition.setAlpha(view: clearingNode.view, alpha: 0.0, completion: { [weak clearingNode] _ in
-                            clearingNode?.removeFromSupernode()
-                        })
+                    clearingNode.view.isUserInteractionEnabled = false
+                    let elapsed = CACurrentMediaTime() - (self.clearingDisplayTimestamp ?? 0)
+                    self.clearingDisplayTimestamp = nil
+                    if elapsed < 0.4 || !environment.isVisible {
+                        clearingNode.removeFromSupernode()
                     } else {
-                        clearingNode.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.2, delay: delay, removeOnCompletion: false, completion: { [weak clearingNode] _ in
+                        let alpha = CGFloat(clearingNode.layer.presentation()?.opacity ?? 1.0)
+                        clearingNode.layer.animateAlpha(from: alpha, to: 0.0, duration: 0.2, removeOnCompletion: false, completion: { [weak clearingNode] _ in
                             clearingNode?.removeFromSupernode()
                         })
                     }
@@ -2358,55 +2060,42 @@ final class StorageUsageScreenComponent: Component {
             return availableSize
         }
         
-        private func reportClearedStorage(size: Int64) {
-            guard let component = self.component else {
-                return
-            }
-            guard let controller = self.controller?() else {
-                return
-            }
-            
-            let presentationData = component.context.sharedContext.currentPresentationData.with { $0 }
-            controller.present(UndoOverlayController(presentationData: presentationData, content: .succeed(text: presentationData.strings.ClearCache_Success("\(dataSizeString(size, formatting: DataSizeStringFormatting(presentationData: presentationData)))", stringForDeviceType()).string, timeout: nil, customUndoText: nil), elevatedLayout: false, action: { _ in return false }), in: .current)
+        private func reportClearFinished(statsUpdated: Bool) {
+            guard let component = self.component, let controller = self.controller?() else { return }
+            let data = component.context.sharedContext.currentPresentationData.with { $0 }
+            let russian = data.strings.baseLanguageCode.prefix { $0 != "-" && $0 != "_" }.lowercased() == "ru"
+            let text = StorageClearProgress.notice(russian: russian, statsUpdated: statsUpdated)
+            controller.present(UndoOverlayController(presentationData: data, content: .info(title: nil, text: text, timeout: nil, customUndoText: nil), elevatedLayout: false, action: { _ in return false }), in: .current)
         }
-        
-        private func reloadStats(firstTime: Bool, completion: @escaping () -> Void) {
+
+        private func reloadStats(firstTime: Bool, completion: @escaping (StorageUsageStats?) -> Void) {
             guard let component = self.component else {
-                completion()
+                completion(nil)
                 return
             }
-            
+
+            self.reloading = true
+            self.statsDisposable?.dispose()
+            self.messagesDisposable?.dispose()
+            let peerId = component.peer?.id
+            let owner = ObjectIdentifier(component.context)
+            // deliverOn queues next and completion separately. A concurrent queue can
+            // finish the stream while its only value is still being transformed.
+            let worker = Queue(name: "StorageUsageScreen.reloadStats")
             self.statsDisposable = (component.context.engine.resources.collectStorageUsageStats()
-            |> deliverOnMainQueue).start(next: { [weak self] stats in
-                guard let self, let component = self.component else {
-                    completion()
-                    return
-                }
-                
+            |> take(1)
+            |> deliverOn(worker)
+            |> map { stats -> AggregatedData in
                 var peerItems: [StoragePeerListPanelComponent.Item] = []
-                
-                if component.peer == nil {
-                    for item in stats.peers.values.sorted(by: { lhs, rhs in
-                        let lhsSize: Int64 = lhs.stats.categories.values.reduce(0, {
-                            $0 + $1.size
-                        })
-                        let rhsSize: Int64 = rhs.stats.categories.values.reduce(0, {
-                            $0 + $1.size
-                        })
-                        return lhsSize > rhsSize
-                    }) {
-                        let itemSize: Int64 = item.stats.categories.values.reduce(0, {
-                            $0 + $1.size
-                        })
-                        peerItems.append(StoragePeerListPanelComponent.Item(
-                            peer: item.peer,
-                            size: itemSize
-                        ))
+                if peerId == nil {
+                    peerItems = stats.peers.values.map { item in
+                        let size = item.stats.categories.values.reduce(Int64(0)) { StorageUsagePresentation.addBytes($0, $1.size) }
+                        return StoragePeerListPanelComponent.Item(peer: item.peer, size: size)
                     }
+                    peerItems.sort { $0.size == $1.size ? $0.peer.id < $1.peer.id : $0.size > $1.size }
                 }
-                
-                let initialAggregatedData = AggregatedData(
-                    peerId: component.peer?.id,
+                return AggregatedData(
+                    peerId: peerId,
                     stats: stats,
                     messages: [:],
                     peerItems: StoragePeerListPanelComponent.Items(items: peerItems),
@@ -2414,6 +2103,16 @@ final class StorageUsageScreenComponent: Component {
                     fileItems: nil,
                     musicItems: nil
                 )
+            }
+            |> deliverOnMainQueue).start(next: { [weak self] initialAggregatedData in
+                guard let self, let component = self.component, component.peer?.id == peerId, ObjectIdentifier(component.context) == owner else {
+                    self?.reloading = false
+                    completion(nil)
+                    return
+                }
+
+                let stats = initialAggregatedData.stats
+                let peerItems = initialAggregatedData.peerItems
                 let contextStats = initialAggregatedData.contextStats
                 
                 if firstTime {
@@ -2423,155 +2122,92 @@ final class StorageUsageScreenComponent: Component {
                     self.component?.ready.set(.single(true))
                 }
                 
-                class RenderResult {
-                    var messages: [EngineMessage.Id: EngineMessage] = [:]
+                // Constructing the native signal unwraps the entire previous message map.
+                // Keep that work off main, without retaining the view during the transaction.
+                let resources = component.context.engine.resources
+                let existing = self.aggregatedData?.messages ?? [:]
+                self.messagesDisposable = (deferred {
+                    resources.renderStorageUsageStatsMessages(stats: contextStats, categories: [.files, .photos, .videos, .music], existingMessages: existing)
+                }
+                |> runOn(worker)
+                |> take(1)
+                |> deliverOn(worker)
+                |> map { messages -> AggregatedData in
                     var imageItems: [StorageMediaGridPanelComponent.Item] = []
                     var fileItems: [StorageFileListPanelComponent.Item] = []
                     var musicItems: [StorageFileListPanelComponent.Item] = []
-                }
 
-                self.messagesDisposable = (component.context.engine.resources.renderStorageUsageStatsMessages(stats: contextStats, categories: [.files, .photos, .videos, .music], existingMessages: self.aggregatedData?.messages ?? [:])
-                |> deliverOn(Queue())
-                |> map { messages -> RenderResult in
-                    let result = RenderResult()
+                    // TelegramCore already selected the renderable messages. Look up
+                    // their sizes, preserving video precedence for a shared media id.
+                    let photos = contextStats.categories[.photos]?.messages
+                    let videos = contextStats.categories[.videos]?.messages
+                    let files = contextStats.categories[.files]?.messages
+                    let music = contextStats.categories[.music]?.messages
+                    for (id, message) in messages {
+                        if let size = videos?[id] ?? photos?[id], size > 0,
+                           message.media.contains(where: { $0 is TelegramMediaImage || ($0 as? TelegramMediaFile)?.isVideo == true }) {
+                            imageItems.append(StorageMediaGridPanelComponent.Item(message: message, size: size))
+                        }
+                        if let size = files?[id], size > 0,
+                           message.media.contains(where: { media in
+                               guard let file = media as? TelegramMediaFile else { return false }
+                               return !file.isSticker && !file.isCustomEmoji
+                           }) {
+                            fileItems.append(StorageFileListPanelComponent.Item(message: message, size: size))
+                        }
+                        if let size = music?[id], size > 0, message.media.contains(where: { $0 is TelegramMediaFile }) {
+                            musicItems.append(StorageFileListPanelComponent.Item(message: message, size: size))
+                        }
+                    }
+                    imageItems.sort { $0.size == $1.size ? $0.message.id < $1.message.id : $0.size > $1.size }
+                    fileItems.sort { $0.size == $1.size ? $0.message.id < $1.message.id : $0.size > $1.size }
+                    musicItems.sort { $0.size == $1.size ? $0.message.id < $1.message.id : $0.size > $1.size }
 
-                    result.messages = messages
-                    
-                    var mergedMedia: [EngineMessage.Id: Int64] = [:]
-                    if let categoryStats = contextStats.categories[.photos] {
-                        mergedMedia = categoryStats.messages
-                    }
-                    if let categoryStats = contextStats.categories[.videos] {
-                        for (id, value) in categoryStats.messages {
-                            mergedMedia[id] = value
-                        }
-                    }
-                    
-                    if !mergedMedia.isEmpty {
-                        for (id, messageSize) in mergedMedia.sorted(by: { $0.value > $1.value }) {
-                            if let message = messages[id] {
-                                var matches = false
-                                for media in message.media {
-                                    if media is TelegramMediaImage {
-                                        matches = true
-                                        break
-                                    } else if let file = media as? TelegramMediaFile {
-                                        if file.isVideo {
-                                            matches = true
-                                            break
-                                        }
-                                    }
-                                }
-                                
-                                if matches {
-                                    result.imageItems.append(StorageMediaGridPanelComponent.Item(
-                                        message: message,
-                                        size: messageSize
-                                    ))
-                                }
-                            }
-                        }
-                    }
-                    
-                    if let categoryStats = contextStats.categories[.files] {
-                        for (id, messageSize) in categoryStats.messages.sorted(by: { $0.value > $1.value }) {
-                            if let message = messages[id] {
-                                var matches = false
-                                for media in message.media {
-                                    if let file = media as? TelegramMediaFile {
-                                        if file.isSticker || file.isCustomEmoji {
-                                        } else {
-                                            matches = true
-                                        }
-                                    }
-                                }
-                                
-                                if matches {
-                                    result.fileItems.append(StorageFileListPanelComponent.Item(
-                                        message: message,
-                                        size: messageSize
-                                    ))
-                                }
-                            }
-                        }
-                    }
-                    
-                    if let categoryStats = contextStats.categories[.music] {
-                        for (id, messageSize) in categoryStats.messages.sorted(by: { $0.value > $1.value }) {
-                            if let message = messages[id] {
-                                var matches = false
-                                for media in message.media {
-                                    if media is TelegramMediaFile {
-                                        matches = true
-                                    }
-                                }
-                                
-                                if matches {
-                                    result.musicItems.append(StorageFileListPanelComponent.Item(
-                                        message: message,
-                                        size: messageSize
-                                    ))
-                                }
-                            }
-                        }
-                    }
-                    
-                    return result
+                    return AggregatedData(
+                        peerId: peerId,
+                        stats: stats,
+                        messages: messages,
+                        peerItems: peerItems,
+                        imageItems: StorageMediaGridPanelComponent.Items(items: imageItems),
+                        fileItems: StorageFileListPanelComponent.Items(items: fileItems),
+                        musicItems: StorageFileListPanelComponent.Items(items: musicItems)
+                    )
                 }
                 |> deliverOnMainQueue).start(next: { [weak self] result in
-                    guard let self, let component = self.component else {
-                        completion()
+                    guard let self, let component = self.component, component.peer?.id == peerId, ObjectIdentifier(component.context) == owner else {
+                        self?.reloading = false
+                        completion(nil)
                         return
                     }
-                    
-                    if !firstTime {
-                        if let peer = component.peer, let controller = self.controller?() as? StorageUsageScreen, let childCompleted = controller.childCompleted {
-                            let contextStats: StorageUsageStats = stats.peers[peer.id]?.stats ?? StorageUsageStats(categories: [:])
-                            var totalSize: Int64 = 0
-                            for (_, value) in contextStats.categories {
-                                totalSize += value.size
-                            }
-                            
-                            if totalSize == 0 {
-                                childCompleted({ [weak self] in
-                                    completion()
-                                    
-                                    if let self {
-                                        self.controller?()?.dismiss(animated: true)
-                                    }
-                                })
-                                return
-                            } else {
-                                childCompleted({})
-                            }
+
+                    if !firstTime, component.peer != nil, let controller = self.controller?() as? StorageUsageScreen, let childCompleted = controller.childCompleted {
+                        if contextStats.categories.values.allSatisfy({ $0.size == 0 }) {
+                            childCompleted({ [weak self] in
+                                self?.reloading = false
+                                completion(contextStats)
+                                self?.controller?()?.dismiss(animated: true)
+                            })
+                            return
                         }
+                        childCompleted({})
                     }
-                    
-                    self.aggregatedData = AggregatedData(
-                        peerId: component.peer?.id,
-                        stats: stats,
-                        messages: result.messages,
-                        peerItems: initialAggregatedData.peerItems,
-                        imageItems: StorageMediaGridPanelComponent.Items(items: result.imageItems),
-                        fileItems: StorageFileListPanelComponent.Items(items: result.fileItems),
-                        musicItems: StorageFileListPanelComponent.Items(items: result.musicItems)
-                    )
-                    
-                    self.isClearing = false
+
+                    self.aggregatedData = result
+                    self.reloading = false
+                    completion(contextStats)
                     
                     if !firstTime {
                         self.state?.updated(transition: ComponentTransition(animation: .none).withUserData(AnimationHint(value: .clearedItems)))
                     } else {
                         self.state?.updated(transition: ComponentTransition(animation: .none))
                     }
-                    
-                    completion()
+
                 })
             })
         }
         
         private func openPeer(peer: EnginePeer) {
-            guard let component = self.component else {
+            guard !self.isBusy, let component = self.component else {
                 return
             }
             guard let controller = self.controller?() else {
@@ -2581,11 +2217,10 @@ final class StorageUsageScreenComponent: Component {
             let childController = StorageUsageScreen(context: component.context, makeStorageUsageExceptionsScreen: component.makeStorageUsageExceptionsScreen, peer: peer)
             childController.childCompleted = { [weak self] completed in
                 guard let self else {
+                    completed()
                     return
                 }
-                self.reloadStats(firstTime: false, completion: {
-                    completed()
-                })
+                self.reloadStats(firstTime: false, completion: { _ in completed() })
             }
             controller.push(childController)
         }
@@ -2916,7 +2551,7 @@ final class StorageUsageScreenComponent: Component {
         }
         
         private func requestClear(fromCategories: Bool) {
-            guard let component = self.component, let aggregatedData = self.aggregatedData else {
+            guard !self.isBusy, self.pendingClear == nil, let component = self.component, let aggregatedData = self.aggregatedData else {
                 return
             }
             let context = component.context
@@ -2932,230 +2567,125 @@ final class StorageUsageScreenComponent: Component {
                     clearTitle = presentationData.strings.StorageManagement_ClearSelected
                 }
             }
+            let categories = aggregatedData.clearCategories
+            let selection = aggregatedData.selectionState
             let alertController = textAlertController(
                 context: context,
                 title: presentationData.strings.StorageManagement_ClearConfirmationTitle,
                 text: presentationData.strings.StorageManagement_ClearConfirmationText,
                 actions: [
-                    TextAlertAction(type: .defaultAction, title: clearTitle, action: { [weak self] in
-                        self?.commitClear(fromCategories: fromCategories)
+                    TextAlertAction(type: .defaultAction, title: clearTitle, action: { [weak self, weak aggregatedData] in
+                        guard let self, let aggregatedData, self.aggregatedData === aggregatedData,
+                              self.component?.context === context, aggregatedData.clearCategories == categories, aggregatedData.selectionState === selection else {
+                            return
+                        }
+                        self.commitClear(fromCategories: fromCategories)
                     }),
                     TextAlertAction(type: .genericAction, title: presentationData.strings.Common_Cancel, action: {})
                 ],
                 actionLayout: .vertical
             )
+            self.pendingClear = alertController
             self.controller?()?.present(alertController, in: .window(.root))
         }
         
         private func commitClear(fromCategories: Bool) {
-            guard let component = self.component, let aggregatedData = self.aggregatedData else {
-                return
+            guard !self.isBusy, let component = self.component, let aggregatedData = self.aggregatedData,
+                  aggregatedData.peerId == component.peer?.id else { return }
+
+            var mappedCategories: [StorageUsageStats.CategoryKey] = []
+            for category in aggregatedData.clearCategories {
+                switch category {
+                case .photos:
+                    mappedCategories.append(.photos)
+                case .videos:
+                    mappedCategories.append(.videos)
+                case .files:
+                    mappedCategories.append(.files)
+                case .music:
+                    mappedCategories.append(.music)
+                case .other:
+                    break
+                case .stickers:
+                    mappedCategories.append(.stickers)
+                case .avatars:
+                    mappedCategories.append(.avatars)
+                case .misc:
+                    mappedCategories.append(.misc)
+                case .stories:
+                    mappedCategories.append(.stories)
+                }
             }
-            
+
+            if aggregatedData.peerId == nil && fromCategories {
+                guard mappedCategories.contains(where: { (aggregatedData.contextStats.categories[$0]?.size ?? 0) > 0 }) else { return }
+            } else {
+                guard aggregatedData.selectedSize > 0 else { return }
+            }
+
+            let snapshot = aggregatedData.clearSnapshot()
+            let categories = mappedCategories
+            let byCategories = snapshot.peerId == nil && fromCategories
+            let resources = component.context.engine.resources
+            let operation = StorageClearProgress()
+            self.activeClear = operation
+            self.state?.updated(transition: .immediate)
+
             // SDK v1 §5.4: "Clear cache" also deletes every message widget's storage, which Storage Usage does not list.
             if MessageWidgetStorageStore.clearsWidgetStorage(chatScoped: aggregatedData.peerId != nil, clearingCategories: fromCategories) {
                 let _ = MessageWidgetStorageStore.shared.clearAll(accountPeerId: component.context.account.peerId, writer: MessageWidgetEngineStorageWriter(engine: component.context.engine)).startStandalone()
             }
-            
-            if let _ = aggregatedData.peerId {
-                var mappedCategories: [StorageUsageStats.CategoryKey] = []
-                for category in aggregatedData.selectedCategories {
-                    switch category {
-                    case .photos:
-                        mappedCategories.append(.photos)
-                    case .videos:
-                        mappedCategories.append(.videos)
-                    case .files:
-                        mappedCategories.append(.files)
-                    case .music:
-                        mappedCategories.append(.music)
-                    case .other:
-                        break
-                    case .stickers:
-                        mappedCategories.append(.stickers)
-                    case .avatars:
-                        mappedCategories.append(.avatars)
-                    case .misc:
-                        mappedCategories.append(.misc)
-                    case .stories:
-                        mappedCategories.append(.stories)
-                    }
-                }
-                
-                self.isClearing = true
-                self.state?.updated(transition: .immediate)
-                
-                let totalSize = aggregatedData.selectedSize
-                
-                let _ = (component.context.engine.resources.clearStorage(peerId: component.peer?.id, categories: mappedCategories, includeMessages: aggregatedData.clearIncludeMessages, excludeMessages: aggregatedData.clearExcludeMessages)
-                |> deliverOnMainQueue).start(next: { [weak self] progress in
-                    guard let self else {
-                        return
-                    }
-                    self.updateClearProgress(progress: progress)
-                }, completed: { [weak self] in
-                    guard let self, let _ = self.component else {
-                        return
-                    }
-                    
-                    self.reloadStats(firstTime: false, completion: { [weak self] in
-                        guard let self else {
-                            return
-                        }
-                        if totalSize != 0 {
-                            self.reportClearedStorage(size: totalSize)
-                        }
-                    })
-                })
-            } else {
-                if fromCategories {
-                    var mappedCategories: [StorageUsageStats.CategoryKey] = []
-                    for category in aggregatedData.selectedCategories {
-                        switch category {
-                        case .photos:
-                            mappedCategories.append(.photos)
-                        case .videos:
-                            mappedCategories.append(.videos)
-                        case .files:
-                            mappedCategories.append(.files)
-                        case .music:
-                            mappedCategories.append(.music)
-                        case .other:
-                            break
-                        case .stickers:
-                            mappedCategories.append(.stickers)
-                        case .avatars:
-                            mappedCategories.append(.avatars)
-                        case .misc:
-                            mappedCategories.append(.misc)
-                        case .stories:
-                            mappedCategories.append(.stories)
-                        }
-                    }
-                    
-                    self.isClearing = true
-                    self.state?.updated(transition: .immediate)
-                    
-                    var totalSize: Int64 = 0
-                    
-                    let contextStats = aggregatedData.contextStats
-                    
-                    for category in aggregatedData.selectedCategories {
-                        let mappedCategory: StorageUsageStats.CategoryKey
-                        switch category {
-                        case .photos:
-                            mappedCategory = .photos
-                        case .videos:
-                            mappedCategory = .videos
-                        case .files:
-                            mappedCategory = .files
-                        case .music:
-                            mappedCategory = .music
-                        case .other:
-                            continue
-                        case .stickers:
-                            mappedCategory = .stickers
-                        case .avatars:
-                            mappedCategory = .avatars
-                        case .misc:
-                            mappedCategory = .misc
-                        case .stories:
-                            mappedCategory = .stories
-                        }
-                        
-                        if let value = contextStats.categories[mappedCategory] {
-                            totalSize += value.size
-                        }
-                    }
-                    
-                    if mappedCategories.contains(.misc) {
-                        // The misc clear empties the media box's caches; GIFs and Live Photo videos converted for sending
-                        // are kept outside it, in the legacy documents folder that all accounts share.
-                        let _ = (component.context.sharedContext.activeAccountContexts
-                        |> take(1)
-                        |> mapToSignal { _, accountContexts, _ -> Signal<Int64, NoError> in
-                            return chatMediaSendRemoveStaleConvertedMedia(engines: accountContexts.map { $0.1.engine })
-                        }).startStandalone()
-                    }
-                    
-                    let _ = (component.context.engine.resources.clearStorage(peerId: component.peer?.id, categories: mappedCategories, includeMessages: [], excludeMessages: [])
-                    |> deliverOnMainQueue).start(next: { [weak self] progress in
-                        guard let self else {
-                            return
-                        }
-                        self.updateClearProgress(progress: progress)
-                    }, completed: { [weak self] in
-                        guard let self else {
-                            return
-                        }
-                        
-                        self.reloadStats(firstTime: false, completion: { [weak self] in
-                            guard let self else {
-                                return
-                            }
-                            if totalSize != 0 {
-                                self.reportClearedStorage(size: totalSize)
-                            }
-                        })
-                    })
-                } else {
-                    self.isClearing = true
-                    self.state?.updated(transition: .immediate)
-                    
-                    var totalSize: Int64 = 0
-                    if let peerItems = aggregatedData.peerItems {
-                        for item in peerItems.items {
-                            if aggregatedData.selectionState.selectedPeers.contains(item.peer.id) {
-                                totalSize += item.size
-                            }
-                        }
-                    }
-                    
-                    var includeMessages: [EngineMessage] = []
-                    var excludeMessages: [EngineMessage] = []
 
-                    for (id, message) in aggregatedData.messages {
-                        if aggregatedData.selectionState.selectedPeers.contains(id.peerId) {
-                            if !aggregatedData.selectionState.selectedMessages.contains(id) {
-                                excludeMessages.append(message)
-                            }
+            if byCategories && mappedCategories.contains(.misc) {
+                // Converted media is shared between accounts. Keep the existing
+                // independent check for active sends.
+                let _ = (component.context.sharedContext.activeAccountContexts
+                |> take(1)
+                |> mapToSignal { _, accountContexts, _ -> Signal<Int64, NoError> in
+                    return chatMediaSendRemoveStaleConvertedMedia(engines: accountContexts.map { $0.1.engine })
+                }).startStandalone()
+            }
+
+            // After confirmation the operation outlives its progress view,
+            // just like StorageBox.remove. Only immutable inputs leave main.
+            let clear = Signal<Float, NoError> { subscriber in
+                Queue.concurrentDefaultQueue().justDispatch {
+                    let request: Signal<Float, NoError>
+                    if byCategories {
+                        request = resources.clearStorage(peerId: nil, categories: categories, includeMessages: [], excludeMessages: [])
+                    } else {
+                        let exceptions = snapshot.clearExceptions()
+                        if let peerId = snapshot.peerId {
+                            request = resources.clearStorage(peerId: peerId, categories: categories, includeMessages: exceptions.include, excludeMessages: exceptions.exclude)
                         } else {
-                            if aggregatedData.selectionState.selectedMessages.contains(id) {
-                                includeMessages.append(message)
-                            }
+                            request = resources.clearStorage(peerIds: snapshot.selection.selectedPeers, includeMessages: exceptions.include, excludeMessages: exceptions.exclude)
                         }
                     }
-
-                    let _ = (component.context.engine.resources.clearStorage(peerIds: aggregatedData.selectionState.selectedPeers, includeMessages: includeMessages, excludeMessages: excludeMessages)
-                    |> deliverOnMainQueue).start(next: { [weak self] progress in
-                        guard let self else {
-                            return
-                        }
-                        self.updateClearProgress(progress: progress)
-                    }, completed: { [weak self] in
-                        guard let self else {
-                            return
-                        }
-                        
-                        self.reloadStats(firstTime: false, completion: { [weak self] in
-                            guard let self else {
-                                return
-                            }
-                            if totalSize != 0 {
-                                self.reportClearedStorage(size: totalSize)
-                            }
-                        })
-                    })
+                    let _ = request.startStandalone(next: subscriber.putNext, completed: subscriber.putCompletion)
                 }
+                return EmptyDisposable
             }
+
+            self.clearDisposable.set((clear
+            |> map { StorageClearProgress.visiblePercent($0) }
+            |> distinctUntilChanged
+            |> deliverOnMainQueue).start(next: { [weak self] percent in
+                guard let self, self.activeClear === operation, operation.advance(to: percent) else { return }
+                self.clearingNode?.setProgress(operation.percent)
+            }, completed: { [weak self] in
+                guard let self, self.activeClear === operation, operation.finishEngineWork() else { return }
+                self.clearingNode?.setProgress(operation.percent)
+                self.reloadStats(firstTime: false) { [weak self] updated in
+                    guard let self, self.activeClear === operation else { return }
+                    let wasForeground = self.clearInForeground
+                    self.activeClear = nil
+                    if self.screenVisible && self.window != nil && wasForeground {
+                        self.reportClearFinished(statsUpdated: updated != nil)
+                    }
+                }
+            }))
         }
-        
-        private func updateClearProgress(progress: Float) {
-            if let clearingNode = self.clearingNode {
-                clearingNode.setProgress(progress)
-            }
-        }
-        
+
         private func openKeepMediaCategory(mappedCategory: CacheStorageSettings.PeerStorageCategory, sourceView: StoragePeerTypeItemComponent.View) {
             guard let component = self.component else {
                 return
@@ -3467,7 +2997,7 @@ private final class MultiplePeerAvatarsContextItemNode: ASDisplayNode, ContextMe
 
         self.buttonNode = HighlightTrackingButtonNode()
         self.buttonNode.isAccessibilityElement = true
-        self.buttonNode.accessibilityLabel = presentationData.strings.VoiceChat_StopRecording
+        self.buttonNode.accessibilityTraits = .button
 
         self.avatarsNode = AnimatedAvatarSetNode()
         self.avatarsContext = AnimatedAvatarSetContext()
@@ -3524,6 +3054,7 @@ private final class MultiplePeerAvatarsContextItemNode: ASDisplayNode, ContextMe
 
         let textFont = Font.regular(self.presentationData.listsFontSize.baseDisplaySize)
         let text: String = self.presentationData.strings.CacheEvictionMenu_CategoryExceptions(Int32(self.item.totalCount))
+        self.buttonNode.accessibilityLabel = text
         self.textNode.attributedText = NSAttributedString(string: text, font: textFont, textColor: self.presentationData.theme.contextMenu.primaryColor)
 
         let textSize = self.textNode.updateLayout(CGSize(width: calculatedWidth - sideInset - rightTextInset, height: .greatestFiniteMagnitude))
@@ -3558,7 +3089,9 @@ private final class MultiplePeerAvatarsContextItemNode: ASDisplayNode, ContextMe
 
         let textFont = Font.regular(presentationData.listsFontSize.baseDisplaySize)
 
-        self.textNode.attributedText = NSAttributedString(string: self.textNode.attributedText?.string ?? "", font: textFont, textColor: presentationData.theme.contextMenu.primaryColor)
+        let text = presentationData.strings.CacheEvictionMenu_CategoryExceptions(Int32(self.item.totalCount))
+        self.buttonNode.accessibilityLabel = text
+        self.textNode.attributedText = NSAttributedString(string: text, font: textFont, textColor: presentationData.theme.contextMenu.primaryColor)
     }
 
     @objc private func buttonPressed() {
@@ -3609,6 +3142,64 @@ private final class MultiplePeerAvatarsContextItemNode: ASDisplayNode, ContextMe
     }
 }
 
+/// The data page uses the same ClearCache node as Telegram storage.
+public final class JerkgramStorageClearProgressView: UIView {
+    private let overlay: StorageUsageClearProgressOverlayNode
+
+    public init(in parent: UIView, presentationData: PresentationData) {
+        self.overlay = StorageUsageClearProgressOverlayNode(presentationData: presentationData)
+        self.overlay.clearPages = 0
+        super.init(frame: parent.bounds)
+        self.accessibilityViewIsModal = true
+        self.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        self.addSubview(self.overlay.view)
+        parent.addSubview(self)
+        if self.window != nil && UIAccessibility.isVoiceOverRunning {
+            UIAccessibility.post(notification: .screenChanged, argument: self.overlay.view)
+        }
+    }
+
+    public required init?(coder: NSCoder) {
+        preconditionFailure()
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        self.overlay.frame = self.bounds
+        self.overlay.updateLayout(size: self.bounds.size, bottomInset: self.safeAreaInsets.bottom, transition: .immediate)
+    }
+
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        self.overlay.setAnimationVisible(self.window != nil && !self.isHidden)
+    }
+
+    public override var isHidden: Bool {
+        didSet { self.overlay.setAnimationVisible(self.window != nil && !self.isHidden) }
+    }
+
+    public func setClearProgress(completed: Int, stages: Int) {
+        guard stages > 0, completed < stages else { return }
+        self.overlay.setProgress(completed * 100 / stages)
+    }
+
+    public func recordClearPage() {
+        let pages = (self.overlay.clearPages ?? 0) + 1
+        self.overlay.clearPages = pages
+        if pages == 1 || pages % 8 == 0 {
+            self.overlay.refreshProgressValue()
+            self.setNeedsLayout()
+        }
+    }
+
+    public func finish(completed: Bool) {
+        if completed { self.overlay.setProgress(100) }
+        let restoreFocus = self.window != nil && !self.isHidden && UIAccessibility.isVoiceOverRunning
+        self.removeFromSuperview()
+        if restoreFocus { UIAccessibility.post(notification: .screenChanged, argument: nil) }
+    }
+}
+
 private class StorageUsageClearProgressOverlayNode: ASDisplayNode {
     private let presentationData: PresentationData
     
@@ -3618,25 +3209,16 @@ private class StorageUsageClearProgressOverlayNode: ASDisplayNode {
     private let descriptionText = ComponentView<Empty>()
     private let progressBackgroundNode: ASDisplayNode
     private let progressForegroundNode: ASDisplayNode
-    
-    private let progressDisposable = MetaDisposable()
-    
-    private var validLayout: (CGSize, CGFloat)?
-    private var animationEnabled = true
 
-    func setAnimationVisible(_ visible: Bool) {
-        self.animationEnabled = visible
-        self.animationNode.visibility = visible && self.animationNode.alpha > 0.0
-    }
+    private var validLayout: (CGSize, CGFloat)?
     
     init(presentationData: PresentationData) {
         self.presentationData = presentationData
         
-        self.blurredView = BlurredBackgroundView(color: presentationData.theme.list.plainBackgroundColor.withMultipliedAlpha(0.7), enableBlur: true)
+        self.blurredView = BlurredBackgroundView(color: presentationData.theme.list.plainBackgroundColor, enableBlur: false)
         
         self.animationNode = DefaultAnimatedStickerNodeImpl()
-        self.animationNode.setup(source: AnimatedStickerNodeLocalFileSource(name: "ClearCache"), width: 256, height: 256, playbackMode: .loop, mode: .direct(cachePathPrefix: nil))
-        self.animationNode.visibility = true
+        self.animationNode.visibility = false
         
         self.progressBackgroundNode = ASDisplayNode()
         self.progressBackgroundNode.backgroundColor = self.presentationData.theme.actionSheet.controlAccentColor.withMultipliedAlpha(0.2)
@@ -3648,31 +3230,68 @@ private class StorageUsageClearProgressOverlayNode: ASDisplayNode {
         
         super.init()
         
+        self.isAccessibilityElement = true
+        self.accessibilityTraits = [.staticText, .updatesFrequently]
+        self.accessibilityLabel = presentationData.strings.ClearCache_KeepOpenedDescription
+        self.accessibilityValue = "0%"
         self.view.addSubview(self.blurredView)
         self.addSubnode(self.animationNode)
         self.addSubnode(self.progressBackgroundNode)
         self.addSubnode(self.progressForegroundNode)
     }
     
-    deinit {
-        self.progressDisposable.dispose()
-    }
-    
-    func setProgressSignal(_ signal: Signal<Float, NoError>) {
-        self.progressDisposable.set((signal
-        |> deliverOnMainQueue).start(next: { [weak self] progress in
-            if let strongSelf = self {
-                strongSelf.setProgress(progress)
+    private var effectsObservation: StorageEffectsObservation?
+    private var animationEnabled = false
+    private var animationConfigured = false
+
+    func setAnimationVisible(_ visible: Bool) {
+        guard visible != (self.effectsObservation != nil) else { return }
+        if visible {
+            self.effectsObservation = StorageEffectsObservation(includeTransparency: true) { [weak self] in
+                self?.updateEffects()
             }
-        }))
+        } else {
+            self.effectsObservation = nil
+        }
+        if visible {
+            self.updateEffects()
+        } else {
+            self.animationEnabled = false
+            if self.clearPages != nil { self.animationNode.overrideVisibility = false }
+            self.animationNode.visibility = false
+            self.blurredView.updateColor(color: self.presentationData.theme.list.plainBackgroundColor, enableBlur: false, transition: .immediate)
+        }
     }
-    
-    private var progress: Float = 0.0
-    func setProgress(_ progress: Float) {
-        self.progress = progress
-        
+
+    private func updateEffects() {
+        let visible = self.effectsObservation != nil
+        self.animationEnabled = visible && StorageEffectsObservation.allowsAnimation
+        let blur = visible && !ProcessInfo.processInfo.isLowPowerModeEnabled && !UIAccessibility.isReduceTransparencyEnabled
+        let background = self.presentationData.theme.list.plainBackgroundColor
+        self.blurredView.updateColor(color: blur ? background.withMultipliedAlpha(0.7) : background, enableBlur: blur, transition: .immediate)
         if let (size, bottomInset) = self.validLayout {
-            self.updateLayout(size: size, bottomInset: bottomInset, transition: .animated(duration: 0.5, curve: .linear))
+            self.updateLayout(size: size, bottomInset: bottomInset, transition: .immediate)
+        }
+    }
+
+    var clearPages: Int?
+    private var percent = 0
+    private var progressLabel: String {
+        let percentage = "\(self.percent)%"
+        guard let pages = self.clearPages, pages > 0 else { return percentage }
+        let page = self.presentationData.strings.jerkgram.languageCode.hasPrefix("ru") ? "стр. " : "p. "
+        return percentage + " · " + page + String(pages)
+    }
+    func refreshProgressValue() {
+        self.accessibilityValue = self.progressLabel
+    }
+    func setProgress(_ percent: Int) {
+        guard self.percent != percent else { return }
+        self.percent = percent
+        self.refreshProgressValue()
+
+        if self.effectsObservation != nil, let (size, bottomInset) = self.validLayout {
+            self.updateLayout(size: size, bottomInset: bottomInset, transition: self.animationEnabled ? .animated(duration: 0.5, curve: .linear) : .immediate)
         }
     }
     
@@ -3704,7 +3323,7 @@ private class StorageUsageClearProgressOverlayNode: ASDisplayNode {
         let progressTextSize = self.progressText.update(
             transition: .immediate,
             component: AnyComponent(MultilineTextComponent(
-                text: .plain(NSAttributedString(string: "\(max(1, Int(self.progress * 100.0)))%", font: Font.with(size: 24.0, design: .regular, weight: .semibold, traits: [.monospacedNumbers]), textColor: self.presentationData.theme.actionSheet.primaryTextColor)),
+                text: .plain(NSAttributedString(string: self.progressLabel, font: Font.with(size: 24.0, design: .regular, weight: .semibold, traits: [.monospacedNumbers]), textColor: self.presentationData.theme.actionSheet.primaryTextColor)),
                 horizontalAlignment: .center
             )),
             environment: {},
@@ -3715,15 +3334,22 @@ private class StorageUsageClearProgressOverlayNode: ASDisplayNode {
         let contentBottomInset = max(bottomInset, 24.0)
         let availableHeight = max(0.0, size.height - topInset - contentBottomInset)
         let textContentHeight = progressTextSize.height + spacing + progressHeight + spacing + descriptionTextSize.height
-        let displayAnimation = imageSize.height + spacing + textContentHeight <= availableHeight
+        let displayAnimation = self.animationEnabled && imageSize.height + spacing + textContentHeight <= availableHeight
         let contentHeight = textContentHeight + (displayAnimation ? imageSize.height + spacing : 0.0)
         let contentOriginY = floorToScreenPixels(max(topInset, min(size.height * 0.5 - 24.0 - contentHeight * 0.5, size.height - contentBottomInset - contentHeight)))
 
         let animationFrame = CGRect(origin: CGPoint(x: floorToScreenPixels((size.width - imageSize.width) / 2.0), y: contentOriginY), size: imageSize)
-        self.animationNode.frame = animationFrame
-        self.animationNode.updateLayout(size: imageSize)
+        if displayAnimation {
+            if !self.animationConfigured {
+                self.animationConfigured = true
+                self.animationNode.setup(source: AnimatedStickerNodeLocalFileSource(name: "ClearCache"), width: 256, height: 256, playbackMode: .loop, mode: .direct(cachePathPrefix: nil))
+            }
+            self.animationNode.frame = animationFrame
+            self.animationNode.updateLayout(size: imageSize)
+        }
         self.animationNode.alpha = displayAnimation ? 1.0 : 0.0
-        self.animationNode.visibility = self.animationEnabled && displayAnimation
+        if self.clearPages != nil { self.animationNode.overrideVisibility = displayAnimation }
+        self.animationNode.visibility = displayAnimation
 
         let progressTextFrame = CGRect(origin: CGPoint(x: floorToScreenPixels((size.width - progressTextSize.width) / 2.0), y: contentOriginY + (displayAnimation ? imageSize.height + spacing : 0.0)), size: progressTextSize)
         if let progressTextView = self.progressText.view {
@@ -3735,7 +3361,7 @@ private class StorageUsageClearProgressOverlayNode: ASDisplayNode {
 
         let progressFrame = CGRect(x: inset, y: progressTextFrame.maxY + spacing, width: contentWidth, height: progressHeight)
         self.progressBackgroundNode.frame = progressFrame
-        let progressForegroundFrame = CGRect(origin: progressFrame.origin, size: CGSize(width: floorToScreenPixels(progressFrame.width * CGFloat(self.progress)), height: progressHeight))
+        let progressForegroundFrame = CGRect(origin: progressFrame.origin, size: CGSize(width: floorToScreenPixels(progressFrame.width * CGFloat(self.percent) / 100.0), height: progressHeight))
         if !self.progressForegroundNode.frame.origin.x.isZero {
             transition.updateFrame(node: self.progressForegroundNode, frame: progressForegroundFrame, beginWithCurrentState: true)
         } else {
@@ -3804,54 +3430,5 @@ private final class StorageUsageListContextExtractedContentSource: ContextExtrac
     
     func putBack() -> ContextControllerPutBackViewInfo? {
         return ContextControllerPutBackViewInfo(contentAreaInScreenSpace: mainWindowScreenBounds)
-    }
-}
-
-
-/// UIKit bridge hosting Telegram's original ClearCache overlay and layout.
-public final class JerkgramStorageClearProgressView: UIView {
-    private let overlay: StorageUsageClearProgressOverlayNode
-    private var bottomInset: CGFloat = 0.0
-
-    public init(presentationData: PresentationData) {
-        self.overlay = StorageUsageClearProgressOverlayNode(presentationData: presentationData)
-        super.init(frame: .zero)
-        self.overlay.setAnimationVisible(false)
-        self.addSubview(self.overlay.view)
-    }
-
-    public required init?(coder: NSCoder) {
-        preconditionFailure()
-    }
-
-    public override var isHidden: Bool {
-        didSet { self.updateAnimationVisibility() }
-    }
-
-    public override func didMoveToWindow() {
-        super.didMoveToWindow()
-        self.updateAnimationVisibility()
-    }
-
-    private func updateAnimationVisibility() {
-        self.overlay.setAnimationVisible(self.window != nil && !self.isHidden)
-    }
-
-    public func setProgress(_ progress: Float) {
-        self.overlay.setProgress(progress.isFinite ? max(0.0, min(1.0, progress)) : 0.0)
-    }
-
-    public func updateLayout(size: CGSize, bottomInset: CGFloat = 0.0) {
-        self.bottomInset = bottomInset
-        self.overlay.frame = CGRect(origin: .zero, size: size)
-        self.overlay.updateLayout(size: size, bottomInset: bottomInset, transition: .immediate)
-        self.updateAnimationVisibility()
-    }
-
-    public override func layoutSubviews() {
-        super.layoutSubviews()
-        self.overlay.frame = self.bounds
-        self.overlay.updateLayout(size: self.bounds.size, bottomInset: self.bottomInset, transition: .immediate)
-        self.updateAnimationVisibility()
     }
 }

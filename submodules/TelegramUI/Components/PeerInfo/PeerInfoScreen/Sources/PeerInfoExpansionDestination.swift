@@ -59,6 +59,7 @@ final class PeerInfoExpansionDestination: NavigationExpansionDestinationProvidin
         guard let node = self.screenNode, let layout = node.validLayout?.0 else {
             return nil
         }
+        let material = node.prepareMaterialForExpansion()
         let header = node.headerNode
 
         // Measured before anything is lent. The circle flies to the round avatar on both paths; on the photo path it then
@@ -78,6 +79,7 @@ final class PeerInfoExpansionDestination: NavigationExpansionDestinationProvidin
         let carriedEdge = banner.convert(banner.bounds, to: screenView).maxY
         let backButtonFrame = self.navigationBar?.backButtonFrame(in: screenView)
 
+        let decoration = self.expansionPath == .photo ? nil : header.winterTrio?.lendDecoration(avatar: restFrame, in: screenView)
         node.isLentToExpansion = true
         self.heldScreenNode = node
 
@@ -135,13 +137,14 @@ final class PeerInfoExpansionDestination: NavigationExpansionDestinationProvidin
             photo: self.expansionPath == .photo ? restFrame : nil,
             avatarView: avatarView,
             avatarRestFrame: restFrame,
+            avatarDecorationView: decoration,
             labels: lent.map { $0.label },
             labelColors: lent.map { $0.color },
             carriedEdge: carriedEdge,
             appearingViews: buttons.map { $0.view },
             appearingCompanions: buttons.map { [$0.backgroundContainerView] },
             overlayViews: overlays,
-            backgroundViews: [background, banner],
+            backgroundViews: [background, banner] + (material.map { [$0] } ?? []),
             listViews: [node.scrollNode.view] + header.expansionDecorationViews + photoControls,
             // The page rides the status, as the prototype's actions and info card do: the list, the buttons and the music
             // strip.
@@ -192,6 +195,7 @@ final class PeerInfoExpansionDestination: NavigationExpansionDestinationProvidin
             self.backgroundView?.removeFromSuperview()
             self.backgroundView = nil
             node.isLentToExpansion = false
+            node.headerNode.winterTrio?.returnDecoration()
             node.applyLayoutHeldDuringExpansion()
         }
     }

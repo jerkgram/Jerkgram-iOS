@@ -1403,7 +1403,7 @@ final class ContextControllerActionsCustomStackItem: ContextControllerActionsSta
 
 func makeContextControllerActionsStackItem(items: ContextController.Items) -> [ContextControllerActionsStackItem] {
     var reactionItems: ContextControllerReactionItems?
-    if let context = items.context, let animationCache = items.animationCache, !items.reactionItems.isEmpty {
+    if let context = items.context, let animationCache = items.animationCache, items.localTagUpdates != nil || !items.reactionItems.isEmpty {
         reactionItems = ContextControllerReactionItems(
             context: context,
             reactionItems: items.reactionItems,
@@ -1413,6 +1413,7 @@ func makeContextControllerActionsStackItem(items: ContextController.Items) -> [C
             animationCache: animationCache,
             alwaysAllowPremiumReactions: items.alwaysAllowPremiumReactions,
             allPresetReactionsAreAvailable: items.allPresetReactionsAreAvailable,
+            localTagUpdates: items.localTagUpdates,
             getEmojiContent: items.getEmojiContent
         )
     }

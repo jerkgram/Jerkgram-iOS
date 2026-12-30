@@ -156,8 +156,17 @@ extension HarnessSharedAccountContext {
     public func subscribeChatListData(context: AccountContext, location: ChatListControllerLocation) -> Signal<EngineChatList, NoError> {
         fatalError("harness: SharedAccountContext.subscribeChatListData is not provided")
     }
+    public func jerkgramPreviewEditHistoryMessages(message: EngineMessage) -> [EngineMessage] {
+        fatalError("harness: SharedAccountContext.jerkgramPreviewEditHistoryMessages is not provided")
+    }
     public func makeChatMessagePreviewItem(context: AccountContext, messages: [EngineMessage], theme: PresentationTheme, strings: PresentationStrings, wallpaper: TelegramWallpaper, fontSize: PresentationFontSize, chatBubbleCorners: PresentationChatBubbleCorners, dateTimeFormat: PresentationDateTimeFormat, nameOrder: PresentationPersonNameOrder, forcedResourceStatus: FileMediaResourceStatus?, tapMessage: ((EngineMessage) -> Void)?, clickThroughMessage: ((UIView?, CGPoint?) -> Void)?, backgroundNode: ASDisplayNode?, availableReactions: AvailableReactions?, accountPeer: EnginePeer?, isCentered: Bool, isPreview: Bool, isStandalone: Bool, rank: String?, rankRole: ChatRankInfoScreenRole?, isGiftMessageComposerPreview: Bool, activateGiftMessageInput: (() -> Void)?, requestUpdate: (() -> Void)?) -> ListViewItem {
         fatalError("harness: SharedAccountContext.makeChatMessagePreviewItem is not provided")
+    }
+    public func jerkgramMakeSettingsPreviewItem(context: AccountContext, messages: [EngineMessage], theme: PresentationTheme, strings: PresentationStrings, wallpaper: TelegramWallpaper, fontSize: PresentationFontSize, chatBubbleCorners: PresentationChatBubbleCorners, dateTimeFormat: PresentationDateTimeFormat, nameOrder: PresentationPersonNameOrder, forcedResourceStatus: FileMediaResourceStatus?, tapMessage: ((EngineMessage) -> Void)?, clickThroughMessage: ((UIView?, CGPoint?) -> Void)?, backgroundNode: ASDisplayNode?, availableReactions: AvailableReactions?, accountPeer: EnginePeer?, isCentered: Bool, isPreview: Bool, isStandalone: Bool, rank: String?, rankRole: ChatRankInfoScreenRole?, isGiftMessageComposerPreview: Bool, activateGiftMessageInput: (() -> Void)?, openMessageContextMenu: ((EngineMessage, Bool, ASDisplayNode, CGRect, UIGestureRecognizer?, CGPoint?) -> Void)?) -> ListViewItem {
+        fatalError("harness: SharedAccountContext.jerkgramMakeSettingsPreviewItem is not provided")
+    }
+    public func jerkgramMakeSettingsPreviewContextController(presentationData: PresentationData, message: EngineMessage, selectAll: Bool, node: ASDisplayNode, recognizer: UIGestureRecognizer?, visibleArea: @escaping () -> CGRect?, historyTitle: String, openHistory: @escaping () -> Void) -> ViewController? {
+        fatalError("harness: SharedAccountContext.jerkgramMakeSettingsPreviewContextController is not provided")
     }
     public func makeChatMessageFeedItem(context: AccountContext, messages: [EngineMessage], presentationData: PresentationData, accountPeer: EnginePeer?, actions: ChatMessageFeedItemActions) -> ListViewItem {
         fatalError("harness: SharedAccountContext.makeChatMessageFeedItem is not provided")
@@ -756,7 +765,7 @@ extension HarnessSharedAccountContext {
     public func makeChatRankPreviewItem(context: AccountContext, peer: EnginePeer, rank: String, rankRole: ChatRankInfoScreenRole, theme: PresentationTheme, strings: PresentationStrings, wallpaper: TelegramWallpaper, fontSize: PresentationFontSize, chatBubbleCorners: PresentationChatBubbleCorners, dateTimeFormat: PresentationDateTimeFormat, nameOrder: PresentationPersonNameOrder, sectionId: Int32) -> ListViewItem {
         fatalError("harness: SharedAccountContext.makeChatRankPreviewItem is not provided")
     }
-    public func makeTextProcessingScreen( context: AccountContext, theme: PresentationTheme?, mode: TextProcessingScreenMode, inputText: ComposedRichMessage, copyResult: ((ComposedRichMessage) -> Void)?, translateChat: ((String) -> Void)? ) async -> ViewController {
+    public func makeTextProcessingScreen( context: AccountContext, theme: PresentationTheme?, mode: TextProcessingScreenMode, inputText: ComposedRichMessage, copyResult: ((ComposedRichMessage) -> Void)?, translateChat: ((String) -> Void)?, localOnly: Bool ) async -> ViewController {
         fatalError("harness: SharedAccountContext.makeTextProcessingScreen is not provided")
     }
     public func makeCreateBotScreen( context: AccountContext, parentBot: EnginePeer.Id, initialUsername: String?, initialTitle: String?, openAutomatically: Bool, viaDeeplink: Bool, completion: @escaping (EnginePeer.Id?) -> Void ) async -> ViewController? {

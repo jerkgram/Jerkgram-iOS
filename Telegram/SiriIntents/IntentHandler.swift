@@ -57,151 +57,45 @@ private struct ExtensionEnvironment {
     let encryptionParameters: ValueBoxEncryptionParameters
 }
 
-/// The process-wide setup, run once. Intents asks for handlers on concurrent queues (the two
-/// widget configuration intents arrive together), and each handler's init used to run this
-/// itself: two of them wrote `TempBox`'s shared instance and the shared logger at the same
-/// time, which crashed in the release of a torn reference. A global's initializer runs under
-/// `swift_once`, so every other handler waits for the first one and reads its result. Nothing
-/// in it may read `extensionEnvironment` (a once that re-enters itself deadlocks).
-private func jerkgramResolvedApplicationGroupIdentifier(
-    fallback: String
-) -> String {
-    let bundleURL = Bundle.main.bundleURL
-
-    var profileURLs: [URL] = [
-        bundleURL.appendingPathComponent(
-            "embedded.mobileprovision"
-        )
-    ]
-
-    // For an extension:
-    //
-    // Foo.app/PlugIns/Bar.appex
-    //                 ↓
-    // Foo.app/embedded.mobileprovision
-    //
-    // Some signers embed a profile in every .appex,
-    // others only keep the main-app profile. Support both.
-    let possibleContainingAppURL =
-        bundleURL
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-
-    if possibleContainingAppURL.pathExtension == "app" {
-        profileURLs.append(
-            possibleContainingAppURL
-                .appendingPathComponent(
-                    "embedded.mobileprovision"
-                )
-        )
+// A locked store is a transient result. Serialize setup across the Siri
+// and widget handlers, but only publish a successful initialization.
+private let installedEnvironment = Atomic<ExtensionEnvironment?>(value: nil)
+private var extensionEnvironment: ExtensionEnvironment? {
+    var installed = false
+    let value = installedEnvironment.modify { current in
+        if let current { return current }
+        installed = true
+        return makeExtensionEnvironment()
     }
-
-    var visited = Set<String>()
-
-    for profileURL in profileURLs {
-        if visited.contains(profileURL.path) {
-            continue
-        }
-
-        visited.insert(profileURL.path)
-
-        guard let profileData =
-            try? Data(contentsOf: profileURL)
-        else {
-            continue
-        }
-
-        // A .mobileprovision is CMS-wrapped, but the plist
-        // payload itself is embedded as XML. We only read
-        // that plist; no private Security API is required.
-        let profileText = String(
-            decoding: profileData,
-            as: UTF8.self
-        )
-
-        guard
-            let plistStart = profileText.range(
-                of: "<plist"
-            ),
-            let plistEnd = profileText.range(
-                of: "</plist>",
-                options: [.backwards]
-            ),
-            plistStart.lowerBound
-                < plistEnd.upperBound
-        else {
-            continue
-        }
-
-        let plistText = String(
-            profileText[
-                plistStart.lowerBound
-                ..< plistEnd.upperBound
-            ]
-        )
-
-        guard
-            let plistData = plistText.data(
-                using: .utf8
-            ),
-            let root = try?
-                PropertyListSerialization
-                    .propertyList(
-                        from: plistData,
-                        options: [],
-                        format: nil
-                    ) as? [String: Any],
-            let entitlements =
-                root["Entitlements"]
-                    as? [String: Any],
-            let groups =
-                entitlements[
-                    "com.apple.security.application-groups"
-                ] as? [String]
-        else {
-            continue
-        }
-
-        //
-        // Never trust entitlement array ordering.
-        //
-        // 1. Prefer the normal Telegram-derived fallback
-        //    when the signer actually grants it.
-        //
-        //    the signer-provided App Group whose role suffix
-        //    is ".1".
-        //
-        // 3. A single granted group is unambiguous.
-        //
-        // 4. For an ambiguous multi-group profile with no
-        //    matching role, do not select an arbitrary first
-        //    entry. Try the containing-app profile and then
-        //    fall back to the normal Telegram derivation.
-        let allowedGroups = groups.filter {
-            !$0.isEmpty
-        }
-
-        if allowedGroups.contains(fallback) {
-            return fallback
-        }
-
-        let roleOneGroups = allowedGroups.filter {
-            $0.hasSuffix(".1")
-        }
-
-        if roleOneGroups.count == 1 {
-            return roleOneGroups[0]
-        }
-
-        if allowedGroups.count == 1 {
-            return allowedGroups[0]
-        }
-    }
-
-    return fallback
+    guard let value, installed || value.storageIsCurrent else { return nil }
+    return value
 }
 
-private let extensionEnvironment: ExtensionEnvironment? = {
+private extension ExtensionEnvironment {
+    var storageIsCurrent: Bool {
+        guard case let .success(path) = preparedAppGroupRoot(self.appGroupUrl.path),
+              path == self.rootPath, let current = BuildConfig.existingDeviceSpecificEncryptionParameters(path) else { return false }
+        return current.key == self.encryptionParameters.key.data && current.salt == self.encryptionParameters.salt.data
+    }
+}
+
+// A long-lived handler can outlive protected-data availability. Use the
+// same refusal path as a locked application for every operation.
+private func storageUnavailableOrLocked(_ url: URL?) -> Bool {
+    guard let url, let environment = installedEnvironment.with({ $0 }),
+          url == environment.appGroupUrl, environment.storageIsCurrent else { return true }
+    let path = appLockStatePath(rootPath: environment.rootPath)
+    do {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        return isAppLocked(state: try JSONDecoder().decode(LockState.self, from: data))
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+        return false
+    } catch {
+        return true
+    }
+}
+
+private func makeExtensionEnvironment() -> ExtensionEnvironment? {
     guard let appBundleIdentifier = Bundle.main.bundleIdentifier, let lastDotRange = appBundleIdentifier.range(of: ".", options: [.backwards]) else {
         return nil
     }
@@ -213,9 +107,15 @@ private let extensionEnvironment: ExtensionEnvironment? = {
         return nil
     }
     
-    let rootPath = rootPathForBasePath(appGroupUrl.path)
-    performAppGroupUpgrades(appGroupPath: appGroupUrl.path, rootPath: rootPath)
-    
+    do {
+        try PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension, keychainScope: appGroupName == "group.\(baseAppBundleId)" ? nil : baseAppBundleId))
+    } catch { return nil }
+    guard case let .success(rootPath) = preparedAppGroupRoot(appGroupUrl.path),
+          let parameters = BuildConfig.existingDeviceSpecificEncryptionParameters(rootPath),
+          let key = ValueBoxEncryptionParameters.Key(data: parameters.key),
+          let salt = ValueBoxEncryptionParameters.Salt(data: parameters.salt) else { return nil }
+    let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: key, salt: salt)
+
     TempBox.initializeShared(basePath: rootPath, processType: "siri", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
     
     let logsPath = rootPath + "/logs/siri-logs"
@@ -225,13 +125,8 @@ private let extensionEnvironment: ExtensionEnvironment? = {
     
     initializeAccountManagement()
     
-    guard let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId) else {
-        return nil
-    }
-    let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: ValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: ValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
-    
     return ExtensionEnvironment(appGroupUrl: appGroupUrl, rootPath: rootPath, baseAppBundleId: baseAppBundleId, encryptionParameters: encryptionParameters)
-}()
+}
 
 private let accountAuxiliaryMethods = AccountAuxiliaryMethods(fetchResource: { account, resource, ranges, _ in
     return nil
@@ -313,24 +208,17 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     override init() {
         super.init()
         
-        guard let appBundleIdentifier = Bundle.main.bundleIdentifier, let lastDotRange = appBundleIdentifier.range(of: ".", options: [.backwards]) else {
+        guard let environment = extensionEnvironment else {
+            self.accountPromise.set(.single(nil))
+            self.allAccounts.set(.single([]))
             return
         }
-        
-        let baseAppBundleId = String(appBundleIdentifier[..<lastDotRange.lowerBound])
-        let buildConfig = BuildConfig(baseAppBundleId: baseAppBundleId)
-        
+
+        let buildConfig = BuildConfig(baseAppBundleId: environment.baseAppBundleId)
         let apiId: Int32 = buildConfig.apiId
         let apiHash: String = buildConfig.apiHash
         let languagesCategory = "ios"
-        
-        let appGroupName = jerkgramResolvedApplicationGroupIdentifier(fallback: "group.\(baseAppBundleId)")
-        guard (try? PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))) != nil else { return }
-        
-        guard let environment = extensionEnvironment else {
-            return
-        }
-        
+
         self.appGroupUrl = environment.appGroupUrl
         
         let rootPath = environment.rootPath
@@ -338,7 +226,13 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         
         let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
         
-        let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: true, isReadOnly: false, useCaches: false, removeDatabaseOnError: false)
+        guard let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManagerPreservingData(basePath: rootPath + "/accounts-metadata", useCaches: false) else {
+            self.appGroupUrl = nil
+            self.rootPath = nil
+            self.accountPromise.set(.single(nil))
+            self.allAccounts.set(.single([]))
+            return
+        }
         self.accountManager = accountManager
         
         let encryptionParameters = environment.encryptionParameters
@@ -506,12 +400,9 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     }
     
     private func resolve(persons: [INPerson]?, with completion: @escaping ([ResolveResult]) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                completion([.skip])
-                return
-            }
+        if storageUnavailableOrLocked(self.appGroupUrl) {
+            completion([.skip])
+            return
         }
         
         let account = self.accountPromise.get()
@@ -641,12 +532,9 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     
     @available(iOSApplicationExtension 11.0, iOS 11.0, *)
     public func resolveRecipients(for intent: INSendMessageIntent, with completion: @escaping ([INSendMessageRecipientResolutionResult]) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                completion([INSendMessageRecipientResolutionResult.notRequired()])
-                return
-            }
+        if storageUnavailableOrLocked(self.appGroupUrl) {
+            completion([INSendMessageRecipientResolutionResult.notRequired()])
+            return
         }
         
         if let peerId = intent.conversationIdentifier.flatMap(Int64.init) {
@@ -696,12 +584,9 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     }
     
     public func resolveContent(for intent: INSendMessageIntent, with completion: @escaping (INStringResolutionResult) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                completion(INStringResolutionResult.notRequired())
-                return
-            }
+        if storageUnavailableOrLocked(self.appGroupUrl) {
+            completion(INStringResolutionResult.notRequired())
+            return
         }
         guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
             completion(INStringResolutionResult.notRequired())
@@ -715,14 +600,11 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     }
     
     public func confirm(intent: INSendMessageIntent, completion: @escaping (INSendMessageIntentResponse) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
-                let response = INSendMessageIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
-                completion(response)
-                return
-            }
+        if storageUnavailableOrLocked(self.appGroupUrl) {
+            let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
+            let response = INSendMessageIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
+            completion(response)
+            return
         }
         let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
         guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
@@ -735,14 +617,11 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     }
     
     public func handle(intent: INSendMessageIntent, completion: @escaping (INSendMessageIntentResponse) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
-                let response = INSendMessageIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
-                completion(response)
-                return
-            }
+        if storageUnavailableOrLocked(self.appGroupUrl) {
+            let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
+            let response = INSendMessageIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
+            completion(response)
+            return
         }
         
         self.actionDisposable.set((self.accountPromise.get()
@@ -797,14 +676,11 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     }
     
     public func handle(intent: INSearchForMessagesIntent, completion: @escaping (INSearchForMessagesIntentResponse) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                let userActivity = NSUserActivity(activityType: NSStringFromClass(INSearchForMessagesIntent.self))
-                let response = INSearchForMessagesIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
-                completion(response)
-                return
-            }
+        if storageUnavailableOrLocked(self.appGroupUrl) {
+            let userActivity = NSUserActivity(activityType: NSStringFromClass(INSearchForMessagesIntent.self))
+            let response = INSearchForMessagesIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
+            completion(response)
+            return
         }
         
         self.actionDisposable.set((self.accountPromise.get()
@@ -901,14 +777,11 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     }
     
     public func handle(intent: INSetMessageAttributeIntent, completion: @escaping (INSetMessageAttributeIntentResponse) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                let userActivity = NSUserActivity(activityType: NSStringFromClass(INSetMessageAttributeIntent.self))
-                let response = INSetMessageAttributeIntentResponse(code: .failure, userActivity: userActivity)
-                completion(response)
-                return
-            }
+        if storageUnavailableOrLocked(self.appGroupUrl) {
+            let userActivity = NSUserActivity(activityType: NSStringFromClass(INSetMessageAttributeIntent.self))
+            let response = INSetMessageAttributeIntentResponse(code: .failure, userActivity: userActivity)
+            completion(response)
+            return
         }
         
         self.actionDisposable.set((self.accountPromise.get()
@@ -989,12 +862,9 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     
     // MARK: - INStartCallIntentHandling
     public func resolveContacts(for intent: INStartCallIntent, with completion: @escaping ([INStartCallContactResolutionResult]) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                completion([INStartCallContactResolutionResult.notRequired()])
-                return
-            }
+        if storageUnavailableOrLocked(self.appGroupUrl) {
+            completion([INStartCallContactResolutionResult.notRequired()])
+            return
         }
         
         guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
@@ -1011,14 +881,11 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     }
     
     public func handle(intent: INStartCallIntent, completion: @escaping (INStartCallIntentResponse) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                let userActivity = NSUserActivity(activityType: NSStringFromClass(INStartCallIntent.self))
-                let response = INStartCallIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
-                completion(response)
-                return
-            }
+        if storageUnavailableOrLocked(self.appGroupUrl) {
+            let userActivity = NSUserActivity(activityType: NSStringFromClass(INStartCallIntent.self))
+            let response = INStartCallIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
+            completion(response)
+            return
         }
         
         if let contact = intent.contacts?.first, !(contact.customIdentifier ?? "").hasPrefix("tg") {
@@ -1067,8 +934,9 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             return
         }
         
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-            let presentationData = WidgetPresentationData.getForExtension()
+        if storageUnavailableOrLocked(self.appGroupUrl) {
+            guard let url = self.appGroupUrl, case .success = preparedAppGroupRoot(url.path) else { completion(nil, nil); return }
+            let presentationData = WidgetPresentationData.getForExtension(resolveGroup: jerkgramResolvedApplicationGroupIdentifier(fallback:))
             
             let error = NSError(domain: presentationData.generalLockedTitle, code: 1, userInfo: [
                 NSLocalizedDescriptionKey: presentationData.generalLockedText
@@ -1157,6 +1025,7 @@ private final class WidgetIntentHandler {
     
     init() {
         guard let environment = extensionEnvironment else {
+            self.allAccounts.set(.single([]))
             return
         }
         
@@ -1224,9 +1093,9 @@ private final class WidgetIntentHandler {
             return
         }
         
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
+        if storageUnavailableOrLocked(self.appGroupUrl) {
             
-            //let presentationData = WidgetPresentationData.getForExtension()
+            //let presentationData = WidgetPresentationData.getForExtension(resolveGroup: jerkgramResolvedApplicationGroupIdentifier(fallback:))
             
             let error = NSError(domain: "Locked", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Open Telegram and enter passcode to edit widget."
@@ -1309,7 +1178,7 @@ private final class WidgetIntentHandler {
             return []
         }
         
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
+        if storageUnavailableOrLocked(self.appGroupUrl) {
             return []
         }
         
@@ -1656,7 +1525,7 @@ private func mapPeersToFriends(accountId: AccountRecordId, accountPeerId: PeerId
             
             var displayTitle = peer.debugDisplayTitle
             if peer.id == accountPeerId {
-                displayTitle = WidgetPresentationData.getForExtension().chatSavedMessages
+                displayTitle = WidgetPresentationData.getForExtension(resolveGroup: jerkgramResolvedApplicationGroupIdentifier(fallback:)).chatSavedMessages
             }
             
             items.append(Friend(identifier: "\(accountId.int64):\(peer.id.toInt64())", display: displayTitle, subtitle: nil, image: profileImage))
@@ -1681,14 +1550,11 @@ extension DefaultIntentHandler: INSearchCallHistoryIntentHandling {
     }*/
     
     public func handle(intent: INSearchCallHistoryIntent, completion: @escaping (INSearchCallHistoryIntentResponse) -> Void) {
-        if let appGroupUrl = self.appGroupUrl {
-            let rootPath = rootPathForBasePath(appGroupUrl.path)
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
-                let userActivity = NSUserActivity(activityType: NSStringFromClass(INSearchCallHistoryIntent.self))
-                let response = INSearchCallHistoryIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
-                completion(response)
-                return
-            }
+        if storageUnavailableOrLocked(self.appGroupUrl) {
+            let userActivity = NSUserActivity(activityType: NSStringFromClass(INSearchCallHistoryIntent.self))
+            let response = INSearchCallHistoryIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
+            completion(response)
+            return
         }
         
         self.actionDisposable.set((self.accountPromise.get()

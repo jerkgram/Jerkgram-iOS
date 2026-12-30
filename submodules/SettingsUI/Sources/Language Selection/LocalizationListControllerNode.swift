@@ -168,7 +168,6 @@ private final class LocalizationListSearchContainerNode: SearchDisplayController
     private let searchDisposable = MetaDisposable()
     
     private var presentationData: PresentationData
-    private var presentationDataDisposable: Disposable?
     
     private let presentationDataPromise: Promise<PresentationData>
     
@@ -176,8 +175,7 @@ private final class LocalizationListSearchContainerNode: SearchDisplayController
         return true
     }
     
-    init(context: AccountContext, listState: LocalizationListState, selectLocalization: @escaping (LocalizationInfo) -> Void, applyingCode: Signal<String?, NoError>) {
-        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
+    init(presentationData: PresentationData, listState: LocalizationListState, selectLocalization: @escaping (LocalizationInfo) -> Void, applyingCode: Signal<String?, NoError>) {
         self.presentationData = presentationData
         
         self.presentationDataPromise = Promise(self.presentationData)
@@ -238,21 +236,6 @@ private final class LocalizationListSearchContainerNode: SearchDisplayController
             strongSelf.enqueueTransition(transition)
         }))
         
-        self.presentationDataDisposable = (context.sharedContext.presentationData
-            |> deliverOnMainQueue).start(next: { [weak self] presentationData in
-                if let strongSelf = self {
-                    let previousTheme = strongSelf.presentationData.theme
-                    let previousStrings = strongSelf.presentationData.strings
-                    
-                    strongSelf.presentationData = presentationData
-                    
-                    if previousTheme !== presentationData.theme || previousStrings !== presentationData.strings {
-                        strongSelf.updateThemeAndStrings(theme: presentationData.theme, strings: presentationData.strings)
-                        strongSelf.presentationDataPromise.set(.single(presentationData))
-                    }
-                }
-            })
-        
         self.listNode.beganInteractiveDragging = { [weak self] _ in
             self?.dismissInput?()
         }
@@ -260,7 +243,6 @@ private final class LocalizationListSearchContainerNode: SearchDisplayController
     
     deinit {
         self.searchDisposable.dispose()
-        self.presentationDataDisposable?.dispose()
     }
     
     override func didLoad() {
@@ -269,8 +251,15 @@ private final class LocalizationListSearchContainerNode: SearchDisplayController
         self.dimNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.dimTapGesture(_:))))
     }
     
-    func updateThemeAndStrings(theme: PresentationTheme, strings: PresentationStrings) {
-        self.listNode.backgroundColor = theme.chatList.backgroundColor
+    override func updatePresentationData(_ presentationData: PresentationData) {
+        let previous = self.presentationData
+        self.presentationData = presentationData
+        guard previous.theme !== presentationData.theme || previous.strings !== presentationData.strings else { return }
+        self.listNode.backgroundColor = presentationData.theme.chatList.backgroundColor
+        self.listNode.accessibilityPageScrolledString = { [strings = presentationData.strings] row, count in
+            strings.VoiceOver_ScrollStatus(row, count).string
+        }
+        self.presentationDataPromise.set(.single(presentationData))
     }
     
     override func searchTextUpdated(text: String) {
@@ -465,8 +454,8 @@ final class LocalizationListControllerNode: ViewControllerTracingNode {
         }
         
         let translationConfiguration = TranslationConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
-        var translateButtonAvailable = jerkgramEnhancedTranslationEnabled(context: self.context)
-        var chatTranslationAvailable = jerkgramEnhancedTranslationEnabled(context: self.context)
+        var translateButtonAvailable = false
+        var chatTranslationAvailable = false
         
         switch translationConfiguration.manual {
         case .enabled, .alternative:
@@ -507,7 +496,6 @@ final class LocalizationListControllerNode: ViewControllerTracingNode {
             }
             
             let isPremium = peer?.isPremium ?? false
-            let canTranslateEntireChat = isPremium || jerkgramEnhancedTranslationEnabled(context: strongSelf.context)
                         
             var entries: [LanguageListEntry] = []
             var activeLanguageCode: String?
@@ -521,7 +509,7 @@ final class LocalizationListControllerNode: ViewControllerTracingNode {
             var ignoredLanguages: [String] = []
             if let translationSettings = sharedData.entries[ApplicationSpecificSharedDataKeys.translationSettings]?.get(TranslationSettings.self) {
                 showTranslate = translationSettings.showTranslate
-                translateChats = canTranslateEntireChat ? translationSettings.translateChats : false
+                translateChats = isPremium ? translationSettings.translateChats : false
                 if let languages = translationSettings.ignoredLanguages {
                     ignoredLanguages = languages
                 } else {
@@ -542,7 +530,7 @@ final class LocalizationListControllerNode: ViewControllerTracingNode {
                     }
                 }
             } else {
-                translateChats = canTranslateEntireChat
+                translateChats = isPremium
                 if let activeLanguage = activeLanguageCode, supportedTranslationLanguages.contains(activeLanguage) {
                     ignoredLanguages = [activeLanguage]
                 }
@@ -563,7 +551,7 @@ final class LocalizationListControllerNode: ViewControllerTracingNode {
                         entries.append(.translate(text: presentationData.strings.Localization_ShowTranslate, value: showTranslate))
                     }
                     if chatTranslationAvailable {
-                        entries.append(.translateEntire(text: presentationData.strings.Localization_TranslateEntireChat, value: translateChats, locked: !canTranslateEntireChat))
+                        entries.append(.translateEntire(text: presentationData.strings.Localization_TranslateEntireChat, value: translateChats, locked: !isPremium))
                     }
                     
                     var value = ""
@@ -685,6 +673,9 @@ final class LocalizationListControllerNode: ViewControllerTracingNode {
         self.presentationData = presentationData
     
         if stringsUpdated {
+            self.listNode.accessibilityPageScrolledString = { [strings = presentationData.strings] row, count in
+                strings.VoiceOver_ScrollStatus(row, count).string
+            }
             if let snapshotView = self.view.snapshotView(afterScreenUpdates: false) {
                 self.view.addSubview(snapshotView)
                 snapshotView.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.2, removeOnCompletion: false, completion: { [weak snapshotView] _ in
@@ -882,7 +873,7 @@ final class LocalizationListControllerNode: ViewControllerTracingNode {
             return
         }
         
-        self.searchDisplayController = SearchDisplayController(presentationData: self.presentationData, contentNode: LocalizationListSearchContainerNode(context: self.context, listState: self.currentListState ?? LocalizationListState.defaultSettings, selectLocalization: { [weak self] info in self?.selectLocalization(info) }, applyingCode: self.applyingCode.get()), inline: true, cancel: { [weak self] in
+        self.searchDisplayController = SearchDisplayController(presentationData: self.presentationData, contentNode: LocalizationListSearchContainerNode(presentationData: self.presentationData, listState: self.currentListState ?? LocalizationListState.defaultSettings, selectLocalization: { [weak self] info in self?.selectLocalization(info) }, applyingCode: self.applyingCode.get()), inline: true, cancel: { [weak self] in
             self?.requestDeactivateSearch()
         }, fieldStyle: placeholderNode.fieldStyle)
         

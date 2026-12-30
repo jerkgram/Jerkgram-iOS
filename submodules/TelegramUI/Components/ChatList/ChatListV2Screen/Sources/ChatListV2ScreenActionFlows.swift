@@ -827,6 +827,11 @@ extension ChatListV2Screen {
                                         clearActions.append(AlertScreen.Action(title: strongSelf.presentationData.strings.ChatList_DeleteForEveryone(mainPeer.compactDisplayTitle).string, type: .destructive, action: {
                                             beginClear(.forEveryone)
                                         }))
+                                        if let retained = retainedConversationAction(context: strongSelf.context, peer: chatPeer, peerName: mainPeer.compactDisplayTitle, present: { [weak self] screen in
+                                            self?.present(screen, in: .window(.root))
+                                        }, finish: {}) {
+                                            clearActions.append(retained)
+                                        }
                                     }
                                     clearActions.append(AlertScreen.Action(title: strongSelf.presentationData.strings.Common_Cancel))
                                     
@@ -1221,6 +1226,11 @@ extension ChatListV2Screen {
                         })
                     ], parseMarkdown: true), in: .window(.root))
                 }))
+                if let action = retainedConversationAction(context: self.context, peer: chatPeer, peerName: mainPeer.compactDisplayTitle, present: { [weak self] screen in
+                    self?.present(screen, in: .window(.root))
+                }, finish: { completion(false) }) {
+                    actions.append(action)
+                }
             }
             actions.append(.init(title: self.presentationData.strings.Common_Cancel))
             

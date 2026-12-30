@@ -64,6 +64,7 @@ extension RichTextEngineEditorView {
     private static let markersThatAlwaysContinue: [NSAttributedString.Key] = [
         .rtSpoiler,
         .rtInlineCode,
+        .rtLogicalFontSize,
         NSAttributedString.Key.IDInlineTextBaseFontAttributeName,
     ]
 

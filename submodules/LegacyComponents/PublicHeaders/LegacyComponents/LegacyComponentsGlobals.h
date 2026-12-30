@@ -24,7 +24,8 @@ typedef enum {
     TGAudioSessionTypePlayEmbedVideo,
     TGAudioSessionTypePlayAndRecord,
     TGAudioSessionTypePlayAndRecordHeadphones,
-    TGAudioSessionTypeCall
+    TGAudioSessionTypeCall,
+    TGAudioSessionTypePlayAndRecordBuiltInMicrophone
 } TGAudioSessionType;
 
 @protocol LegacyComponentsGlobalsProvider <NSObject>

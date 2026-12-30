@@ -245,6 +245,31 @@ final class MediaBoxContentTests: XCTestCase {
         XCTAssertEqual(FileManager.default.contents(atPath: self.basePath + "/replaced-copy"), data.prefix(20))
     }
 
+    func testExportCancellationBetweenChunksAndBeforeCommitPreservesPreviousFile() throws {
+        let directory = self.basePath + "/exports"
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        let path = self.basePath + "/local"
+        let destination = directory + "/copy"
+        let old = Data("previous".utf8)
+        let payload = Data(repeating: 7, count: 1024 * 1024 + 1)
+        try payload.write(to: URL(fileURLWithPath: path))
+        try old.write(to: URL(fileURLWithPath: destination))
+        for stop in 1...4 {
+            var checks = 0
+            let exported = MediaBoxContent.export(path: path, to: destination, isCancelled: {
+                checks += 1
+                return checks == stop
+            })
+            XCTAssertFalse(exported)
+            XCTAssertEqual(checks, stop)
+            XCTAssertEqual(FileManager.default.contents(atPath: destination), old)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory), ["copy"])
+        }
+        XCTAssertEqual(FileManager.default.contents(atPath: path), payload)
+        XCTAssertTrue(MediaBoxContent.export(path: path, to: destination, isCancelled: { false }))
+        XCTAssertEqual(FileManager.default.contents(atPath: destination), payload)
+    }
+
     func testExportReplacesTheDestinationAtomically() throws {
         let data = MediaBoxContentTests.payload(30_000)
         let (_, path) = self.storeEncrypted(data)

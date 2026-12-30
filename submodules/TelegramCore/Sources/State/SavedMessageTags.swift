@@ -64,6 +64,9 @@ public final class SavedMessageTags: Equatable, Codable {
     
     public let hash: Int64
     public let tags: [Tag]
+
+    // UI-only projection for a single visible history window. Never encoded.
+    public internal(set) var localWindow: [MessageId: [MessageReaction.Reaction]]? = nil
     
     public init(
         hash: Int64,
@@ -74,7 +77,7 @@ public final class SavedMessageTags: Equatable, Codable {
     }
     
     public static func ==(lhs: SavedMessageTags, rhs: SavedMessageTags) -> Bool {
-        if lhs.hash != rhs.hash {
+        if lhs.hash != rhs.hash || lhs.localWindow != rhs.localWindow {
             return false
         }
         if lhs.tags != rhs.tags {

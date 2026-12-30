@@ -294,8 +294,7 @@ public final class PeerInfoMembersPaneNode: ASDisplayNode, PeerInfoPaneNode, Pee
     
     public weak var parentController: ViewController?
     
-    private var ghostBaseGlassEnabled: Bool
-    private var jerkgramVisualRevision: UInt64 = 0
+    private var jerkgramGlassEnabled: Bool
     private let listBackgroundView: UIImageView
     /// v2's coloured profile: the island showing the profile's card colours (a portal), over `listBackgroundView`.
     private let islandView = PeerInfoIslandView(cornerRadius: 26.0)
@@ -310,9 +309,6 @@ public final class PeerInfoMembersPaneNode: ASDisplayNode, PeerInfoPaneNode, Pee
     private var appliedRowsTheme: PresentationTheme?
     private let listMaskView: UIImageView
 
-    private let ghostBaseGlassEffectView: UIVisualEffectView
-    private let ghostBaseGlassTintView: UIView
-    private var ghostBaseGlassIsDark: Bool?
     private let listNode: ListView
     private var currentEntries: [PeerMembersListEntry] = []
     private var enclosingPeer: EnginePeer?
@@ -342,8 +338,8 @@ public final class PeerInfoMembersPaneNode: ASDisplayNode, PeerInfoPaneNode, Pee
         
     private var disposable: Disposable?
     
-    public init(context: AccountContext, peerId: EnginePeer.Id, membersContext: PeerInfoMembersContext, ghostBaseGlassEnabled: Bool = false, addMemberAction: @escaping () -> Void, action: @escaping (PeerInfoMember, PeerMembersListAction) -> Void) {
-        self.ghostBaseGlassEnabled = ghostBaseGlassEnabled
+    public init(context: AccountContext, peerId: EnginePeer.Id, membersContext: PeerInfoMembersContext, jerkgramGlassEnabled: Bool = false, addMemberAction: @escaping () -> Void, action: @escaping (PeerInfoMember, PeerMembersListAction) -> Void) {
+        self.jerkgramGlassEnabled = jerkgramGlassEnabled
         self.context = context
         self.membersContext = membersContext
         self.addMemberAction = addMemberAction
@@ -357,14 +353,6 @@ public final class PeerInfoMembersPaneNode: ASDisplayNode, PeerInfoPaneNode, Pee
         
         self.listBackgroundView = UIImageView()
         self.listBackgroundView.image = generateStretchableFilledCircleImage(diameter: 26.0 * 2.0, color: .white)?.withRenderingMode(.alwaysTemplate)
-
-        self.ghostBaseGlassEffectView = UIVisualEffectView(effect: nil)
-        self.ghostBaseGlassEffectView.isUserInteractionEnabled = false
-        self.ghostBaseGlassEffectView.isHidden = !ghostBaseGlassEnabled
-
-        self.ghostBaseGlassTintView = UIView()
-        self.ghostBaseGlassTintView.isUserInteractionEnabled = false
-        self.ghostBaseGlassIsDark = nil
 
         self.listMaskView = UIImageView()
         // The rounded list background and its mask are decoration.
@@ -384,8 +372,6 @@ public final class PeerInfoMembersPaneNode: ASDisplayNode, PeerInfoPaneNode, Pee
         self.listNode.preloadPages = true
         self.view.addSubview(self.listBackgroundView)
         self.view.addSubview(self.islandView)
-        self.view.addSubview(self.ghostBaseGlassEffectView)
-        self.ghostBaseGlassEffectView.contentView.addSubview(self.ghostBaseGlassTintView)
         self.addSubnode(self.listNode)
         self.view.addSubview(self.listMaskView)
         
@@ -447,13 +433,8 @@ public final class PeerInfoMembersPaneNode: ASDisplayNode, PeerInfoPaneNode, Pee
         }
     }
     
-    public func updateJerkgramVisualState(glassEnabled: Bool, revision: UInt64) {
-        guard self.ghostBaseGlassEnabled != glassEnabled || self.jerkgramVisualRevision != revision else {
-            return
-        }
-        self.ghostBaseGlassEnabled = glassEnabled
-        self.jerkgramVisualRevision = revision
-        self.ghostBaseGlassIsDark = nil
+    public func updateJerkgramVisualState(glassEnabled: Bool, allowsBlur _: Bool) {
+        self.jerkgramGlassEnabled = glassEnabled
     }
 
     public func update(size: CGSize, topInset: CGFloat, sideInset: CGFloat, bottomInset: CGFloat, deviceMetrics: DeviceMetrics, visibleHeight: CGFloat, isScrollingLockedAtTop: Bool, expandProgress: CGFloat, navigationHeight: CGFloat, presentationData: PresentationData, synchronous: Bool, transition: ContainedViewLayoutTransition) {
@@ -491,47 +472,20 @@ public final class PeerInfoMembersPaneNode: ASDisplayNode, PeerInfoPaneNode, Pee
         self.ignoreListBackgroundUpdates = false
         self.updateListBackground(transition: transition)
         
-        if self.ghostBaseGlassEnabled {
-            let isDark = presentationData.theme.overallDarkAppearance
-
+        let listColor = self.jerkgramGlassEnabled
+            ? peerInfoListGlassColor(dark: presentationData.theme.overallDarkAppearance)
+            : presentationData.theme.list.itemBlocksBackgroundColor
+        if self.animatesThemeChanges {
+            transition.updateTintColor(view: self.listBackgroundView, color: listColor)
+        } else {
+            self.listBackgroundView.tintColor = listColor
+        }
+        self.listMaskView.isHidden = self.jerkgramGlassEnabled
+        self.islandView.isHidden = self.jerkgramGlassEnabled
+        if self.jerkgramGlassEnabled {
             self.backgroundColor = .clear
             self.listNode.backgroundColor = .clear
-
-            if GhostBaseGlassStyle.allowsMaterial {
-                if self.ghostBaseGlassIsDark != isDark {
-                    self.ghostBaseGlassIsDark = isDark
-                    JerkgramWave1Instrumentation.add("materialEffectCreations")
-                    self.ghostBaseGlassEffectView.effect = UIBlurEffect(
-                        style: isDark ? .systemUltraThinMaterialDark : .systemUltraThinMaterialLight
-                    )
-                }
-            } else {
-                self.ghostBaseGlassIsDark = nil
-                self.ghostBaseGlassEffectView.effect = nil
-            }
-
-            self.ghostBaseGlassEffectView.isHidden = false
-            self.ghostBaseGlassTintView.backgroundColor = UIColor(
-                white: isDark ? 0.0 : 1.0,
-                alpha: isDark ? 0.055 : 0.075
-            )
-
-            self.listBackgroundView.isHidden = true
-            self.listMaskView.isHidden = true
-            self.islandView.isHidden = true
         } else {
-            self.ghostBaseGlassIsDark = nil
-            self.ghostBaseGlassEffectView.isHidden = true
-            self.ghostBaseGlassEffectView.effect = nil
-            self.ghostBaseGlassTintView.backgroundColor = .clear
-            self.listBackgroundView.isHidden = false
-            self.listMaskView.isHidden = false
-            self.islandView.isHidden = false
-            if self.animatesThemeChanges {
-                transition.updateTintColor(view: self.listBackgroundView, color: presentationData.theme.list.itemBlocksBackgroundColor)
-            } else {
-                self.listBackgroundView.tintColor = presentationData.theme.list.itemBlocksBackgroundColor
-            }
             // The corner masks follow a theme change as the list background does: a template image whose tint animates (v2's
             // coloured profile switching to the plain page as its tabs pin); today's sets it.
             let maskColor = self.islandMaskColor ?? presentationData.theme.list.blocksBackgroundColor
@@ -667,11 +621,6 @@ public final class PeerInfoMembersPaneNode: ASDisplayNode, PeerInfoPaneNode, Pee
         transition.updateFrame(view: self.listBackgroundView, frame: listBackgroundFrame)
         transition.updateFrame(view: self.listMaskView, frame: listMaskFrame)
         transition.updateFrame(view: self.islandView, frame: listBackgroundFrame)
-        transition.updateFrame(view: self.ghostBaseGlassEffectView, frame: listBackgroundFrame)
-
-        self.ghostBaseGlassEffectView.layer.cornerRadius = 26.0
-        self.ghostBaseGlassEffectView.layer.masksToBounds = true
-        self.ghostBaseGlassTintView.frame = CGRect(origin: .zero, size: listBackgroundFrame.size)
     }
     
     public func findLoadedMessage(id: EngineMessage.Id) -> EngineMessage? {

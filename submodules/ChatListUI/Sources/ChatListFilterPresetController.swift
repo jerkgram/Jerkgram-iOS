@@ -688,11 +688,10 @@ private func chatListFilterPresetControllerEntries(context: AccountContext, pres
     entries.append(.tagColor(colors: context.peerNameColors, currentColor: tagColor, isPremium: isPremium))
     entries.append(.tagColorFooter)
     
-    if currentPreset?.isJerkgramLocal == true {
+    if currentPreset?.isPersonalFolder == true {
         entries.append(.inviteLinkInfo(text: presentationData.strings.jerkgram.localChatFolderInfo))
         return entries
     }
-
     var hasLinks = false
     if let inviteLinks, !inviteLinks.isEmpty {
         hasLinks = true
@@ -1490,17 +1489,68 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
     var dismissImpl: (() -> Void)?
     var focusOnNameImpl: (() -> Void)?
     var clearFocusImpl: (() -> Void)?
-    var applyImpl: ((Bool, @escaping () -> Void) -> Void)?
+    var savingFolder = false
+    let pendingSync = MetaDisposable()
+    actionsDisposable.add(pendingSync)
     var getControllerImpl: (() -> ViewController?)?
     var presentInGlobalOverlayImpl: ((ViewController) -> Void)?
     var pushPremiumController: ((ViewController) -> Void)?
     
     let sharedLinks = Promise<[ExportedChatFolderLink]?>(nil)
-    if let initialPreset, !initialPreset.isJerkgramLocal {
+    if let initialPreset, initialPreset.id >= 0 {
         sharedLinks.set(Signal<[ExportedChatFolderLink]?, NoError>.single(nil) |> then(context.engine.peers.getExportedChatFolderLinks(id: initialPreset.id)))
     }
     
     let currentPeers = Atomic<[EnginePeer.Id: EngineRenderedPeer]>(value: [:])
+    // A share request owns its progress controller. A plain save cannot
+    // dismiss a different request's overlay while cloud sync is pending.
+    func savePreset(waitForSync: Bool, failed: @escaping () -> Void = {}, completed: @escaping () -> Void) {
+        guard !savingFolder else { return }
+        savingFolder = true
+        let _ = (updatedCurrentPreset |> take(1) |> deliverOnMainQueue).start(next: { currentPreset in
+            let state = stateValue.with { $0 }
+            var includePeers = currentPreset?.data?.includePeers ?? ChatListFilterIncludePeers()
+            includePeers.setPeers(state.additionallyIncludePeers)
+            let data = ChatListFilterData(isShared: currentPreset?.data?.isShared ?? false,
+                hasSharedLinks: currentPreset?.data?.hasSharedLinks ?? false, categories: state.includeCategories,
+                excludeMuted: state.excludeMuted, excludeRead: state.excludeRead, excludeArchived: state.excludeArchived,
+                includePeers: includePeers, excludePeers: state.additionallyExcludePeers, color: state.color)
+
+            let save: Signal<[ChatListFilter]?, NoError>
+            if initialPreset != nil && currentPreset == nil {
+                // A deleted folder must not silently become a new one.
+                save = .single(nil)
+            } else {
+                save = context.engine.peers.saveChatFolder(original: initialPreset, title: state.name, data: data)
+            }
+            let _ = (save |> deliverOnMainQueue).start(next: { filters in
+                guard let filters else {
+                    savingFolder = false
+                    let strings = context.sharedContext.currentPresentationData.with { $0.strings }
+                    failed()
+                    presentControllerImpl?(textAlertController(context: context, title: nil, text: strings.Login_UnknownError, actions: [
+                        TextAlertAction(type: .defaultAction, title: strings.Common_OK, action: {})
+                    ]), nil)
+                    return
+                }
+                updated(filters)
+
+                if waitForSync && (initialPreset?.id ?? 0) >= 0 {
+                    pendingSync.set((context.engine.peers.chatListFiltersAreSynced()
+                    |> filter { $0 }
+                    |> take(1)
+                    |> deliverOnMainQueue).start(next: { _ in
+                        savingFolder = false
+                        completed()
+                    }))
+                } else {
+                    savingFolder = false
+                    completed()
+                }
+            })
+        })
+    }
+
     let stateWithPeers = statePromise.get()
     |> mapToSignal { state -> Signal<(ChatListFilterPresetControllerState, [EngineRenderedPeer], [EngineRenderedPeer]), NoError> in
         let currentPeersValue = currentPeers.with { $0 }
@@ -1766,7 +1816,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
             }
         },
         createLink: {
-            guard initialPreset?.isJerkgramLocal != true else { return }
+            guard !savingFolder, (initialPreset?.id ?? 0) >= 0 else { return }
             if initialPreset == nil {
                 let presentationData = context.sharedContext.currentPresentationData.with { $0 }
                 let text = presentationData.strings.ChatListFilter_AlertCreateFolderBeforeSharingText
@@ -1785,7 +1835,9 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
                 let statusController = OverlayStatusController(theme: presentationData.theme, type: .loading(cancelled: nil))
                 presentControllerImpl?(statusController, nil)
                 
-                applyImpl?(true, { [weak statusController] in
+                savePreset(waitForSync: true, failed: { [weak statusController] in
+                    statusController?.dismiss()
+                }, completed: { [weak statusController] in
                     let state = stateValue.with({ $0 })
                     
                     let _ = (updatedCurrentPreset |> take(1) |> deliverOnMainQueue).start(next: { currentPreset in
@@ -1849,7 +1901,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
         }, openLink: { link in
             let _ = (updatedCurrentPreset |> take(1) |> deliverOnMainQueue).start(next: { currentPreset in
                 if let currentPreset, let _ = currentPreset.data {
-                    applyImpl?(false, {
+                    savePreset(waitForSync: false, completed: {
                         let state = stateValue.with({ $0 })
                         pushControllerImpl?(folderInviteLinkListController(context: context, filterId: currentPreset.id, title: currentPreset.title, allPeerIds: state.additionallyIncludePeers, currentInvitation: link, linkUpdated: { updatedLink in
                             if updatedLink != link {
@@ -2011,63 +2063,6 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
     )
         
     var attemptNavigationImpl: ((@escaping (Bool) -> Void) -> Void)?
-    applyImpl = { waitForSync, completed in
-        let _ = (updatedCurrentPreset |> take(1) |> deliverOnMainQueue).start(next: { currentPreset in
-            let state = stateValue.with { $0 }
-            
-            var includePeers = ChatListFilterIncludePeers()
-            includePeers.setPeers(state.additionallyIncludePeers)
-            
-            let save: Signal<[ChatListFilter], NoError>
-            if let currentPreset {
-                save = context.engine.peers.updateChatListFiltersInteractively { filters in
-                    let filterId = currentPreset.id
-                    var updatedFilter: ChatListFilter = .filter(id: filterId, title: state.name, emoticon: currentPreset.emoticon, data: ChatListFilterData(isShared: currentPreset.data?.isShared ?? false, hasSharedLinks: currentPreset.data?.hasSharedLinks ?? false, categories: state.includeCategories, excludeMuted: state.excludeMuted, excludeRead: state.excludeRead, excludeArchived: state.excludeArchived, includePeers: includePeers, excludePeers: state.additionallyExcludePeers, color: state.color))
-                    var filters = filters
-                    var found = false
-                    for i in 0 ..< filters.count {
-                        if filters[i].id == updatedFilter.id, case let .filter(_, _, _, data) = filters[i] {
-                            var updatedData = updatedFilter.data ?? data
-                            var includePeers = data.includePeers
-                            includePeers.setPeers(state.additionallyIncludePeers)
-                            updatedData.includePeers = includePeers
-                            updatedFilter = .filter(id: filterId, title: state.name, emoticon: currentPreset.emoticon, data: updatedData)
-                            filters[i] = updatedFilter
-                            found = true
-                        }
-                    }
-                    if !found {
-                        filters = filters.filter { listFilter in
-                            if listFilter.title == updatedFilter.title && listFilter.data == updatedFilter.data {
-                                return false
-                            }
-                            return true
-                        }
-                        filters.append(updatedFilter)
-                    }
-                    return filters
-                }
-            } else {
-                let data = ChatListFilterData(isShared: false, hasSharedLinks: false, categories: state.includeCategories, excludeMuted: state.excludeMuted, excludeRead: state.excludeRead, excludeArchived: state.excludeArchived, includePeers: includePeers, excludePeers: state.additionallyExcludePeers, color: state.color)
-                save = context.engine.peers.createJerkgramChatFolder(title: state.name, emoticon: nil, data: data)
-            }
-            let _ = (save |> deliverOnMainQueue).start(next: { filters in
-                updated(filters)
-                
-                if waitForSync {
-                    let _ = (context.engine.peers.chatListFiltersAreSynced()
-                    |> filter { $0 }
-                    |> take(1)
-                    |> deliverOnMainQueue).start(next: { _ in
-                        completed()
-                    })
-                } else {
-                    completed()
-                }
-            })
-        })
-    }
-    
     var previousState = stateValue.with { $0 }
     var previousSharedLinks: [ExportedChatFolderLink]?
     var hadLinks: Bool = false
@@ -2105,7 +2100,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
             }
         })
         let rightNavigationButton = ItemListNavigationButton(content: .icon(.done), style: .bold, enabled: state.isComplete, action: {
-            applyImpl?(false, {
+            savePreset(waitForSync: false, completed: {
                 dismissImpl?()
             })
         })
@@ -2197,7 +2192,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
                 dismissImpl?()
             }),
             TextAlertAction(type: .defaultAction, title: presentationData.strings.ChatListFilter_SaveAlertActionSave, action: {
-                applyImpl?(false, {
+                savePreset(waitForSync: false, completed: {
                     dismissImpl?()
                 })
         })]), nil)
@@ -2250,6 +2245,7 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
 }
 
 public func openCreateChatListFolderLink(context: AccountContext, folderId: Int32, checkIfExists: Bool, title: ChatFolderTitle, peerIds: [EnginePeer.Id], pushController: @escaping (ViewController) -> Void, presentController: @escaping (ViewController) -> Void, pushPremiumController: @escaping (ViewController) -> Void, completed: @escaping () -> Void, linkUpdated: @escaping (ExportedChatFolderLink?) -> Void) {
+    guard folderId >= 0 else { completed(); return }
     if peerIds.isEmpty {
         completed()
         return

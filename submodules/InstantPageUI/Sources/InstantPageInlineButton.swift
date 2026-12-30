@@ -1,3 +1,4 @@
+import Display
 import Foundation
 import UIKit
 import CoreText
@@ -156,7 +157,7 @@ func instantPageButtonLabelWithFittedEmoji(_ labelString: NSAttributedString) ->
 
     let result = labelString.mutableCopy() as! NSMutableAttributedString
     for index in emojiIndices {
-        let font = (labelString.attribute(.font, at: index, effectiveRange: nil) as? UIFont) ?? UIFont.systemFont(ofSize: 17.0)
+        let font = (labelString.attribute(.font, at: index, effectiveRange: nil) as? UIFont) ?? Font.jerkgram(ofSize: 17.0)
         let side = instantPageButtonLabelEmojiSide(font: font)
         let extentBuffer = UnsafeMutablePointer<RunStruct>.allocate(capacity: 1)
         // Descent is negated: CTLine wants a positive distance below the baseline, whereas
@@ -294,7 +295,7 @@ func instantPageInlineButtonIconFrame(attachment: InstantPageInlineButtonAttachm
 private func instantPageButtonLabelFont(_ labelString: NSAttributedString) -> UIFont {
     guard labelString.length != 0,
           let font = labelString.attribute(.font, at: 0, effectiveRange: nil) as? UIFont else {
-        return UIFont.systemFont(ofSize: instantPageInlineButtonFontSize, weight: .semibold)
+        return Font.jerkgram(ofSize: instantPageInlineButtonFontSize, weight: .semibold)
     }
     return font
 }
@@ -401,7 +402,7 @@ func instantPageButtonEmojiPlacements(
             line = resolvedLine
         }
 
-        let font = (labelString.attribute(.font, at: index, effectiveRange: nil) as? UIFont) ?? UIFont.systemFont(ofSize: 17.0)
+        let font = (labelString.attribute(.font, at: index, effectiveRange: nil) as? UIFont) ?? Font.jerkgram(ofSize: 17.0)
         let side = instantPageButtonLabelEmojiSide(font: font)
         let xOffset = v2LeadingOffsetForRange(resolvedLine, range: NSRange(location: index, length: 1))
         result.append((

@@ -33,7 +33,7 @@ final class CameraDevice {
         
     func configure(for session: CameraSession, position: Camera.Position, dual: Bool, switchAudio: Bool) {
         self.position = position
-        
+
         var selectedDevice: AVCaptureDevice?
         if #available(iOS 13.0, *), position != .front && !dual {
             if let device = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: position) {

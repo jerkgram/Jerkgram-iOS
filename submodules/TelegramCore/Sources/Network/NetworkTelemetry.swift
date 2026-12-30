@@ -314,10 +314,27 @@ public struct NetworkTelemetrySummary: Codable, Equatable {
     public var droppedFailures: Int32
 }
 
+fileprivate final class NetworkReportOwner {}
+
 public struct NetworkTelemetryReport: Equatable {
     /// Ended periods, oldest first, then the current one.
     public let summaries: [NetworkTelemetrySummary]
     public let failures: [NetworkFailureRecord]
+    fileprivate let owner: NetworkReportOwner?
+
+    init(summaries: [NetworkTelemetrySummary], failures: [NetworkFailureRecord]) {
+        self.init(summaries: summaries, failures: failures, owner: nil)
+    }
+
+    fileprivate init(summaries: [NetworkTelemetrySummary], failures: [NetworkFailureRecord], owner: NetworkReportOwner?) {
+        self.summaries = summaries
+        self.failures = failures
+        self.owner = owner
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        return lhs.summaries == rhs.summaries && lhs.failures == rhs.failures
+    }
 }
 
 /// Keeps API strings to a safe alphabet and length.
@@ -489,6 +506,31 @@ private struct NetworkTelemetryStoredState: Codable {
     var methods: [NetworkTelemetryMethodSummary]
     var ended: [NetworkTelemetrySummary]
     var nextSequence: Int64
+
+    // Validate before loading counters into the native hot path. Leave
+    // headroom for the next flush, and for summing the "other" methods.
+    var canResume: Bool {
+        let period = self.period
+        let limit = Int64(Int32.max) - Int64(NetworkTelemetry.flushBatch)
+        func valid(_ count: Int32) -> Bool { count >= 0 && Int64(count) <= limit }
+        guard self.schema == NetworkTelemetry.schema,
+              self.nextSequence > 0, self.nextSequence < Int64.max - Int64(Int32.max),
+              period.fromTime >= 0, period.fromTime < Double(Int64.max / 2),
+              valid(period.transitions), valid(period.disconnects), valid(period.sessionResets), valid(period.droppedFailures),
+              period.timeToOnline.allSatisfy(valid), period.drops?.values.allSatisfy({ $0.values.allSatisfy(valid) }) != false else {
+            return false
+        }
+        var counts: Int64 = 0, retries: Int64 = 0, failures: Int64 = 0, latency: Int64 = 0
+        for method in self.methods {
+            guard valid(method.count), valid(method.retries),
+                  method.failures.values.allSatisfy(valid), method.latency.allSatisfy(valid) else { return false }
+            counts += Int64(method.count)
+            retries += Int64(method.retries)
+            failures += method.failures.values.reduce(Int64(0)) { $0 + Int64($1) }
+            latency += method.latency.reduce(Int64(0)) { $0 + Int64($1) }
+        }
+        return counts <= limit && retries <= limit && failures <= limit && latency <= limit
+    }
 }
 
 /// A successful request that is not yet counted.
@@ -777,6 +819,8 @@ public final class NetworkTelemetry {
     private var period: NetworkTelemetryPeriod
     private var ended: [NetworkTelemetrySummary] = []
     private var failures: [NetworkFailureRecord] = []
+    // Sequences are local to this recorder, including after a directory is reopened.
+    private let reportOwner = NetworkReportOwner()
     private var nextSequence: Int64 = 1
     private var connectionEvents: [(time: Double, state: NetworkTelemetryConnectionState)] = []
     private var connectionState: NetworkTelemetryConnectionState?
@@ -838,26 +882,87 @@ public final class NetworkTelemetry {
 
     private final class WeakTelemetry {
         weak var value: NetworkTelemetry?
+        // Queued writes can outlive their recorder.
+        weak var store: NetworkTelemetryStore?
 
         init(_ value: NetworkTelemetry) {
             self.value = value
+            self.store = value.store
         }
     }
 
     private static let registryLock = NetworkTelemetryLock()
     private static var registry: [String: WeakTelemetry] = [:]
+    // Only callers for the same directory wait for its disk read. Readers
+    // waiting for publication must never own the process-wide registry lock.
+    private static var opening: [String: DispatchGroup] = [:]
 
     /// The recorder of `directory`, shared by every network of the process that records there, so
     /// that two networks of one account never write the same files independently.
     static func shared(directory: String, layer: Int32, app: String, system: String, variant: String?, stalledAfter: Double = NetworkTelemetry.stalledAfter, watchEvery: Int = NetworkTelemetry.watchEvery) -> NetworkTelemetry {
-        return NetworkTelemetry.registryLock.locked {
-            if let existing = NetworkTelemetry.registry[directory]?.value {
-                return existing
+        while true {
+            var waitFor: DispatchGroup?
+            var previous: NetworkTelemetryStore?
+            let existing: NetworkTelemetry? = self.registryLock.locked {
+                if let value = self.registry[directory]?.value { return value }
+                if let pending = self.opening[directory] {
+                    waitFor = pending
+                    return nil
+                }
+                let opening = DispatchGroup()
+                opening.enter()
+                self.opening[directory] = opening
+                previous = self.registry[directory]?.store
+                return nil
             }
-            NetworkTelemetry.registry = NetworkTelemetry.registry.filter { $0.value.value != nil }
+            if let existing { return existing }
+            if let waitFor {
+                waitFor.wait()
+                continue
+            }
+            previous?.sync()
             let telemetry = NetworkTelemetry(directory: directory, layer: layer, app: app, system: system, variant: variant, stalledAfter: stalledAfter, watchEvery: watchEvery)
-            NetworkTelemetry.registry[directory] = WeakTelemetry(telemetry)
+            self.registryLock.locked {
+                self.registry = self.registry.filter { $0.value.value != nil || $0.value.store != nil }
+                self.registry[directory] = WeakTelemetry(telemetry)
+                self.opening.removeValue(forKey: directory)?.leave()
+            }
             return telemetry
+        }
+    }
+
+    // Never hold a payload, descriptor or account. Remember only the most
+    // recent rejected file per kind. This hint can suppress work, never grant
+    // deletion. A changed inode, size or ctime requires fresh validation.
+    private static var rejectedSnapshots: [NetworkDiagnosticDirectory.File: stat] = [:]
+    private static var inspecting = Set<String>()
+
+    private static func inactive(_ directory: String) -> Bool {
+        return self.opening[directory] == nil && self.registry[directory]?.value == nil && self.registry[directory]?.store == nil
+    }
+
+    /// The main app calls this on its background queue when recording
+    /// is off. Never recursively remove a directory of uncertain contents.
+    static func removeInactiveStorage(directory: String) {
+        guard directory.hasSuffix("/network-telemetry"), self.registryLock.locked({
+            self.inactive(directory) && self.inspecting.insert(directory).inserted
+        }) else { return }
+        defer { self.registryLock.locked { _ = self.inspecting.remove(directory) } }
+        guard let owner = NetworkDiagnosticDirectory(directory, create: false) else { return }
+        for file in [NetworkDiagnosticDirectory.File.failures, .state] {
+            let previous = self.registryLock.locked { self.rejectedSnapshots[file] }
+            if let previous, owner.owns(file, opened: previous) { continue }
+            guard let snapshot = owner.snapshot(file) else { continue }
+            guard NetworkTelemetryStore.recognizes(snapshot.data, in: file) else {
+                self.registryLock.locked { self.rejectedSnapshots[file] = snapshot.info }
+                continue
+            }
+            // Decode outside the registry lock. A new recorder cannot
+            // start between the final ownership check and the unlink.
+            self.registryLock.locked {
+                guard self.inactive(directory) else { return }
+                owner.remove(file, matching: snapshot)
+            }
         }
     }
 
@@ -1289,6 +1394,7 @@ public final class NetworkTelemetry {
 
     /// Call with `lock` held.
     private func appendFailure(_ request: NetworkTelemetryRequestDescription, errorState: NetworkTelemetryErrorState, failure: NetworkFailureClass, code: Int32, error: String, duration: Double, spannedSuspension: Bool, now: Double, drops: [NetworkTelemetryDrop]? = nil) {
+        guard self.nextSequence < Int64.max - Int64(Int32.max) - 1 else { return }
         let samples = self.recentLatency[request.info.role.index].sorted
         let mainSamples = request.info.role == .main ? [] : self.mainRoundTrip.sorted
         func percentile(_ p: Double, of samples: [Double]) -> Double? {
@@ -1622,7 +1728,7 @@ public final class NetworkTelemetry {
         let now = self.clock()
         return self.lock.locked {
             self.countPendingSamples()
-            return NetworkTelemetryReport(summaries: self.ended + [self.currentSummary(now: now)], failures: Array(self.failures.prefix(max(0, maxFailures))))
+            return NetworkTelemetryReport(summaries: self.ended + [self.currentSummary(now: now)], failures: Array(self.failures.prefix(max(0, maxFailures))), owner: self.reportOwner)
         }
     }
 
@@ -1635,7 +1741,7 @@ public final class NetworkTelemetry {
             self.endPeriod(now: now)
             let summaries = self.ended
             self.ended.removeAll()
-            return NetworkTelemetryReport(summaries: summaries, failures: Array(self.failures.prefix(max(0, maxFailures))))
+            return NetworkTelemetryReport(summaries: summaries, failures: Array(self.failures.prefix(max(0, maxFailures))), owner: self.reportOwner)
         }
         self.writeSummary()
         return report
@@ -1644,7 +1750,8 @@ public final class NetworkTelemetry {
     /// Forgets the failures `report` carried, and any older ones.
     public func commit(report: NetworkTelemetryReport) {
         self.lock.locked {
-            if let lastReported = report.failures.last?.sequence {
+            if report.owner === self.reportOwner, let lastReported = report.failures.last?.sequence,
+               let first = self.failures.first, first.sequence <= lastReported {
                 self.failures.removeAll(where: { $0.sequence <= lastReported })
                 self.store?.replace(failures: self.failures)
             }
@@ -1678,119 +1785,369 @@ private struct NetworkTelemetryLoadedState {
 /// Files of one account's telemetry: `failures.jsonl` (unreported failure records, one JSON object
 /// per line) and `state.json` (the current and the ended periods). Writes run on the store's queue in
 /// the order they were queued; a write that fails is skipped and never empties a file.
+/// The native recorder owns this disposable directory. Never apply file
+/// attributes to its parent, an alias, or an arbitrary path from a payload.
+struct NetworkDiagnosticDirectory {
+    enum File: String { case failures = "failures.jsonl", state = "state.json" }
+    // At most 512 ordinary failure lines before a trim, or the capped
+    // method summaries. Bound reads even after corruption or a failed trim.
+    static let maximumFileBytes = 8 * 1024 * 1024
+    private let root: URL
+    private let volume: dev_t
+    private let inode: ino_t
+
+    init?(_ path: String, create: Bool = true) {
+        guard !path.isEmpty, !path.utf8.contains(0) else { return nil }
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        do {
+            if create {
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            }
+            var directory = stat()
+            guard lstat(url.path, &directory) == 0, directory.st_mode & S_IFMT == S_IFDIR else { return nil }
+            self.root = url
+            self.volume = directory.st_dev
+            self.inode = directory.st_ino
+            // Check every existing entry before changing any attributes.
+            guard self.owns(.failures), self.owns(.state) else { return nil }
+            if !create { return }
+            #if os(iOS)
+            try Self.protect(url)
+            for file in [File.failures, .state] {
+                let item = url.appendingPathComponent(file.rawValue)
+                if FileManager.default.fileExists(atPath: item.path) { try Self.protect(item) }
+            }
+            #endif
+        } catch {
+            return nil
+        }
+    }
+
+    private static func protect(_ item: URL) throws {
+        #if os(iOS)
+        var url = item
+        let manager = FileManager.default
+        let existing = try manager.attributesOfItem(atPath: item.path)[.protectionKey] as? FileProtectionType
+        if existing != .complete && existing != .completeUnlessOpen && existing != .completeUntilFirstUserAuthentication {
+            try manager.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: item.path)
+        }
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try url.setResourceValues(flags)
+        #if !targetEnvironment(simulator)
+        let actual = try manager.attributesOfItem(atPath: item.path)[.protectionKey] as? FileProtectionType
+        guard actual == .complete || actual == .completeUnlessOpen || actual == .completeUntilFirstUserAuthentication,
+              try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        #endif
+        #endif
+    }
+
+    fileprivate func owns(_ file: File, opened: stat? = nil) -> Bool {
+        var info = stat()
+        guard lstat(self.root.path, &info) == 0, info.st_dev == self.volume, info.st_ino == self.inode,
+              info.st_mode & S_IFMT == S_IFDIR else { return false }
+        if lstat(self.root.appendingPathComponent(file.rawValue).path, &info) != 0 { return opened == nil && errno == ENOENT }
+        if let opened {
+            guard opened.st_dev == info.st_dev, opened.st_ino == info.st_ino, opened.st_size == info.st_size else { return false }
+            #if canImport(Darwin)
+            let before = opened.st_ctimespec, after = info.st_ctimespec
+            #else
+            let before = opened.st_ctim, after = info.st_ctim
+            #endif
+            guard before.tv_sec == after.tv_sec, before.tv_nsec == after.tv_nsec else { return false }
+        }
+        return info.st_mode & S_IFMT == S_IFREG && info.st_nlink == 1
+    }
+
+    private func openRoot() -> Int32? {
+        let dir = open(self.root.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+        guard dir >= 0 else { return nil }
+        var info = stat()
+        guard fstat(dir, &info) == 0, info.st_dev == self.volume, info.st_ino == self.inode else {
+            close(dir)
+            return nil
+        }
+        return dir
+    }
+
+    private func descriptor(_ file: File, append: Bool, authorized: () -> Bool = { true }) -> Int32? {
+        guard self.owns(file), let dir = self.openRoot() else { return nil }
+        defer { close(dir) }
+        let url = self.root.appendingPathComponent(file.rawValue)
+        let flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+        let fd = append ? openat(dir, file.rawValue, flags | O_WRONLY | O_APPEND | O_CREAT, 0o600) : openat(dir, file.rawValue, flags | O_RDONLY)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              info.st_size >= 0, info.st_size <= Self.maximumFileBytes, self.owns(file, opened: info) else {
+            close(fd)
+            return nil
+        }
+        // Validate the version authorized at load after pinning this inode.
+        guard authorized() else {
+            close(fd)
+            return nil
+        }
+        if append && info.st_size == 0 {
+            do {
+                try Self.protect(url)
+                guard fstat(fd, &info) == 0, self.owns(file, opened: info) else { throw CocoaError(.fileWriteNoPermission) }
+            } catch {
+                close(fd)
+                return nil
+            }
+        }
+        return fd
+    }
+
+    func appendDescriptor(authorized: () -> Bool = { true }) -> Int32? {
+        return self.descriptor(.failures, append: true, authorized: authorized)
+    }
+
+    func contents(_ file: File) -> Data? {
+        return self.snapshot(file)?.data
+    }
+
+    fileprivate func isVacant(_ file: File) -> Bool {
+        guard self.owns(file) else { return false }
+        var info = stat()
+        if lstat(self.root.appendingPathComponent(file.rawValue).path, &info) == 0 {
+            return info.st_size == 0
+        }
+        return errno == ENOENT
+    }
+
+    fileprivate struct Snapshot {
+        let data: Data
+        let info: stat
+        // Pin the inode across decoding and the final identity check.
+        let handle: FileHandle
+    }
+
+    fileprivate func snapshot(_ file: File) -> Snapshot? {
+        guard let fd = self.descriptor(file, append: false) else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_size > 0, info.st_size <= Self.maximumFileBytes,
+              let data = try? handle.read(upToCount: Int(info.st_size)),
+              data.count == info.st_size, self.owns(file, opened: info) else { return nil }
+        return Snapshot(data: data, info: info, handle: handle)
+    }
+
+    fileprivate func remove(_ file: File, matching snapshot: Snapshot) {
+        guard let dir = self.openRoot() else { return }
+        defer { close(dir) }
+        withExtendedLifetime(snapshot.handle) {
+            guard self.owns(file, opened: snapshot.info) else { return }
+            _ = unlinkat(dir, file.rawValue, 0)
+        }
+    }
+
+    @discardableResult
+    func replace(_ data: Data, in file: File, authorized: () -> Bool = { true }) throws -> stat? {
+        guard data.count <= Self.maximumFileBytes, self.owns(file), let dir = self.openRoot() else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        defer { _ = close(dir) }
+        var previous = stat()
+        let exists = fstatat(dir, file.rawValue, &previous, AT_SYMLINK_NOFOLLOW) == 0
+        guard exists ? previous.st_size <= Self.maximumFileBytes && self.owns(file, opened: previous) : errno == ENOENT else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let name = UUID().uuidString
+        let stage = self.root.appendingPathComponent(name)
+        let fd = openat(dir, name, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var staged = stat()
+        guard fstat(fd, &staged) == 0, staged.st_mode & S_IFMT == S_IFREG, staged.st_nlink == 1 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        func unchangedStage(expectedSize: Int? = nil) -> Bool {
+            var current = stat()
+            return fstatat(dir, name, &current, AT_SYMLINK_NOFOLLOW) == 0 && current.st_nlink == 1
+                && current.st_dev == staged.st_dev && current.st_ino == staged.st_ino
+                && (expectedSize == nil || expectedSize == Int(current.st_size))
+        }
+        var installed = false
+        defer { if !installed && unchangedStage() { _ = unlinkat(dir, name, 0) } }
+        guard self.owns(file), unchangedStage() else { throw CocoaError(.fileWriteNoPermission) }
+        #if os(iOS)
+        if exists {
+            let destination = self.root.appendingPathComponent(file.rawValue)
+            let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
+            if let protection = attributes[.protectionKey] as? FileProtectionType, protection == .complete || protection == .completeUnlessOpen {
+                try FileManager.default.setAttributes([.protectionKey: protection], ofItemAtPath: stage.path)
+            }
+        }
+        #endif
+        try Self.protect(stage)
+        guard self.owns(file), unchangedStage() else { throw CocoaError(.fileWriteNoPermission) }
+        try handle.write(contentsOf: data)
+        var written = stat()
+        guard fstat(fd, &written) == 0, written.st_size == data.count else { throw CocoaError(.fileWriteUnknown) }
+        try handle.close()
+        var appeared = stat()
+        guard authorized(), self.owns(file, opened: exists ? previous : nil),
+              exists || (fstatat(dir, file.rawValue, &appeared, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT),
+              unchangedStage(expectedSize: data.count), renameat(dir, name, dir, file.rawValue) == 0 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        installed = true
+        // rename may update ctime. Remember the installed version only
+        // if it still names the descriptor that supplied the bytes.
+        var current = stat()
+        guard fstatat(dir, file.rawValue, &current, AT_SYMLINK_NOFOLLOW) == 0,
+              current.st_dev == written.st_dev, current.st_ino == written.st_ino,
+              current.st_nlink == 1, current.st_size == written.st_size else { return nil }
+        return current
+    }
+}
+
 private final class NetworkTelemetryStore {
     /// `failures.jsonl` is cut back to the latest `NetworkTelemetry.maxFailureRecords` lines once it
     /// holds this many.
     static let trimAtLines = NetworkTelemetry.maxFailureRecords * 2
 
-    private let directory: String
+    private let directory: NetworkDiagnosticDirectory
     private let queue = Queue(name: "org.telegram.NetworkTelemetryStore", qos: .utility)
-    private let encoder: JSONEncoder = {
+    private let encoder = NetworkTelemetryStore.makeEncoder()
+
+    private static func makeEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         encoder.outputFormatting = [.sortedKeys]
         return encoder
-    }()
-    private let decoder: JSONDecoder = {
+    }
+
+    private static func makeDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return decoder
-    }()
-    /// Lines in `failures.jsonl`, as far as the store knows. Used on the store's queue only.
-    private var lines = 0
-
-    private var failuresPath: String {
-        return self.directory + "/failures.jsonl"
     }
 
-    private var statePath: String {
-        return self.directory + "/state.json"
+    // Adoption, mutation and cleanup use the very same proof. Even a valid
+    // prefix of an interrupted file cannot be acknowledged durably.
+    private enum Contents {
+        case state(NetworkTelemetryStoredState)
+        case failures([NetworkFailureRecord])
+    }
+
+    private static func recognizedContents(_ data: Data, in file: NetworkDiagnosticDirectory.File) -> Contents? {
+        let decoder = self.makeDecoder()
+        let encoder = self.makeEncoder()
+        switch file {
+        case .state:
+            guard let state = try? decoder.decode(NetworkTelemetryStoredState.self, from: data),
+                  state.canResume, (try? encoder.encode(state)) == data else { return nil }
+            return .state(state)
+        case .failures:
+            let newline = UInt8(ascii: "\n")
+            guard data.last == newline else { return nil }
+            let lines = data.dropLast().split(separator: newline, maxSplits: self.trimAtLines, omittingEmptySubsequences: false)
+            guard !lines.isEmpty, lines.count <= self.trimAtLines else { return nil }
+            var records: [NetworkFailureRecord] = []
+            records.reserveCapacity(lines.count)
+            for line in lines {
+                guard let record = try? decoder.decode(NetworkFailureRecord.self, from: line),
+                      record.schema == NetworkTelemetry.schema, record.sequence > (records.last?.sequence ?? 0), record.sequence < Int64.max - Int64(Int32.max),
+                      (try? encoder.encode(record)) == line else { return nil }
+                records.append(record)
+            }
+            return .failures(records)
+        }
+    }
+
+    static func recognizes(_ data: Data, in file: NetworkDiagnosticDirectory.File) -> Bool {
+        return self.recognizedContents(data, in: file) != nil
+    }
+
+    /// Bound both retained slices and work on inputs with millions of
+    /// short lines. Data slices share the backing allocation.
+    private static func latestLines(_ data: Data) -> [Data] {
+        let lines = data.reversed().split(separator: UInt8(ascii: "\n"), maxSplits: self.trimAtLines)
+        return lines.prefix(self.trimAtLines).reversed().map { data[$0.endIndex.base ..< $0.startIndex.base] }
+    }
+
+    /// Lines in `failures.jsonl`, as far as the store knows. Used on the store's queue only.
+    private var lines = 0
+    // An absent file at launch must not grant permission to overwrite a
+    // nonempty file installed later, even one with the same schema.
+    private enum Permission { case ours(stat), denied }
+    private var permissions: [NetworkDiagnosticDirectory.File: Permission] = [:]
+
+    private func mayWrite(_ file: NetworkDiagnosticDirectory.File) -> Bool {
+        switch self.permissions[file] {
+        case let .ours(info):
+            return self.directory.owns(file, opened: info)
+        case .denied:
+            return false
+        case nil:
+            return self.directory.isVacant(file)
+        }
+    }
+
+    private func install(_ data: Data, in file: NetworkDiagnosticDirectory.File) -> Bool {
+        guard self.mayWrite(file), let info = try? self.directory.replace(data, in: file, authorized: { self.mayWrite(file) }) else { return false }
+        self.permissions[file] = .ours(info)
+        return true
     }
 
     init?(directory: String) {
-        do {
-            #if os(iOS)
-            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true,
-                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
-            // These replaceable diagnostics should not follow a restored
-            // user archive or signing/container migration. Scope to this
-            // owner; never mark the account root or preferences.
-            try Self.protectDiagnosticPath(directory)
-            for name in ["failures.jsonl", "state.json"] {
-                let path = directory + "/" + name
-                if FileManager.default.fileExists(atPath: path) {
-                    try Self.protectDiagnosticPath(path)
-                }
-            }
-            #else
-            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true, attributes: nil)
-            #endif
-        } catch {
-            // Keep already committed diagnostics intact on access failure.
-            // Recorder may operate without on-disk diagnostic state.
+        guard let owner = NetworkDiagnosticDirectory(directory) else { return nil }
+        self.directory = owner
+    }
+
+    // The recorder is not yet published. Decode each stable snapshot once,
+    // before accepting any of its rows or allowing the first queued write.
+    private func adopt(_ file: NetworkDiagnosticDirectory.File) -> Contents? {
+        guard let snapshot = self.directory.snapshot(file) else {
+            if !self.directory.isVacant(file) { self.permissions[file] = .denied }
             return nil
         }
-        self.directory = directory
-    }
-
-    private static func protectDiagnosticPath(_ path: String) throws {
-        #if os(iOS)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: path)
-        var url = URL(fileURLWithPath: path)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try url.setResourceValues(values)
-        #endif
-    }
-
-    private func writeDiagnostics(_ data: Data, to path: String) throws {
-        #if os(iOS)
-        try data.write(to: URL(fileURLWithPath: path), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        try Self.protectDiagnosticPath(path)
-        #else
-        try data.write(to: URL(fileURLWithPath: path), options: .atomic)
-        #endif
+        guard let contents = Self.recognizedContents(snapshot.data, in: file),
+              self.directory.owns(file, opened: snapshot.info) else {
+            self.permissions[file] = .denied
+            return nil
+        }
+        self.permissions[file] = .ours(snapshot.info)
+        return contents
     }
 
     func load() -> NetworkTelemetryLoadedState {
         var failures: [NetworkFailureRecord] = []
-        var lines = 0
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: self.failuresPath)) {
-            let all = data.split(separator: UInt8(ascii: "\n"))
-            lines = all.count
-            for line in all.suffix(NetworkTelemetry.maxFailureRecords) {
-                if let record = try? self.decoder.decode(NetworkFailureRecord.self, from: Data(line)) {
-                    failures.append(record)
-                }
-            }
-        }
-        self.queue.async {
-            self.lines = lines
+        if case let .failures(records)? = self.adopt(.failures) {
+            self.lines = records.count
+            failures = records
         }
         var state: NetworkTelemetryStoredState?
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: self.statePath)) {
-            state = try? self.decoder.decode(NetworkTelemetryStoredState.self, from: data)
+        if case let .state(value)? = self.adopt(.state) {
+            state = value
         }
         return NetworkTelemetryLoadedState(state: state, failures: failures)
     }
 
     func append(_ record: NetworkFailureRecord) {
         self.queue.async {
-            guard var data = try? self.encoder.encode(record) else {
+            guard self.mayWrite(.failures), var data = try? self.encoder.encode(record) else {
                 return
             }
             data.append(UInt8(ascii: "\n"))
-            let descriptor = open(self.failuresPath, O_WRONLY | O_APPEND | O_CREAT, 0o600)
-            if descriptor < 0 {
-                return
+            // A crash between append and trim can leave a valid file at the limit.
+            if self.lines >= Self.trimAtLines {
+                self.trim()
+                guard self.lines < Self.trimAtLines else { return }
             }
-            do {
-                try Self.protectDiagnosticPath(self.failuresPath)
-            } catch {
-                close(descriptor)
+            guard let descriptor = self.directory.appendDescriptor(authorized: { self.mayWrite(.failures) }) else {
                 return
             }
             let start = lseek(descriptor, 0, SEEK_END)
+            guard start >= 0, start <= NetworkDiagnosticDirectory.maximumFileBytes - data.count else {
+                close(descriptor)
+                return
+            }
             let complete = data.withUnsafeBytes { buffer -> Bool in
                 var offset = 0
                 while offset < buffer.count {
@@ -1805,8 +2162,14 @@ private final class NetworkTelemetryStore {
                 }
                 return true
             }
-            if !complete && start >= 0 {
+            if !complete {
                 _ = ftruncate(descriptor, start)
+            }
+            var written = stat()
+            if fstat(descriptor, &written) == 0, written.st_size == start + (complete ? off_t(data.count) : 0) {
+                self.permissions[.failures] = .ours(written)
+            } else {
+                self.permissions[.failures] = .denied
             }
             close(descriptor)
             if complete {
@@ -1819,16 +2182,16 @@ private final class NetworkTelemetryStore {
     }
 
     private func trim() {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: self.failuresPath)) else {
+        guard let data = self.directory.contents(.failures) else {
             return
         }
-        let lines = data.split(separator: UInt8(ascii: "\n")).suffix(NetworkTelemetry.maxFailureRecords)
+        let lines = Self.latestLines(data).suffix(NetworkTelemetry.maxFailureRecords)
         var result = Data()
         for line in lines {
             result.append(contentsOf: line)
             result.append(UInt8(ascii: "\n"))
         }
-        if (try? self.writeDiagnostics(result, to: self.failuresPath)) != nil {
+        if self.install(result, in: .failures) {
             self.lines = lines.count
         }
     }
@@ -1837,12 +2200,11 @@ private final class NetworkTelemetryStore {
         self.queue.async {
             var data = Data()
             for record in failures {
-                if let line = try? self.encoder.encode(record) {
-                    data.append(line)
-                    data.append(UInt8(ascii: "\n"))
-                }
+                guard let line = try? self.encoder.encode(record) else { return }
+                data.append(line)
+                data.append(UInt8(ascii: "\n"))
             }
-            if (try? self.writeDiagnostics(data, to: self.failuresPath)) != nil {
+            if self.install(data, in: .failures) {
                 self.lines = failures.count
             }
         }
@@ -1851,7 +2213,7 @@ private final class NetworkTelemetryStore {
     func save(state: NetworkTelemetryStoredState) {
         self.queue.async {
             if let data = try? self.encoder.encode(state) {
-                try? self.writeDiagnostics(data, to: self.statePath)
+                _ = self.install(data, in: .state)
             }
         }
     }

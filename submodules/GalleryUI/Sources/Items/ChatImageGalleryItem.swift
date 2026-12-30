@@ -176,11 +176,7 @@ class ChatImageGalleryItem: GalleryItem {
     func thumbnailItem() -> (Int64, GalleryThumbnailItem)? {
         if let paidContent = self.message.paidContent {
             var mediaReference: AnyMediaReference?
-            var mediaIndex: Int = 0
-            if case let .paidMediaIndex(index) = self.mediaSubject {
-                mediaIndex = index
-            }
-            if case let .full(fullMedia) = paidContent.extendedMedia[Int(mediaIndex)], let m = fullMedia as? TelegramMediaImage {
+            if let m = paidGalleryItem(paidContent, subject: self.mediaSubject) as? TelegramMediaImage {
                 mediaReference = .message(message: MessageReference(self.message), media: m)
             }
             if let mediaReference {
@@ -364,7 +360,7 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
     
     private func setupImageRecognition(_ generate: @escaping (TransformImageArguments) -> DrawingContext?, dimensions: PixelDimensions) {
         guard let message = self.message, message.paidContent == nil,
-              (!message.isCopyProtected() && !self.peerIsCopyProtected) || JerkgramProtectedContentPolicy.allows(.galleryCopy, for: message) else {
+              (!message.isCopyProtected() && !self.peerIsCopyProtected) || JerkgramProtectedContentPolicy.allows(.galleryCopy, for: message, options: self.context.account.jerkgramOptions) else {
             return
         }
         let displaySize = dimensions.cgSize.fitted(CGSize(width: 1280.0, height: 1280.0)).dividedByScreenScale().integralFloor
@@ -466,7 +462,7 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
         self.peerIsCopyProtected = peerIsCopyProtected
         self.isSecret = isSecret
         self.imageNode.captureProtected = message.id.peerId.namespace == Namespaces.Peer.SecretChat || isSecret || message.paidContent != nil
-            || ((message.isCopyProtected() || peerIsCopyProtected) && !(JerkgramProtectedContentPolicy.allowsCapture && JerkgramProtectedContentPolicy.isOrdinaryMessage(message)))
+            || ((message.isCopyProtected() || peerIsCopyProtected) && !(JerkgramProtectedContentPolicy.allowsCapture(options: self.context.account.jerkgramOptions) && JerkgramProtectedContentPolicy.isOrdinaryMessage(message)))
         self.updateFooter(animated: false)
         
         var title: String?
@@ -740,8 +736,13 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
                     f(.default)
                 })))
                 
+                if message.paidContent != nil, !self.isSecret, let displayed = self.contextAndMedia?.1.media,
+                   let action = purchasedMediaSaveAction(context: context, message: message, subject: self.mediaSubject,
+                       peerProtected: self.peerIsCopyProtected, displayed: displayed, controller: self.galleryController) {
+                    items.append(action)
+                }
                 if !message.containsSecretMedia && message.paidContent == nil,
-                   (!message.isCopyProtected() && !self.peerIsCopyProtected) || JerkgramProtectedContentPolicy.allows(.galleryCopy, for: message),
+                   (!message.isCopyProtected() && !self.peerIsCopyProtected) || JerkgramProtectedContentPolicy.allows(.galleryCopy, for: message, options: self.context.account.jerkgramOptions),
                    let media = self.contextAndMedia?.1 {
                     items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.Gallery_CreateSticker, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Sticker"), color: theme.actionSheet.primaryTextColor) }, action: { [weak self] _, f in
                         f(.default)

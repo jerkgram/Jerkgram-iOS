@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import UIKit
 import Postbox
 import SSignalKit
@@ -204,6 +205,10 @@ private final class FetchVideoLibraryMediaResourceContext {
 }
 
 public func videoMediaResourceEditorValues(adjustments: VideoMediaResourceAdjustments, alwaysUseModernPipeline: Bool, defaultPreset: MediaQualityPreset) -> (values: MediaEditorValues?, legacy: TGVideoEditAdjustments?) {
+    return decodedVideoMediaResourceValues(adjustments: adjustments, alwaysUseModernPipeline: alwaysUseModernPipeline, defaultPreset: defaultPreset, source: nil)
+}
+
+private func decodedVideoMediaResourceValues(adjustments: VideoMediaResourceAdjustments, alwaysUseModernPipeline: Bool, defaultPreset: MediaQualityPreset, source: AVAsset?) -> (values: MediaEditorValues?, legacy: TGVideoEditAdjustments?) {
     let data = adjustments.data.makeData()
     if let values = try? JSONDecoder().decode(MediaEditorValues.self, from: data) {
         return (values, nil)
@@ -212,6 +217,15 @@ public func videoMediaResourceEditorValues(adjustments: VideoMediaResourceAdjust
         return (nil, nil)
     }
     if let dict = legacy_unarchiveDeprecated(data: data) as? [AnyHashable : Any], let legacyAdjustments = TGVideoEditAdjustments(dictionary: dict) {
+        // The tagged crop uses one exporter for PHAsset and local files.
+        // The old converter rounds both edges independently with CGRectIntegral.
+        if dict["jgRoundCrop"] as? Bool == true, legacyAdjustments.preset == TGMediaVideoConversionPresetVideoMessage {
+            let values = MediaEditorValues(legacyAdjustments: legacyAdjustments, defaultPreset: defaultPreset)
+            if let source {
+                values.jgPrepareGalleryRound(asset: source)
+            }
+            return (values, nil)
+        }
         if alwaysUseModernPipeline {
             return (MediaEditorValues(legacyAdjustments: legacyAdjustments, defaultPreset: defaultPreset), nil)
         } else {
@@ -388,7 +402,7 @@ public func fetchVideoLibraryMediaResource(postbox: Postbox, resource: VideoLibr
                         let qualityPreset = MediaQualityPreset(preset: defaultPreset)
                         if let adjustmentsValue = adjustmentsValue {
                             isStory = adjustmentsValue.isStory
-                            let decoded = videoMediaResourceEditorValues(adjustments: adjustmentsValue, alwaysUseModernPipeline: alwaysUseModernPipeline, defaultPreset: qualityPreset)
+                            let decoded = decodedVideoMediaResourceValues(adjustments: adjustmentsValue, alwaysUseModernPipeline: alwaysUseModernPipeline, defaultPreset: qualityPreset, source: avAsset)
                             mediaEditorValues = decoded.values
                             adjustments = decoded.legacy
                         } else {
@@ -582,7 +596,7 @@ public func fetchLocalFileVideoMediaResource(postbox: Postbox, resource: LocalFi
         var mediaEditorValues: MediaEditorValues?
         if let videoAdjustments = resource.adjustments {
             isStory = videoAdjustments.isStory
-            let decoded = videoMediaResourceEditorValues(adjustments: videoAdjustments, alwaysUseModernPipeline: alwaysUseModernPipeline && !isImage, defaultPreset: qualityPreset)
+            let decoded = decodedVideoMediaResourceValues(adjustments: videoAdjustments, alwaysUseModernPipeline: alwaysUseModernPipeline && !isImage, defaultPreset: qualityPreset, source: avAsset)
             mediaEditorValues = decoded.values
             adjustments = decoded.legacy
         }

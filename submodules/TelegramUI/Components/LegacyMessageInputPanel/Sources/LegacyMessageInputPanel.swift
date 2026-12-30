@@ -721,7 +721,8 @@ public class LegacyMessageInputPanelNode: ASDisplayNode, TGCaptionPanelView {
                 return
             }
 
-            let effectiveInputText: NSAttributedString = self.caption()
+            guard let editor = self.inputPanel.view as? MessageInputPanelComponent.View else { return }
+            let effectiveInputText = NSAttributedString(attributedString: self.caption())
             if effectiveInputText.length == 0 {
                 return
             }
@@ -737,8 +738,10 @@ public class LegacyMessageInputPanelNode: ASDisplayNode, TGCaptionPanelView {
                 theme: defaultDarkColorPresentationTheme,
                 mode: .edit(
                     saveRestoreStateId: self.chatLocation.peerId,
-                    completion: { [weak self] text in
-                        guard let self else {
+                    completion: { [weak self, weak editor] text in
+                        guard let self, let editor, self.inputPanel.view === editor,
+                              case let .text(current) = editor.getSendMessageInput(applyAutocorrection: false),
+                              current.isEqual(to: effectiveInputText) else {
                             return
                         }
                         // Captions are plain text with entities; the API only returns a rich result for rich input.

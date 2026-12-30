@@ -137,17 +137,16 @@ private struct SettingsSearchContainerTransition {
     let deletions: [ListViewDeleteItem]
     let insertions: [ListViewInsertItem]
     let updates: [ListViewUpdateItem]
-    let isSearching: Bool
 }
 
-private func preparedSettingsSearchContainerTransition(theme: PresentationTheme, strings: PresentationStrings, from fromEntries: [SettingsSearchEntry], to toEntries: [SettingsSearchEntry], interaction: SettingsSearchInteraction, isSearching: Bool, forceUpdate: Bool) -> SettingsSearchContainerTransition {
+private func preparedSettingsSearchContainerTransition(theme: PresentationTheme, strings: PresentationStrings, from fromEntries: [SettingsSearchEntry], to toEntries: [SettingsSearchEntry], interaction: SettingsSearchInteraction, forceUpdate: Bool) -> SettingsSearchContainerTransition {
     let (deleteIndices, indicesAndItems, updateIndices) = mergeListsStableWithUpdates(leftList: fromEntries, rightList: toEntries, allUpdated: forceUpdate)
     
     let deletions = deleteIndices.map { ListViewDeleteItem(index: $0, directionHint: nil) }
     let insertions = indicesAndItems.map { ListViewInsertItem(index: $0.0, previousIndex: $0.2, item: $0.1.item(theme: theme, strings: strings, interaction: interaction), directionHint: nil) }
     let updates = updateIndices.map { ListViewUpdateItem(index: $0.0, previousIndex: $0.2, item: $0.1.item(theme: theme, strings: strings, interaction: interaction), directionHint: nil) }
     
-    return SettingsSearchContainerTransition(deletions: deletions, insertions: insertions, updates: updates, isSearching: isSearching)
+    return SettingsSearchContainerTransition(deletions: deletions, insertions: insertions, updates: updates)
 }
 
 private enum SettingsSearchRecentEntryStableId: Hashable {
@@ -258,7 +257,8 @@ public final class SettingsSearchContainerNode: SearchDisplayControllerContentNo
     private var enqueuedRecentTransitions: [(SettingsSearchContainerRecentTransition, Bool)] = []
     private var hasValidLayout = false
     
-    private let searchQuery = Promise<String?>()
+    private let searchQuery = ValuePromise<String>()
+    private var pendingSearchTransitions = 0
     private let searchDisposable = MetaDisposable()
     
     private var recentDisposable: Disposable?
@@ -336,24 +336,10 @@ public final class SettingsSearchContainerNode: SearchDisplayControllerContentNo
         let faqItems = Promise<[SettingsSearchableItem]>()
         faqItems.set(faqSearchableItems(context: context, resolvedUrl: resolvedFaqUrl, suggestAccountDeletion: false))
         
-        let queryAndFoundItems = combineLatest(searchableItems.get(), faqSearchableItems(context: context, resolvedUrl: resolvedFaqUrl, suggestAccountDeletion: true))
-        |> mapToSignal { searchableItems, faqSearchableItems -> Signal<(String, [SettingsSearchableItem])?, NoError> in
-            return self.searchQuery.get()
-            |> mapToSignal { query -> Signal<(String, [SettingsSearchableItem])?, NoError> in
-                if let query = query, !query.isEmpty {
-                    let results = searchSettingsItems(items: searchableItems, query: query)
-                    let faqResults = searchSettingsItems(items: faqSearchableItems, query: query)
-                    let finalResults: [SettingsSearchableItem]
-                    //if faqResults.first?.id == .faq(1) {
-                    //    finalResults = faqResults + results
-                    //} else {
-                        finalResults = results + faqResults
-                    //}
-                    return .single((query, finalResults))
-                } else {
-                    return .single(nil)
-                }
-            }
+        let searchResults = combineLatest(queue: .mainQueue(), self.searchQuery.get(), searchableItems.get(), faqSearchableItems(context: context, resolvedUrl: resolvedFaqUrl, suggestAccountDeletion: true))
+        |> map { query, searchableItems, faqItems -> [SettingsSearchableItem] in
+            guard !query.isEmpty else { return [] }
+            return searchSettingsItems(items: searchableItems, query: query) + searchSettingsItems(items: faqItems, query: query)
         }
         
         self.recentListNode.isHidden = false
@@ -428,30 +414,24 @@ public final class SettingsSearchContainerNode: SearchDisplayControllerContentNo
         })
         
         let previousEntriesHolder = Atomic<([SettingsSearchEntry], PresentationTheme, PresentationStrings)?>(value: nil)
-        self.searchDisposable.set(combineLatest(queue: .mainQueue(), queryAndFoundItems, self.presentationDataPromise.get()).start(next: { [weak self] queryAndFoundItems, presentationData in
+        self.searchDisposable.set(combineLatest(queue: .mainQueue(), searchResults, self.presentationDataPromise.get()).start(next: { [weak self] items, presentationData in
             guard let strongSelf = self else {
                 return
             }
-            var currentQuery: String?
             var entries: [SettingsSearchEntry] = []
-            if let (query, items) = queryAndFoundItems {
-                currentQuery = query
-                var previousIcon: SettingsSearchableItemIcon?
-                for item in items {
-                    var image: UIImage?
-                    if previousIcon != item.icon {
-                        image = item.icon.image()
-                    }
-                    entries.append(.result(index: entries.count, item: item, icon: image))
-                    previousIcon = item.icon
+            var previousIcon: SettingsSearchableItemIcon?
+            for item in items {
+                var image: UIImage?
+                if previousIcon != item.icon {
+                    image = item.icon.image()
                 }
+                entries.append(.result(index: entries.count, item: item, icon: image))
+                previousIcon = item.icon
             }
-            
-            if !entries.isEmpty || currentQuery == nil {
-                let previousEntriesAndPresentationData = previousEntriesHolder.swap((entries, presentationData.theme, presentationData.strings))
-                let transition = preparedSettingsSearchContainerTransition(theme: presentationData.theme, strings: presentationData.strings, from: previousEntriesAndPresentationData?.0 ?? [], to: entries, interaction: interaction, isSearching: queryAndFoundItems != nil, forceUpdate: previousEntriesAndPresentationData?.1 !== presentationData.theme || previousEntriesAndPresentationData?.2 !== presentationData.strings)
-                strongSelf.enqueueTransition(transition)
-            }
+
+            let previousEntriesAndPresentationData = previousEntriesHolder.swap((entries, presentationData.theme, presentationData.strings))
+            let transition = preparedSettingsSearchContainerTransition(theme: presentationData.theme, strings: presentationData.strings, from: previousEntriesAndPresentationData?.0 ?? [], to: entries, interaction: interaction, forceUpdate: previousEntriesAndPresentationData?.1 !== presentationData.theme || previousEntriesAndPresentationData?.2 !== presentationData.strings)
+            strongSelf.enqueueTransition(transition)
         }))
         
         self.presentationDataDisposable = (context.sharedContext.presentationData
@@ -491,14 +471,13 @@ public final class SettingsSearchContainerNode: SearchDisplayControllerContentNo
     }
     
     public override func searchTextUpdated(text: String) {
-        if text.isEmpty {
-            self.searchQuery.set(.single(nil))
-        } else {
-            self.searchQuery.set(.single(text))
-        }
+        self.listNode.isHidden = true
+        self.recentListNode.isHidden = !text.isEmpty
+        self.searchQuery.set(text)
     }
     
     private func enqueueTransition(_ transition: SettingsSearchContainerTransition) {
+        self.pendingSearchTransitions += 1
         self.enqueuedTransitions.append(transition)
         
         if self.hasValidLayout {
@@ -515,9 +494,13 @@ public final class SettingsSearchContainerNode: SearchDisplayControllerContentNo
             var options = ListViewDeleteAndInsertOptions()
             options.insert(.PreferSynchronousDrawing)
             
-            let isSearching = transition.isSearching
             self.listNode.transaction(deleteIndices: transition.deletions, insertIndicesAndItems: transition.insertions, updateIndicesAndItems: transition.updates, options: options, updateSizeAndInsets: nil, updateOpaqueState: nil, completion: { [weak self] _ in
-                self?.listNode.isHidden = !isSearching
+                guard let self else { return }
+                // Empty diffs complete immediately, even ahead of queued row changes.
+                self.pendingSearchTransitions -= 1
+                if self.pendingSearchTransitions == 0 {
+                    self.listNode.isHidden = !self.recentListNode.isHidden
+                }
             })
         }
     }
@@ -570,6 +553,9 @@ public final class SettingsSearchContainerNode: SearchDisplayControllerContentNo
             while !self.enqueuedTransitions.isEmpty {
                 self.dequeueTransition()
             }
+            while !self.enqueuedRecentTransitions.isEmpty {
+                self.dequeueRecentTransition()
+            }
         }
         
         let edgeEffectHeight: CGFloat = insets.bottom + 8.0
@@ -581,7 +567,7 @@ public final class SettingsSearchContainerNode: SearchDisplayControllerContentNo
     
     public override func scrollToTop() {
         let listNodeToScroll: ListView
-        if !self.listNode.isHidden {
+        if self.recentListNode.isHidden {
             listNodeToScroll = self.listNode
         } else {
             listNodeToScroll = self.recentListNode

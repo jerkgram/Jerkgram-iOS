@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import SwiftSignalKit
 import TelegramCore
+import TelegramUIPreferences
 import AccountContext
 import ConvertOpusToAAC
 import ChatInputDictation
@@ -13,15 +14,66 @@ func transcriptionLog(_ text: @autoclosure () -> String) {
     #endif
 }
 
+/// The decoder or Speech request retains this lease until its last read.
+/// Paths belonging to MediaBox are never disposed by this owner.
+public final class TranscriptionAudioFile {
+    private let box: EngineTempBox
+    private let file: EngineTempBox.File
+    public var path: String { self.file.path }
+
+    fileprivate init(name: String) {
+        let box = EngineTempBox.shared
+        self.box = box
+        self.file = box.tempFile(fileName: name)
+    }
+
+    deinit {
+        self.box.dispose(self.file)
+    }
+
+    public static func voice(source: String) -> Signal<TranscriptionAudioFile?, NoError> {
+        // The experimental Speech path only accepts a complete file.
+        return convertedVoice(source: source)
+        |> `catch` { _ -> Signal<TranscriptionAudioFile?, NoError> in .single(nil) }
+    }
+
+    fileprivate static func convertedVoice(source: String) -> Signal<TranscriptionAudioFile?, OpusConversionError> {
+        return convertOpusToAAC(sourcePath: source, maximumDuration: LocalMessageTranscriptionGate.maximumDuration, allocateOutput: {
+            let lease = TranscriptionAudioFile(name: "audio.m4a")
+            return (lease.path, lease)
+        })
+        // A stalled header read or writer must not hold the scheduler forever.
+        // Disposal cancels the writer on its own queue after any in-flight call.
+        |> timeout(120.0, queue: Queue.mainQueue(), alternate: .single(nil))
+        |> take(1)
+    }
+}
+
 /// Voice and video messages transcribed on the device with tinyasr
 /// (`docs/superpowers/specs/2026-11-11-tinyasr-message-transcription-design.md`). The queue, the language route and
 /// the transcription are `ChatInputDictationEngine`'s (`MessageTranscriptionScheduler`, `MessageTranscriber`); this
 /// fetches the message's file, converts a voice message's Opus, decodes, and stores the text on the message
-/// (`storeLocallyTranscribedAudio`, kept on this device). A message the device doesn't write is not sent to the server
+/// (`LocalAudioTranscriptionWriter`, kept on this device). A message the device doesn't write is not sent to the server
 /// (the user, 2026-11-24: with on-device transcription on, the server is never used): the reason is stored on it
 /// (`failure`) and its bubble says it. App-wide and main-queue: a job outlives the node that asked for it.
 public final class LocalMessageTranscription {
-    public typealias Outcome = MessageTranscriptionScheduler<EngineMessage.Id>.Outcome
+    public typealias JobKey = MessageTranscriptionJobKey<AccountRecordId, EngineMessage.Id>
+    public typealias Outcome = MessageTranscriptionScheduler<JobKey>.Outcome
+
+    /// A display-only snapshot. The job and interested nodes release it on
+    /// cancellation. Reusing a node for another account cannot expose it.
+    public struct Preview: Equatable {
+        public let key: JobKey
+        public let text: String
+
+        public func textIfCurrent(context: AccountContext, messageId: EngineMessage.Id, stableId: UInt32) -> String? {
+            return self.matches(context: context, messageId: messageId, stableId: stableId) ? self.text : nil
+        }
+
+        public func matches(context: AccountContext, messageId: EngineMessage.Id, stableId: UInt32) -> Bool {
+            return self.key.accountId == context.account.id && self.key.messageId == messageId && self.key.stableId == stableId
+        }
+    }
 
     public static let shared = LocalMessageTranscription()
 
@@ -42,10 +94,10 @@ public final class LocalMessageTranscription {
 
     /// 0...1 while the message's job downloads a speech model (spec 2026-11-16), nil otherwise; the bubble shows
     /// "Downloading… N%" where the transcription will be.
-    public func downloadProgress(messageId: EngineMessage.Id) -> Signal<Double?, NoError> {
+    public func downloadProgress(for key: JobKey) -> Signal<Double?, NoError> {
         return self.downloadProgressValues.get()
         |> map { values -> Double? in
-            return values[messageId]
+            return values[key]
         }
         |> distinctUntilChanged
     }
@@ -55,59 +107,40 @@ public final class LocalMessageTranscription {
         return ChatInputDictationDownloadText.text(progress: progress, format: format)
     }
 
-    private let downloadProgressValues = ValuePromise<[EngineMessage.Id: Double]>([:], ignoreRepeated: true)
-    private var downloadProgressByMessage: [EngineMessage.Id: Double] = [:]
+    private let downloadProgressValues = ValuePromise<[JobKey: Double]>([:], ignoreRepeated: true)
+    private var downloadProgressByMessage: [JobKey: Double] = [:]
 
-    private func setDownloadProgress(_ id: EngineMessage.Id, _ value: Double?) {
+    private func setDownloadProgress(_ key: JobKey, _ value: Double?) {
         // Whole percents: the bubble relays out on each change.
         let rounded = value.map { (min(max($0, 0.0), 1.0) * 100.0).rounded(.down) / 100.0 }
-        if self.downloadProgressByMessage[id] == rounded {
+        if self.downloadProgressByMessage[key] == rounded {
             return
         }
-        self.downloadProgressByMessage[id] = rounded
+        self.downloadProgressByMessage[key] = rounded
         self.downloadProgressValues.set(self.downloadProgressByMessage)
     }
 
     /// The message's local derived data key for the transcription's word times.
-    static let wordTimingsKey = "tinyasr.wordTimings"
+    static let wordTimingsKey = LocalAudioTranscriptionMetadata.wordTimingsKey
     /// The message's local derived data key for why the device didn't transcribe it.
-    static let failureKey = "tinyasr.failure"
-    /// The message's local derived data key for the mark that its transcription is the device's (`LocalTranscriptionMark`).
-    static let markKey = "tinyasr.local"
+    static let failureKey = LocalAudioTranscriptionMetadata.failureKey
 
-    /// Whether the message's transcription was made on the device (the guide of 2026-11-24, §8.3): it has one, and the
-    /// mark the device's path leaves, which a server request clears (`forgetOnDevice`). A transcription made before the
-    /// mark (2026-11-25) counts by the keys only the device's path writes (its word times, its failure's reason).
     public static func isMadeOnDevice(_ message: EngineMessage) -> Bool {
-        guard message.attributes.contains(where: { $0 is AudioTranscriptionMessageAttribute }) else {
-            return false
-        }
-        for attribute in message.attributes {
-            if let attribute = attribute as? DerivedDataMessageAttribute {
-                if let mark = attribute.data[LocalMessageTranscription.markKey]?.get(LocalTranscriptionMark.self) {
-                    return mark.onDevice
-                }
-                return attribute.data[LocalMessageTranscription.failureKey] != nil || attribute.data[LocalMessageTranscription.wordTimingsKey] != nil
-            }
-        }
-        return false
-    }
-
-    /// The server is asked for the message's transcription: what the device kept of its own goes (the mark, the
-    /// failure's reason, the word times), so none of it shows on the server's (a stale reason under its error, old times
-    /// over its text: the review of phase 3).
-    public static func forgetOnDevice(context: AccountContext, messageId: EngineMessage.Id) {
-        for key in [LocalMessageTranscription.markKey, LocalMessageTranscription.failureKey, LocalMessageTranscription.wordTimingsKey] {
-            let _ = context.engine.messages.storeLocallyDerivedData(messageId: messageId, key: key, value: nil).startStandalone()
-        }
+        return LocalAudioTranscriptionMetadata.isMadeOnDevice(message.attributes)
     }
 
     /// Whether opening the message's transcription transcribes it anew because it was made the other way than the switch
     /// (or a secret chat) says now (`LocalTranscriptionWay.remakes`; the server's way needs `serverAllowed`).
     /// Main queue (`failedRemakes`).
-    public static func makesAnew(_ message: EngineMessage, context: AccountContext, serverAllowed: @autoclosure () -> Bool) -> Bool {
-        let switchSaysDevice = ChatInputDictationModels.speechSettings.transcribesLocally(isPremium: context.isPremium) || message.id.peerId.namespace == Namespaces.Peer.SecretChat
-        return LocalTranscriptionWay.remakes(madeOnDevice: LocalMessageTranscription.isMadeOnDevice(message), switchSaysDevice: switchSaysDevice, deviceRuns: LocalMessageTranscription.isEnabled(context: context, peerId: message.id.peerId), fitsOnDevice: LocalMessageTranscription.fitsOnDevice(message), failedOnDeviceBefore: LocalMessageTranscription.shared.failedRemakes.contains(message.id), serverAllowed: serverAllowed())
+    public static func makesAnew(_ message: EngineMessage, context: AccountContext, deviceRuns: Bool, serverAllowed: @autoclosure () -> Bool) -> Bool {
+        // An Apple Speech result must not start another Apple request each
+        // time the same message is reopened with the experiment still on.
+        let switchSaysDevice = ChatInputDictationModels.speechSettings.transcribesLocally(isPremium: context.isPremium)
+            || message.id.peerId.namespace == Namespaces.Peer.SecretChat
+            || context.sharedContext.immediateExperimentalUISettings.localTranscription
+        let failedBefore = LocalMessageTranscription.shared.failedRemakes[context.account.id]?[FailedRemakeId(message.id)] == message.stableId
+        // Use the same gate result the caller will use to route this tap.
+        return LocalTranscriptionWay.remakes(madeOnDevice: LocalMessageTranscription.isMadeOnDevice(message), switchSaysDevice: switchSaysDevice, deviceRuns: deviceRuns, fitsOnDevice: LocalMessageTranscription.fitsOnDevice(message), failedOnDeviceBefore: failedBefore, serverAllowed: serverAllowed())
     }
 
     /// Whether the message is short enough for the device (`LocalMessageTranscriptionGate.maximumDuration`; one of no
@@ -143,14 +176,58 @@ public final class LocalMessageTranscription {
 
     /// Debug Settings ▸ "Delete Local Transcriptions": every transcription this device made goes, with its mark, reason
     /// and word times (`deleteLocallyMadeTranscriptions`), and the launch's failed remakes are forgotten. The count of
-    /// messages changed. Main queue.
-    public static func deleteAllMadeOnDevice(context: AccountContext) -> Signal<Int, NoError> {
-        LocalMessageTranscription.shared.failedRemakes.removeAll()
-        return context.engine.messages.deleteLocallyMadeTranscriptions(derivedKeys: [LocalMessageTranscription.markKey, LocalMessageTranscription.failureKey, LocalMessageTranscription.wordTimingsKey])
+    /// verified changes, including confirmed batches in an incomplete run. Main queue.
+    public static func deleteAllMadeOnDevice(context: AccountContext) -> Signal<LocalTranscriptionCleanupResult, NoError> {
+        return deferred {
+            let accountId = context.account.id
+            let owner = LocalMessageTranscription.shared
+            guard owner.clearing.insert(accountId).inserted else { return .single(.busy) }
+            owner.speechCancellation.putNext(accountId)
+            owner.scheduler?.cancel(where: { $0.accountId == accountId })
+            owner.failedRemakes.removeValue(forKey: accountId)
+            // Keep both device routes closed across page boundaries. Stores
+            // already enqueued precede the first page on the account queue.
+            return context.engine.messages.deleteLocallyMadeTranscriptions()
+            |> afterDisposed {
+                Queue.mainQueue().async { owner.clearing.remove(accountId) }
+            }
+        } |> runOn(Queue.mainQueue())
     }
 
-    private static func storeMark(context: AccountContext, messageId: EngineMessage.Id) {
-        let _ = context.engine.messages.storeLocallyDerivedData(messageId: messageId, key: LocalMessageTranscription.markKey, value: EngineCodableEntry(LocalTranscriptionMark())).startStandalone()
+    private let speechCancellation = ValuePipe<AccountRecordId>()
+
+    /// The experimental Apple recognizer belongs to its node, not the tinyasr
+    /// queue. Stop it on deletion or logout too. Both its result and deletion
+    /// are delivered on main, before the account's serialized Postbox writes.
+    public func observingSpeech(context: AccountContext, result: Signal<String?, NoError>) -> Signal<String?, NoError> {
+        return Signal<String?, NoError> { subscriber in
+            let account = context.account
+            guard !self.clearing.contains(account.id) else {
+                subscriber.putNext(nil)
+                subscriber.putCompletion()
+                return EmptyDisposable
+            }
+            let disposables = DisposableSet()
+            var finished = false
+            let finish: (String?) -> Void = { value in
+                guard !finished else { return }
+                finished = true
+                subscriber.putNext(value)
+                subscriber.putCompletion()
+            }
+            disposables.add(self.speechCancellation.signal().start(next: { id in
+                if id == account.id { finish(nil) }
+            }))
+            disposables.add((context.sharedContext.activeAccountContexts
+            |> deliverOnMainQueue).start(next: { active in
+                if !active.accounts.contains(where: { $0.0 == account.id && $0.1.account === account }) { finish(nil) }
+            }))
+            if !finished {
+                disposables.add((result |> deliverOnMainQueue).start(next: finish, completed: { finish(nil) }))
+            }
+            return disposables
+        }
+        |> runOn(.mainQueue())
     }
 
     /// Why the device didn't transcribe the message, when it didn't (and its transcription is the device's); its bubble
@@ -181,122 +258,207 @@ public final class LocalMessageTranscription {
     }
 
     private struct Job {
-        let context: AccountContext
-        let message: EngineMessage
+        // SharedAccountContext owns logged-in accounts. A dictation backlog
+        // must not extend an account's lifetime after logout.
+        weak var context: AccountContext?
+        let reference: MessageReference
         let file: TelegramMediaFile
-        /// The message carries the mark that its transcription is the device's (`markKey`), from this job's first store.
-        var isMarked = false
+        let replacesOnFailure: Bool
+        let writer: LocalAudioTranscriptionWriter
+        let previews = ValuePromise<Preview?>(ignoreRepeated: true)
+        var wordTimings: EngineCodableEntry?
     }
 
-    private var scheduler: MessageTranscriptionScheduler<EngineMessage.Id>?
-    /// Messages whose remake on the device failed this launch (the other way's text kept): not tried again at each open.
-    private(set) var failedRemakes = Set<EngineMessage.Id>()
-    private var jobs: [EngineMessage.Id: Job] = [:]
+    // Same key as Postbox storage. Keep both namespaces and the entire
+    // message id so a failure cannot suppress a different automatic remake.
+    private struct FailedRemakeId: Hashable {
+        let peer: Int64
+        let namespace: Int32
+        let id: Int32
+
+        init(_ message: EngineMessage.Id) {
+            self.peer = message.peerId.toInt64()
+            self.namespace = message.namespace
+            self.id = message.id
+        }
+    }
+
+    private var scheduler: MessageTranscriptionScheduler<JobKey>?
+    /// Only ids, never the job or its context. Evicting a failed id while
+    /// the account stays active would retry the same remake on every open.
+    private var failedRemakes: [AccountRecordId: [FailedRemakeId: UInt32]] = [:]
+    private var clearing = Set<AccountRecordId>()
+    private var jobs: [JobKey: Job] = [:]
     private var dictationDisposable: Disposable?
+    private var accessDisposable: MetaDisposable?
     private var memoryWarningObserver: NSObjectProtocol?
-    private let decodeQueue = Queue(name: "org.telegram.transcription.decode")
+    private lazy var decodeQueue = Queue(name: "org.telegram.transcription.decode")
 
     private init() {
-        self.scheduler = MessageTranscriptionScheduler(queue: DispatchQueue.main, work: { [weak self] id, update, completion in
+        self.scheduler = MessageTranscriptionScheduler(queue: DispatchQueue.main, work: { [weak self] key, update, completion in
             guard let self else {
                 completion(.server(.failed))
                 return {}
             }
-            return self.work(id, update: update, completion: completion)
-        }, store: { [weak self] id, text, words, isFinal in
-            guard let self, let job = self.jobs[id] else {
-                return
-            }
-            if !job.isMarked {
-                self.jobs[id]?.isMarked = true
-                LocalMessageTranscription.storeMark(context: job.context, messageId: id)
-            }
-            if isFinal {
-                // The words' times, for highlighting while it plays (none on partial text); an earlier failure goes.
-                let timings = words.isEmpty ? nil : EngineCodableEntry(TranscriptionWordTimings(words: words))
-                let _ = job.context.engine.messages.storeLocallyDerivedData(messageId: id, key: LocalMessageTranscription.wordTimingsKey, value: timings).startStandalone()
-                let _ = job.context.engine.messages.storeLocallyDerivedData(messageId: id, key: LocalMessageTranscription.failureKey, value: nil).startStandalone()
-            }
-            let _ = job.context.engine.messages.storeLocallyTranscribedAudio(messageId: id, text: text, isFinal: isFinal, error: nil).startStandalone()
-        }, failed: { [weak self] id, reason in
-            guard let job = self?.jobs[id] else {
+            return self.work(key, update: update, completion: completion)
+        }, preview: { [weak self] key, text in
+            self?.jobs[key]?.previews.set(Preview(key: key, text: text))
+        }, store: { [weak self] key, text, _ in
+            guard let job = self?.jobs[key] else { return }
+            job.writer.store(text: text, error: nil, wordTimings: job.wordTimings)
+        }, failed: { [weak self] key, reason in
+            guard let job = self?.jobs[key] else {
                 return
             }
             // A remake that failed leaves the other way's finished text as it was.
-            guard LocalTranscriptionWay.failureReplaces(hasFinishedText: LocalMessageTranscription.hasFinishedText(job.message), madeOnDevice: LocalMessageTranscription.isMadeOnDevice(job.message)) else {
-                transcriptionLog("\(id.id): not made anew on the device (\(reason)); the other way's text stays")
-                self?.failedRemakes.insert(id)
+            guard job.replacesOnFailure else {
+                transcriptionLog("\(key.messageId.id): not made anew on the device (\(reason)); the other way's text stays")
+                self?.failedRemakes[key.accountId, default: [:]][FailedRemakeId(key.messageId)] = key.stableId
                 return
             }
-            LocalMessageTranscription.storeFailure(LocalTranscriptionFailure(reason: reason), context: job.context, messageId: id)
-        })
-        // A dictation comes first: it cancels a running message job, which starts over when it ends.
-        self.dictationDisposable = (ChatInputDictationModels.dictationActivity.get()
-        |> deliverOnMainQueue).startStrict(next: { [weak self] active in
-            self?.scheduler?.setDictationActive(active)
-        })
-        self.memoryWarningObserver = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main, using: { _ in
-            transcriptionLog("memory warning: the running transcription is cancelled")
-            LocalMessageTranscription.shared.scheduler?.memoryWarning()
+            LocalMessageTranscription.storeFailure(LocalTranscriptionFailure(reason: reason), writer: job.writer)
         })
     }
 
-    /// Starts or joins the on-device transcription of `message`, a voice or video message. The text is stored on the
-    /// message as it is written; a message the device doesn't write ends `.failed`, its reason stored on it, and is not
-    /// sent to the server. Disposing of the signal doesn't stop the job.
-    public func transcribe(context: AccountContext, message: EngineMessage) -> Signal<Outcome, NoError> {
+    private func beginObserving() {
+        // A dictation comes first: it cancels a running message job, which starts over when it ends.
+        self.dictationDisposable = (ChatInputDictationModels.dictationActivity.get()
+        |> deliverOnMainQueue).startStrict(next: { [weak self] active in
+            guard let self else { return }
+            let interrupted = active ? self.scheduler?.runningKey : nil
+            self.scheduler?.setDictationActive(active)
+            if let interrupted { self.jobs[interrupted]?.previews.set(nil) }
+        })
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main, using: { [weak self] _ in
+            transcriptionLog("memory warning: the running transcription is cancelled")
+            self?.scheduler?.memoryWarning()
+        })
+    }
+
+    /// The speech switch is shared. Changing the primary account alone
+    /// keeps admitted jobs in other logged-in accounts independent.
+    private func observeAccess(context: AccountContext) {
+        let access = MetaDisposable()
+        self.accessDisposable = access
+        let settings = context.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.speechRecognitionSettings])
+        |> map { data -> SpeechRecognitionSettings in
+            data.entries[ApplicationSpecificSharedDataKeys.speechRecognitionSettings]?.get(SpeechRecognitionSettings.self) ?? .defaultSettings
+        }
+        |> distinctUntilChanged
+        access.set((combineLatest(context.sharedContext.activeAccountContexts, settings)
+        |> deliverOnMainQueue).startStrict(next: { [weak self, weak access] active, settings in
+            guard let self, let access, self.accessDisposable === access else { return }
+            // No observer while idle. The first active list of the next
+            // batch also drops accounts removed between batches.
+            if !self.failedRemakes.isEmpty {
+                self.failedRemakes = self.failedRemakes.filter { id, _ in
+                    active.accounts.contains(where: { $0.0 == id })
+                }
+            }
+            self.scheduler?.cancel(where: { key in
+                guard let context = self.jobs[key]?.context, active.accounts.contains(where: { $0.0 == key.accountId && $0.1.account === context.account }) else {
+                    return true
+                }
+                return key.messageId.peerId.namespace != Namespaces.Peer.SecretChat && !settings.transcribesLocally(isPremium: context.isPremium)
+            })
+        }))
+    }
+
+    /// Starts or joins the on-device transcription of a voice or video
+    /// message. Outcomes describe recognition. The rendered text comes
+    /// from Postbox, whose queued write may skip a stale result. Disposing
+    /// of the signal doesn't stop the job or send it to the server.
+    public func transcribe(context: AccountContext, message: EngineMessage, preview: @escaping (Preview?) -> Void) -> Signal<Outcome, NoError> {
         return Signal { [weak self] subscriber in
-            guard let self, let scheduler = self.scheduler else {
+            guard let self, !self.clearing.contains(context.account.id), let scheduler = self.scheduler,
+                  Self.isEnabled(context: context, peerId: message.id.peerId) else {
                 subscriber.putNext(.cancelled)
                 subscriber.putCompletion()
                 return EmptyDisposable
             }
             guard let file = message.media.first(where: { $0 is TelegramMediaFile }) as? TelegramMediaFile else {
                 transcriptionLog("\(message.id.id): no file: not transcribed (the server isn't used)")
-                LocalMessageTranscription.storeFailure(.failed, context: context, messageId: message.id)
+                LocalMessageTranscription.storeFailure(.failed, writer: context.engine.messages.localAudioTranscriptionWriter(for: message))
                 subscriber.putNext(.failed)
                 subscriber.putCompletion()
                 return EmptyDisposable
             }
             transcriptionLog("\(message.id.id): \(file.isInstantVideo ? "video" : "voice") message, \(LocalMessageTranscription.duration(file).map { String(format: "%.0f s", $0) } ?? "duration unknown"), on the device")
-            self.jobs[message.id] = Job(context: context, message: message, file: file)
-            ChatInputDictationModels.holdModels()
-            scheduler.request(message.id, outcome: { [weak self] outcome in
-                self?.ended(message.id)
+            let key = JobKey(accountId: context.account.id, messageId: message.id, stableId: message.stableId)
+            let startsJob = self.jobs[key] == nil
+            let wasIdle = self.jobs.isEmpty
+            if startsJob {
+                // A queued job needs the fetch reference, not the entire message,
+                // its associated messages, peer map and other media.
+                self.jobs[key] = Job(
+                    context: context, reference: MessageReference(message._asMessage()), file: file,
+                    replacesOnFailure: LocalTranscriptionWay.failureReplaces(hasFinishedText: Self.hasFinishedText(message), madeOnDevice: Self.isMadeOnDevice(message)),
+                    writer: context.engine.messages.localAudioTranscriptionWriter(for: message)
+                )
+                if wasIdle {
+                    // ValuePromise supplies the current dictation state
+                    // synchronously, before the first job may start.
+                    self.beginObserving()
+                    ChatInputDictationModels.holdModels()
+                }
+            }
+            let previews = self.jobs[key]?.previews
+            let detach = scheduler.request(key, ended: { [weak self] in
+                self?.ended(key)
+            }, outcome: { outcome in
                 subscriber.putNext(outcome)
                 subscriber.putCompletion()
             })
-            return EmptyDisposable
+            if wasIdle, self.jobs[key] != nil {
+                self.observeAccess(context: context)
+            }
+            // runOn schedules admission, but disposal can arrive on any queue.
+            let previewDisposable = previews?.get().start(next: preview)
+            return ActionDisposable {
+                previewDisposable?.dispose()
+                Queue.mainQueue().async(detach)
+            }
         }
         |> runOn(Queue.mainQueue())
     }
 
     // MARK: - Main queue
 
-    private func ended(_ id: EngineMessage.Id) {
-        self.jobs.removeValue(forKey: id)
-        if let scheduler = self.scheduler, scheduler.runningKey == nil, scheduler.queuedKeys.isEmpty {
+    private func ended(_ key: JobKey) {
+        self.jobs.removeValue(forKey: key)
+        if self.jobs.isEmpty {
+            self.dictationDisposable?.dispose()
+            self.dictationDisposable = nil
+            self.accessDisposable?.dispose()
+            self.accessDisposable = nil
+            if let observer = self.memoryWarningObserver {
+                NotificationCenter.default.removeObserver(observer)
+                self.memoryWarningObserver = nil
+            }
             ChatInputDictationModels.releaseModelsWhenIdle()
         }
     }
 
     /// Keeps why the device didn't transcribe the message, then ends its transcription with the error its bubble shows
     /// (`failure` says which): too long, or anything else.
-    private static func storeFailure(_ failure: LocalTranscriptionFailure, context: AccountContext, messageId: EngineMessage.Id) {
-        transcriptionLog("\(messageId.id): not transcribed on the device (\(failure)); the server isn't used")
-        LocalMessageTranscription.storeMark(context: context, messageId: messageId)
-        let _ = context.engine.messages.storeLocallyDerivedData(messageId: messageId, key: LocalMessageTranscription.failureKey, value: EngineCodableEntry(failure)).startStandalone()
-        let _ = context.engine.messages.storeLocallyTranscribedAudio(messageId: messageId, text: "", isFinal: true, error: failure == .tooLong ? .tooLong : .generic).startStandalone()
+    private static func storeFailure(_ failure: LocalTranscriptionFailure, writer: LocalAudioTranscriptionWriter) {
+        writer.store(text: "", error: failure == .tooLong ? .tooLong : .generic, failure: EngineCodableEntry(failure))
+    }
+
+    private static func encodedWordTimings(_ outcome: MessageTranscriber.Outcome) -> EngineCodableEntry? {
+        guard case let .transcribed(_, _, words) = outcome, !words.isEmpty else { return nil }
+        return EngineCodableEntry(TranscriptionWordTimings(words: words))
     }
 
     /// Fetches, converts and decodes the message's audio, then transcribes it; returns the cancel.
-    private func work(_ id: EngineMessage.Id, update: @escaping (String) -> Void, completion: @escaping (MessageTranscriber.Outcome) -> Void) -> () -> Void {
-        guard let job = self.jobs[id] else {
-            completion(.server(.failed))
+    private func work(_ key: JobKey, update: @escaping (String) -> Void, completion: @escaping (MessageTranscriber.Outcome) -> Void) -> () -> Void {
+        guard let job = self.jobs[key], let context = job.context, Self.isEnabled(context: context, peerId: key.messageId.peerId) else {
+            completion(.cancelled)
             return {}
         }
+        let id = key.messageId
         if let duration = LocalMessageTranscription.duration(job.file), duration > LocalMessageTranscriptionGate.maximumDuration {
-            transcriptionLog("\(id.id): \(Int(duration)) s, longer than \(Int(LocalMessageTranscriptionGate.maximumDuration)) s: too long")
+            transcriptionLog("\(id.id): \(duration) s, longer than \(Int(LocalMessageTranscriptionGate.maximumDuration)) s: too long")
             completion(.server(.tooLong))
             return {}
         }
@@ -305,92 +467,106 @@ public final class LocalMessageTranscription {
         /// disposable that goes away undisposed, and the scheduler drops the cancel of a run that finished.
         final class Run {
             var isDone = false
-            var disposables: [Disposable] = []
-
-            func disposeAll() {
-                let disposables = self.disposables
-                self.disposables = []
-                for disposable in disposables {
-                    disposable.dispose()
-                }
-            }
+            let cancelled = Atomic(value: false)
+            // A synchronous error may finish before startStrict returns.
+            // DisposableSet also disposes members added after termination.
+            let disposables = DisposableSet()
         }
         let run = Run()
         let setProgress: (Double?) -> Void = { [weak self] value in
-            self?.setDownloadProgress(id, value)
+            self?.setDownloadProgress(key, value)
         }
         let finish: (MessageTranscriber.Outcome) -> Void = { outcome in
             Queue.mainQueue().async {
-                setProgress(nil)
                 guard !run.isDone else {
                     return
                 }
                 run.isDone = true
-                run.disposeAll()
-                completion(outcome)
+                _ = run.cancelled.swap(true)
+                setProgress(nil)
+                run.disposables.dispose()
+                completion(Self.isEnabled(context: context, peerId: id.peerId) ? outcome : .cancelled)
             }
         }
-        let messageTranscription = ChatInputDictationModels.makeMessageTranscriber(context: job.context, log: { line in
+        let transcriber = ChatInputDictationModels.makeMessageTranscriber(context: context, log: { line in
             transcriptionLog("\(id.id): \(line)")
         })
-        let transcriber = messageTranscription.transcriber
 
         let file = job.file
-        let fetch = job.context.engine.resources.fetch(reference: FileMediaReference.message(message: MessageReference(job.message._asMessage()), media: file).resourceReference(file.resource), userLocation: .peer(id.peerId), userContentType: MediaResourceUserContentType(file: file))
-        run.disposables.append(fetch.startStrict(error: { _ in
+        let fetch = context.engine.resources.fetch(reference: FileMediaReference.message(message: job.reference, media: file).resourceReference(file.resource), userLocation: .peer(id.peerId), userContentType: MediaResourceUserContentType(file: file))
+        run.disposables.add(fetch.startStrict(error: { _ in
             transcriptionLog("\(id.id): the download failed")
             finish(.server(.failed))
         }))
+        guard !run.isDone else { return {} }
 
         let decodeQueue = self.decodeQueue
+        #if DEBUG
         let start = CFAbsoluteTimeGetCurrent()
-        let path: Signal<String?, NoError> = job.context.engine.resources.data(resource: EngineMediaResource(file.resource))
+        #endif
+        let isCancelled: () -> Bool = { run.cancelled.with { $0 } }
+        let source: Signal<EngineMediaResource.ResourceData?, NoError> = context.engine.resources.data(resource: EngineMediaResource(file.resource))
         |> filter { $0.isComplete }
         |> take(1)
-        |> map { data -> String? in
-            return data.path
-        }
+        |> map { Optional($0) }
         |> timeout(120.0, queue: Queue.mainQueue(), alternate: .single(nil))
-        let audioPath: Signal<String?, NoError> = path
-        |> mapToSignal { path -> Signal<String?, NoError> in
-            guard let path else {
-                return .single(nil)
-            }
+        let samples = source
+        |> mapToSignal { data -> Signal<MessageAudioDecoder.Outcome, NoError> in
+            guard let data else { return .single(.failed) }
             if file.isVoice {
-                return convertOpusToAAC(sourcePath: path, allocateTempFile: {
-                    return EngineTempBox.shared.tempFile(fileName: "audio.m4a").path
-                })
+                // SoftwareAudioSource already opens a MediaBoxFileCursor.
+                return TranscriptionAudioFile.convertedVoice(source: data.storagePath)
+                |> deliverOn(decodeQueue)
+                |> map { lease -> MessageAudioDecoder.Outcome in
+                    guard let lease else { return .failed }
+                    return withExtendedLifetime(lease) {
+                        MessageAudioDecoder.decode(url: URL(fileURLWithPath: lease.path), isCancelled: isCancelled)
+                    }
+                }
+                |> `catch` { error -> Signal<MessageAudioDecoder.Outcome, NoError> in
+                    switch error {
+                    case .tooLong: return .single(.tooLong)
+                    }
+                }
             }
-            // AVAudioFile tells the container by the extension; the downloaded resource has none.
-            return Signal { subscriber in
-                let copy = EngineTempBox.shared.tempFile(fileName: "video.mp4").path
-                let _ = try? FileManager.default.removeItem(atPath: copy)
-                let linked = (try? FileManager.default.linkItem(atPath: path, toPath: copy)) != nil || (try? FileManager.default.copyItem(atPath: path, toPath: copy)) != nil
-                subscriber.putNext(linked ? copy : nil)
-                subscriber.putCompletion()
-                return EmptyDisposable
+            // AVAudioFile needs plaintext and an extension. Keep the native
+            // lease alive through the last read, including cancellation.
+            return deferred { () -> Signal<MessageAudioDecoder.Outcome, NoError> in
+                guard !isCancelled() else { return .single(.cancelled) }
+                guard let lease = data.lease(fileName: "video.mp4") else { return .single(.failed) }
+                return .single(withExtendedLifetime(lease) {
+                    MessageAudioDecoder.decode(url: lease.url, isCancelled: isCancelled)
+                })
             }
             |> runOn(decodeQueue)
         }
-        let samples: Signal<[Float]?, NoError> = audioPath
-        |> deliverOn(decodeQueue)
-        |> map { path -> [Float]? in
-            return path.flatMap { MessageAudioDecoder.decode(url: URL(fileURLWithPath: $0)) }
-        }
-        run.disposables.append((samples
-        |> deliverOnMainQueue).startStrict(next: { samples in
+        run.disposables.add((samples
+        |> deliverOnMainQueue).startStrict(next: { [weak self] outcome in
             guard !run.isDone else {
                 return
             }
-            guard let samples, !samples.isEmpty else {
+            guard Self.isEnabled(context: context, peerId: id.peerId) else {
+                finish(.cancelled)
+                return
+            }
+            let samples: [Float]
+            switch outcome {
+            case let .decoded(value):
+                samples = value
+            case .cancelled:
+                finish(.cancelled)
+                return
+            case .tooLong:
+                finish(.server(.tooLong))
+                return
+            case .failed:
                 transcriptionLog("\(id.id): no audio (download, conversion or decoding)")
                 finish(.server(.failed))
                 return
             }
-            // The level tells a silent message from a decoding problem in the log.
-            let power = samples.reduce(Float(0.0)) { $0 + $1 * $1 } / Float(samples.count)
-            let level = power > 0.0 ? 10.0 * log10(power) : -160.0
-            transcriptionLog("\(id.id): audio ready in \(Int(((CFAbsoluteTimeGetCurrent() - start) * 1000.0).rounded())) ms, \(String(format: "%.1f", Double(samples.count) / Double(MessageAudioDecoder.sampleRate))) s at \(String(format: "%.1f", level)) dBFS")
+            #if DEBUG
+            transcriptionLog("\(id.id): audio ready in \(Int(((CFAbsoluteTimeGetCurrent() - start) * 1000.0).rounded())) ms, \(samples.count) samples")
+            #endif
             transcriber.transcribe(samples, callbackQueue: DispatchQueue.main, downloadProgress: { value in
                 if !run.isDone {
                     setProgress(value)
@@ -400,16 +576,27 @@ public final class LocalMessageTranscription {
                     update(text)
                 }
             }, completion: { outcome in
-                finish(outcome)
+                // Prepare the arrays and encode them off both main and the
+                // shared Postbox queue. Only the current run may hand them
+                // to the scheduler. Cancellation still wins during encoding.
+                decodeQueue.async {
+                    guard !isCancelled() else { return }
+                    let timings = Self.encodedWordTimings(outcome)
+                    Queue.mainQueue().async {
+                        guard !run.isDone else { return }
+                        self?.jobs[key]?.wordTimings = timings
+                        finish(outcome)
+                    }
+                }
             })
         }))
 
         return {
             run.isDone = true
-            run.disposeAll()
+            _ = run.cancelled.swap(true)
+            run.disposables.dispose()
             transcriber.cancel()
             setProgress(nil)
-            messageTranscription.cancelPreparation()
         }
     }
 

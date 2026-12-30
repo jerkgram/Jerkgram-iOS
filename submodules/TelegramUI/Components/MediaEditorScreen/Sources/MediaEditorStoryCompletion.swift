@@ -198,7 +198,7 @@ extension MediaEditorScreenImpl {
         }
 
         var caption = self.node.getCaption()
-        caption = convertMarkdownToAttributes(caption)
+        caption = convertMarkdownToAttributes(caption, enabled: self.context.account.jerkgramOptions.parsesMarkdown)
         
         var hasEntityChanges = false
         let randomId: Int64
@@ -840,7 +840,7 @@ extension MediaEditorScreenImpl {
                                             dimensions: itemMediaEditor.values.resultDimensions
                                         ),
                                         mediaAreas: mediaAreas,
-                                        caption: convertMarkdownToAttributes(item.caption),
+                                        caption: convertMarkdownToAttributes(item.caption, enabled: self.context.account.jerkgramOptions.parsesMarkdown),
                                         coverTimestamp: itemMediaEditor.values.coverImageTimestamp,
                                         options: self.state.privacy,
                                         stickers: stickers,
@@ -887,7 +887,7 @@ extension MediaEditorScreenImpl {
         let itemMediaEditor = setupMediaEditorForItem(item: item)
         
         var caption = item.caption
-        caption = convertMarkdownToAttributes(caption)
+        caption = convertMarkdownToAttributes(caption, enabled: self.context.account.jerkgramOptions.parsesMarkdown)
         
         var mediaAreas: [MediaArea] = []
         var stickers: [TelegramMediaFile] = []

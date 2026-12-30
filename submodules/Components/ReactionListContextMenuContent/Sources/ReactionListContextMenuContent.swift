@@ -5,6 +5,7 @@ import ComponentFlow
 import MultilineTextComponent
 import SwiftSignalKit
 import TelegramCore
+import TelegramUIPreferences
 import AccountContext
 import TelegramPresentationData
 import UIKit
@@ -852,6 +853,7 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
         
         private let listContext: EngineMessageReactionListContext
         private var state: ItemsState
+        private var waitingForGroupStatus = false
         private var stateDisposable: Disposable?
         
         private var itemNodes: [Int: ItemNode] = [:]
@@ -888,8 +890,29 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
             self.openPeer = openPeer
             self.deleteReaction = deleteReaction
             
-            self.listContext = context.engine.messages.messageReactionList(message: message, readStats: readStats, reaction: reaction)
-            self.state = ItemsState(listState: EngineMessageReactionListContext.State(message: message, readStats: readStats, reaction: reaction), readStats: readStats)
+            let listContext = context.engine.messages.messageReactionList(message: message, readStats: readStats, reaction: reaction)
+            self.listContext = listContext
+            let initial = EngineMessageReactionListContext.State(message: message, readStats: readStats, reaction: reaction)
+            let settings = context.engine.canFilterGroupReactions(message) ? (context as? JerkgramGroupVisibilityProviding)?.jerkgramGroupVisibility : nil
+            let visible: Signal<EngineMessageReactionListContext.State, NoError>
+            if let settings {
+                let engine = context.engine
+                visible = combineLatest(listContext.state, settings.changes |> map { $0.reactions } |> distinctUntilChanged)
+                |> mapToSignal { state, hide -> Signal<EngineMessageReactionListContext.State, NoError> in
+                    guard hide else { return .single(state) }
+                    return engine.visibleGroupReactions(state)
+                }
+            } else {
+                visible = listContext.state
+            }
+            var preview = initial
+            if settings?.current.reactions == true && !preview.items.isEmpty {
+                // Do not display unfiltered names during the local lookup.
+                preview.items.removeAll()
+                preview.canLoadMore = true
+                self.waitingForGroupStatus = true
+            }
+            self.state = ItemsState(listState: preview, readStats: readStats)
             
             self.scrollNode = ASScrollNode()
             self.separatorNode = ASDisplayNode()
@@ -915,11 +938,12 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
 
             self.clipsToBounds = true
             
-            self.stateDisposable = (self.listContext.state
+            self.stateDisposable = (visible
             |> deliverOnMainQueue).start(next: { [weak self] state in
                 guard let strongSelf = self else {
                     return
                 }
+                strongSelf.waitingForGroupStatus = false
                 let updatedState = ItemsState(listState: state, readStats: strongSelf.state.readStats)
                 var animateIn = false
                 if strongSelf.state.item(at: 0) == nil && updatedState.item(at: 0) != nil {
@@ -1064,7 +1088,7 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
                 self.placeholderLayers.removeValue(forKey: id)
             }
             
-            if self.state.canLoadMore && maxVisibleIndex >= self.state.listState.items.count - 16 {
+            if !self.waitingForGroupStatus && self.state.canLoadMore && maxVisibleIndex >= self.state.listState.items.count - 16 {
                 self.listContext.loadMore()
             }
         }

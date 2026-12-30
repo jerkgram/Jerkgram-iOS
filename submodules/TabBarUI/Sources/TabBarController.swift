@@ -136,6 +136,74 @@ private func tabSwipeIsRefused(by view: UIView, at point: CGPoint) -> Bool {
 
 open class TabBarControllerImpl: ViewController, TabBarController {
     private var validLayout: ContainerViewLayout?
+    private var scrollObserver: TabBarScrollObserver?
+    private var accessoryLayoutQueued = false
+
+    public var visibleBottomAccessory: TabBarBottomAccessory? {
+        return self.isNodeLoaded ? self.tabBarControllerNode.visibleAccessory : nil
+    }
+
+    public var bottomAccessory: TabBarBottomAccessory? {
+        didSet {
+            guard self.bottomAccessory !== oldValue else { return }
+            oldValue?.availabilityChanged = nil
+            oldValue?.revealTabs = nil
+            oldValue?.setHostActive(false)
+            self.bottomAccessory?.availabilityChanged = { [weak self] in self?.scheduleAccessoryLayout() }
+            self.bottomAccessory?.revealTabs = { [weak self] in self?.collapseTabs(false) }
+            if self.isNodeLoaded {
+                self.tabBarControllerNode.accessory = self.bottomAccessory
+                self.scheduleAccessoryLayout()
+            }
+        }
+    }
+
+    private func scheduleAccessoryLayout() {
+        guard self.isNodeLoaded, !self.accessoryLayoutQueued else { return }
+        self.accessoryLayoutQueued = true
+        // Availability may change synchronously inside a layout pass.
+        // Recompute the child insets once, outside that pass.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.accessoryLayoutQueued = false
+            if self.bottomAccessory?.isAvailable != true { self.tabBarControllerNode.accessoryCollapsed = false }
+            self.updateLayout(transition: self.accessoryTransition)
+        }
+    }
+
+    private var accessoryTransition: ContainedViewLayoutTransition {
+        return UIAccessibility.isReduceMotionEnabled ? .immediate : .animated(duration: 0.35, curve: .spring)
+    }
+
+    private func collapseTabs(_ value: Bool) {
+        guard self.isNodeLoaded, self.tabBarControllerNode.accessoryCollapsed != value,
+              !value || (self.tabBarControllerNode.canCollapse && self.tabSwipe == nil) else { return }
+        self.tabBarControllerNode.accessoryCollapsed = value
+        self.scrollObserver?.collapsed = value
+        self.updateLayout(transition: self.accessoryTransition)
+    }
+
+    private func updateScrollObserver() {
+        if self.tabBarControllerNode.canCollapse {
+            if self.scrollObserver == nil {
+                let observer = TabBarScrollObserver(target: nil, action: nil)
+                observer.cancelsTouchesInView = false
+                observer.delaysTouchesEnded = false
+                observer.eligible = { [weak self] point in
+                    guard let self, self.tabSwipe == nil else { return false }
+                    return self.tabBarControllerNode.isPointInsideContentArea(point: point)
+                }
+                observer.changed = { [weak self] value in self?.collapseTabs(value) }
+                self.displayNode.view.addGestureRecognizer(observer)
+                self.scrollObserver = observer
+            }
+            self.scrollObserver?.collapsed = self.tabBarControllerNode.accessoryCollapsed
+        } else if let observer = self.scrollObserver {
+            observer.stop()
+            self.displayNode.view.removeGestureRecognizer(observer)
+            self.scrollObserver = nil
+        }
+    }
     
     private var tabBarControllerNode: TabBarControllerNode {
         get {
@@ -174,7 +242,12 @@ open class TabBarControllerImpl: ViewController, TabBarController {
         }
     }
     
-    public var currentController: ViewController?
+    public var currentControllerUpdated: (() -> Void)?
+    public var currentController: ViewController? {
+        didSet {
+            if oldValue !== currentController { currentControllerUpdated?() }
+        }
+    }
     
     override public var transitionNavigationBar: NavigationBar? {
         return self.currentController?.navigationBar
@@ -313,7 +386,7 @@ open class TabBarControllerImpl: ViewController, TabBarController {
                         } else {
                             tabBarHeight = 49.0 + bottomInset
                         }
-                        updatedLayout.intrinsicInsets.bottom = tabBarHeight
+                        updatedLayout.intrinsicInsets.bottom = strongSelf.tabBarControllerNode.currentBottomInset ?? tabBarHeight
                     }
                     
                     strongSelf.controllers[index].containerLayoutUpdated(updatedLayout, transition: .immediate)
@@ -386,6 +459,7 @@ open class TabBarControllerImpl: ViewController, TabBarController {
             self.currentController?.tabBarDeactivateSearch()
         })
         
+        self.tabBarControllerNode.accessory = self.bottomAccessory
         let tabSwipeRecognizer = InteractiveTransitionGestureRecognizer(target: self, action: #selector(self.tabSwipeGesture(_:)), allowedDirections: { [weak self] point in
             guard let self else {
                 return []
@@ -981,6 +1055,7 @@ open class TabBarControllerImpl: ViewController, TabBarController {
         self.validLayout = layout
         
         let bottomInset = self.tabBarControllerNode.containerLayoutUpdated(layout, toolbar: self.currentController?.toolbar, transition: transition)
+        self.updateScrollObserver()
         
         if let currentController = self.currentController {
             currentController.view.frame = CGRect(origin: CGPoint(), size: layout.size)
@@ -1024,7 +1099,7 @@ open class TabBarControllerImpl: ViewController, TabBarController {
                 tabBarHeight = 49.0 + bottomInset
             }
             if !self.tabBarControllerNode.tabBarHidden && self.tabBarControllerNode.sidePlacement(for: layout) == nil {
-                updatedLayout.intrinsicInsets.bottom = tabBarHeight
+                updatedLayout.intrinsicInsets.bottom = self.tabBarControllerNode.currentBottomInset ?? tabBarHeight
             }
             
             currentController.containerLayoutUpdated(updatedLayout, transition: .immediate)
@@ -1050,6 +1125,10 @@ open class TabBarControllerImpl: ViewController, TabBarController {
     }
     
     override open func viewWillAppear(_ animated: Bool) {
+        if self.isNodeLoaded, self.bottomAccessory != nil {
+            self.tabBarControllerNode.accessoryInHierarchy = true
+            self.updateLayout()
+        }
         if let currentController = self.currentController {
             currentController.viewWillAppear(animated)
         }
@@ -1065,6 +1144,11 @@ open class TabBarControllerImpl: ViewController, TabBarController {
     }
     
     override open func viewDidDisappear(_ animated: Bool) {
+        if self.isNodeLoaded, self.bottomAccessory != nil {
+            self.tabBarControllerNode.accessoryInHierarchy = false
+            self.bottomAccessory?.setHostActive(false)
+            self.scrollObserver?.stop()
+        }
         if let currentController = self.currentController {
             currentController.viewDidDisappear(animated)
         }

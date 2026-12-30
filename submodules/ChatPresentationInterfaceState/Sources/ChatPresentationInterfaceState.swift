@@ -434,8 +434,8 @@ public final class ChatPresentationInterfaceState: Equatable {
         }
     }
 
-    public var hasLocalSavedTags: Bool {
-        guard JerkgramLocalPremiumPolicy.savedTagsEnabled(accountPeerId: self.accountPeerId.toInt64()) else { return false }
+    public var supportsLocalSavedTags: Bool {
+        guard !self.isPremium else { return false }
         guard self.chatLocation.peerId == self.accountPeerId, self.chatLocation.threadId == nil else { return false }
         switch self.subject {
         case nil, .message: return true

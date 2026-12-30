@@ -268,87 +268,91 @@ func _internal_collectStorageUsageStats(account: Account) -> Signal<AllStorageUs
     }
 }
 
+/// Select each category independently, then deduplicate. Rendering orders
+/// the panels, so only membership at the cutoff needs ordering here.
+func storageMessageCandidates(stats: StorageUsageStats, categories: [StorageUsageStats.CategoryKey]) -> Set<EngineMessage.Id> {
+    typealias Entry = Dictionary<EngineMessage.Id, Int64>.Element
+    let limit = 1000
+    var candidates = Set<EngineMessage.Id>()
+    func preferred(_ a: Entry, _ b: Entry) -> Bool {
+        return a.value == b.value ? a.key < b.key : a.value > b.value
+    }
+    // A bounded heap with the least desirable entry at its root.
+    func sift(_ heap: inout [Entry], from start: Int) {
+        var index = start
+        let value = heap[index]
+        while true {
+            var child = 2 * index + 1
+            if child >= heap.count { break }
+            if child + 1 < heap.count && preferred(heap[child], heap[child + 1]) { child += 1 }
+            if !preferred(value, heap[child]) { break }
+            heap[index] = heap[child]
+            index = child
+        }
+        heap[index] = value
+    }
+    for (key, category) in stats.categories where categories.contains(key) {
+        if category.messages.count <= limit {
+            candidates.formUnion(category.messages.keys)
+            continue
+        }
+        var entries = category.messages.makeIterator()
+        var heap: [Entry] = []
+        heap.reserveCapacity(limit)
+        while heap.count < limit, let entry = entries.next() { heap.append(entry) }
+        for index in (0 ..< heap.count / 2).reversed() { sift(&heap, from: index) }
+        while let entry = entries.next() {
+            if preferred(entry, heap[0]) {
+                heap[0] = entry
+                sift(&heap, from: 0)
+            }
+        }
+        for entry in heap { candidates.insert(entry.key) }
+    }
+    return candidates
+}
+
 func _internal_renderStorageUsageStatsMessages(account: Account, stats: StorageUsageStats, categories: [StorageUsageStats.CategoryKey], existingMessages: [EngineMessage.Id: Message]) -> Signal<[EngineMessage.Id: Message], NoError> {
+    // The storage screen constructs this signal on its worker. Do the pure
+    // ranking there, before entering the account's serial Postbox transaction.
+    let candidates = storageMessageCandidates(stats: stats, categories: categories)
     return account.postbox.transaction { transaction -> [EngineMessage.Id: Message] in
         var result: [EngineMessage.Id: Message] = [:]
         var peerInChatList: [EnginePeer.Id: Bool] = [:]
-        var messageIsHidden: [EngineMessage.Id: Bool] = [:]
-        for (category, value) in stats.categories {
-            if !categories.contains(category) {
+        for id in candidates {
+            if let message = existingMessages[id] {
+                if !message.isSelfExpiring { result[id] = message }
                 continue
             }
-            
-            for (id, _) in value.messages.sorted(by: { $0.value >= $1.value }).prefix(1000) {
-                if result[id] == nil {
-                    if let value = messageIsHidden[id] {
-                        if value {
-                            continue
-                        }
-                    }
-                    
-                    if let message = existingMessages[id] {
-                        if message.isSelfExpiring {
-                            messageIsHidden[id] = true
-                        } else {
-                            messageIsHidden[id] = false
-                            result[id] = message
-                        }
-                    } else {
-                        var matches = false
-                        if let peerInChatListValue = peerInChatList[id.peerId] {
-                            if peerInChatListValue {
-                                matches = true
-                            }
-                        } else {
-                            let peerInChatListValue = transaction.getPeerChatListIndex(id.peerId) != nil
-                            peerInChatList[id.peerId] = peerInChatListValue
-                            if peerInChatListValue {
-                                matches = true
-                            }
-                        }
-                        
-                        if matches, let message = transaction.getMessage(id) {
-                            if message.isSelfExpiring {
-                                messageIsHidden[id] = true
-                            } else {
-                                messageIsHidden[id] = false
-                                result[id] = message
-                            }
-                        }
-                    }
-                }
+            let present: Bool
+            if let cached = peerInChatList[id.peerId] {
+                present = cached
+            } else {
+                present = transaction.getPeerChatListIndex(id.peerId) != nil
+                peerInChatList[id.peerId] = present
+            }
+            if present, let message = transaction.getMessage(id), !message.isSelfExpiring {
+                result[id] = message
             }
         }
-        
         return result
     }
+}
+
+private func storageResourceIds(_ messages: [Message]) -> [Data] {
+    guard !messages.isEmpty else { return [] }
+    var ids = Set<MediaResourceId>()
+    for message in messages {
+        extractMediaResourceIds(message: message, resourceIds: &ids)
+    }
+    return ids.map { Data($0.stringRepresentation.utf8) }
 }
 
 func _internal_clearStorage(account: Account, peerId: EnginePeer.Id?, categories: [StorageUsageStats.CategoryKey], includeMessages: [Message], excludeMessages: [Message]) -> Signal<Float, NoError> {
     let mediaBox = account.postbox.mediaBox
     return Signal { subscriber in
-        var includeResourceIds = Set<MediaResourceId>()
-        for message in includeMessages {
-            extractMediaResourceIds(message: message, resourceIds: &includeResourceIds)
-        }
-        var includeIds: [Data] = []
-        for resourceId in includeResourceIds {
-            if let data = resourceId.stringRepresentation.data(using: .utf8) {
-                includeIds.append(data)
-            }
-        }
-        
-        var excludeResourceIds = Set<MediaResourceId>()
-        for message in excludeMessages {
-            extractMediaResourceIds(message: message, resourceIds: &excludeResourceIds)
-        }
-        var excludeIds: [Data] = []
-        for resourceId in excludeResourceIds {
-            if let data = resourceId.stringRepresentation.data(using: .utf8) {
-                excludeIds.append(data)
-            }
-        }
-        
+        let includeIds = storageResourceIds(includeMessages)
+        let excludeIds = storageResourceIds(excludeMessages)
         var mappedContentTypes: [UInt8] = []
         for item in categories {
             switch item {
@@ -421,28 +425,8 @@ func _internal_clearStorage(account: Account, peerId: EnginePeer.Id?, categories
 func _internal_clearStorage(account: Account, peerIds: Set<EnginePeer.Id>, includeMessages: [Message], excludeMessages: [Message]) -> Signal<Float, NoError> {
     let mediaBox = account.postbox.mediaBox
     return Signal { subscriber in
-        var includeResourceIds = Set<MediaResourceId>()
-        for message in includeMessages {
-            extractMediaResourceIds(message: message, resourceIds: &includeResourceIds)
-        }
-        var includeIds: [Data] = []
-        for resourceId in includeResourceIds {
-            if let data = resourceId.stringRepresentation.data(using: .utf8) {
-                includeIds.append(data)
-            }
-        }
-        
-        var excludeResourceIds = Set<MediaResourceId>()
-        for message in excludeMessages {
-            extractMediaResourceIds(message: message, resourceIds: &excludeResourceIds)
-        }
-        var excludeIds: [Data] = []
-        for resourceId in excludeResourceIds {
-            if let data = resourceId.stringRepresentation.data(using: .utf8) {
-                excludeIds.append(data)
-            }
-        }
-        
+        let includeIds = storageResourceIds(includeMessages)
+        let excludeIds = storageResourceIds(excludeMessages)
         mediaBox.storageBox.remove(peerIds: peerIds, includeIds: includeIds, excludeIds: excludeIds, completion: { ids in
             var resourceIds: [MediaResourceId] = []
             

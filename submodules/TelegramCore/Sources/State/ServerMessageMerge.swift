@@ -36,6 +36,12 @@ func mergedServerMessageUpdate(previous previousMessage: Message, updated messag
         }
     }
 
+    // A feed refresh or a reaction-only edit must not erase the existing
+    // versions. Never attach a retained deletion marker to a live server row.
+    if let history = previousMessage.jerkgramVersionsForRefresh(message) {
+        updatedAttributes.append(history)
+    }
+
     var updatedMedia = message.media
     if let previousPaidContent = previousMessage.media.first(where: { $0 is TelegramMediaPaidContent }) as? TelegramMediaPaidContent, case .full = previousPaidContent.extendedMedia.first {
         updatedMedia = previousMessage.media

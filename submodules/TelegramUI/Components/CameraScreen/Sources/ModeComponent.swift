@@ -612,7 +612,7 @@ final class HintLabelComponent: Component {
                 transition: .immediate,
                 component: AnyComponent(
                     MultilineTextComponent(
-                        text: .plain(NSAttributedString(string: component.text.uppercased(), font: Font.with(size: 14.0, design: .camera, weight: .semibold), textColor: component.tintColor)),
+                        text: .plain(NSAttributedString(string: component.text.uppercased(), font: Font.cameraLabel(size: 14.0, weight: .semibold), textColor: component.tintColor)),
                         horizontalAlignment: .center
                     )
                 ),

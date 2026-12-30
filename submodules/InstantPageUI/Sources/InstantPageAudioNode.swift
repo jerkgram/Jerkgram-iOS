@@ -38,8 +38,9 @@ private func titleString(media: InstantPageMedia, theme: InstantPageTheme, strin
     if case let .file(file) = media.media {
         loop: for attribute in file.attributes {
             if case let .Audio(isVoice, _, title, performer, _) = attribute, !isVoice {
-                let titleText: String = title ?? strings.MediaPlayer_UnknownTrack
-                let subtitleText: String = performer ?? strings.MediaPlayer_UnknownArtist
+                let label = JerkgramMusicMetadata.clean(title: title, artist: performer, filename: file.fileName)
+                let titleText = label.title ?? strings.MediaPlayer_UnknownTrack
+                let subtitleText = label.artist ?? strings.MediaPlayer_UnknownArtist
                 
                 let titleString = NSAttributedString(string: titleText, font: Font.semibold(17.0), textColor: theme.textCategories.paragraph.color)
                 let subtitleString = NSAttributedString(string: " — \(subtitleText)", font: Font.regular(17.0), textColor: theme.textCategories.paragraph.color)

@@ -34,6 +34,7 @@ final class CameraOutput: NSObject {
     private var previewConnection: AVCaptureConnection?
 
     private var roundVideoFilter: CameraRoundLegacyVideoFilter?
+    private let roundProfile = CameraRoundVideoProfile.legacy
     private let semaphore = DispatchSemaphore(value: 1)
     private var roundVideoFormatDescriptionCache: [RoundVideoFormatDescriptionCacheEntry] = []
     
@@ -334,7 +335,7 @@ final class CameraOutput: NSObject {
     
     private var currentMode: RecorderMode = .default
     private var recordingCompletionPipe = ValuePipe<VideoCaptureResult>()
-    func startRecording(mode: RecorderMode, position: Camera.Position? = nil, orientation: AVCaptureVideoOrientation, additionalOutput: CameraOutput? = nil) -> Signal<CameraRecordingData, CameraRecordingError> {
+    func startRecording(mode: RecorderMode, position: Camera.Position? = nil, orientation: AVCaptureVideoOrientation, additionalOutput: CameraOutput? = nil, recordingQueue: Queue = .mainQueue()) -> Signal<CameraRecordingData, CameraRecordingError> {
         guard self.videoRecorder == nil else {
             return .complete()
         }
@@ -349,11 +350,22 @@ final class CameraOutput: NSObject {
         let dimensions: CGSize
         let videoSettings: [String: Any]
         if case .roundVideo = mode {
-            dimensions = videoMessageDimensions.cgSize
+            self.semaphore.wait()
+            self.roundVideoFilter?.clearTransition()
+            self.currentPosition = position ?? .front
+            self.lastSwitchTimestamp = 0.0
+            self.needsCrossfadeTransition = false
+            self.crossfadeTransitionStart = 0.0
+            self.needsSwitchSampleOffset = false
+            self.videoSwitchSampleTimeOffset = nil
+            self.lastAudioSampleTime = nil
+            self.semaphore.signal()
+
+            dimensions = CGSize(width: roundProfile.side, height: roundProfile.side)
             orientation = .landscapeRight
-            
+
             let compressionProperties: [String: Any] = [
-                AVVideoAverageBitRateKey: 1000 * 1000,
+                AVVideoAverageBitRateKey: roundProfile.videoBitRate,
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
                 AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC
             ]
@@ -388,7 +400,7 @@ final class CameraOutput: NSObject {
         let outputFileURL = URL(fileURLWithPath: outputFilePath)
         
         let videoRecorder = VideoRecorder(
-            configuration: VideoRecorder.Configuration(videoSettings: videoSettings, audioSettings: audioSettings),
+            configuration: VideoRecorder.Configuration(videoSettings: videoSettings, audioSettings: audioSettings, isRoundVideo: mode == .roundVideo),
             ciContext: self.ciContext,
             orientation: orientation,
             fileUrl: outputFileURL,
@@ -429,11 +441,19 @@ final class CameraOutput: NSObject {
             additionalOutput?.masterOutput = self
         }
         
-        return Signal { [videoRecorder] subscriber in
-            let timer = SwiftSignalKit.Timer(timeout: 0.09, repeat: true, completion: { [weak videoRecorder] in
+        return Signal { [weak self, videoRecorder] subscriber in
+            let timer = SwiftSignalKit.Timer(timeout: 0.09, repeat: true, completion: { [weak self, weak videoRecorder] in
+                // A failed writer no longer advances duration. Retire only this segment on
+                // the session queue. An explicit stop owns its own completion instead.
+                if mode == .roundVideo, let videoRecorder, videoRecorder.failedWhileRecording, self?.videoRecorder === videoRecorder {
+                    self?.videoRecorder = nil
+                    videoRecorder.cancel()
+                    subscriber.putError(.videoRecorderInitializationError)
+                    return
+                }
                 let recordingData = CameraRecordingData(duration: videoRecorder?.duration ?? 0.0, filePath: outputFilePath)
                 subscriber.putNext(recordingData)
-            }, queue: Queue.mainQueue())
+            }, queue: recordingQueue)
             timer.start()
             
             return ActionDisposable {
@@ -468,20 +488,17 @@ final class CameraOutput: NSObject {
             return entry.outputFormatDescription
         }
 
-        guard let extensions = CMFormatDescriptionGetExtensions(sourceFormatDescription) as? [String: Any] else {
-            return nil
-        }
-
         let mediaSubType = CMFormatDescriptionGetMediaSubType(sourceFormatDescription)
-        var updatedExtensions = extensions
-        updatedExtensions["CVBytesPerRow"] = videoMessageDimensions.width * 4
+        var updatedExtensions = (CMFormatDescriptionGetExtensions(sourceFormatDescription) as? [String: Any]) ?? [:]
+        let side = Int32(self.roundProfile.side)
+        updatedExtensions["CVBytesPerRow"] = side * 4
 
         var outputFormatDescription: CMFormatDescription?
         let status = CMVideoFormatDescriptionCreate(
             allocator: nil,
             codecType: mediaSubType,
-            width: videoMessageDimensions.width,
-            height: videoMessageDimensions.height,
+            width: side,
+            height: side,
             extensions: updatedExtensions as CFDictionary,
             formatDescriptionOut: &outputFormatDescription
         )
@@ -570,9 +587,9 @@ final class CameraOutput: NSObject {
                 }
                 let processedSampleBuffer = self.processRoundVideoSampleBuffer(sampleBuffer, additional: additional, transitionFactor: transitionFactor)
                 if let processedSampleBuffer {
+                    // A missed frame must not substitute a rectangular,
+                    // unmirrored camera buffer for the square render.
                     videoRecorder.appendSampleBuffer(processedSampleBuffer)
-                } else {
-                    videoRecorder.appendSampleBuffer(sampleBuffer)
                 }
             }
         } else {
@@ -641,7 +658,7 @@ final class CameraOutput: NSObject {
             dataReady: true,
             makeDataReadyCallback: nil,
             refcon: nil,
-            formatDescription: newFormatDescription,
+            formatDescription: filter.outputFormatDescription ?? newFormatDescription,
             sampleTiming: &sampleTimingInfo,
             sampleBufferOut: &newSampleBuffer
         )

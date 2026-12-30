@@ -1233,7 +1233,20 @@ public final class WallpaperBackgroundNodeImpl: ASDisplayNode, WallpaperBackgrou
         return self._isReady.get()
     }
 
-    init(context: AccountContext, useSharedAnimationPhase: Bool) {
+    private let winterSnow: WallpaperSnowBinding?
+
+    public override func didEnterHierarchy() {
+        super.didEnterHierarchy()
+        self.winterSnow?.enter(self)
+    }
+
+    public override func didExitHierarchy() {
+        self.winterSnow?.exit()
+        super.didExitHierarchy()
+    }
+
+    init(context: AccountContext, useSharedAnimationPhase: Bool, snowfall: Signal<Float, NoError>?) {
+        self.winterSnow = snowfall.map { WallpaperSnowBinding(settings: $0) }
         self.context = context
         self.useSharedAnimationPhase = useSharedAnimationPhase
         self.imageContentMode = .scaleAspectFill
@@ -1909,6 +1922,7 @@ public final class WallpaperBackgroundNodeImpl: ASDisplayNode, WallpaperBackgrou
         if isFirstLayout && !self.frame.isEmpty {
             self.updateScale()
         }
+        self.winterSnow?.layout(self, size: size)
     }
 
     private var isAnimating = false
@@ -2116,8 +2130,8 @@ private protocol WallpaperComponentView: AnyObject {
     func update(size: CGSize, transition: ContainedViewLayoutTransition)
 }
 
-public func createWallpaperBackgroundNode(context: AccountContext, forChatDisplay: Bool, useSharedAnimationPhase: Bool = false) -> WallpaperBackgroundNode {
-    return WallpaperBackgroundNodeImpl(context: context, useSharedAnimationPhase: useSharedAnimationPhase)
+public func createWallpaperBackgroundNode(context: AccountContext, forChatDisplay: Bool, useSharedAnimationPhase: Bool = false, snowfall: Signal<Float, NoError>? = nil) -> WallpaperBackgroundNode {
+    return WallpaperBackgroundNodeImpl(context: context, useSharedAnimationPhase: useSharedAnimationPhase, snowfall: snowfall)
 }
 
 private extension StarGift {
@@ -2129,4 +2143,14 @@ private extension StarGift {
             return nil
         }
     }
+}
+// The navigation surface reuses SGNY without constructing a wallpaper or chat history.
+public final class AmbientSnowSurface {
+    private let node = WallpaperNYNode()
+    public init() { node.isUserInteractionEnabled = false }
+    public var view: UIView { node.view }
+    public func layout(size: CGSize, multiplier: Float) {
+        node.updateLayout(size: size, multiplier: multiplier)
+    }
+    public func stop() { node.stop() }
 }

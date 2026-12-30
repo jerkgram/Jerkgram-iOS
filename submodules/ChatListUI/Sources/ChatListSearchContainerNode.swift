@@ -51,6 +51,7 @@ private enum ChatListTokenId: Int32 {
 }
 
 final class ChatListSearchInteraction {
+    let isSettingsPeerPicker: Bool
     let openPeer: (EnginePeer, EnginePeer?, Int64?, Bool) -> Void
     let openDisabledPeer: (EnginePeer, Int64?, ChatListDisabledPeerReason) -> Void
     let openMessage: (EnginePeer, Int64?, EngineMessage.Id, Bool) -> Void
@@ -69,7 +70,8 @@ final class ChatListSearchInteraction {
     let dismissSearch: () -> Void
     let openAdInfo: (ASDisplayNode, AdPeer) -> Void
     
-    init(openPeer: @escaping (EnginePeer, EnginePeer?, Int64?, Bool) -> Void, openDisabledPeer: @escaping (EnginePeer, Int64?, ChatListDisabledPeerReason) -> Void, openMessage: @escaping (EnginePeer, Int64?, EngineMessage.Id, Bool) -> Void, openUrl: @escaping (String) -> Void, clearRecentSearch: @escaping (ASDisplayNode) -> Void, addContact: @escaping (String) -> Void, toggleMessageSelection: @escaping (EngineMessage.Id, Bool) -> Void, messageContextAction: @escaping ((EngineMessage, ASDisplayNode?, CGRect?, UIGestureRecognizer?, ChatListSearchPaneKey, (id: String, size: Int64, isFirstInList: Bool)?) -> Void), mediaMessageContextAction: @escaping ((EngineMessage, ASDisplayNode?, CGRect?, UIGestureRecognizer?) -> Void), peerContextAction: ((EnginePeer, ChatListSearchContextActionSource, ASDisplayNode, ContextGesture?, CGPoint?) -> Void)?, present: @escaping (ViewController, Any?) -> Void, dismissInput: @escaping () -> Void, getSelectedMessageIds: @escaping () -> Set<EngineMessage.Id>?, openStories: ((EnginePeer.Id, ASDisplayNode) -> Void)?, switchToFilter: @escaping (ChatListSearchPaneKey) -> Void, dismissSearch: @escaping () -> Void, openAdInfo: @escaping (ASDisplayNode, AdPeer) -> Void) {
+    init(isSettingsPeerPicker: Bool, openPeer: @escaping (EnginePeer, EnginePeer?, Int64?, Bool) -> Void, openDisabledPeer: @escaping (EnginePeer, Int64?, ChatListDisabledPeerReason) -> Void, openMessage: @escaping (EnginePeer, Int64?, EngineMessage.Id, Bool) -> Void, openUrl: @escaping (String) -> Void, clearRecentSearch: @escaping (ASDisplayNode) -> Void, addContact: @escaping (String) -> Void, toggleMessageSelection: @escaping (EngineMessage.Id, Bool) -> Void, messageContextAction: @escaping ((EngineMessage, ASDisplayNode?, CGRect?, UIGestureRecognizer?, ChatListSearchPaneKey, (id: String, size: Int64, isFirstInList: Bool)?) -> Void), mediaMessageContextAction: @escaping ((EngineMessage, ASDisplayNode?, CGRect?, UIGestureRecognizer?) -> Void), peerContextAction: ((EnginePeer, ChatListSearchContextActionSource, ASDisplayNode, ContextGesture?, CGPoint?) -> Void)?, present: @escaping (ViewController, Any?) -> Void, dismissInput: @escaping () -> Void, getSelectedMessageIds: @escaping () -> Set<EngineMessage.Id>?, openStories: ((EnginePeer.Id, ASDisplayNode) -> Void)?, switchToFilter: @escaping (ChatListSearchPaneKey) -> Void, dismissSearch: @escaping () -> Void, openAdInfo: @escaping (ASDisplayNode, AdPeer) -> Void) {
+        self.isSettingsPeerPicker = isSettingsPeerPicker
         self.openPeer = openPeer
         self.openDisabledPeer = openDisabledPeer
         self.openMessage = openMessage
@@ -121,6 +123,7 @@ public final class ChatListSearchContainerNode: SearchDisplayControllerContentNo
     private let communityId: EnginePeer.Id?
     private var folder: (Int32, String)?
     private let displaySearchFilters: Bool
+    private let isSettingsPeerPicker: Bool
     private let hasDownloads: Bool
     private var interaction: ChatListSearchInteraction?
     private let openMessage: (EnginePeer, Int64?, EngineMessage.Id, Bool) -> Void
@@ -221,7 +224,9 @@ public final class ChatListSearchContainerNode: SearchDisplayControllerContentNo
         self.edgeEffectView = EdgeEffectView()
         
         self.filterContainerNode = ChatListSearchFiltersContainerNode()
-        self.paneContainerNode = ChatListSearchPaneContainerNode(context: context, animationCache: animationCache, animationRenderer: animationRenderer, updatedPresentationData: updatedPresentationData, peersFilter: self.peersFilter, requestPeerType: self.requestPeerType, excludedPeerIds: self.excludedPeerIds, location: location, communityId: communityId, searchQuery: self.searchQuery.get(), searchOptions: self.searchOptions.get(), navigationController: navigationController, parentController: parentController())
+        let parent = parentController()
+        self.isSettingsPeerPicker = !displaySearchFilters && filter.contains([.excludeRecent, .doNotSearchMessages]) && parent?.jerkgramSettingsList != nil
+        self.paneContainerNode = ChatListSearchPaneContainerNode(context: context, animationCache: animationCache, animationRenderer: animationRenderer, updatedPresentationData: updatedPresentationData, peersFilter: self.peersFilter, requestPeerType: self.requestPeerType, excludedPeerIds: self.excludedPeerIds, location: location, communityId: communityId, searchQuery: self.searchQuery.get(), searchOptions: self.searchOptions.get(), navigationController: navigationController, parentController: parent)
         self.paneContainerNode.clipsToBounds = true
         
         super.init()
@@ -231,7 +236,7 @@ public final class ChatListSearchContainerNode: SearchDisplayControllerContentNo
             self.searchOptions.set(.single(self.currentSearchOptions))
         }
                 
-        self.backgroundColor = filter.contains(.excludeRecent) ? nil : self.presentationData.theme.chatList.backgroundColor
+        self.updateSearchBackground(theme: self.presentationData.theme)
         
         self.addSubnode(self.paneContainerNode)
 
@@ -243,7 +248,7 @@ public final class ChatListSearchContainerNode: SearchDisplayControllerContentNo
             self.searchOptions.set(.single(self.searchOptionsValue))
         }
 
-        let interaction = ChatListSearchInteraction(openPeer: { peer, chatPeer, threadId, value in
+        let interaction = ChatListSearchInteraction(isSettingsPeerPicker: self.isSettingsPeerPicker, openPeer: { peer, chatPeer, threadId, value in
             originalOpenPeer(peer, chatPeer, threadId, value)
             if peer.id.namespace != Namespaces.Peer.SecretChat {
                 context.engine.accountData.addAppLogEvent(type: "search_global_open_peer")
@@ -437,7 +442,7 @@ public final class ChatListSearchContainerNode: SearchDisplayControllerContentNo
         let searchQuerySignal = self.searchQuery.get()
         
         let suggestedPeers: Signal<[EnginePeer], NoError>
-        if case .chatList = location {
+        if case .chatList = location, !self.isSettingsPeerPicker {
             suggestedPeers = self.selectedFilterPromise.get()
             |> map { filter -> Bool in
                 guard let filter = filter else {
@@ -696,6 +701,9 @@ public final class ChatListSearchContainerNode: SearchDisplayControllerContentNo
             options = nil
         }
         self.searchOptionsValue = options
+        if self.isSettingsPeerPicker {
+            self.updateSearchBackground(theme: self.presentationData.theme)
+        }
         self.searchOptions.set(.single(options))
         
         if let (peerId, isGroup, peerName) = options?.peer {
@@ -723,8 +731,19 @@ public final class ChatListSearchContainerNode: SearchDisplayControllerContentNo
         }
     }
     
+    private func updateSearchBackground(theme: PresentationTheme) {
+        if self.isSettingsPeerPicker {
+            // The picker keeps its list mounted behind this overlay. Hide the entire
+            // overlay on clear, before the pane finishes its pending transactions.
+            self.isHidden = self.searchQueryValue == nil && self.searchOptionsValue == nil
+            self.backgroundColor = theme.jerkgramTranslucentList ? theme.chatList.itemBackgroundColor.withAlphaComponent(1.0) : theme.chatList.backgroundColor
+        } else {
+            self.backgroundColor = self.peersFilter.contains(.excludeRecent) ? nil : theme.chatList.backgroundColor
+        }
+    }
+
     private func updateTheme(theme: PresentationTheme) {
-        self.backgroundColor = self.peersFilter.contains(.excludeRecent) ? nil : theme.chatList.backgroundColor
+        self.updateSearchBackground(theme: theme)
         
         if let (layout, navigationBarHeight) = self.validLayout {
             self.containerLayoutUpdated(layout, navigationBarHeight: navigationBarHeight, transition: .immediate)
@@ -733,6 +752,14 @@ public final class ChatListSearchContainerNode: SearchDisplayControllerContentNo
     
     override public func searchTextUpdated(text: String) {
         let searchQuery: String? = !text.isEmpty ? text : nil
+
+        if self.isSettingsPeerPicker {
+            guard searchQuery != self.searchQueryValue else { return }
+            self.searchQueryValue = searchQuery
+            self.updateSearchBackground(theme: self.presentationData.theme)
+            self.searchQuery.set(.single(searchQuery))
+            return
+        }
 
         if !text.hasPrefix("#") && self.paneContainerNode.currentPaneKey == .publicPosts {
             self.paneContainerNode.requestSelectPane(.chats)
@@ -1549,7 +1576,7 @@ public final class ChatListSearchContainerNode: SearchDisplayControllerContentNo
                                 
                 var result: [EnqueueMessage] = []
                 if messageText.string.count > 0 {
-                    let inputText = convertMarkdownToAttributes(messageText)
+                    let inputText = convertMarkdownToAttributes(messageText, enabled: strongSelf.context.account.jerkgramOptions.parsesMarkdown)
                     for text in breakChatInputText(trimChatInputText(inputText)) {
                         if text.length != 0 {
                             var attributes: [EngineMessage.Attribute] = []

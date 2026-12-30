@@ -28,59 +28,6 @@ import StatisticsUI
 import PresentationDataUtils
 import EdgeEffect
 
-private func ghostBaseLocalStarsAmountForDisplay() -> StarsAmount? {
-    guard ((UserDefaults.standard.object(forKey: "jerkgram.Stars.LocalBalance.Enabled") as? Bool) ?? false) else {
-        return nil
-    }
-    guard let rawValue = UserDefaults.standard.object(forKey: "jerkgram.Stars.LocalBalance.Amount") as? String else {
-        return nil
-    }
-
-    var value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    value = value.replacingOccurrences(of: " ", with: "")
-    value = value.replacingOccurrences(of: "\u{00a0}", with: "")
-    value = value.replacingOccurrences(of: ",", with: ".")
-
-    var sign: Int64 = 1
-    if value.hasPrefix("-") {
-        sign = -1
-        value.removeFirst()
-    } else if value.hasPrefix("+") {
-        value.removeFirst()
-    }
-
-    guard !value.isEmpty else {
-        return nil
-    }
-
-    let parts = value.split(separator: ".", omittingEmptySubsequences: false)
-    guard parts.count <= 2 else {
-        return nil
-    }
-
-    let wholeString = parts.first.map(String.init) ?? "0"
-    guard let whole = Int64(wholeString.isEmpty ? "0" : wholeString) else {
-        return nil
-    }
-
-    var nanos: Int32 = 0
-    if parts.count == 2 {
-        var fraction = String(parts[1])
-        if fraction.count > 9 {
-            fraction = String(fraction.prefix(9))
-        }
-        while fraction.count < 9 {
-            fraction.append("0")
-        }
-        guard let fractionValue = Int32(fraction.isEmpty ? "0" : fraction) else {
-            return nil
-        }
-        nanos = fractionValue
-    }
-
-    return StarsAmount(value: whole * sign, nanos: nanos * Int32(sign))
-}
-
 private let initialSubscriptionsDisplayedLimit: Int32 = 3
 
 final class StarsTransactionsScreenComponent: Component {
@@ -212,29 +159,26 @@ final class StarsTransactionsScreenComponent: Component {
         private var revenueStateDisposable: Disposable?
         private var revenueState: StarsRevenueStats?
         
-        private var localGramVisualBalance: Int64?
-        private var localGramObservers: [NSObjectProtocol] = []
-
-        // Both the page header and native balance card share this presentation.
-        // Never pass local values to withdrawal, purchase or transaction owners.
         private var displayBalance: StarsAmount {
-            guard let component = self.component else { return self.starsState?.balance ?? .zero }
-            if component.starsContext.ton {
-                return self.localGramVisualBalance.map { StarsAmount(value: $0, nanos: 0) } ?? self.starsState?.balance ?? .zero
-            }
-            return ghostBaseLocalStarsAmountForDisplay() ?? self.starsState?.balance ?? .zero
+            return self.localBalance ?? self.starsState?.balance ?? .zero
         }
+        private var localBalance: StarsAmount?
+        private var localBalanceObservers: [NSObjectProtocol] = []
 
-        private func refreshLocalGramBalance(notification: Notification? = nil) {
-            guard let component = self.component else { self.localGramVisualBalance = nil; return }
-            let accountPeerId = component.context.account.peerId.toInt64()
-            if let notification, (notification.userInfo?["accountPeerId"] as? NSNumber)?.int64Value != accountPeerId { return }
-            let value: Int64?
-            if component.starsContext.ton, component.starsContext === component.context.tonContext {
-                value = JerkgramLocalGramBalance.visualBalance(accountPeerId: accountPeerId)
-            } else { value = nil }
-            guard value != self.localGramVisualBalance else { return }
-            self.localGramVisualBalance = value
+        private func refreshBalance(notification: Notification? = nil) {
+            guard let component = self.component else { return }
+            let owner = component.context.account.jerkgramPreferenceId
+            if let notification, (notification.userInfo?["accountPeerId"] as? NSNumber)?.int64Value != owner { return }
+            let value: StarsAmount?
+            if component.starsContext === component.context.tonContext {
+                value = JerkgramLocalGramBalance.visualBalance(accountPeerId: owner).map { StarsAmount(value: $0, nanos: 0) }
+            } else if component.starsContext === component.context.starsContext {
+                value = JerkgramLocalStarsBalance.visualBalance(accountPeerId: owner)
+            } else {
+                value = nil
+            }
+            guard value != self.localBalance else { return }
+            self.localBalance = value
             if !self.isUpdating { self.state?.updated() }
         }
 
@@ -256,13 +200,12 @@ final class StarsTransactionsScreenComponent: Component {
             self.topEdgeEffectView = EdgeEffectView()
                                     
             super.init(frame: frame)
-            for name in [JerkgramLocalGramBalance.changed, Notification.Name("JerkgramSettingsDidImport")] {
-                self.localGramObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
-                    self?.refreshLocalGramBalance(notification: notification)
+            for name in [JerkgramLocalStarsBalance.changed, JerkgramLocalGramBalance.changed, Notification.Name("JerkgramSettingsDidImport")] {
+                self.localBalanceObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
+                    self?.refreshBalance(notification: notification)
                 })
             }
 
-            
             self.scrollView.delaysContentTouches = true
             self.scrollView.canCancelContentTouches = true
             self.scrollView.clipsToBounds = false
@@ -306,7 +249,7 @@ final class StarsTransactionsScreenComponent: Component {
         }
         
         deinit {
-            for observer in self.localGramObservers { NotificationCenter.default.removeObserver(observer) }
+            for observer in self.localBalanceObservers { NotificationCenter.default.removeObserver(observer) }
             self.stateDisposable?.dispose()
             self.revenueStateDisposable?.dispose()
             self.subscriptionsStateDisposable?.dispose()
@@ -464,11 +407,25 @@ final class StarsTransactionsScreenComponent: Component {
                 self.isUpdating = false
             }
             
-            let localGramIdentityChanged = self.component?.context !== component.context || self.component?.starsContext !== component.starsContext
+            let changed = self.component?.context !== component.context || self.component?.starsContext !== component.starsContext
             self.component = component
             self.state = state
-            if localGramIdentityChanged { self.refreshLocalGramBalance() }
-            
+            if changed {
+                self.refreshBalance()
+                self.stateDisposable?.dispose()
+                self.revenueStateDisposable?.dispose()
+                self.subscriptionsStateDisposable?.dispose()
+                self.stateDisposable = nil
+                self.revenueStateDisposable = nil
+                self.subscriptionsStateDisposable = nil
+                self.subscriptionsState = nil
+                self.subscriptionsExpanded = false
+                self.subscriptionsMoreDisplayed = 0
+                self.starsState = nil
+                self.previousBalance = nil
+                self.revenueState = nil
+            }
+
             var balanceUpdated = false
             if let starsState = self.starsState {
                 if let previousBalance = self.previousBalance, starsState.balance != previousBalance {
@@ -478,8 +435,10 @@ final class StarsTransactionsScreenComponent: Component {
             }
             
             let environment = environment[ViewControllerComponentContainer.Environment.self].value
-            let presentationData = component.context.sharedContext.currentPresentationData.with { $0 }
-            
+            let source = component.context.sharedContext.currentPresentationData.with { $0 }
+            let listTheme = environment.theme
+            let presentationData = listTheme.jerkgramTranslucentList ? source.withUpdated(theme: listTheme) : source
+
             if self.stateDisposable == nil {
                 self.stateDisposable = (component.starsContext.state
                 |> deliverOnMainQueue).start(next: { [weak self] state in
@@ -539,7 +498,7 @@ final class StarsTransactionsScreenComponent: Component {
             let bandCenterX = environment.safeInsets.left + (availableSize.width - environment.safeInsets.left - environment.safeInsets.right) / 2.0
             self.bandCenterX = bandCenterX
             
-            self.backgroundColor = environment.theme.list.blocksBackgroundColor
+            self.backgroundColor = listTheme.list.blocksBackgroundColor
 
             let topEdgeEffectFrame = CGRect(
                 origin: CGPoint(x: 0.0, y: -20.0),
@@ -547,7 +506,7 @@ final class StarsTransactionsScreenComponent: Component {
             )
             transition.setFrame(view: self.topEdgeEffectView, frame: topEdgeEffectFrame)
             self.topEdgeEffectView.update(
-                content: environment.theme.list.blocksBackgroundColor,
+                content: listTheme.list.blocksBackgroundColor,
                 blur: true,
                 rect: CGRect(origin: .zero, size: topEdgeEffectFrame.size),
                 edge: .top,
@@ -568,9 +527,9 @@ final class StarsTransactionsScreenComponent: Component {
             
             let starTransition: ComponentTransition = .immediate
             
-            var topBackgroundColor = environment.theme.list.plainBackgroundColor
-            let bottomBackgroundColor = environment.theme.list.blocksBackgroundColor
-            if environment.theme.overallDarkAppearance {
+            var topBackgroundColor = listTheme.list.plainBackgroundColor
+            let bottomBackgroundColor = listTheme.list.blocksBackgroundColor
+            if listTheme.overallDarkAppearance {
                 topBackgroundColor = bottomBackgroundColor
             }
             
@@ -611,10 +570,10 @@ final class StarsTransactionsScreenComponent: Component {
             
             let headerComponent: AnyComponent<Empty>
             if component.starsContext.ton {
-                headerComponent = AnyComponent(PremiumDiamondComponent(theme: environment.theme))
+                headerComponent = AnyComponent(PremiumDiamondComponent(theme: listTheme))
             } else {
                 headerComponent = AnyComponent(PremiumStarComponent(
-                    theme: environment.theme,
+                    theme: listTheme,
                     isIntro: true,
                     isVisible: true,
                     hasIdleAnimations: true,
@@ -660,7 +619,7 @@ final class StarsTransactionsScreenComponent: Component {
                 transition: .immediate,
                 component: AnyComponent(
                     MultilineTextComponent(
-                        text: .plain(NSAttributedString(string: titleString, font: Font.bold(28.0), textColor: environment.theme.list.itemPrimaryTextColor)),
+                        text: .plain(NSAttributedString(string: titleString, font: Font.bold(28.0), textColor: listTheme.list.itemPrimaryTextColor)),
                         horizontalAlignment: .center,
                         truncationType: .end,
                         maximumNumberOfLines: 1
@@ -686,7 +645,7 @@ final class StarsTransactionsScreenComponent: Component {
                     text: .plain(NSAttributedString(
                         string: environment.strings.Stars_Intro_Balance,
                         font: Font.regular(14.0),
-                        textColor: environment.theme.actionSheet.primaryTextColor
+                        textColor: listTheme.actionSheet.primaryTextColor
                     )),
                     maximumNumberOfLines: 1
                 )),
@@ -696,13 +655,13 @@ final class StarsTransactionsScreenComponent: Component {
             
             let formattedBalance: String
             if component.starsContext.ton {
-                formattedBalance = formatTonAmountText(self.displayBalance.value, dateTimeFormat: environment.dateTimeFormat)
+                formattedBalance = formatTonAmountText(self.displayBalance.value, dateTimeFormat: environment.dateTimeFormat, maxDecimalPositions: self.localBalance == nil ? 2 : nil)
             } else {
-                formattedBalance = formatStarsAmountText(self.displayBalance, dateTimeFormat: environment.dateTimeFormat)
+                formattedBalance = formatStarsAmountText(self.displayBalance, dateTimeFormat: environment.dateTimeFormat, exact: self.localBalance != nil)
             }
             let smallLabelFont = Font.regular(11.0)
             let labelFont = Font.semibold(14.0)
-            let balanceText = tonAmountAttributedString(formattedBalance, integralFont: labelFont, fractionalFont: smallLabelFont, color: environment.theme.actionSheet.primaryTextColor, decimalSeparator: environment.dateTimeFormat.decimalSeparator)
+            let balanceText = tonAmountAttributedString(formattedBalance, integralFont: labelFont, fractionalFont: smallLabelFont, color: listTheme.actionSheet.primaryTextColor, decimalSeparator: environment.dateTimeFormat.decimalSeparator)
             
             let topBalanceValueSize = self.topBalanceValueView.update(
                 transition: .immediate,
@@ -781,7 +740,7 @@ final class StarsTransactionsScreenComponent: Component {
                 transition: .immediate,
                 component: AnyComponent(
                     BalancedTextComponent(
-                        text: .plain(NSAttributedString(string: descriptionString, font: Font.regular(15.0), textColor: environment.theme.list.itemPrimaryTextColor)),
+                        text: .plain(NSAttributedString(string: descriptionString, font: Font.regular(15.0), textColor: listTheme.list.itemPrimaryTextColor)),
                         horizontalAlignment: .center,
                         maximumNumberOfLines: 0,
                         lineSpacing: 0.2
@@ -809,27 +768,27 @@ final class StarsTransactionsScreenComponent: Component {
                 let proceedsSize = self.proceedsView.update(
                     transition: .immediate,
                     component: AnyComponent(ListSectionComponent(
-                        theme: environment.theme,
+                        theme: listTheme,
                         style: .glass,
                         header: AnyComponent(MultilineTextComponent(
                             text: .plain(NSAttributedString(
                                 string: environment.strings.Ton_ProceedsOverview.uppercased(),
                                 font: Font.regular(presentationData.listsFontSize.itemListBaseHeaderFontSize),
-                                textColor: environment.theme.list.freeTextColor
+                                textColor: listTheme.list.freeTextColor
                             )),
                             maximumNumberOfLines: 0
                         )),
                         footer: nil,
                         items: [
                             AnyComponentWithIdentity(id: 0, component: AnyComponent(StarsOverviewItemComponent(
-                                theme: environment.theme,
+                                theme: listTheme,
                                 dateTimeFormat: environment.dateTimeFormat,
                                 title: environment.strings.Ton_AvailableBalance,
                                 value: self.revenueState?.balances.availableBalance ?? CurrencyAmount(amount: .zero, currency: .ton),
                                 rate: self.revenueState?.usdRate ?? 0.0
                             ))),
                             AnyComponentWithIdentity(id: 1, component: AnyComponent(StarsOverviewItemComponent(
-                                theme: environment.theme,
+                                theme: listTheme,
                                 dateTimeFormat: environment.dateTimeFormat,
                                 title: environment.strings.Ton_LifetimeProceeds,
                                 value: self.revenueState?.balances.overallRevenue ?? CurrencyAmount(amount: .zero, currency: .ton),
@@ -856,13 +815,13 @@ final class StarsTransactionsScreenComponent: Component {
             let balanceSize = self.balanceView.update(
                 transition: .immediate,
                 component: AnyComponent(ListSectionComponent(
-                    theme: environment.theme,
+                    theme: listTheme,
                     style: .glass,
                     header: nil,
                     footer: nil,
                     items: [AnyComponentWithIdentity(id: 0, component: AnyComponent(
                         StarsBalanceComponent(
-                            theme: environment.theme,
+                            theme: listTheme,
                             strings: environment.strings,
                             dateTimeFormat: environment.dateTimeFormat,
                             count: self.displayBalance,
@@ -871,7 +830,7 @@ final class StarsTransactionsScreenComponent: Component {
                             actionTitle: component.starsContext.ton ? environment.strings.Ton_Withdraw : (withdrawAvailable ? environment.strings.Stars_Intro_BuyShort : environment.strings.Stars_Intro_Buy),
                             actionAvailable: (!premiumConfiguration.areStarsDisabled && !premiumConfiguration.isPremiumDisabled) && (!component.starsContext.ton || tonWithdrawAvailable),
                             actionIsEnabled: true,
-                            actionIcon: component.starsContext.ton ? nil : PresentationResourcesItemList.itemListRoundTopupIcon(environment.theme),
+                            actionIcon: component.starsContext.ton ? nil : PresentationResourcesItemList.itemListRoundTopupIcon(listTheme),
                             action: { [weak self] in
                                 guard let self, let component = self.component else {
                                     return
@@ -883,7 +842,7 @@ final class StarsTransactionsScreenComponent: Component {
                                 }
                             },
                             secondaryActionTitle: withdrawAvailable && !component.starsContext.ton ? environment.strings.Stars_Intro_Stats : nil,
-                            secondaryActionIcon: withdrawAvailable && !component.starsContext.ton ? PresentationResourcesItemList.itemListStatsIcon(environment.theme) : nil,
+                            secondaryActionIcon: withdrawAvailable && !component.starsContext.ton ? PresentationResourcesItemList.itemListStatsIcon(listTheme) : nil,
                             secondaryAction: withdrawAvailable && !component.starsContext.ton ? { [weak self] in
                                 guard let self, let component = self.component else {
                                     return
@@ -896,11 +855,11 @@ final class StarsTransactionsScreenComponent: Component {
                                         HStack([
                                             AnyComponentWithIdentity(
                                                 id: "icon",
-                                                component: AnyComponent(BundleIconComponent(name: "Premium/Stars/Gift", tintColor: environment.theme.list.itemAccentColor))
+                                                component: AnyComponent(BundleIconComponent(name: "Premium/Stars/Gift", tintColor: listTheme.list.itemAccentColor))
                                             ),
                                             AnyComponentWithIdentity(
                                                 id: "label",
-                                                component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: environment.strings.Stars_Intro_GiftStars, font: Font.regular(17.0), textColor: environment.theme.list.itemAccentColor))))
+                                                component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: environment.strings.Stars_Intro_GiftStars, font: Font.regular(17.0), textColor: listTheme.list.itemAccentColor))))
                                             )
                                         ],
                                         spacing: 6.0)
@@ -909,7 +868,8 @@ final class StarsTransactionsScreenComponent: Component {
                                         component.gift()
                                     }
                                 )
-                            ) : nil
+                            ) : nil,
+                            localPresentation: self.localBalance == nil ? nil : (amount: formattedBalance, title: nil)
                         )
                     ))]
                 )),
@@ -940,15 +900,13 @@ final class StarsTransactionsScreenComponent: Component {
                 let earnStarsSectionSize = self.earnStarsSection.update(
                     transition: .immediate,
                     component: AnyComponent(ListSectionComponent(
-                        theme: environment.theme,
+                        theme: listTheme,
                         style: .glass,
-                        // The native ItemList row owns the section fill.
-                        backgroundColor: .clear,
                         header: nil,
                         footer: nil,
                         items: [
                             AnyComponentWithIdentity(id: 0, component: AnyComponent(ListItemComponentAdaptor(
-                                itemGenerator: ItemListDisclosureItem(presentationData: ItemListPresentationData(presentationData.withUpdated(theme: environment.theme)), icon: PresentationResourcesSettings.earnStars, title: environment.strings.Monetization_EarnStarsInfo_Title, titleBadge: nil, label: environment.strings.Monetization_EarnStarsInfo_Text, labelStyle: .multilineDetailText, sectionId: 0, style: .blocks, action: {
+                                itemGenerator: ItemListDisclosureItem(presentationData: ItemListPresentationData(presentationData), icon: PresentationResourcesSettings.earnStars, title: environment.strings.Monetization_EarnStarsInfo_Title, titleBadge: nil, label: environment.strings.Monetization_EarnStarsInfo_Text, labelStyle: .multilineDetailText, sectionId: 0, style: .blocks, action: {
                                 }),
                                 params: ListViewItemLayoutParams(width: availableSize.width - sideInsets, leftInset: 0.0, rightInset: 0.0, availableHeight: 10000.0, isStandalone: true),
                                 action: { [weak self] in
@@ -1001,7 +959,7 @@ final class StarsTransactionsScreenComponent: Component {
                             text: .plain(NSAttributedString(
                                 string: subscription.peer.compactDisplayTitle,
                                 font: Font.semibold(fontBaseDisplaySize),
-                                textColor: environment.theme.list.itemPrimaryTextColor
+                                textColor: listTheme.list.itemPrimaryTextColor
                             )),
                             maximumNumberOfLines: 1
                         )))
@@ -1027,14 +985,14 @@ final class StarsTransactionsScreenComponent: Component {
                             text: .plain(NSAttributedString(
                                 string: title,
                                 font: Font.regular(fontBaseDisplaySize * 16.0 / 17.0),
-                                textColor: environment.theme.list.itemPrimaryTextColor
+                                textColor: listTheme.list.itemPrimaryTextColor
                             ))
                         ))
                         var nameGroupComponent: AnyComponent<Empty>
                         if let photo = subscription.photo {
                             nameGroupComponent = AnyComponent(
                                 HStack([
-                                    AnyComponentWithIdentity(id: AnyHashable(0), component: AnyComponent(StarsAvatarComponent(context: component.context, theme: environment.theme, peer: nil, photo: photo, media: [], gift: nil, backgroundColor: .clear, size: CGSize(width: 19.0, height: 19.0)))),
+                                    AnyComponentWithIdentity(id: AnyHashable(0), component: AnyComponent(StarsAvatarComponent(context: component.context, theme: listTheme, peer: nil, photo: photo, media: [], gift: nil, backgroundColor: .clear, size: CGSize(width: 19.0, height: 19.0)))),
                                     AnyComponentWithIdentity(id: AnyHashable(1), component: nameComponent)
                                 ], spacing: 6.0)
                             )
@@ -1051,7 +1009,7 @@ final class StarsTransactionsScreenComponent: Component {
                             text: .plain(NSAttributedString(
                                 string: dateText,
                                 font: Font.regular(floor(fontBaseDisplaySize * 15.0 / 17.0)),
-                                textColor: environment.theme.list.itemSecondaryTextColor
+                                textColor: listTheme.list.itemSecondaryTextColor
                             )),
                             maximumNumberOfLines: 1
                         )))
@@ -1059,12 +1017,12 @@ final class StarsTransactionsScreenComponent: Component {
                     let labelComponent: AnyComponentWithIdentity<Empty>
                     if subscription.flags.contains(.isCancelled) || isExpired {
                         labelComponent = AnyComponentWithIdentity(id: "cancelledLabel", component: AnyComponent(
-                            MultilineTextComponent(text: .plain(NSAttributedString(string: isExpired ? environment.strings.Stars_Intro_Subscriptions_ExpiredStatus : environment.strings.Stars_Intro_Subscriptions_Cancelled, font: Font.regular(floor(fontBaseDisplaySize * 13.0 / 17.0)), textColor: environment.theme.list.itemDestructiveColor)))
+                            MultilineTextComponent(text: .plain(NSAttributedString(string: isExpired ? environment.strings.Stars_Intro_Subscriptions_ExpiredStatus : environment.strings.Stars_Intro_Subscriptions_Cancelled, font: Font.regular(floor(fontBaseDisplaySize * 13.0 / 17.0)), textColor: listTheme.list.itemDestructiveColor)))
                         ))
                     } else {
-                        let itemLabelColor = environment.theme.list.itemPrimaryTextColor
+                        let itemLabelColor = listTheme.list.itemPrimaryTextColor
                         let itemLabel = NSAttributedString(string: "\(subscription.pricing.amount)", font: Font.medium(fontBaseDisplaySize), textColor: itemLabelColor)
-                        let itemSublabel = NSAttributedString(string: environment.strings.Stars_Intro_Subscriptions_PerMonth, font: Font.regular(floor(fontBaseDisplaySize * 13.0 / 17.0)), textColor: environment.theme.list.itemSecondaryTextColor)
+                        let itemSublabel = NSAttributedString(string: environment.strings.Stars_Intro_Subscriptions_PerMonth, font: Font.regular(floor(fontBaseDisplaySize * 13.0 / 17.0)), textColor: listTheme.list.itemSecondaryTextColor)
                         
                         labelComponent = AnyComponentWithIdentity(id: "label", component: AnyComponent(StarsLabelComponent(text: itemLabel, subtext: itemSublabel)))
                     }
@@ -1073,11 +1031,11 @@ final class StarsTransactionsScreenComponent: Component {
                         id: subscription.id,
                         component: AnyComponent(
                             ListActionItemComponent(
-                                theme: environment.theme,
+                                theme: listTheme,
                                 style: .glass,
                                 title: AnyComponent(VStack(titleComponents, alignment: .left, spacing: 2.0)),
                                 contentInsets: UIEdgeInsets(top: 9.0, left: 0.0, bottom: 8.0, right: 0.0),
-                                leftIcon: .custom(AnyComponentWithIdentity(id: "avatar", component: AnyComponent(StarsAvatarComponent(context: component.context, theme: environment.theme, peer: .transactionPeer(.peer(subscription.peer)), photo: nil, media: [], gift: nil, backgroundColor: environment.theme.list.plainBackgroundColor))), false),
+                                leftIcon: .custom(AnyComponentWithIdentity(id: "avatar", component: AnyComponent(StarsAvatarComponent(context: component.context, theme: listTheme, peer: .transactionPeer(.peer(subscription.peer)), photo: nil, media: [], gift: nil, backgroundColor: listTheme.list.plainBackgroundColor))), false),
                                 icon: nil,
                                 accessory: .custom(ListActionItemComponent.CustomAccessory(component: labelComponent, insets: UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 16.0))),
                                 action: { [weak self] _ in
@@ -1095,18 +1053,18 @@ final class StarsTransactionsScreenComponent: Component {
                         id: "showMore",
                         component: AnyComponent(
                             ListActionItemComponent(
-                                theme: environment.theme,
+                                theme: listTheme,
                                 style: .glass,
                                 title: AnyComponent(Text(
                                     text: environment.strings.Stars_Intro_Subscriptions_ShowMore,
                                     font: Font.regular(17.0),
-                                    color: environment.theme.list.itemAccentColor
+                                    color: listTheme.list.itemAccentColor
                                 )),
                                 leftIcon: .custom(
                                     AnyComponentWithIdentity(
                                         id: "icon",
                                         component: AnyComponent(Image(
-                                            image: PresentationResourcesItemList.downArrowImage(environment.theme),
+                                            image: PresentationResourcesItemList.downArrowImage(listTheme),
                                             size: CGSize(width: 30.0, height: 30.0)
                                         ))
                                     ),
@@ -1138,13 +1096,13 @@ final class StarsTransactionsScreenComponent: Component {
                 let subscriptionsSize = self.subscriptionsView.update(
                     transition: transition,
                     component: AnyComponent(ListSectionComponent(
-                        theme: environment.theme,
+                        theme: listTheme,
                         style: .glass,
                         header: AnyComponent(MultilineTextComponent(
                             text: .plain(NSAttributedString(
                                 string: environment.strings.Stars_Intro_Subscriptions_Title.uppercased(),
                                 font: Font.regular(presentationData.listsFontSize.itemListBaseHeaderFontSize),
-                                textColor: environment.theme.list.freeTextColor
+                                textColor: listTheme.list.freeTextColor
                             )),
                             maximumNumberOfLines: 0
                         )),
@@ -1246,7 +1204,7 @@ final class StarsTransactionsScreenComponent: Component {
                 let panelContainerSize = self.panelContainer.update(
                     transition: panelTransition,
                     component: AnyComponent(StarsTransactionsPanelContainerComponent(
-                        theme: environment.theme,
+                        theme: listTheme,
                         strings: environment.strings,
                         dateTimeFormat: environment.dateTimeFormat,
                         insets: UIEdgeInsets(top: 0.0, left: environment.safeInsets.left + panelContainerInset, bottom: bottomInset, right: environment.safeInsets.right + panelContainerInset),
@@ -1384,6 +1342,8 @@ public final class StarsTransactionsScreen: ViewControllerComponentContainer {
                     return
                 }
                 let controller = context.sharedContext.makeStarsTransactionScreen(context: context, transaction: transaction, peer: peer)
+                // The flat sheet uses this page as its backdrop.
+                controller.jerkgramSettingsList = self.jerkgramSettingsList
                 self.push(controller)
             })
         }
@@ -1434,6 +1394,8 @@ public final class StarsTransactionsScreen: ViewControllerComponentContainer {
                     }
                 }
             })
+            // The flat sheet uses this page as its backdrop.
+            controller.jerkgramSettingsList = self.jerkgramSettingsList
             self.push(controller)
         }
         

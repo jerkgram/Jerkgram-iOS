@@ -61,6 +61,7 @@ import ChatListFilterTabContainerNode
 import HeaderPanelContainerComponent
 import HorizontalTabsComponent
 import GlobalControlPanelsContext
+import protocol MediaPlaybackHeaderPanelComponent.MusicTabListHost
 import AlertComponent
 import AlertHeaderComponent
 import AvatarComponent
@@ -94,7 +95,21 @@ private final class ContextControllerContentSourceImpl: ContextControllerContent
     }
 }
 
-public class ChatListControllerImpl: TelegramBaseController, ChatListController, ChatListMenuHost {
+public class ChatListControllerImpl: TelegramBaseController, ChatListController, ChatListMenuHost, MusicTabListHost {
+    private(set) var hasMusicTabPlayer = false
+
+    public func setMusicTabPlaying(_ playing: Bool) {
+        guard self.hasMusicTabPlayer != playing else { return }
+        self.hasMusicTabPlayer = playing
+        guard self.globalControlPanelsContextState?.mediaPlayback != nil else { return }
+        // The tab bar can grant ownership while laying out its children.
+        // Set the flag immediately, redraw an existing header after the pass.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.hasMusicTabPlayer == playing else { return }
+            self.requestLayout(transition: .immediate)
+        }
+    }
+
     /// iPhone Duo: this screen lays out its own side column, back button included.
     override public var placesNavigationButtonInSideColumn: Bool {
         return false
@@ -258,8 +273,8 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             return 0
         }
         return Int32(tabContainerData.0.count(where: { entry in
-            if case let .filter(id, _, _) = entry {
-                return id >= 0
+            if case .filter = entry {
+                return true
             } else {
                 return false
             }
@@ -771,7 +786,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
     }
     
     func allowAutomaticOrder() {
-        if !self.shouldFixStorySubscriptionOrder {
+        if !self.shouldFixStorySubscriptionOrder || self.orderedStorySubscriptions == nil {
             return
         }
             
@@ -1052,7 +1067,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                                             items.append(self.showUnreadContextMenuItem(id: filterEntry.id))
                                         }
                                         
-                                        if filterId >= 0 && !data.includePeers.peers.isEmpty && data.categories.isEmpty && !data.excludeRead && !data.excludeMuted && !data.excludeArchived && data.excludePeers.isEmpty {
+                                        if !isDisabled && filter.canShareFolderLink {
                                             items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.ChatList_ContextMenuShare, textColor: .primary, badge: nil, icon: { theme in
                                                 return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Link"), color: theme.contextMenu.primaryColor)
                                             }, action: { [weak self] c, f in
@@ -1060,7 +1075,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                                                     guard let self else {
                                                         return
                                                     }
-                                                    self.shareFolder(filterId: filterId, data: data, title: title)
+                                                    self.shareFolder(filter)
                                                 })
                                             })))
                                         }
@@ -1114,7 +1129,6 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                             return
                         }
                         
-                        self.jerkgramReorderProposal = self.jerkgramFilterSnapshot?.proposal
                         self.chatListDisplayNode.isReorderingFilters = true
                         self.isReorderingTabsValue.set(true)
                         
@@ -2059,32 +2073,39 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             if self.previewing {
                 self.storiesReady.set(.single(true))
             } else {
-                self.storySubscriptionsDisposable = (self.context.engine.messages.storySubscriptions(isHidden: self.location == .chatList(groupId: .archive))
-                |> deliverOnMainQueue).startStrict(next: { [weak self] rawStorySubscriptions in
+                self.storySubscriptionsDisposable = chatListHeaderStories(context: context, isArchive: self.location == .chatList(groupId: .archive)).startStrict(next: { [weak self] raw, header in
                     guard let self else {
                         return
                     }
-                    
-                    self.rawStorySubscriptions = rawStorySubscriptions
-                    var items: [EngineStorySubscriptions.Item] = []
-                    if self.shouldFixStorySubscriptionOrder {
-                        for peerId in self.fixedStorySubscriptionOrder {
-                            if let item = rawStorySubscriptions.items.first(where: { $0.peer.id == peerId }) {
+                    let wasHidden = self.rawStorySubscriptions != nil && self.orderedStorySubscriptions == nil
+                    self.rawStorySubscriptions = raw
+                    if let header {
+                        var items: [EngineStorySubscriptions.Item] = []
+                        if self.shouldFixStorySubscriptionOrder {
+                            for peerId in self.fixedStorySubscriptionOrder {
+                                if let item = header.items.first(where: { $0.peer.id == peerId }) {
+                                    items.append(item)
+                                }
+                            }
+                        }
+                        for item in header.items {
+                            if !items.contains(where: { $0.peer.id == item.peer.id }) {
                                 items.append(item)
                             }
                         }
+                        self.orderedStorySubscriptions = EngineStorySubscriptions(
+                            accountItem: header.accountItem,
+                            items: items,
+                            hasMoreToken: header.hasMoreToken
+                        )
+                        self.fixedStorySubscriptionOrder = items.map(\.peer.id)
+                    } else {
+                        guard !wasHidden else { return }
+                        self.storyTooltip?.dismiss()
+                        self.shouldFixStorySubscriptionOrder = false
+                        self.fixedStorySubscriptionOrder = []
+                        self.orderedStorySubscriptions = nil
                     }
-                    for item in rawStorySubscriptions.items {
-                        if !items.contains(where: { $0.peer.id == item.peer.id }) {
-                            items.append(item)
-                        }
-                    }
-                    self.orderedStorySubscriptions = EngineStorySubscriptions(
-                        accountItem: rawStorySubscriptions.accountItem,
-                        items: items,
-                        hasMoreToken: rawStorySubscriptions.hasMoreToken
-                    )
-                    self.fixedStorySubscriptionOrder = items.map(\.peer.id)
                     
                     let transition: ContainedViewLayoutTransition
                     if self.didAppear {
@@ -2097,11 +2118,12 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                     self.requestLayout(transition: transition)
                     self.chatListDisplayNode.temporaryContentOffsetChangeTransition = nil
                     
-                    if !shouldDisplayStoriesInChatListHeader(storySubscriptions: rawStorySubscriptions, isHidden: self.location == .chatList(groupId: .archive)) {
-                        self.chatListDisplayNode.scrollToTopIfStoriesAreExpanded()
+                    if header == nil || !shouldDisplayStoriesInChatListHeader(storySubscriptions: raw, isHidden: self.location == .chatList(groupId: .archive)) {
+                        self.chatListDisplayNode.scrollToTopIfStoriesAreExpanded(hidden: header == nil)
                     }
                     
                     self.storiesReady.set(.single(true))
+                    guard header != nil else { return }
                     
                     Queue.mainQueue().after(1.0, { [weak self] in
                         guard let self else {
@@ -2199,7 +2221,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                     return
                 }
                 
-                if let navigationBarView = self.chatListDisplayNode.navigationBarView.view as? ChatListNavigationBar.View, !navigationBarView.storiesUnlocked, !self.displayedStoriesTooltip {
+                if self.orderedStorySubscriptions != nil, let navigationBarView = self.chatListDisplayNode.navigationBarView.view as? ChatListNavigationBar.View, !navigationBarView.storiesUnlocked, !self.displayedStoriesTooltip {
                     if let storyPeerListView = self.chatListHeaderView()?.storyPeerListView(), let (anchorView, anchorRect) = storyPeerListView.anchorForTooltip() {
                         self.displayedStoriesTooltip = true
                         
@@ -2258,11 +2280,6 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
         node?.reportsListViews = true
     }
     
-    override public func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        JerkgramPerformanceDiagnostics.shared.setVisibleRoute("chatList", owner: self)
-    }
-
     override public func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         if case .chatList(.root) = self.location, !self.previewing, !self.isSideList {
@@ -2282,7 +2299,6 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
         // The server's top icons follow the forum's topics (cached there for up to five minutes): fetched again on
         // every open of the side list.
         self.updateSideListTopicIcons()
-        JerkgramPerformanceDiagnostics.shared.setVisibleRoute("chatList", owner: self)
                 
         if self.powerSavingMonitoringDisposable == nil {
             self.powerSavingMonitoringDisposable = (self.context.sharedContext.automaticMediaDownloadSettings
@@ -2766,7 +2782,6 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
         super.viewWillDisappear(animated)
         self.isOnScreenForListViews = false
         self.updateListViewsNode()
-        JerkgramPerformanceDiagnostics.shared.clearVisibleRoute(owner: self)
         
         self.chatListDisplayNode.mainContainerNode.updateEnableAdjacentFilterLoading(false)
         
@@ -2882,6 +2897,14 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
     }
     
     private weak var storyCameraTooltip: TooltipScreen?
+    // The camera must still offer to resume a live stream when the strip has no avatar.
+    var hasLiveStoryStream: Bool {
+        if self.orderedStorySubscriptions == nil, case .chatList(.root) = self.location {
+            return self.rawStorySubscriptions?.accountItem?.hasLiveItems == true
+        }
+        return self.chatListHeaderView()?.storyPeerListView()?.isLiveStreaming == true
+    }
+
     fileprivate func openStoryCamera(fromList: Bool, gesturePullOffset: CGFloat? = nil, sourceView: UIView? = nil) {
         guard !self.context.isFrozen else {
             let controller = self.context.sharedContext.makeAccountFreezeInfoScreen(context: self.context)
@@ -2893,11 +2916,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
         var premiumNeeded = false
         var hasActiveCall = false
         var hasActiveGroupCall = false
-        var hasLiveStream = false
-        
-        if let componentView = self.chatListHeaderView(), let storyPeerListView = componentView.storyPeerListView(), storyPeerListView.isLiveStreaming {
-            hasLiveStream = true
-        }
+        let hasLiveStream = self.hasLiveStoryStream
         
         let storiesCountLimit = self.context.userLimits.maxExpiringStoriesCount
         var storiesCount = 0
@@ -3078,13 +3097,6 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
     }
     
     override public func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
-        let jgLayoutStarted = JerkgramPerformanceDiagnostics.shared.isRecording ? ProcessInfo.processInfo.systemUptime : nil
-        defer {
-            if let jgLayoutStarted {
-                JerkgramPerformanceDiagnostics.shared.measure("chatList.layout", milliseconds: (ProcessInfo.processInfo.systemUptime - jgLayoutStarted) * 1000, startedAt: jgLayoutStarted, owner: 0)
-            }
-        }
-
         super.containerLayoutUpdated(layout, transition: transition)
         
         let wasInVoiceOver = self.validLayout?.inVoiceOver ?? false
@@ -3099,14 +3111,14 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
         
         if case .chatList = self.location, let componentView = self.chatListHeaderView() {
             componentView.storyComposeAction = { [weak self] offset in
-                guard let self else {
+                guard let self, self.orderedStorySubscriptions != nil else {
                     return
                 }
                 self.openStoryCamera(fromList: true, gesturePullOffset: offset)
             }
             
             componentView.storyPeerAction = { [weak self] peer in
-                guard let self else {
+                guard let self, self.orderedStorySubscriptions != nil else {
                     return
                 }
                 
@@ -3135,7 +3147,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             }
             
             componentView.storyContextPeerAction = { [weak self] sourceNode, gesture, peer in
-                guard let self else {
+                guard let self, self.orderedStorySubscriptions != nil else {
                     return
                 }
                 
@@ -3564,8 +3576,6 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
         }
     }
     
-    private var jerkgramFilterSnapshot: JerkgramChatListFilterSnapshot?
-    private var jerkgramReorderProposal: JerkgramChatListFilterProposal?
     private var skipTabContainerUpdate = false
     fileprivate func reorderingDonePressed() -> Bool {
         guard let defaultFilters = self.tabContainerData else {
@@ -3595,9 +3605,6 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             }
         }
         
-        if let snapshot = self.jerkgramFilterSnapshot, self.jerkgramReorderProposal != nil, let ids = reorderedFilterIdsValue {
-            reorderedFilterIdsValue = snapshot.normalizedOrder(ids)
-        }
         if let reorderedFilterIdsValue, let tabContainerData = self.tabContainerData {
             var entries: [ChatListFilterTabEntry] = []
             for id in reorderedFilterIdsValue {
@@ -3618,7 +3625,6 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             guard let strongSelf = self else {
                 return
             }
-            strongSelf.jerkgramReorderProposal = nil
             strongSelf.skipTabContainerUpdate = false
             strongSelf.chatListDisplayNode.isReorderingFilters = false
             strongSelf.isReorderingTabsValue.set(false)
@@ -3631,12 +3637,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                 strongSelf.updateLayout(layout: layout, transition: .animated(duration: 0.2, curve: .easeInOut))
             }
         }
-        if let reorderedFilterIds = reorderedFilterIdsValue, let proposal = self.jerkgramReorderProposal {
-            let _ = (self.context.engine.peers.updateJerkgramChatListFilterOrder(ids: reorderedFilterIds, proposal: proposal)
-            |> deliverOnMainQueue).startStandalone(completed: { [weak self] in
-                self?.reloadFilters(firstUpdate: completion)
-            })
-        } else if let reorderedFilterIds = reorderedFilterIdsValue {
+        if let reorderedFilterIds = reorderedFilterIdsValue {
             let _ = (self.context.engine.peers.updateChatListFiltersInteractively { stateFilters in
                 var updatedFilters: [ChatListFilter] = []
                 for id in reorderedFilterIds {
@@ -3969,26 +3970,28 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
     
     private var initializedFilters = false
     private func reloadFilters(firstUpdate: (() -> Void)? = nil) {
-        let filterItems = jerkgramChatListFilterItems(context: self.context)
+        let filterItems = chatListFilterItems(context: self.context)
         var notifiedFirstUpdate = false
-        self.filterDisposable.set((filterItems
-        |> deliverOnMainQueue).startStrict(next: { [weak self] snapshot, countAndFilterItems in
+        self.filterDisposable.set((combineLatest(queue: .mainQueue(),
+            filterItems,
+            self.context.account.postbox.peerView(id: self.context.account.peerId),
+            self.context.engine.data.get(TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false))
+        )
+        |> deliverOnMainQueue).startStrict(next: { [weak self] countAndFilterItems, peerView, limits in
             guard let strongSelf = self else {
                 return
             }
             
-            strongSelf.jerkgramFilterSnapshot = snapshot
-            let isPremium = snapshot.isPremium
-            let limits = snapshot.limits
+            let isPremium = peerView.peers[peerView.peerId]?.isPremium
             strongSelf.isPremium = isPremium ?? false
             
-            let (items, filtersLimit) = jerkgramChatFolderTabs(countAndFilterItems.1, cloudLimit: isPremium == false ? limits.maxFoldersCount : nil)
+            let (items, filtersLimit) = personalFolderTabs(countAndFilterItems.1, cloudLimit: isPremium == false ? limits.maxFoldersCount : nil)
             var filterItems: [ChatListFilterTabEntry] = []
             
             for (filter, unreadCount, hasUnmutedUnread) in items {
                 switch filter {
                     case .allChats:
-                        if let isPremium = isPremium, !isPremium && !snapshot.localActive && filterItems.count > 0 {
+                        if let isPremium = isPremium, !isPremium && filterItems.count > 0 {
                             filterItems.insert(.all(unreadCount: 0), at: 0)
                         } else {
                             filterItems.append(.all(unreadCount: 0))
@@ -4015,15 +4018,9 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             
             var selectedEntryId = !strongSelf.initializedFilters ? firstItemEntryId : strongSelf.chatListDisplayNode.mainContainerNode.currentItemFilter
             var resetCurrentEntry = false
-            if snapshot.localActive, case let .filter(id) = selectedEntryId, !snapshot.allowedIds.contains(id) {
-                selectedEntryId = .all
-                resetCurrentEntry = true
-            }
             if !resolvedItems.contains(where: { $0.id == selectedEntryId }) {
                 resetCurrentEntry = true
-                if snapshot.localActive {
-                    selectedEntryId = .all
-                } else if let tabContainerData = strongSelf.tabContainerData {
+                if let tabContainerData = strongSelf.tabContainerData {
                     var found = false
                     if let index = tabContainerData.0.firstIndex(where: { $0.id == selectedEntryId }) {
                         for i in (0 ..< index).reversed() {
@@ -4048,7 +4045,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                 switch item.0 {
                     case .allChats:
                         hasAllChats = true
-                        if let isPremium = isPremium, !isPremium && !snapshot.localActive && availableFilters.count > 0 {
+                        if let isPremium = isPremium, !isPremium && availableFilters.count > 0 {
                             availableFilters.insert(.all, at: 0)
                         } else {
                             availableFilters.append(.all)
@@ -4064,7 +4061,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             
             if isPremium == nil && items.isEmpty {
                 strongSelf.mainReady.set(strongSelf.chatListDisplayNode.mainContainerNode.currentItemNode.ready)
-            } else if !strongSelf.initializedFilters && snapshot.startupReady {
+            } else if !strongSelf.initializedFilters {
                 if selectedEntryId != strongSelf.chatListDisplayNode.mainContainerNode.currentItemFilter {
                     strongSelf.chatListDisplayNode.mainContainerNode.switchToFilter(id: selectedEntryId, animated: false, completion: { [weak self] in
                         if let strongSelf = self {
@@ -4169,7 +4166,8 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
         }
     }
     
-    private func shareFolder(filterId: Int32, data: ChatListFilterData, title: ChatFolderTitle) {
+    private func shareFolder(_ filter: ChatListFilter) {
+        guard case let .filter(filterId, title, _, data) = filter else { return }
         let presentationData = self.presentationData
         let progressSignal = Signal<Never, NoError> { [weak self] subscriber in
             let controller = OverlayStatusController(theme: presentationData.theme, type: .loading(cancelled: nil))
@@ -4184,7 +4182,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
         |> delay(0.8, queue: Queue.mainQueue())
         let progressDisposable = progressSignal.start()
         
-        let signal: Signal<[ExportedChatFolderLink]?, NoError> = self.context.engine.peers.getExportedChatFolderLinks(id: filterId)
+        let signal = chatListFolderLinksForSharing(context: self.context, folder: filter)
         |> afterDisposed {
             Queue.mainQueue().async {
                 progressDisposable.dispose()
@@ -4196,7 +4194,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                 return
             }
             
-            if links == nil || links?.count == 0 {
+            if links.isEmpty {
                 openCreateChatListFolderLink(context: self.context, folderId: filterId, checkIfExists: false, title: title, peerIds: data.includePeers.peers, pushController: { [weak self] c in
                     self?.push(c)
                 }, presentController: { [weak self] c in
@@ -4209,7 +4207,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             } else {
                 let previewScreen = ChatFolderLinkPreviewScreen(
                     context: self.context,
-                    subject: .linkList(folderId: filterId, initialLinks: links ?? []),
+                    subject: .linkList(folderId: filterId, initialLinks: links),
                     contents: ChatFolderLinkContents(
                         localFilterId: filterId,
                         title: title,
@@ -4435,7 +4433,8 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
         }
         
         let storyContent = StoryContentContextImpl(context: self.context, isHidden: self.location == .chatList(groupId: .archive), focusedPeerId: peerId, singlePeer: false, fixedOrder: self.fixedStorySubscriptionOrder)
-        let _ = (storyContent.state
+        let opening = StoryViewerOpening(context: self.context, content: storyContent)
+        let _ = (opening.state
         |> take(1)
         |> deliverOnMainQueue).startStandalone(next: { [weak self] storyContentState in
             guard let self else {
@@ -4464,8 +4463,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             }
             
             let storyContainerScreen = StoryContainerScreen(
-                context: self.context,
-                content: storyContent,
+                opening: opening,
                 transitionIn: transitionIn,
                 transitionOut: { [weak self] peerId, _ in
                     guard let self else {
@@ -4500,7 +4498,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
     }
     
     func askForFilterRemoval(id: Int32) {
-        let apply: () -> Void = { [weak self] in
+        let apply: (ChatListFilter) -> Void = { [weak self] confirmed in
             guard let strongSelf = self else {
                 return
             }
@@ -4517,7 +4515,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                 }
                 
                 let _ = (strongSelf.context.engine.peers.updateChatListFiltersInteractively { filters in
-                    return filters.filter({ $0.id != id })
+                    return filters.filter { confirmed.isPersonalFolder ? $0 != confirmed : $0.id != id }
                 }).startStandalone()
             }
             
@@ -4583,7 +4581,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                             }
                         }
                         if filteredPeers.isEmpty {
-                            apply()
+                            apply(filter)
                         } else {
                             let previewScreen = ChatFolderLinkPreviewScreen(
                                 context: self.context,
@@ -4626,7 +4624,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                     TextAlertAction(type: .genericAction, title: self.presentationData.strings.Common_Cancel, action: {
                     }),
                     TextAlertAction(type: .destructiveAction, title: self.presentationData.strings.ChatList_RemoveFolderAction, action: {
-                        apply()
+                        apply(filter)
                     })
                 ])
                 self.present(alertController, in: .window(.root))
@@ -5696,6 +5694,11 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                                         clearActions.append(AlertScreen.Action(title: strongSelf.presentationData.strings.ChatList_DeleteForEveryone(mainPeer.compactDisplayTitle).string, type: .destructive, action: {
                                             beginClear(.forEveryone)
                                         }))
+                                        if let retained = retainedConversationAction(context: strongSelf.context, peer: chatPeer, peerName: mainPeer.compactDisplayTitle, present: { [weak self] screen in
+                                            self?.present(screen, in: .window(.root))
+                                        }, finish: {}) {
+                                            clearActions.append(retained)
+                                        }
                                     }
                                     clearActions.append(AlertScreen.Action(title: strongSelf.presentationData.strings.Common_Cancel))
                                     
@@ -6090,6 +6093,11 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                         })
                     ], parseMarkdown: true), in: .window(.root))
                 }))
+                if let action = retainedConversationAction(context: self.context, peer: chatPeer, peerName: mainPeer.compactDisplayTitle, present: { [weak self] screen in
+                    self?.present(screen, in: .window(.root))
+                }, finish: { completion(false) }) {
+                    actions.append(action)
+                }
             }
             actions.append(.init(title: self.presentationData.strings.Common_Cancel))
             
@@ -7750,7 +7758,7 @@ private final class ChatListLocationContext {
                                 return
                             }
                             
-                            if let componentView = parentController.chatListHeaderView(), let storyPeerListView = componentView.storyPeerListView(), storyPeerListView.isLiveStreaming {
+                            if parentController.hasLiveStoryStream {
                                 parentController.displayContinueLiveStream()
                             } else {
                                 parentController.openStoryCamera(fromList: false, sourceView: sourceView)

@@ -129,4 +129,21 @@ final class ChatListV2ScrollRulesTests: XCTestCase {
         XCTAssertFalse(pull.storiesVanished(offset: .none))
         XCTAssertEqual(pull.inset, ChatListV2HeaderMetrics.storiesHeight)
     }
+
+    func testHidingStoriesClearsPullEvenAtFoldAndKeepsArchiveReachable() {
+        for offset in [ChatListV2ScrollOffset.known(-96), .known(-2), .known(0), .known(4), .known(54), .unknown, .none] {
+            var pull = ChatListV2StoriesPull()
+            pull.expand(storiesShown: true)
+            let scrollToTop = pull.storiesVanished(offset: offset, hidden: true)
+            XCTAssertEqual(scrollToTop, offset == .known(-96) || offset == .known(-2))
+            XCTAssertEqual(pull, ChatListV2StoriesPull())
+            pull.dragBegan(storiesShown: false)
+            pull.offsetChanged(.known(-100), isTracking: true, storiesShown: false)
+            pull.expand(storiesShown: false)
+            XCTAssertEqual(pull, ChatListV2StoriesPull())
+            XCTAssertNil(chatListV2SnapTarget(offset: .known(-40), storiesInset: pull.inset, storiesUnlocked: true))
+            pull.offsetChanged(.known(-2), isTracking: true, storiesShown: true)
+            XCTAssertEqual(pull.inset, ChatListV2HeaderMetrics.storiesHeight)
+        }
+    }
 }

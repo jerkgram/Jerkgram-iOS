@@ -361,33 +361,9 @@ public struct PresentationResourcesItemList {
         })
     }
     
-    private static let ghostBaseGlassCornerSuppressionKey =
-        "jerkgram.PresentationResourcesItemList.SuppressGlassCornerFiller"
-
-    public static func withGhostBaseGlassCornerFillerSuppressed<T>(
-        _ body: () -> T
-    ) -> T {
-        let dictionary = Thread.current.threadDictionary
-        let key = self.ghostBaseGlassCornerSuppressionKey
-        let previous = dictionary[key]
-        dictionary[key] = true
-        defer {
-            if let previous {
-                dictionary[key] = previous
-            } else {
-                dictionary.removeObject(forKey: key)
-            }
-        }
-        return body()
-    }
-
     public static func cornersImage(_ theme: PresentationTheme, top: Bool, bottom: Bool, glass: Bool = false) -> UIImage? {
-        if glass,
-           (Thread.current.threadDictionary[self.ghostBaseGlassCornerSuppressionKey] as? Bool) == true {
-            return nil
-        }
         if !top && !bottom {
-            return theme.list.blocksBackgroundColor.cgColor.alpha == 0.0 ? JerkgramListCornerSpec.middleImage : nil
+            return theme.jerkgramTranslucentList ? JerkgramListCornerSpec.middleImage : nil
         }
         let key: PresentationResourceKey
         if top && bottom {
@@ -420,7 +396,7 @@ public struct PresentationResourcesItemList {
                 context.addPath(path.cgPath)
                 context.fillPath()
             })?.stretchableImage(withLeftCapWidth: 28, topCapHeight: 28)
-            if let image, theme.list.blocksBackgroundColor.cgColor.alpha == 0.0 {
+            if let image, theme.jerkgramTranslucentList {
                 objc_setAssociatedObject(image, &jerkgramCornerImageKey, JerkgramListCornerSpec(top: top, bottom: bottom, radius: glass ? 26.0 : 11.0), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
             }
             return image
@@ -446,15 +422,18 @@ public struct PresentationResourcesItemList {
             }
             return
         }
-        guard node.layer.mask == nil || node.layer.mask === previous?.layer else { return }
+        guard node.layer.mask == nil || node.layer.mask === previous?.layer else {
+            previous?.imageNode?.isHidden = false
+            objc_setAssociatedObject(node, &jerkgramCornerLayerKey, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            return
+        }
         let owned = previous ?? JerkgramListCornerLayer()
         let rect = imageNode.frame
         guard rect.width > 0.0, rect.height > 0.0 else { return }
         var corners: UIRectCorner = []
         if spec.top { corners.formUnion([.topLeft, .topRight]) }
         if spec.bottom { corners.formUnion([.bottomLeft, .bottomRight]) }
-        let key = "\(rect):\(node.bounds):\(spec.top):\(spec.bottom):\(spec.radius)"
-        if owned.geometry != key {
+        if owned.rect != rect || owned.bounds != node.bounds || owned.spec !== spec {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             owned.layer.frame = node.bounds
@@ -462,8 +441,11 @@ public struct PresentationResourcesItemList {
             owned.layer.path = UIBezierPath(roundedRect: localRect, byRoundingCorners: corners, cornerRadii: CGSize(width: spec.radius, height: spec.radius)).cgPath
             owned.layer.fillColor = UIColor.black.cgColor
             CATransaction.commit()
-            owned.geometry = key
+            owned.rect = rect
+            owned.bounds = node.bounds
+            owned.spec = spec
         }
+        if owned.imageNode !== imageNode { owned.imageNode?.isHidden = false }
         owned.imageNode = imageNode
         imageNode.isHidden = true
         node.layer.mask = owned.layer
@@ -597,5 +579,7 @@ private final class JerkgramListCornerSpec {
 private final class JerkgramListCornerLayer {
     let layer = CAShapeLayer()
     weak var imageNode: ASImageNode?
-    var geometry = ""
+    var rect = CGRect.null
+    var bounds = CGRect.null
+    var spec: JerkgramListCornerSpec?
 }

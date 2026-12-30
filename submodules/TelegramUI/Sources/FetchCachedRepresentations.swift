@@ -128,36 +128,16 @@ public func fetchCachedResourceRepresentation(account: Account, resource: MediaR
             return fetchCachedBlurredWallpaperRepresentation(resource: resource, resourceData: data, representation: representation)
         }
     } else if let representation = representation as? CachedAlbumArtworkRepresentation {
-        return TelegramEngine(account: account).resources.data(resource: EngineMediaResource(resource), waitUntilFetchStatus: false)
-        |> mapToSignal { data -> Signal<CachedMediaResourceRepresentationResult, NoError> in
-            if data.isComplete, let fileData = try? Data(contentsOf: URL(fileURLWithPath: data.path)) {
-                return fetchCachedAlbumArtworkRepresentation(resource: resource, data: fileData, representation: representation)
-                |> `catch` { _ -> Signal<CachedMediaResourceRepresentationResult, NoError> in
-                    return .complete()
-                }
-            } else if let size = resource.size {
-                return TelegramEngine(account: account).resources.rangeData(resource: EngineMediaResource(resource), size: size, range: 0 ..< min(size, 256 * 1024))
-                |> mapToSignal { result -> Signal<CachedMediaResourceRepresentationResult, NoError> in
-                    let (data, _) = result
-                    return fetchCachedAlbumArtworkRepresentation(resource: resource, data: data, representation: representation)
-                    |> `catch` { error -> Signal<CachedMediaResourceRepresentationResult, NoError> in
-                        switch error {
-                            case let .moreDataNeeded(targetSize):
-                                return TelegramEngine(account: account).resources.rangeData(resource: EngineMediaResource(resource), size: size, range: 0 ..< min(size, Int64(targetSize)))
-                                |> mapToSignal { result ->
-                                    Signal<CachedMediaResourceRepresentationResult, NoError> in
-                                    let (data, _) = result
-                                    return fetchCachedAlbumArtworkRepresentation(resource: resource, data: data, representation: representation)
-                                    |> `catch` { error -> Signal<CachedMediaResourceRepresentationResult, NoError> in
-                                        return .complete()
-                                    }
-                                }
-                        }
-                    }
-                }
-            } else {
-                return .complete()
-            }
+        let resources = TelegramEngine(account: account).resources
+        let media = EngineMediaResource(resource)
+        return resources.data(resource: media, waitUntilFetchStatus: false)
+        |> mapToSignal { data -> Signal<Data, NoError> in
+            return cachedAlbumArtworkBytes(data: data, declaredSize: resource.size, rangeData: { size, range in
+                resources.rangeData(resource: media, size: size, range: range)
+            })
+        }
+        |> mapToSignal { artwork in
+            fetchCachedAlbumArtworkRepresentation(data: artwork, representation: representation)
         }
     } else if let representation = representation as? CachedAnimatedStickerRepresentation {
         return account.postbox.mediaBox.resourceData(resource, option: .complete(waitUntilFetchStatus: false))
@@ -551,43 +531,97 @@ public enum FetchAlbumArtworkError {
     case moreDataNeeded(Int)
 }
 
-private func fetchCachedAlbumArtworkRepresentation(resource: MediaResource, data: Data, representation: CachedAlbumArtworkRepresentation) -> Signal<CachedMediaResourceRepresentationResult, FetchAlbumArtworkError> {
-    return Signal({ subscriber in
-        let result = readAlbumArtworkData(data)
-        switch result {
-            case let .artworkData(data):
-                // The cover comes from the sender's file: its dimensions are checked before decoding and the bitmap
-                // stays bounded whatever its aspect ratio.
-                let colorImage: UIImage?
-                if let targetSize = representation.size {
-                    colorImage = generateUntrustedImageAspectFilled(data, size: targetSize)
-                } else if let image = decodeUntrustedImage(data, fillingPixelSize: nil) {
-                    colorImage = UIImage(cgImage: image)
-                } else {
-                    colorImage = nil
-                }
-                if let colorImage, let colorCGImage = colorImage.cgImage {
-                    let path = NSTemporaryDirectory() + "\(Int64.random(in: Int64.min ... Int64.max))"
-                    let url = URL(fileURLWithPath: path)
-                    
-                    if let colorDestination = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
-                        CGImageDestinationSetProperties(colorDestination, NSDictionary() as CFDictionary)
-                        
-                        let colorQuality: Float = 0.5
-                        
-                        let options = NSMutableDictionary()
-                        options.setObject(colorQuality as NSNumber, forKey: kCGImageDestinationLossyCompressionQuality as NSString)
-                        
-                        CGImageDestinationAddImage(colorDestination, colorCGImage, options as CFDictionary)
-                        if CGImageDestinationFinalize(colorDestination) {
-                            subscriber.putNext(.temporaryPath(path))
-                        }
+/// Parse only a bounded prefix. Do not retain or export a plaintext copy of
+/// the entire track. The same plan applies to MediaBox readers and partials.
+private func cachedAlbumArtworkBytes(
+    data: EngineMediaResource.ResourceData,
+    declaredSize: Int64?,
+    rangeData: @escaping (Int64, Range<Int64>) -> Signal<(Data, Bool), NoError>
+) -> Signal<Data, NoError> {
+    let size = data.isComplete ? data.availableSize : (declaredSize ?? 0)
+    guard let plan = ID3ArtworkReadPlan(size: size, declaredSize: declaredSize) else { return .complete() }
+    let queue = Queue.concurrentDefaultQueue()
+    return deferred {
+        let cancelled = Atomic(value: false)
+        return deferred { () -> Signal<Data, NoError> in
+            guard !cancelled.with({ $0 }) else { return .complete() }
+            let reader = data.isComplete ? data.reader() : nil
+            guard !data.isComplete || reader?.contentSize == size else { return .complete() }
+
+            func read(_ range: Range<Int64>, then consume: @escaping (Data) -> Signal<Data, NoError>) -> Signal<Data, NoError> {
+                guard !cancelled.with({ $0 }) else { return .complete() }
+                if let reader {
+                    var bytes = Data(count: range.count)
+                    let actual = bytes.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) -> Int in
+                        guard let base = buffer.baseAddress else { return 0 }
+                        return reader.read(base, count: buffer.count, at: range.lowerBound)
                     }
+                    guard actual == range.count, !cancelled.with({ $0 }) else { return .complete() }
+                    return consume(bytes)
                 }
-            case let .moreDataNeeded(size):
-                subscriber.putError(.moreDataNeeded(size))
-            default:
-                break
+                return rangeData(size, range)
+                |> mapToSignal { part -> Signal<Data, NoError> in
+                    guard part.1, part.0.count == range.count else { return .complete() }
+                    // MediaBox delivers partial ranges on its data queue.
+                    return deferred {
+                        cancelled.with({ $0 }) ? Signal<Data, NoError>.complete() : consume(part.0)
+                    } |> runOn(queue)
+                }
+            }
+
+            return read(plan.first) { prefix in
+                switch readAlbumArtworkData(prefix, fileSize: size) {
+                case let .artworkData(bytes):
+                    return .single(bytes)
+                case let .moreDataNeeded(required):
+                    guard let rest = plan.remainder(required: required) else { return .complete() }
+                    return read(rest) { tail in
+                        var tag = prefix.startIndex == 0 ? prefix : Data(prefix)
+                        tag.reserveCapacity(required)
+                        tag.append(tail)
+                        guard !cancelled.with({ $0 }),
+                              case let .artworkData(bytes) = readAlbumArtworkData(tag, fileSize: size) else { return .complete() }
+                        return .single(bytes)
+                    }
+                case .notFound:
+                    return .complete()
+                }
+            }
+        }
+        |> runOn(queue)
+        |> afterDisposed { _ = cancelled.swap(true) }
+    }
+}
+
+private func fetchCachedAlbumArtworkRepresentation(data: Data, representation: CachedAlbumArtworkRepresentation) -> Signal<CachedMediaResourceRepresentationResult, NoError> {
+    return Signal({ subscriber in
+        // The cover comes from the sender's file: its dimensions are checked before decoding and the bitmap
+        // stays bounded whatever its aspect ratio.
+        let colorImage: UIImage?
+        if let targetSize = representation.size {
+            colorImage = generateUntrustedImageAspectFilled(data, size: targetSize)
+        } else if let image = decodeUntrustedImage(data, fillingPixelSize: nil) {
+            colorImage = UIImage(cgImage: image)
+        } else {
+            colorImage = nil
+        }
+        if let colorImage, let colorCGImage = colorImage.cgImage {
+            let path = NSTemporaryDirectory() + "\(Int64.random(in: Int64.min ... Int64.max))"
+            let url = URL(fileURLWithPath: path)
+
+            if let colorDestination = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
+                CGImageDestinationSetProperties(colorDestination, NSDictionary() as CFDictionary)
+
+                let colorQuality: Float = 0.5
+
+                let options = NSMutableDictionary()
+                options.setObject(colorQuality as NSNumber, forKey: kCGImageDestinationLossyCompressionQuality as NSString)
+
+                CGImageDestinationAddImage(colorDestination, colorCGImage, options as CFDictionary)
+                if CGImageDestinationFinalize(colorDestination) {
+                    subscriber.putNext(.temporaryPath(path))
+                }
+            }
         }
         subscriber.putCompletion()
         return EmptyDisposable

@@ -15,8 +15,8 @@ struct ChatMediaSendCaption {
     let bubbleUpEmojiOrStickersets: [EngineItemCollectionId]
 }
 
-func chatMediaSendCaption(_ caption: NSAttributedString?) -> ChatMediaSendCaption {
-    let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString()))
+func chatMediaSendCaption(_ caption: NSAttributedString?, parseMarkdown: Bool = true) -> ChatMediaSendCaption {
+    let text = trimChatInputText(convertMarkdownToAttributes(caption ?? NSAttributedString(), enabled: parseMarkdown))
     let entities = generateTextEntities(text.string, enabledTypes: .all, currentEntities: generateChatInputTextEntities(text))
 
     var bubbleUpEmojiOrStickersetsById: [Int64: EngineItemCollectionId] = [:]
@@ -357,7 +357,7 @@ func chatMediaSendBuildMessages(items: [ChatMediaSendItem], plan: [ChatMediaSend
     return chatMediaSendBuildMessagesReportingSkipped(items: items, plan: plan, forceHd: forceHd, storeResourceData: storeResourceData).messages
 }
 
-func chatMediaSendBuildMessagesReportingSkipped(items: [ChatMediaSendItem], plan: [ChatMediaSendPlannedItem], forceHd: Bool, storeResourceData: (EngineMediaResource.Id, Data) -> Void) -> (messages: [LegacyAssetPickerEnqueueMessage], skippedIndices: [Int]) {
+func chatMediaSendBuildMessagesReportingSkipped(items: [ChatMediaSendItem], plan: [ChatMediaSendPlannedItem], forceHd: Bool, parseMarkdown: Bool = true, storeResourceData: (EngineMediaResource.Id, Data) -> Void) -> (messages: [LegacyAssetPickerEnqueueMessage], skippedIndices: [Int]) {
     struct PaidMessage {
         var price: Int64
         var text: String
@@ -378,7 +378,7 @@ func chatMediaSendBuildMessagesReportingSkipped(items: [ChatMediaSendItem], plan
             skippedIndices.append(planned.index)
             continue
         }
-        let caption = chatMediaSendCaption(planned.caption)
+        let caption = chatMediaSendCaption(planned.caption, parseMarkdown: parseMarkdown)
 
         if let price = planned.price {
             if var current = paidMessage {

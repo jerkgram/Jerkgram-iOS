@@ -89,12 +89,12 @@ class UpdateInfoItem: ListViewItem, ItemListItem {
     }
 }
 
-private let titleFont = Font.bold(17.0)
-private let textFont = Font.regular(16.0)
-private let textBoldFont = Font.medium(16.0)
-private let textItalicFont = Font.italic(16.0)
-private let textBoldItalicFont = Font.semiboldItalic(16.0)
-private let textFixedFont = Font.regular(16.0)
+private var titleFont: UIFont { Font.bold(17.0) }
+private var textFont: UIFont { Font.regular(16.0) }
+private var textBoldFont: UIFont { Font.medium(16.0) }
+private var textItalicFont: UIFont { Font.italic(16.0) }
+private var textBoldItalicFont: UIFont { Font.semiboldItalic(16.0) }
+private var textFixedFont: UIFont { Font.regular(16.0) }
 
 class UpdateInfoItemNode: ListViewItemNode {
     private let backgroundNode: ASDisplayNode

@@ -1054,3 +1054,9 @@ final class CallListControllerNode: ASDisplayNode {
         self.controller?.updateNavigationEdgeEffectExtension(transition: transition)
     }
 }
+
+extension CallListControllerNode: JerkgramAmbientProviding {
+    var jerkgramAmbientPlane: JerkgramAmbientPlane? {
+        return .canvas(listNode.view)
+    }
+}

@@ -108,6 +108,82 @@ private func gallerySelectionItems(item: TGMediaSelectableItem, selectionContext
 enum LegacyMediaPickerGallerySource {
     case fetchResult(fetchResult: PHFetchResult<PHAsset>, index: Int, reversed: Bool)
     case selection(item: TGMediaSelectableItem)
+    case roundVideo(TGMediaAsset)
+}
+
+public func mediaPickerRoundVideoLabel(_ presentation: PresentationData) -> String {
+    return presentation.strings.jerkgram.languageCode == "ru" ? "Видеосообщение, до 60 секунд" : "Video message, up to 60 seconds"
+}
+
+// The modern gallery stays underneath the single-asset editor. Nothing from this
+// temporary context is written back on cancel, including crop, trim and paint.
+public final class MediaPickerRoundVideoDraft {
+    let item: TGMediaAsset
+    let editingContext: TGMediaEditingContext
+    let owner: TGMediaEditingContext
+    let uniqueId: String
+    let selectedIds: [String]
+
+    public init?(item: TGMediaAsset, owner: TGMediaEditingContext, uniqueId: String, selectedIds: [String], position: Double, trim: Range<Double>?) {
+        guard owner.jgRoundVideoAllowed, !owner.inhibitEditing, item.type == TGMediaAssetVideoType,
+              item.uniqueIdentifier == uniqueId, let asset = item.backingAsset, asset.localIdentifier == uniqueId,
+              asset.mediaType == .video, !asset.mediaSubtypes.contains(.photoLive) else {
+            return nil
+        }
+        let draft = TGMediaEditingContext()
+        guard TGMediaPickerGalleryVideoItemView.jgPrepareRoundDraft(draft, source: owner, item: item,
+            size: CGSize(width: CGFloat(asset.pixelWidth), height: CGFloat(asset.pixelHeight)),
+            duration: asset.duration, position: position, trimStart: trim?.lowerBound ?? 0, trimEnd: trim?.upperBound ?? 0) else {
+            return nil
+        }
+        draft.sendPaidMessageStars = owner.sendPaidMessageStars
+        self.item = item
+        self.editingContext = draft
+        self.owner = owner
+        self.uniqueId = uniqueId
+        self.selectedIds = selectedIds
+    }
+
+    var isValid: Bool {
+        guard self.owner.jgRoundVideoAllowed, !self.owner.inhibitEditing,
+              self.item.uniqueIdentifier == self.uniqueId, let asset = self.item.backingAsset,
+              asset.localIdentifier == self.uniqueId, asset.mediaType == .video,
+              let edit = self.editingContext.adjustments(for: self.item) as? TGVideoEditAdjustments,
+              edit.preset == TGMediaVideoConversionPresetVideoMessage, !edit.sendAsGif else {
+            return false
+        }
+        let crop = edit.cropRect
+        return crop.width >= 16 && crop.width == crop.height && crop.minX >= 0 && crop.minY >= 0
+            && crop.maxX <= CGFloat(asset.pixelWidth) && crop.maxY <= CGFloat(asset.pixelHeight)
+            && edit.trimStartValue >= 0 && edit.trimEndValue > edit.trimStartValue
+            && edit.trimEndValue - edit.trimStartValue <= 60.0 + 0.000001 && edit.trimEndValue <= asset.duration + 0.000001
+    }
+
+    public func present(context: AccountContext, recipient: String?, layout: ContainerViewLayout, present: @escaping (ViewController, Any?) -> Void, dismissed: @escaping (Bool) -> Void) -> TGModernGalleryController {
+        var sendRequested = false
+        var closing = false
+        var didFinish = false
+        return presentLegacyMediaPickerGallery(
+            context: context, peer: nil, threadTitle: recipient, chatLocation: nil, isScheduledMessages: false,
+            presentationData: context.sharedContext.currentPresentationData.with { $0 },
+            source: .roundVideo(self.item), immediateThumbnail: nil, selectionContext: nil, editingContext: self.editingContext,
+            asFile: false, hasSilentPosting: false, hasSchedule: false, hasTimer: false,
+            updateHiddenMedia: { _ in }, initialLayout: layout, transitionHostView: { nil }, transitionView: { _ in nil },
+            completed: { [weak self] item, _, _, close in
+                guard !closing, !didFinish else { return }
+                closing = true
+                if let self, let asset = item as? TGMediaAsset, asset === self.item {
+                    sendRequested = true
+                }
+                close()
+            }, presentSchedulePicker: { _, _ in }, presentTimerPicker: { _ in }, getCaptionPanelView: { nil },
+            present: present, finishedTransitionIn: {}, willTransitionOut: { closing = true }, dismissAll: {}, dismissed: {
+                guard !didFinish else { return }
+                didFinish = true
+                dismissed(sendRequested)
+            }
+        )
+    }
 }
 
 func presentLegacyMediaPickerGallery(
@@ -138,8 +214,12 @@ func presentLegacyMediaPickerGallery(
     finishedTransitionIn: @escaping () -> Void,
     willTransitionOut: @escaping () -> Void,
     dismissAll: @escaping () -> Void,
+    dismissed: (() -> Void)? = nil,
     editCover: @escaping (CGSize, @escaping (UIImage) -> Void) -> Void = { _, _ in }
 ) -> TGModernGalleryController {
+    if editingContext.jgRoundVideoAllowed {
+        editingContext.jgRoundVideoLabel = mediaPickerRoundVideoLabel(presentationData)
+    }
     let reminder = peer?.id == context.account.peerId
     let hasSilentPosting = hasSilentPosting && peer?.id != context.account.peerId
     var hasCoverButton = false
@@ -192,6 +272,12 @@ func presentLegacyMediaPickerGallery(
         (items, focusItem) = galleryFetchResultItems(fetchResult: fetchResult, index: index, reversed: reversed, selectionContext: selectionContext, editingContext: editingContext, stickersContext: paintStickersContext, immediateThumbnail: immediateThumbnail, asFile: asFile)
     case let .selection(item):
         (items, focusItem) = gallerySelectionItems(item: item, selectionContext: selectionContext, editingContext: editingContext, stickersContext: paintStickersContext, immediateThumbnail: immediateThumbnail)
+    case let .roundVideo(asset):
+        let video: TGMediaPickerGalleryVideoItem = TGMediaPickerGalleryVideoItem(asset: asset)
+        video.editingContext = editingContext
+        video.stickersContext = paintStickersContext
+        items = [video]
+        focusItem = video
     }
     
     let recipientName: String?
@@ -211,12 +297,12 @@ func presentLegacyMediaPickerGallery(
         focus: focusItem,
         selectionContext: selectionContext,
         editingContext: editingContext,
-        hasCaptions: true,
+        hasCaptions: !editingContext.jgRoundVideoDraft,
         allowCaptionEntities: true,
         hasTimer: hasTimer,
         onlyCrop: false,
         inhibitDocumentCaptions: false,
-        hasSelectionPanel: true,
+        hasSelectionPanel: !editingContext.jgRoundVideoDraft,
         hasCamera: false,
         recipientName: recipientName,
         isScheduledMessages: isScheduledMessages,
@@ -226,6 +312,7 @@ func presentLegacyMediaPickerGallery(
     model.stickersContext = paintStickersContext
     controller.model = model
     model.controller = controller
+    model.interfaceView.jgDefersSendDismissal = !editingContext.jgRoundVideoDraft
     model.willFinishEditingItem = { item, adjustments, representation, hasChanges in
         if hasChanges {
             editingContext.setAdjustments(adjustments, for: item)
@@ -301,15 +388,22 @@ func presentLegacyMediaPickerGallery(
     controller.completedTransitionOut = { [weak legacyController] in
         updateHiddenMedia(nil)
         legacyController?.dismiss()
+        if let dismissed {
+            // TGModernGalleryController can remove its wrapper in super.dismiss
+            // before this callback. Do not rely on a second UIKit dismissal.
+            Queue.mainQueue().async { dismissed() }
+        }
     }
 
-    model.interfaceView.donePressed = { [weak controller] item in
-        if let item = item as? TGMediaPickerGalleryItem {
-            completed(item.asset, false, nil, {
-                controller?.dismissWhenReady(animated: true)
-                dismissAll()
-            })
+    model.interfaceView.donePressed = { [weak controller, weak model] item in
+        guard let item = item as? TGMediaPickerGalleryItem else {
+            model?.interfaceView.jgAllowSendRetry()
+            return
         }
+        completed(item.asset, false, nil, {
+            controller?.dismissWhenReady(animated: true)
+            dismissAll()
+        })
     }
     if !isScheduledMessages && peer != nil {
         model.interfaceView.doneLongPressed = { [weak selectionContext, weak editingContext, weak legacyController, weak model, weak paintStickersContext] item, sourceView in
@@ -368,9 +462,8 @@ func presentLegacyMediaPickerGallery(
                         })
                     }
                     let sendSilently = { [weak model] in
-                        model?.interfaceView.onDismiss()
-                        
                         completed(item.asset, true, nil, {
+                            model?.interfaceView.onDismiss()
                             dismissImpl()
                         })
                     }

@@ -80,114 +80,8 @@ extension ReactionsMessageAttribute {
     }
 }
 
-
-// Filter only actors whose identity is reliably known. Unknown/anonymous
-// contributions are intentionally preserved. The original attribute is never
-// mutated, so disabling the feature restores stock state immediately.
-public func jerkgramFilteredMessageReactions(
-    accountPeerId: EnginePeer.Id,
-    message: Message,
-    attribute: ReactionsMessageAttribute?
-) -> ReactionsMessageAttribute? {
-    guard let attribute else {
-        return nil
-    }
-    guard JerkgramBlockedReactionPolicy.isGroupMessage(message) else {
-        return attribute
-    }
-    guard JerkgramBlockedReactionPolicy.hideBlockedReactions(accountPeerId: accountPeerId) else {
-        return attribute
-    }
-    let blockedPeerIds = JerkgramBlockedReactionPolicy.blockedPeerIds(accountPeerId: accountPeerId)
-    if blockedPeerIds.isEmpty {
-        return attribute
-    }
-
-    var reactions = attribute.reactions
-    var recentPeers: [ReactionsMessageAttribute.RecentPeer] = []
-    var removedPeerIds = Set<PeerId>()
-
-    for recentPeer in attribute.recentPeers {
-        let isOwn = recentPeer.isMy || recentPeer.peerId == accountPeerId
-        if !isOwn && blockedPeerIds.contains(recentPeer.peerId) {
-            removedPeerIds.insert(recentPeer.peerId)
-            if let index = reactions.firstIndex(where: { $0.value == recentPeer.value }) {
-                let current = reactions[index]
-                let minimumCount: Int32 = current.chosenOrder == nil ? 0 : 1
-                let updatedCount = max(minimumCount, current.count - 1)
-                if updatedCount == 0 {
-                    reactions.remove(at: index)
-                } else {
-                    reactions[index] = MessageReaction(
-                        value: current.value,
-                        count: updatedCount,
-                        chosenOrder: current.chosenOrder
-                    )
-                }
-            }
-        } else {
-            recentPeers.append(recentPeer)
-        }
-    }
-
-    // topPeers survives in cases where Telegram truncates recentPeers. A
-    // blocked top actor can be assigned safely only when one pill exists.
-    if reactions.count == 1 {
-        for item in attribute.topPeers {
-            guard let peerId = item.peerId,
-                  !item.isMy,
-                  !item.isAnonymous,
-                  blockedPeerIds.contains(peerId),
-                  !removedPeerIds.contains(peerId) else {
-                continue
-            }
-            let current = reactions[0]
-            let minimumCount: Int32 = current.chosenOrder == nil ? 0 : 1
-            let updatedCount = max(minimumCount, current.count - item.count)
-            if updatedCount == 0 {
-                reactions.removeAll()
-            } else {
-                reactions[0] = MessageReaction(value: current.value, count: updatedCount, chosenOrder: current.chosenOrder)
-            }
-            break
-        }
-    }
-
-    let topPeers = attribute.topPeers.filter { item in
-        if item.isMy || item.isAnonymous {
-            return true
-        }
-        guard let peerId = item.peerId else {
-            return true
-        }
-        return !blockedPeerIds.contains(peerId)
-    }
-
-    if reactions.isEmpty {
-        return nil
-    }
-    return ReactionsMessageAttribute(
-        canViewList: attribute.canViewList,
-        isTags: attribute.isTags,
-        reactions: reactions,
-        recentPeers: recentPeers,
-        topPeers: topPeers
-    )
-}
-
-public func jerkgramVisibleMessageReactions(
-    accountPeerId: EnginePeer.Id,
-    message: Message
-) -> ReactionsMessageAttribute? {
-    return jerkgramFilteredMessageReactions(
-        accountPeerId: accountPeerId,
-        message: message,
-        attribute: mergedMessageReactions(attributes: message.attributes, isTags: message.areReactionsTags(accountPeerId: accountPeerId))
-    )
-}
-
 public func mergedMessageReactionsAndPeers(accountPeerId: EnginePeer.Id, accountPeer: EnginePeer?, message: Message) -> (reactions: [MessageReaction], peers: [(MessageReaction.Reaction, EnginePeer)]) {
-    guard let attribute = jerkgramVisibleMessageReactions(accountPeerId: accountPeerId, message: message) else {
+    guard let attribute = mergedMessageReactions(attributes: message.attributes, isTags: message.areReactionsTags(accountPeerId: accountPeerId)) else {
         return ([], [])
     }
     
@@ -427,5 +321,67 @@ extension ReactionsMessageAttribute {
                 topPeers: topPeers
             )
         }
+    }
+}
+
+extension ReactionsMessageAttribute {
+    /// Presentation only. Never change the message stored in Postbox. A pending
+    /// choice can evict a recent actor or introduce a second kind of reaction.
+    /// Apply it once before deciding whether a top count can be attributed.
+    public static func groupPresentation(in attributes: inout [MessageAttribute], excluding hidden: Set<PeerId>, account: PeerId) -> ReactionsMessageAttribute? {
+        guard !hidden.isEmpty,
+              let current = attributes.last(where: { $0 is ReactionsMessageAttribute }) as? ReactionsMessageAttribute,
+              !current.isTags,
+              !current.recentPeers.isEmpty || !current.topPeers.isEmpty,
+              let merged = mergedMessageReactions(attributes: attributes, isTags: false) else {
+            return nil
+        }
+        let visible = merged.groupPresentation(excluding: hidden, account: account)
+        guard visible !== merged else { return nil }
+
+        // All the renderers use mergedMessageReactions on this temporary copy.
+        // Keeping pending attributes here would apply pending stars twice.
+        attributes.removeAll { $0 is ReactionsMessageAttribute || $0 is PendingReactionsMessageAttribute || $0 is PendingStarsReactionsMessageAttribute }
+        if !visible.reactions.isEmpty {
+            attributes.append(visible)
+        }
+        return visible
+    }
+
+    public func groupPresentation(excluding hidden: Set<PeerId>, account: PeerId) -> ReactionsMessageAttribute {
+        guard !hidden.isEmpty, !self.isTags else { return self }
+        var reactions = self.reactions
+        func subtract(_ count: Int32, at index: Int) {
+            guard count > 0 else { return }
+            let minimum: Int32 = reactions[index].chosenOrder == nil ? 0 : 1
+            if reactions[index].count <= count && minimum == 0 {
+                reactions.remove(at: index)
+            } else {
+                reactions[index].count = max(minimum, max(0, reactions[index].count) - count)
+            }
+        }
+
+        var removed = Set<PeerId>()
+        let recent = self.recentPeers.filter { peer in
+            guard !peer.isMy, peer.peerId != account, hidden.contains(peer.peerId) else { return true }
+            removed.insert(peer.peerId)
+            if let index = reactions.firstIndex(where: { $0.value == peer.value }) {
+                subtract(1, at: index)
+            }
+            return false
+        }
+        // Build203 considers just the first additional identified top actor
+        // when exactly one kind remains after the recent contributions.
+        var maySubtractTop = reactions.count == 1
+        let top = self.topPeers.filter { peer in
+            guard let id = peer.peerId, !peer.isMy, !peer.isAnonymous, id != account, hidden.contains(id) else { return true }
+            if maySubtractTop && !removed.contains(id) {
+                subtract(peer.count, at: 0)
+                maySubtractTop = false
+            }
+            return false
+        }
+        guard recent.count != self.recentPeers.count || top.count != self.topPeers.count else { return self }
+        return ReactionsMessageAttribute(canViewList: self.canViewList, isTags: false, reactions: reactions, recentPeers: recent, topPeers: top)
     }
 }

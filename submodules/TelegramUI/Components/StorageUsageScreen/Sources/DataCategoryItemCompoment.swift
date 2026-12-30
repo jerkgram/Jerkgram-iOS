@@ -17,6 +17,7 @@ import CheckNode
 private final class SubItemComponent: Component {
     let theme: PresentationTheme
     let strings: PresentationStrings
+    let decimalSeparator: String
     let isIncoming: Bool
     let value: Int64
     let hasNext: Bool
@@ -24,12 +25,14 @@ private final class SubItemComponent: Component {
     init(
         theme: PresentationTheme,
         strings: PresentationStrings,
+        decimalSeparator: String,
         isIncoming: Bool,
         value: Int64,
         hasNext: Bool
     ) {
         self.theme = theme
         self.strings = strings
+        self.decimalSeparator = decimalSeparator
         self.isIncoming = isIncoming
         self.value = value
         self.hasNext = hasNext
@@ -39,13 +42,13 @@ private final class SubItemComponent: Component {
         if lhs.theme !== rhs.theme {
             return false
         }
-        if lhs.strings !== rhs.strings {
+        if lhs.strings !== rhs.strings || lhs.decimalSeparator != rhs.decimalSeparator {
             return false
         }
         if lhs.isIncoming != rhs.isIncoming {
             return false
         }
-        if lhs.value != rhs.value {
+        if lhs.value != rhs.value || lhs.hasNext != rhs.hasNext {
             return false
         }
         return true
@@ -54,7 +57,6 @@ private final class SubItemComponent: Component {
     class View: UIView {
         private let iconView: UIImageView
         private let title = ComponentView<Empty>()
-        private let titleValue = ComponentView<Empty>()
         private let label = ComponentView<Empty>()
         private let separatorLayer: SimpleLayer
         
@@ -138,40 +140,20 @@ private final class SubItemComponent: Component {
             
             var availableWidth: CGFloat = availableSize.width - leftInset - rightInset
             
-            let fractionString: String = ""
-            /*if component.category.sizeFraction != 0.0 {
-                let fractionValue: Double = floor(component.category.sizeFraction * 100.0 * 10.0) / 10.0
-                if fractionValue < 0.1 {
-                    fractionString = "<0.1%"
-                } else if abs(Double(Int(fractionValue)) - fractionValue) < 0.001 {
-                    fractionString = "\(Int(fractionValue))%"
-                } else {
-                    fractionString = "\(fractionValue)%"
-                }
-            } else {
-                fractionString = ""
-            }*/
-            
+            let sizeString = dataSizeString(Int(component.value), formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: component.decimalSeparator))
             let labelSize = self.label.update(
                 transition: transition,
-                component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: dataSizeString(Int(component.value), formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: ".")), font: Font.regular(17.0), textColor: component.theme.list.itemSecondaryTextColor)))),
+                component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: sizeString, font: Font.regular(17.0), textColor: component.theme.list.itemSecondaryTextColor)))),
                 environment: {},
                 containerSize: CGSize(width: availableWidth, height: 100.0)
             )
-            availableWidth = max(1.0, availableWidth - labelSize.width - 1.0)
-            
-            let titleValueSize = self.titleValue.update(
-                transition: .immediate,
-                component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: fractionString, font: Font.regular(17.0), textColor: component.theme.list.itemSecondaryTextColor)))),
-                environment: {},
-                containerSize: CGSize(width: availableWidth, height: 100.0)
-            )
-            availableWidth = max(1.0, availableWidth - titleValueSize.width - 4.0)
-            
+            // Direction rows only show the byte count. Preserve the title-to-size gap.
+            availableWidth = max(1.0, availableWidth - labelSize.width - 5.0)
+
             // VoiceOver: one element, "Received" = the size.
             self.isAccessibilityElement = true
             self.accessibilityLabel = component.isIncoming ? component.strings.DataUsage_MediaDirectionIncoming : component.strings.DataUsage_MediaDirectionOutgoing
-            self.accessibilityValue = dataSizeString(Int(component.value), formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: "."))
+            self.accessibilityValue = sizeString
             self.accessibilityTraits = .staticText
             
             let titleSize = self.title.update(
@@ -184,8 +166,6 @@ private final class SubItemComponent: Component {
             let height: CGFloat = 52.0
             
             let titleFrame = CGRect(origin: CGPoint(x: leftInset, y: floor((height - titleSize.height) / 2.0)), size: titleSize)
-            let titleValueFrame = CGRect(origin: CGPoint(x: titleFrame.maxX + 4.0, y: floor((height - titleValueSize.height) / 2.0)), size: titleValueSize)
-            
             let labelFrame = CGRect(origin: CGPoint(x: availableSize.width - rightInset - labelSize.width, y: floor((height - labelSize.height) / 2.0)), size: labelSize)
             
             if let image = self.iconView.image {
@@ -198,18 +178,6 @@ private final class SubItemComponent: Component {
                     self.addSubview(titleView)
                 }
                 transition.setFrame(view: titleView, frame: titleFrame)
-            }
-            if let titleValueView = self.titleValue.view {
-                if titleValueView.superview == nil {
-                    titleValueView.isUserInteractionEnabled = false
-                    self.addSubview(titleValueView)
-                }
-                
-                if titleValueView.bounds.size != titleValueFrame.size {
-                    titleValueView.frame = titleValueFrame
-                } else {
-                    transition.setFrame(view: titleValueView, frame: titleValueFrame)
-                }
             }
             if let labelView = self.label.view {
                 if labelView.superview == nil {
@@ -244,6 +212,7 @@ private final class SubItemComponent: Component {
 final class DataCategoryItemComponent: Component {
     let theme: PresentationTheme
     let strings: PresentationStrings
+    let decimalSeparator: String
     let category: DataCategoriesComponent.CategoryData
     let isExpanded: Bool
     let hasNext: Bool
@@ -252,6 +221,7 @@ final class DataCategoryItemComponent: Component {
     init(
         theme: PresentationTheme,
         strings: PresentationStrings,
+        decimalSeparator: String,
         category: DataCategoriesComponent.CategoryData,
         isExpanded: Bool,
         hasNext: Bool,
@@ -259,6 +229,7 @@ final class DataCategoryItemComponent: Component {
     ) {
         self.theme = theme
         self.strings = strings
+        self.decimalSeparator = decimalSeparator
         self.category = category
         self.isExpanded = isExpanded
         self.hasNext = hasNext
@@ -269,7 +240,7 @@ final class DataCategoryItemComponent: Component {
         if lhs.theme !== rhs.theme {
             return false
         }
-        if lhs.strings !== rhs.strings {
+        if lhs.strings !== rhs.strings || lhs.decimalSeparator != rhs.decimalSeparator {
             return false
         }
         if lhs.category != rhs.category {
@@ -498,23 +469,11 @@ final class DataCategoryItemComponent: Component {
                 expandIconView.removeFromSuperview()
             }
             
-            let fractionString: String
-            if component.category.sizeFraction != 0.0 {
-                let fractionValue: Double = floor(component.category.sizeFraction * 100.0 * 10.0) / 10.0
-                if fractionValue < 0.1 {
-                    fractionString = "<0.1%"
-                } else if abs(Double(Int(fractionValue)) - fractionValue) < 0.001 {
-                    fractionString = "\(Int(fractionValue))%"
-                } else {
-                    fractionString = "\(fractionValue)%"
-                }
-            } else {
-                fractionString = ""
-            }
-            
+            let fractionString = StorageUsagePresentation.percentage(component.category.sizeFraction, decimalSeparator: component.decimalSeparator)
+            let sizeString = dataSizeString(Int(component.category.size), formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: component.decimalSeparator))
             let labelSize = self.label.update(
                 transition: transition,
-                component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: dataSizeString(Int(component.category.size), formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: ".")), font: Font.regular(17.0), textColor: component.theme.list.itemSecondaryTextColor)))),
+                component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: sizeString, font: Font.regular(17.0), textColor: component.theme.list.itemSecondaryTextColor)))),
                 environment: {},
                 containerSize: CGSize(width: availableWidth, height: 100.0)
             )
@@ -528,7 +487,7 @@ final class DataCategoryItemComponent: Component {
             )
             availableWidth = max(1.0, availableWidth - titleValueSize.width - 4.0)
             
-            self.accessibilityRowTexts = (fractionString.isEmpty ? component.category.title : "\(component.category.title), \(fractionString)", dataSizeString(Int(component.category.size), formatting: DataSizeStringFormatting(strings: component.strings, decimalSeparator: ".")))
+            self.accessibilityRowTexts = (fractionString.isEmpty ? component.category.title : "\(component.category.title), \(fractionString)", sizeString)
             
             let titleSize = self.title.update(
                 transition: transition,
@@ -624,6 +583,7 @@ final class DataCategoryItemComponent: Component {
                         component: AnyComponent(SubItemComponent(
                             theme: component.theme,
                             strings: component.strings,
+                            decimalSeparator: component.decimalSeparator,
                             isIncoming: item.isIncoming,
                             value: item.value,
                             hasNext: i != items.count - 1

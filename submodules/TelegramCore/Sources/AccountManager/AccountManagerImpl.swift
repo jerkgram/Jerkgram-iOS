@@ -162,10 +162,14 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
             do {
                 let directory = URL(fileURLWithPath: basePath, isDirectory: true)
                 existingManagerData = try AccountManagerPreservingOpenPolicy.hasExistingManagerData(metadataDirectory: directory)
-                preservingRead = try AccountManagerPreservingOpenPolicy.readAtomicState(AccountManagerAtomicState<Types>.self,
+                let snapshot = try AccountManagerPreservingOpenPolicy.readAtomicState(AccountManagerAtomicState<Types>.self,
                     url: URL(fileURLWithPath: self.atomicStatePath))
-                try AccountManagerPreservingOpenPolicy.validateDatabaseOwners(metadataDirectory: directory)
-                try FileManager.default.createDirectory(atPath: basePath, withIntermediateDirectories: true, attributes: nil)
+                if isTemporary, case .missing = snapshot { return nil }
+                preservingRead = snapshot
+                try AccountManagerPreservingOpenPolicy.validateDatabaseOwners(metadataDirectory: directory, requireExisting: isTemporary)
+                if !isTemporary {
+                    try FileManager.default.createDirectory(atPath: basePath, withIntermediateDirectories: true, attributes: nil)
+                }
             } catch {
                 postboxLog("AccountManager: existing local metadata unavailable; preserved")
                 return nil
@@ -278,7 +282,7 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
             } catch {
                 postboxLog("Access challenge installation initialization deferred")
             }
-        
+
             do {
                 let data = try Data(contentsOf: URL(fileURLWithPath: self.atomicStatePath))
                 do {
@@ -287,7 +291,7 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
                 } catch let e {
                     postboxLog("decode atomic state error: \(e)")
                     postboxLogSync()
-                
+
                     if failGracefully {
                         return nil
                     }
@@ -299,7 +303,7 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
             } catch let e {
                 postboxLog("load atomic state error: \(e)")
                 postboxLogSync()
-            
+
                 if failGracefully {
                     return nil
                 }
@@ -318,12 +322,12 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
 
         let tableAccessChallengeData = self.legacyMetadataTable.getAccessChallengeData()
         if self.currentAtomicState.accessChallengeData != .none {
-            if tableAccessChallengeData == .none {
+            if tableAccessChallengeData == .none && !(preserveOnOpenError && isTemporary) {
                 self.legacyMetadataTable.setAccessChallengeData(self.currentAtomicState.accessChallengeData)
             }
         } else if tableAccessChallengeData != .none {
             self.currentAtomicState.accessChallengeData = tableAccessChallengeData
-            if !isReadOnly {
+            if !isReadOnly && !(preserveOnOpenError && isTemporary) {
                 if preserveOnOpenError {
                     if !self.persistStartupAtomicState() { return nil }
                 } else {
@@ -921,21 +925,20 @@ public final class AccountManager<Types: AccountManagerTypes> {
         }
     }
     
-    /// Main persistent owner only. A failed open returns nil; callers
-    /// must stop initialization rather than retry destructively or create
-    /// an independent account manager.
-    public static func openPreservingData(basePath: String, useCaches: Bool, accessChallenge: AccountManagerAccessChallenge, encryptionParameters: ValueBoxEncryptionParameters? = nil) -> AccountManager<Types>? {
+    /// Only the persistent owner can create, migrate or reset metadata.
+    /// Temporary clients must wait for a complete readable installation.
+    public static func openPreservingData(basePath: String, isTemporary: Bool, useCaches: Bool, accessChallenge: AccountManagerAccessChallenge, encryptionParameters: ValueBoxEncryptionParameters? = nil) -> AccountManager<Types>? {
         let queue = sharedQueue
         var temporarySessionId: Int64 = 0
         arc4random_buf(&temporarySessionId, 8)
         var impl: AccountManagerImpl<Types>?
         var mediaEncryptionKey: MediaBoxEncryptionKey?
         queue.sync {
-            impl = AccountManagerImpl<Types>(queue: queue, basePath: basePath, isTemporary: false, isReadOnly: false, useCaches: useCaches, removeDatabaseOnError: true, temporarySessionId: temporarySessionId, accessChallenge: accessChallenge, encryptionParameters: encryptionParameters, failGracefully: true, preserveOnOpenError: true)
-            mediaEncryptionKey = impl?.mediaEncryptionKey(canCreate: encryptionParameters != nil)
+            impl = AccountManagerImpl<Types>(queue: queue, basePath: basePath, isTemporary: isTemporary, isReadOnly: false, useCaches: useCaches, removeDatabaseOnError: !isTemporary, temporarySessionId: temporarySessionId, accessChallenge: accessChallenge, encryptionParameters: encryptionParameters, failGracefully: true, preserveOnOpenError: true)
+            mediaEncryptionKey = impl?.mediaEncryptionKey(canCreate: !isTemporary && encryptionParameters != nil)
         }
         guard let impl else { return nil }
-        return AccountManager<Types>(basePath: basePath, queue: queue, temporarySessionId: temporarySessionId, removeDatabaseOnError: true, impl: impl, mediaEncryptionKey: mediaEncryptionKey)
+        return AccountManager<Types>(basePath: basePath, queue: queue, temporarySessionId: temporarySessionId, removeDatabaseOnError: !isTemporary, impl: impl, mediaEncryptionKey: mediaEncryptionKey)
     }
 
     public static func openReadOnly(basePath: String, useCaches: Bool, removeDatabaseOnError: Bool, accessChallenge: AccountManagerAccessChallenge, encryptionParameters: ValueBoxEncryptionParameters? = nil) -> AccountManager<Types>? {

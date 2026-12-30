@@ -331,10 +331,27 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
     private let presentationData: PresentationData
     private let animationCache: AnimationCache
     private let animationRenderer: MultiAnimationRenderer
+    private var localTagLoopsAllowed: Bool?
     public var items: [ReactionContextItem] {
         didSet {
             var updated = false
             if oldValue != self.items {
+                // The local picker always reserves the full compact row. An update
+                // below that row belongs to the pager, not to its playing stickers.
+                if self.isLocalTagPicker, !self.reactionsLocked, self.getEmojiContent != nil,
+                   self.localTagLoopsAllowed == self.context.sharedContext.energyUsageSettings.loopEmoji,
+                   let count = self.itemLayout?.visibleItemCount, count > 0,
+                   oldValue.prefix(count).elementsEqual(self.items.prefix(count), by: { lhs, rhs in
+                       guard lhs == rhs, case let .reaction(a, _) = lhs, case let .reaction(b, _) = rhs else { return false }
+                       return a.stillAnimation.fileId == b.stillAnimation.fileId
+                           && a.appearAnimation.fileId == b.appearAnimation.fileId
+                           && a.listAnimation.fileId == b.listAnimation.fileId
+                           && a.largeListAnimation.fileId == b.largeListAnimation.fileId
+                           && a.applicationAnimation?.fileId == b.applicationAnimation?.fileId
+                           && a.largeApplicationAnimation?.fileId == b.largeApplicationAnimation?.fileId
+                   }) {
+                    return
+                }
                 for (_, itemNode) in self.visibleItemNodes {
                     itemNode.selectionView?.removeFromSuperview()
                     itemNode.selectionTintView?.removeFromSuperview()
@@ -475,6 +492,9 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
     private var availableReactionsDisposable: Disposable?
     
     public let alwaysAllowPremiumReactions: Bool
+    // A local tag is a device-only choice. The broadcast flag above also
+    // removes the pack strip and changes its geometry and animation offsets.
+    private let isLocalTagPicker: Bool
     private var hideExpandedTopPanel: Bool = false
     private var hasPremium: Bool?
     private var hasPremiumDisposable: Disposable?
@@ -529,7 +549,7 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
         case glass(isTinted: Bool)
     }
     
-    public init(context: AccountContext, animationCache: AnimationCache, presentationData: PresentationData, style: Style = .glass(isTinted: false), glassHasTail: Bool = true, items: [ReactionContextItem], selectedItems: Set<AnyHashable>, title: String? = nil, reactionsLocked: Bool, alwaysAllowPremiumReactions: Bool, allPresetReactionsAreAvailable: Bool, getEmojiContent: ((AnimationCache, MultiAnimationRenderer) -> Signal<EmojiPagerContentComponent, NoError>)?, isExpandedUpdated: @escaping (ContainedViewLayoutTransition) -> Void, requestLayout: @escaping (ContainedViewLayoutTransition) -> Void, requestUpdateOverlayWantsToBeBelowKeyboard: @escaping (ContainedViewLayoutTransition) -> Void) {
+    public init(context: AccountContext, animationCache: AnimationCache, presentationData: PresentationData, style: Style = .glass(isTinted: false), glassHasTail: Bool = true, items: [ReactionContextItem], selectedItems: Set<AnyHashable>, title: String? = nil, reactionsLocked: Bool, alwaysAllowPremiumReactions: Bool, allPresetReactionsAreAvailable: Bool, localTagUpdates: Signal<[ReactionItem], NoError>? = nil, getEmojiContent: ((AnimationCache, MultiAnimationRenderer) -> Signal<EmojiPagerContentComponent, NoError>)?, isExpandedUpdated: @escaping (ContainedViewLayoutTransition) -> Void, requestLayout: @escaping (ContainedViewLayoutTransition) -> Void, requestUpdateOverlayWantsToBeBelowKeyboard: @escaping (ContainedViewLayoutTransition) -> Void) {
         self.context = context
         self.presentationData = presentationData
         self.items = items
@@ -640,6 +660,7 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
             self.contentContainer.view.addSubview(titleLabelView)
         }
         
+        self.isLocalTagPicker = localTagUpdates != nil
         self.alwaysAllowPremiumReactions = alwaysAllowPremiumReactions
         self.allPresetReactionsAreAvailable = allPresetReactionsAreAvailable
         
@@ -661,8 +682,8 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
             }
         }
         
-        self.availableReactionsDisposable = (context.engine.stickers.availableReactions()
-        |> take(1)
+        let available = self.isLocalTagPicker ? context.engine.stickers.availableReactionUpdates() : (context.engine.stickers.availableReactions() |> take(1))
+        self.availableReactionsDisposable = (available
         |> deliverOnMainQueue).start(next: { [weak self] availableReactions in
             guard let strongSelf = self else {
                 return
@@ -703,14 +724,21 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
                 strongSelf.emptyResultEmojis = filteredFiles
             }))
             
+            let content: Signal<EmojiPagerContentComponent, NoError>
+            if let localTagUpdates {
+                content = self.localTagContent(updates: localTagUpdates)
+            } else {
+                content = getEmojiContent(self.animationCache, self.animationRenderer)
+            }
             self.emojiContentDisposable = combineLatest(queue: .mainQueue(),
-                getEmojiContent(self.animationCache, self.animationRenderer),
+                content,
                 self.emojiSearchState.get()
             ).start(next: { [weak self] emojiContent, emojiSearchState in
                 guard let strongSelf = self else {
                     return
                 }
                 
+                let previousTopPanelHidden = strongSelf.hideExpandedTopPanel
                 strongSelf.hideExpandedTopPanel = emojiContent.panelItemGroups.isEmpty
                 if emojiContent.panelItemGroups.count == 1 && emojiContent.panelItemGroups[0].groupId == AnyHashable("recent") {
                     strongSelf.hideExpandedTopPanel = true
@@ -750,6 +778,18 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
                     }
                 }
                 strongSelf.updateEmojiContent(emojiContent)
+
+                // Expansion may precede the first page, or the recent-only
+                // page may be followed by installed / featured packs. Re-enter
+                // the native container layout, which also mounts the pager.
+                if strongSelf.isLocalTagPicker, strongSelf.isExpanded,
+                   strongSelf.reactionSelectionComponentHost?.view == nil ||
+                   previousTopPanelHidden != strongSelf.hideExpandedTopPanel ||
+                   strongSelf.currentContentHeight != strongSelf.emojiContentHeight {
+                    strongSelf.currentContentHeight = strongSelf.emojiContentHeight
+                    strongSelf.requestLayout(.immediate)
+                    return
+                }
                 
                 if let reactionSelectionComponentHost = strongSelf.reactionSelectionComponentHost, let componentView = reactionSelectionComponentHost.view {
                     var emojiTransition: ComponentTransition = .immediate
@@ -978,7 +1018,7 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
         let selectedItemSize = floor(itemSize * 1.5)
         let remainingVisibleWidth = totalVisibleWidth - selectedItemSize
         let remainingVisibleCount = totalVisibleCount - 1.0
-        let remainingItemSize = floor((remainingVisibleWidth - (remainingVisibleCount - 1.0) * itemSpacing) / remainingVisibleCount)
+        let remainingItemSize = remainingVisibleCount > 0.0 ? floor((remainingVisibleWidth - (remainingVisibleCount - 1.0) * itemSpacing) / remainingVisibleCount) : itemSize
         
         var visibleBounds = self.scrollNode.view.bounds
         self.previewingItemContainer.bounds = visibleBounds
@@ -1023,7 +1063,11 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
             }
         }
         
-        if !self.context.sharedContext.energyUsageSettings.loopEmoji {
+        let loopEmoji = self.context.sharedContext.energyUsageSettings.loopEmoji
+        if self.isLocalTagPicker && self.visibleItemNodes.isEmpty {
+            self.localTagLoopsAllowed = loopEmoji
+        }
+        if !loopEmoji {
             loopIdle = false
         }
         
@@ -1235,7 +1279,10 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
                         itemTransition.updateCornerRadius(layer: selectionView.layer, cornerRadius: cornerRadius)
                     }
                     
-                    if animateIn && !self.skipApperanceAnimation {
+                    if animateIn && self.skipApperanceAnimation && self.isLocalTagPicker {
+                        // A replaced node starts hidden. Show it without replaying the entrance.
+                        itemNode.appear(animated: false)
+                    } else if animateIn && !self.skipApperanceAnimation {
                         itemNode.appear(animated: !self.context.sharedContext.currentPresentationData.with({ $0 }).reduceMotion && !self.reduceMotion)
                     }
                     
@@ -1341,7 +1388,9 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
             
             maxRowItemCount = min(maxRowItemCount, 8)
             itemCount = min(totalItemSlotCount, maxRowItemCount)
-            if self.isExpanded {
+            // The tag prompt is a title plus a row. While the catalogue
+            // warms, give the title the same measured row as expansion.
+            if self.isExpanded || self.isLocalTagPicker {
                 itemCount = maxRowItemCount
             }
             
@@ -1394,6 +1443,18 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
             }
         }
         
+        self.emojiContentLayout = EmojiPagerContentComponent.CustomLayout(
+            topPanelAlwaysHidden: self.alwaysAllowPremiumReactions || self.hideExpandedTopPanel,
+            itemsPerRow: itemCount,
+            itemSize: itemSize,
+            sideInset: sideInset,
+            itemSpacing: itemSpacing
+        )
+        if self.isLocalTagPicker, let content = self.emojiContent {
+            self.measureLocalTagContent(content)
+            if self.isExpanded { self.currentContentHeight = self.emojiContentHeight }
+        }
+
         let contentHeight = verticalInset * 2.0 + rowHeight
         
         var backgroundInsets = insets
@@ -1438,14 +1499,6 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
         
         self.updateScrolling(transition: transition)
         
-        self.emojiContentLayout = EmojiPagerContentComponent.CustomLayout(
-            topPanelAlwaysHidden: self.alwaysAllowPremiumReactions || self.hideExpandedTopPanel,
-            itemsPerRow: itemCount,
-            itemSize: itemSize,
-            sideInset: sideInset,
-            itemSpacing: itemSpacing
-        )
-        
         if (self.isExpanded || (self.reactionSelectionComponentHost != nil && !self.isCollapsing)), let _ = self.getEmojiContent, !self.reactionsLocked {
             let reactionSelectionComponentHost: ComponentView<Empty>
             var componentTransition = ComponentTransition(transition)
@@ -1488,7 +1541,7 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
                         backgroundColor: .clear,
                         separatorColor: self.presentationData.theme.list.itemPlainSeparatorColor.withMultipliedAlpha(0.5),
                         hideTopPanel: hideTopPanel,
-                        disableTopPanel: self.alwaysAllowPremiumReactions,
+                        disableTopPanel: self.alwaysAllowPremiumReactions || (self.isLocalTagPicker && self.hideExpandedTopPanel),
                         hideTopPanelUpdated: { [weak self] hideTopPanel, transition in
                             guard let strongSelf = self else {
                                 return
@@ -1704,12 +1757,77 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
         }
     }
     
+    // Keep one node (and its gesture, search and expansion state) alive.
+    // The local snapshot paints immediately, then the native catalogue and
+    // any uncached documents replace the input to the same emoji pager.
+    private func localTagContent(updates: Signal<[ReactionItem], NoError>) -> Signal<EmojiPagerContentComponent, NoError> {
+        let initial = self.items.compactMap { item -> ReactionItem? in
+            if case let .reaction(value, _) = item { return value }
+            return nil
+        }
+        let catalogue = Signal<[ReactionItem], NoError>.single(initial) |> then(updates)
+        return catalogue
+        |> distinctUntilChanged(isEqual: { lhs, rhs in
+            lhs.elementsEqual(rhs, by: { $0.reaction == $1.reaction && $0.stillAnimation.fileId == $1.stillAnimation.fileId })
+        })
+        |> deliverOnMainQueue
+        |> mapToSignal { [weak self] reactions -> Signal<EmojiPagerContentComponent, NoError> in
+            guard let self else { return .complete() }
+            let items = reactions.map { ReactionContextItem.reaction(item: $0, icon: .none) }
+            if self.items != items {
+                self.items = items
+            }
+            let mappedItems = reactions.map { EmojiComponentReactionItem(reaction: $0.reaction.rawValue, file: $0.stillAnimation) }
+            var selected = Set<AnyHashable>()
+            for item in self.selectedItems {
+                if let reaction = item.base as? MessageReaction.Reaction, let fileId = reaction.localTagFileId {
+                    selected.insert(fileId)
+                }
+            }
+            for item in mappedItems where self.selectedItems.contains(item.reaction) {
+                selected.insert(item.file.fileId)
+            }
+            return EmojiPagerContentComponent.emojiInputData(
+                context: self.context,
+                animationCache: self.animationCache,
+                animationRenderer: self.animationRenderer,
+                isStandalone: false,
+                subject: .messageTag,
+                hasTrending: false,
+                topReactionItems: mappedItems,
+                areUnicodeEmojiEnabled: false,
+                areCustomEmojiEnabled: true,
+                chatPeerId: self.context.account.peerId,
+                selectedItems: selected,
+                premiumIfSavedMessages: true
+            )
+        }
+    }
+
+    private func measureLocalTagContent(_ emojiContent: EmojiPagerContentComponent) {
+        guard let emojiContentLayout = self.emojiContentLayout, emojiContentLayout.itemsPerRow > 0 else { return }
+        if self.isLocalTagPicker {
+            // Search needs its own viewport. A small, recent-only catalogue
+            // needs room for its search row, even when no packs are present.
+            self.emojiContentHeight = 300.0
+            if self.emojiSearchStateValue.result == nil, !self.isReactionSearchActive,
+               emojiContent.contentItemGroups.count == 1, let group = emojiContent.contentItemGroups.first,
+               group.groupId == AnyHashable("recent"), !group.items.isEmpty {
+                let rows = (group.items.count + emojiContentLayout.itemsPerRow - 1) / emojiContentLayout.itemsPerRow
+                let gridHeight = CGFloat(rows) * (emojiContentLayout.itemSize + emojiContentLayout.itemSpacing) + emojiContentLayout.itemSpacing + 5.0
+                self.emojiContentHeight = min(300.0, 54.0 + gridHeight)
+            }
+        }
+    }
+
     private func updateEmojiContent(_ emojiContent: EmojiPagerContentComponent) {
         guard let emojiContentLayout = self.emojiContentLayout else {
             return
         }
         
-        if !self.didInitializeEmojiContentHeight {
+        if self.isLocalTagPicker {
+            self.measureLocalTagContent(emojiContent)
+        } else if !self.didInitializeEmojiContentHeight {
             self.didInitializeEmojiContentHeight = true
             
             if emojiContent.contentItemGroups.count == 1 && emojiContent.contentItemGroups[0].title == nil {
@@ -1722,7 +1840,7 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
         
         emojiContent.inputInteractionHolder.inputInteraction = EmojiPagerContentComponent.InputInteraction(
             performItemAction: { [weak self] groupId, item, sourceView, sourceRect, sourceLayer, isLongPress in
-                guard let strongSelf = self, let availableReactions = strongSelf.availableReactions else {
+                guard let strongSelf = self, strongSelf.isLocalTagPicker || strongSelf.availableReactions != nil else {
                     return
                 }
                 
@@ -1738,7 +1856,7 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
                 strongSelf.didTriggerExpandedReaction = isLongPress
                 
                 var found = false
-                for reaction in availableReactions.reactions {
+                for reaction in strongSelf.availableReactions?.reactions ?? [] {
                     guard let centerAnimation = reaction.centerAnimation, let aroundAnimation = reaction.aroundAnimation else {
                         continue
                     }
@@ -1918,6 +2036,7 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
                         }
                         |> distinctUntilChanged
                         
+                        let isLocalTagPicker = self.isLocalTagPicker
                         let resultSignal: Signal<(groups: [EmojiPagerContentComponent.ItemGroup], canLoadMore: Bool, isSearching: Bool, searchContext: EmojiSearchContext?), NoError>
                         if self.isMessageEffects {
                             resultSignal = signal
@@ -2165,7 +2284,7 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
                                                     animationData: animationData,
                                                     content: .animation(animationData),
                                                     itemFile: itemFile, subgroupId: nil,
-                                                    icon: (!hasPremium && itemFile.isPremiumEmoji) ? .locked : .none,
+                                                    icon: (!isLocalTagPicker && !hasPremium && itemFile.isPremiumEmoji) ? .locked : .none,
                                                     tintMode: animationData.isTemplate ? .primary : .none
                                                 )
                                                 items.append(item)
@@ -2227,7 +2346,7 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
                                                         content: .animation(animationData),
                                                         itemFile: item.file,
                                                         subgroupId: nil,
-                                                        icon: (!hasPremium && item.file.isPremiumEmoji) ? .locked : .none,
+                                                        icon: (!isLocalTagPicker && !hasPremium && item.file.isPremiumEmoji) ? .locked : .none,
                                                         tintMode: tintMode
                                                     )
                                                     
@@ -3362,7 +3481,7 @@ public final class ReactionContextNode: ASDisplayNode, ASScrollViewDelegate {
     public func performReactionSelection(reaction: ReactionItem.Reaction, isLarge: Bool) {
         for (_, itemNode) in self.visibleItemNodes {
             if let itemNode = itemNode as? ReactionNode, itemNode.item.reaction == reaction {
-                if case .custom = itemNode.item.updateMessageReaction, let hasPremium = self.hasPremium, !hasPremium {
+                if case .custom = itemNode.item.updateMessageReaction, let hasPremium = self.hasPremium, !hasPremium, !self.isLocalTagPicker {
                     self.premiumReactionsSelected?(itemNode.item.stillAnimation._parse())
                 } else if self.reactionsLocked {
                     self.premiumReactionsSelected?(itemNode.item.stillAnimation._parse())

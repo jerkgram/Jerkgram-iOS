@@ -1,3 +1,4 @@
+import SettingsUI
 import Foundation
 import UIKit
 import Display
@@ -10,7 +11,6 @@ import PeerInfoData
 import ProfileModel
 import ItemListUI
 import PeerNameColorItem
-import SettingsUI
 
 /// My Profile's edit page builders (slice 7b), shared by profile v2's My Profile and Settings v2's edit mode (plan 2
 /// Task 5, a move out of `ProfileScreenComponent.View`): the facts the page's sections come from, the comments' texts,
@@ -113,8 +113,7 @@ enum ProfileMyProfileEditPage {
             content.onValue = onBirthday
             return ProfileInfoCardView.Row(id: id, label: "", value: NSAttributedString(), hasTap: false, hasMenu: false, accessibilityLabel: strings.Settings_Birthday, custom: content)
         case let .myProfilePhone(phone):
-            let hidden = jerkgramOwnPhoneHidden(accountPeerId: context.account.peerId.toInt64())
-            return ProfileScreenComponent.disclosureRow(id: id, icon: PresentationResourcesSettings.recentCalls, title: strings.Settings_PhoneNumber, value: hidden ? .none : .text(phone), rowsContext: c, contents: &contents)
+            return ProfileScreenComponent.disclosureRow(id: id, icon: PresentationResourcesSettings.recentCalls, title: strings.Settings_PhoneNumber, value: JerkgramOwnPhonePreference.isHidden(context) ? .none : .text(phone), rowsContext: c, contents: &contents)
         case let .myProfileUsername(username):
             return ProfileScreenComponent.disclosureRow(id: id, icon: PresentationResourcesSettings.email, title: strings.Settings_Username, value: .text(username), rowsContext: c, contents: &contents)
         case .myProfileColor:

@@ -98,18 +98,28 @@ extension ChatListV2Screen {
             }
         })
 
-        self.storySubscriptionsDisposable = (context.engine.messages.storySubscriptions(isHidden: isArchive)
-        |> deliverOnMainQueue).startStrict(next: { [weak self] storySubscriptions in
+        self.storySubscriptionsDisposable = chatListHeaderStories(context: context, isArchive: isArchive).startStrict(next: { [weak self] raw, header in
             guard let self else {
                 return
             }
-            self.shared.rawStorySubscriptions = storySubscriptions
-            self.applyStorySubscriptions(storySubscriptions)
+            let wasHidden = self.shared.rawStorySubscriptions != nil && self.shared.storySubscriptions == nil
+            self.shared.rawStorySubscriptions = raw
+            if let header {
+                self.applyStorySubscriptions(header)
+            } else {
+                guard !wasHidden else { return }
+                self.storyTooltip?.dismiss()
+                self.shared.shouldFixStoryOrder = false
+                self.shared.fixedStoryOrder = []
+                self.shared.storySubscriptions = nil
+                self.shared.storiesShown = false
+            }
             self.shared.onStoriesUpdated?(self.didAppearOnce ? ComponentTransition(animation: .curve(duration: 0.4, curve: .spring)) : .immediate)
             if !self.shared.storiesShown {
-                self.componentView?.storiesVanished()
+                self.componentView?.storiesVanished(hidden: header == nil)
             }
             self.storiesReady.set(true)
+            guard header != nil else { return }
             Queue.mainQueue().after(1.0, { [weak self] in
                 self?.maybeDisplayStoryTooltip()
             })
@@ -171,14 +181,14 @@ extension ChatListV2Screen {
             return
         }
         componentView.storyComposeAction = { [weak self] offset in
-            guard let self else {
+            guard let self, self.shared.storiesShown else {
                 return
             }
             self.openStoryCamera(fromList: true, gesturePullOffset: offset)
         }
 
         componentView.storyPeerAction = { [weak self] peer in
-            guard let self else {
+            guard let self, self.shared.storiesShown else {
                 return
             }
 
@@ -207,7 +217,7 @@ extension ChatListV2Screen {
         }
 
         componentView.storyContextPeerAction = { [weak self] sourceNode, gesture, peer in
-            guard let self else {
+            guard let self, self.shared.storiesShown else {
                 return
             }
 
@@ -519,6 +529,14 @@ extension ChatListV2Screen {
     }
 
 
+    // See ChatListControllerImpl.hasLiveStoryStream.
+    var hasLiveStoryStream: Bool {
+        if self.shared.storySubscriptions == nil, case .chatList(.root) = self.location {
+            return self.shared.rawStorySubscriptions?.accountItem?.hasLiveItems == true
+        }
+        return self.chatListHeaderView()?.storyPeerListView()?.isLiveStreaming == true
+    }
+
     func openStoryCamera(fromList: Bool, gesturePullOffset: CGFloat? = nil, sourceView: UIView? = nil) {
         guard !self.context.isFrozen else {
             let controller = self.context.sharedContext.makeAccountFreezeInfoScreen(context: self.context)
@@ -530,11 +548,7 @@ extension ChatListV2Screen {
         var premiumNeeded = false
         var hasActiveCall = false
         var hasActiveGroupCall = false
-        var hasLiveStream = false
-
-        if let componentView = self.chatListHeaderView(), let storyPeerListView = componentView.storyPeerListView(), storyPeerListView.isLiveStreaming {
-            hasLiveStream = true
-        }
+        let hasLiveStream = self.hasLiveStoryStream
 
         let storiesCountLimit = self.context.userLimits.maxExpiringStoriesCount
         var storiesCount = 0
@@ -711,7 +725,7 @@ extension ChatListV2Screen {
 
     /// The header's strip may reorder again (CLC:766-788): the server's order, crossfading the peers.
     func allowAutomaticOrder() {
-        if !self.shared.shouldFixStoryOrder {
+        if !self.shared.shouldFixStoryOrder || self.shared.storySubscriptions == nil {
             return
         }
         self.shared.shouldFixStoryOrder = false
@@ -878,7 +892,7 @@ extension ChatListV2Screen {
                 if didDisplay {
                     return
                 }
-                if let navigationBarView = self.componentView?.headerHost?.headerView, !navigationBarView.storiesUnlocked, !self.displayedStoriesTooltip {
+                if self.shared.storySubscriptions != nil, let navigationBarView = self.componentView?.headerHost?.headerView, !navigationBarView.storiesUnlocked, !self.displayedStoriesTooltip {
                     if let storyPeerListView = self.chatListHeaderView()?.storyPeerListView(), let (anchorView, anchorRect) = storyPeerListView.anchorForTooltip() {
                         self.displayedStoriesTooltip = true
 
@@ -1033,7 +1047,8 @@ extension ChatListV2Screen {
         }
 
         let storyContent = StoryContentContextImpl(context: self.context, isHidden: self.location == .chatList(groupId: .archive), focusedPeerId: peerId, singlePeer: false, fixedOrder: self.shared.fixedStoryOrder)
-        let _ = (storyContent.state
+        let opening = StoryViewerOpening(context: self.context, content: storyContent)
+        let _ = (opening.state
         |> take(1)
         |> deliverOnMainQueue).startStandalone(next: { [weak self] storyContentState in
             guard let self else {
@@ -1062,8 +1077,7 @@ extension ChatListV2Screen {
             }
 
             let storyContainerScreen = StoryContainerScreen(
-                context: self.context,
-                content: storyContent,
+                opening: opening,
                 transitionIn: transitionIn,
                 transitionOut: { [weak self] peerId, _ in
                     guard let self else {

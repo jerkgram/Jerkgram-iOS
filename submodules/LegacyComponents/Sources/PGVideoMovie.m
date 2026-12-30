@@ -135,6 +135,9 @@ NSString *const kYUVVideoRangeConversionForLAFragmentShaderString = SHADER_STRIN
         return kGPUImageNoRotation;
     } else if (t.b == -1 && t.c == 1) {
         return kGPUImageRotateLeft;
+    } else if (t.b == -1 && t.c == -1) {
+        // Reflected quarter-turn (the opposite diagonal is handled below).
+        return kGPUImageRotateRightFlipHorizontal;
     } else if (t.a == -1 && t.d == 1) {
         return kGPUImageFlipHorizonal;
     } else if (t.a == 1 && t.d == -1)  {

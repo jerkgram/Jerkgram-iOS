@@ -68,7 +68,7 @@ public final class ChatRecentActionsController: TelegramBaseController {
         }, blockMessageAuthor: { _, _ in
         }, deleteMessages: { _, _, f in
             f(.default)
-        }, forwardSelectedMessages: {
+        }, forwardSelectedMessages: { _ in
         }, forwardCurrentForwardMessages: {
         }, forwardMessages: { _ in
         }, updateForwardOptionsState: { _ in

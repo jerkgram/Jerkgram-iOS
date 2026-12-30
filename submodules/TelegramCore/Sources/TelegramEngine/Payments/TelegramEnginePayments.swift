@@ -161,14 +161,6 @@ public extension TelegramEngine {
             return _internal_fulfillStarsSubscription(account: self.account, peerId: peerId, subscriptionId: subscriptionId)
         }
         
-
-        public func ghostBaseFetchStarGiftsCatalogDirect()
-        -> Signal<GhostBaseStarGiftsCatalogResult, NoError> {
-            return _internal_ghostBaseFetchStarGiftsCatalogDirect(
-                network: self.account.network
-            )
-        }
-
         public func cachedStarGifts() -> Signal<[StarGift]?, NoError> {
             return _internal_cachedStarGifts(postbox: self.account.postbox)
             |> map { starGiftsList in

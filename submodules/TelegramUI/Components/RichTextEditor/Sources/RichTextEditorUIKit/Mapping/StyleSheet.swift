@@ -83,10 +83,14 @@ public struct StyleSheet {
     /// bottom, and right (the left edge stays anchored at the marker gutter). Tunable.
     public static let checklistMarkerScale: CGFloat = 1.4
 
-    public func font(for style: ParagraphStyleName, attributes: CharacterAttributes) -> UIFont {
+    func fontSpec(for style: ParagraphStyleName, attributes: CharacterAttributes) -> RichTextFontSpec {
         var spec = self.metrics.spec(for: style)
-        // An explicit per-run size overrides the style's size, keeping the style's family and weight.
-        if let size = attributes.fontSize { spec.size = CGFloat(size) }
+        if let size = attributes.fontSize, size.isFinite, size > 0 { spec.size = CGFloat(size) }
+        return spec
+    }
+
+    public func font(for style: ParagraphStyleName, attributes: CharacterAttributes) -> UIFont {
+        let spec = self.fontSpec(for: style, attributes: attributes)
         // Headings are NOT bold by default — the weight comes from the spec. Bold stays pure user
         // emphasis (`CharacterAttributes.bold`), so it round-trips uniformly in every style and no
         // style-injected weight can leak into the model.

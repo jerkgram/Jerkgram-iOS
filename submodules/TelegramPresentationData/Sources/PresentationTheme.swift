@@ -1589,6 +1589,7 @@ public final class PresentationTheme: Equatable {
     public let inAppNotification: PresentationThemeInAppNotification
     public let chart: PresentationThemeChart
     public let preview: Bool
+    public fileprivate(set) var jerkgramTranslucentList = false
     public var forceSync: Bool = false
     public var starGift: StarGift?
     
@@ -1676,21 +1677,12 @@ public final class PresentationTheme: Equatable {
     }
 }
 
-private enum JerkgramSettingsThemeCache {
-    static let lock = NSLock()
-    static weak var base: PresentationTheme?
-    static var reduced = false
-    static var transformed: PresentationTheme?
-}
-
-extension PresentationTheme {
-    public func jerkgramSettingsSurfaceTheme(enabled: Bool) -> PresentationTheme {
-        guard enabled && GhostBaseGlassStyle.allowsTransparentSurfaces else { return self }
-        let reduced = GhostBaseGlassStyle.usesReducedEffects
-        JerkgramSettingsThemeCache.lock.lock()
-        defer { JerkgramSettingsThemeCache.lock.unlock() }
-        if JerkgramSettingsThemeCache.base === self, JerkgramSettingsThemeCache.reduced == reduced, let cached = JerkgramSettingsThemeCache.transformed { return cached }
-        let alpha = CGFloat(JerkgramSettingsMaterialPolicy.itemAlpha(isDark: self.overallDarkAppearance))
+// This projection belongs to the requesting screen. Do not write to the
+// account theme or make translucency depend on the last foreground account.
+public extension PresentationTheme {
+    func jerkgramSettingsSurfaceTheme() -> PresentationTheme {
+        guard !self.jerkgramTranslucentList else { return self }
+        let alpha: CGFloat = self.overallDarkAppearance ? 0.34 : 0.26
         let surfaceColor = self.overallDarkAppearance ? UIColor.black : UIColor.white
         let list = self.list.withUpdated(
             blocksBackgroundColor: .clear, modalBlocksBackgroundColor: .clear,
@@ -1703,9 +1695,7 @@ extension PresentationTheme {
         let theme = PresentationTheme(name: self.name, index: self.index, referenceTheme: self.referenceTheme, overallDarkAppearance: self.overallDarkAppearance, intro: self.intro, passcode: self.passcode, rootController: self.rootController, list: list, chatList: chatList, chat: self.chat, actionSheet: self.actionSheet, contextMenu: self.contextMenu, inAppNotification: self.inAppNotification, chart: self.chart, preview: self.preview)
         theme.forceSync = self.forceSync
         theme.starGift = self.starGift
-        JerkgramSettingsThemeCache.base = self
-        JerkgramSettingsThemeCache.reduced = reduced
-        JerkgramSettingsThemeCache.transformed = theme
+        theme.jerkgramTranslucentList = true
         return theme
     }
 }

@@ -4,11 +4,11 @@ import Display
 import AsyncDisplayKit
 import SwiftSignalKit
 
-private let compactNameFont = Font.regular(28.0)
-private let regularNameFont = Font.regular(36.0)
+private var compactNameFont: UIFont { Font.regular(28.0) }
+private var regularNameFont: UIFont { Font.regular(36.0) }
 
-private let compactStatusFont = Font.regular(18.0)
-private let regularStatusFont = Font.regular(18.0)
+private var compactStatusFont: UIFont { Font.regular(18.0) }
+private var regularStatusFont: UIFont { Font.regular(18.0) }
 
 enum CallControllerStatusValue: Equatable {
     case text(string: String, displayLogo: Bool)

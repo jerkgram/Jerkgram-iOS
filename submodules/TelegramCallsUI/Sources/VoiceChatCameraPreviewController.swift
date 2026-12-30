@@ -528,8 +528,8 @@ private class VoiceChatCameraPreviewControllerNode: ViewControllerTracingNode, A
     }
 }
 
-private let textFont = Font.with(size: 14.0, design: .camera, weight: .regular)
-private let selectedTextFont = Font.with(size: 14.0, design: .camera, weight: .semibold)
+private var textFont: UIFont { Font.cameraLabel(size: 14.0, weight: .regular) }
+private var selectedTextFont: UIFont { Font.cameraLabel(size: 14.0, weight: .semibold) }
 
 private class WheelControlNode: ASDisplayNode, ASGestureRecognizerDelegate {
     struct Item: Equatable {

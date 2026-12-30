@@ -559,23 +559,24 @@ public func themeSettingsController(context: AccountContext, focusOnItemTag: The
     
     let _ = context.engine.themes.wallpapers().start()
     
-    let currentAppIcon: PresentationAppIcon?
-    var appIcons = context.sharedContext.applicationBindings.getAvailableAlternateIcons()
-    if let alternateIconName = context.sharedContext.applicationBindings.getAlternateIconName() {
-        currentAppIcon = appIcons.filter { $0.name == alternateIconName }.first
-    } else {
-        currentAppIcon = appIcons.filter { $0.isDefault }.first
-    }
-    
+    let bindings = context.sharedContext.applicationBindings
+    let appIcons = bindings.getAvailableAlternateIcons()
+    weak var appearancePage: ThemeSettingsControllerImpl?
+    let iconSelection = AppIconSelection.application(
+        defaultName: appIcons.first(where: { $0.isDefault })?.name,
+        read: bindings.getAlternateIconName,
+        request: bindings.requestSetAlternateIconName
+    )
+
     let premiumConfiguration = PremiumConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
-    if !JerkgramAppIconAccess.unlockEnabled && (premiumConfiguration.isPremiumDisabled || context.account.testingEnvironment) {
-        appIcons = appIcons.filter { !$0.isPremium } 
+    let availableAppIcons = context.account.jerkgramOptions.changes
+    |> map { options in options.contains(.localPremium) && options.contains(.icons) }
+    |> distinctUntilChanged
+    |> map { local -> ([PresentationAppIcon], Bool) in
+        let restricted = !local && (premiumConfiguration.isPremiumDisabled || context.account.testingEnvironment)
+        return (restricted ? appIcons.filter { !$0.isPremium } : appIcons, local)
     }
-    
-    let availableAppIcons: Signal<[PresentationAppIcon], NoError> = .single(appIcons)
-    let currentAppIconName = ValuePromise<String?>()
-    currentAppIconName.set(currentAppIcon?.name ?? "JerkgramGlassReveal")
-    
+
     let cloudThemes = Promise<[TelegramTheme]>()
     let updatedCloudThemes = context.engine.themes.themes(accountManager: context.sharedContext.accountManager)
     cloudThemes.set(updatedCloudThemes)
@@ -663,10 +664,12 @@ public func themeSettingsController(context: AccountContext, focusOnItemTag: The
             return current.withUpdatedShowNextMediaOnTap(value)
         }).start()
     }, selectAppIcon: { icon in
+        guard let page = appearancePage else { return }
         let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
-        |> deliverOnMainQueue).start(next: { peer in
+        |> deliverOnMainQueue).start(next: { [weak page] peer in
+            guard let page, page.viewIfLoaded?.window != nil, !page.isBeingDismissed else { return }
             let isPremium = peer?.isPremium ?? false
-            if JerkgramAppIconAccess.isLocked(iconIsPremium: icon.isPremium, accountIsPremium: isPremium) {
+            if icon.isPremium && !isPremium && !context.account.jerkgramOptions.localFeature(.icons) {
                 var replaceImpl: ((ViewController) -> Void)?
                 let controller = PremiumDemoScreen(context: context, subject: .appIcons, source: .other, action: {
                     let controller = PremiumIntroScreen(context: context, source: .appIcons)
@@ -677,9 +680,7 @@ public func themeSettingsController(context: AccountContext, focusOnItemTag: The
                 }
                 pushControllerImpl?(controller)
             } else {
-                currentAppIconName.set(icon.name)
-                context.sharedContext.applicationBindings.requestSetAlternateIconName(icon.isDefault ? nil : icon.name, { _ in
-                })
+                iconSelection.select(icon.isDefault ? nil : icon.name)
             }
         })
     }, editTheme: { theme in
@@ -1129,7 +1130,7 @@ public func themeSettingsController(context: AccountContext, focusOnItemTag: The
         ]),
         cloudThemes.get(),
         availableAppIcons,
-        currentAppIconName.get(),
+        iconSelection.changes,
         removedThemeIndexesPromise.get(),
         animatedEmojiStickers,
         context.account.postbox.peerView(id: context.account.peerId),
@@ -1188,12 +1189,16 @@ public func themeSettingsController(context: AccountContext, focusOnItemTag: The
         let showsBubbleModeSwitch = showsBubbleFreeModeSetting(isBubbleFreeModeAvailable: isBubbleFreeModeAvailable(appConfiguration: context.currentAppConfiguration.with { $0 }), isInUse: !bubbleMode)
         
         let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(presentationData.strings.Appearance_Title), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
-        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: themeSettingsControllerEntries(presentationData: presentationData, presentationThemeSettings: settings, chatSettings: chatSettings, mediaSettings: mediaSettings, themeReference: themeReference, availableThemes: availableThemes, availableAppIcons: availableAppIcons, currentAppIconName: currentAppIconName, isPremium: isPremium, chatThemes: chatThemes, animatedEmojiStickers: animatedEmojiStickers, accountPeer: accountPeer, nameColors: context.peerNameColors, showsBubbleModeSwitch: showsBubbleModeSwitch), style: .blocks, ensureVisibleItemTag: focusOnItemTag, animateChanges: bubbleModeChanged)
+        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: themeSettingsControllerEntries(presentationData: presentationData, presentationThemeSettings: settings, chatSettings: chatSettings, mediaSettings: mediaSettings, themeReference: themeReference, availableThemes: availableThemes, availableAppIcons: availableAppIcons.0, currentAppIconName: currentAppIconName, isPremium: isPremium || availableAppIcons.1, chatThemes: chatThemes, animatedEmojiStickers: animatedEmojiStickers, accountPeer: accountPeer, nameColors: context.peerNameColors, showsBubbleModeSwitch: showsBubbleModeSwitch), style: .blocks, ensureVisibleItemTag: focusOnItemTag, animateChanges: bubbleModeChanged)
         
         return (controllerState, (listState, arguments))
     }
     
     let controller = ThemeSettingsControllerImpl(context: context, state: signal)
+    appearancePage = controller
+    controller.didAppear = { _ in
+        iconSelection.refresh()
+    }
     controller.alwaysSynchronous = true
     pushControllerImpl = { [weak controller] c in
         (controller?.navigationController as? NavigationController)?.pushViewController(c)

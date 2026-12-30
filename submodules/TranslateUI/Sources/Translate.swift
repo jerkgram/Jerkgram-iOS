@@ -607,19 +607,13 @@ public final class ExperimentalInternalTranslationServiceImpl: ExperimentalInter
 }
 
 public func jerkgramEnhancedTranslationEnabled(context: AccountContext) -> Bool {
-    return JerkgramTranslationSettings.enabled(accountPeerId: context.account.peerId.toInt64())
+    return context.account.jerkgramOptions.localFeature(.translation)
 }
 
-public func jerkgramTranslationPolicyChanges(context: AccountContext) -> Signal<UInt64, NoError> {
-    return Signal { subscriber in
-        let accountPeerId = context.account.peerId.toInt64()
-        let observer = NotificationCenter.default.addObserver(forName: Notification.Name("JerkgramTranslationPolicyChanged"), object: nil, queue: nil) { notification in
-            guard notification.object as? Int64 == accountPeerId else { return }
-            subscriber.putNext(JerkgramTranslationSettings.generation(accountPeerId: accountPeerId))
-        }
-        subscriber.putNext(JerkgramTranslationSettings.generation(accountPeerId: accountPeerId))
-        return ActionDisposable { NotificationCenter.default.removeObserver(observer) }
-    }
+public func jerkgramTranslationPolicyChanges(context: AccountContext) -> Signal<Bool, NoError> {
+    return context.account.jerkgramOptions.changes
+    |> map { $0.contains(.localPremium) && $0.contains(.translation) }
+    |> distinctUntilChanged
 }
 
 // Selection translation uses the same bounded route as chat translation. Real
@@ -644,4 +638,3 @@ public func jerkgramTranslateText(context: AccountContext, text: String, entitie
     }
     |> runOn(Queue.mainQueue())
 }
-

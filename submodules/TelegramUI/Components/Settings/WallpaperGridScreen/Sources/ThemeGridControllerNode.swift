@@ -667,7 +667,7 @@ final class ThemeGridControllerNode: ASDisplayNode {
     }
     
     private func updateGridSurface(theme: PresentationTheme) {
-        let translucent = theme.list.blocksBackgroundColor.cgColor.alpha == 0.0
+        let translucent = theme.jerkgramTranslucentList
         self.backgroundColor = translucent ? .clear : theme.list.itemBlocksBackgroundColor
         self.maskNode.image = translucent ? nil : PresentationResourcesItemList.cornersImage(theme, top: true, bottom: true, glass: true)
     }

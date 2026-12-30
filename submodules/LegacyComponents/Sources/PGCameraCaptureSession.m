@@ -393,7 +393,8 @@ const NSInteger PGCameraFrameRate = 30;
     _hasAudioSession = true;
     [_audioSessionQueue dispatchSync:^
     {
-        [_currentAudioSession setDisposable:[[LegacyComponentsGlobals provider] requestAudioSession:TGAudioSessionTypePlayAndRecord activated:nil interrupted:nil]];
+        TGAudioSessionType type = self.prefersBuiltInMicrophone ? TGAudioSessionTypePlayAndRecordBuiltInMicrophone : TGAudioSessionTypePlayAndRecord;
+        [_currentAudioSession setDisposable:[[LegacyComponentsGlobals provider] requestAudioSession:type activated:nil interrupted:nil]];
     }];
 }
 

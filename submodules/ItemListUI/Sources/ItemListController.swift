@@ -125,11 +125,45 @@ public struct ItemListControllerState {
     }
 }
 
-open class ItemListController: ViewController, KeyShortcutResponder, PresentableController {
+open class ItemListController: ViewController, KeyShortcutResponder, PresentableController, JerkgramSettingsSurface {
     var controllerNode: ItemListControllerNode {
         return (self.displayNode as! ItemListControllerNode)
     }
     
+    // Only lists configured by the originating settings page observe a backdrop.
+    // Projection happens below the navigation state, so mounting never repeats
+    // a navigation action or subscribes to the original state a second time.
+    public var preparesInitialSettingsTheme = false
+    private var initialSettingsBackground: (view: UIView, update: (() -> Void)?)?
+    private var settingsBackdrop: ValuePromise<Bool>?
+    private var prepareSettingsBackdrop: (() -> Void)?
+
+    private var releaseSettingsBackdrop: (() -> Void)?
+    override open var jerkgramSettingsSurface: JerkgramSettingsSurface? { self }
+
+    public func prepareSettingsBackground(_ prepare: @escaping () -> Void, teardown: @escaping () -> Void) {
+        guard self.prepareSettingsBackdrop == nil else { return }
+        self.settingsBackdrop = ValuePromise(false, ignoreRepeated: true)
+        self.prepareSettingsBackdrop = prepare
+        self.releaseSettingsBackdrop = teardown
+    }
+
+    override open func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        self.prepareSettingsBackdrop?()
+    }
+
+    public func setListBackground(_ view: UIView?, themeUpdated: (() -> Void)? = nil) {
+        if self.isNodeLoaded {
+            self.controllerNode.setListBackground(view, themeUpdated: themeUpdated)
+        } else {
+            // The first synchronous list state needs the projection before it
+            // creates any rows. Attaching the actual view must wait for the node.
+            self.initialSettingsBackground = view.map { ($0, themeUpdated) }
+        }
+        self.settingsBackdrop?.set(view != nil)
+    }
+
     private let state: Signal<(ItemListControllerState, (ItemListNodeState, Any)), NoError>
     
     private var leftNavigationButtonTitleAndStyle: (ItemListNavigationButtonContent, ItemListNavigationButtonStyle, Bool)?
@@ -344,9 +378,9 @@ open class ItemListController: ViewController, KeyShortcutResponder, Presentable
     }
     
     override open func loadDisplayNode() {
+        if self.preparesInitialSettingsTheme { self.prepareSettingsBackdrop?() }
         let previousControllerState = Atomic<ItemListControllerState?>(value: nil)
-        let nodeState = combineLatest(self.state, self.jerkgramSettingsStyleRevision.get())
-        |> map { state, _ in state }
+        let nodeState = self.state
         |> deliverOnMainQueue
         |> afterNext { [weak self] controllerState, state in
             Queue.mainQueue().async {
@@ -610,7 +644,27 @@ open class ItemListController: ViewController, KeyShortcutResponder, Presentable
         }
         |> map { ($0.presentationData, $1) }
         
-        let displayNode = ItemListControllerNode(controller: self, navigationBar: self.navigationBar!, state: nodeState)
+        let visibleState: Signal<(ItemListPresentationData, (ItemListNodeState, Any)), NoError>
+        if let backdrop = self.settingsBackdrop {
+            var cached: (original: ItemListPresentationData, result: ItemListPresentationData)?
+            visibleState = combineLatest(backdrop.get(), nodeState)
+            |> map { mounted, pair in
+                let (data, state) = pair
+                guard mounted else {
+                    cached = nil
+                    return pair
+                }
+                if let cached, cached.original == data { return (cached.result, state) }
+                let next = ItemListPresentationData(theme: data.theme.jerkgramSettingsSurfaceTheme(),
+                    fontSize: data.fontSize, strings: data.strings, nameDisplayOrder: data.nameDisplayOrder,
+                    dateTimeFormat: data.dateTimeFormat)
+                cached = (data, next)
+                return (next, state)
+            }
+        } else {
+            visibleState = nodeState
+        }
+        let displayNode = ItemListControllerNode(controller: self, navigationBar: self.navigationBar!, state: visibleState)
         displayNode.dismiss = { [weak self] in
             self?.presentingViewController?.dismiss(animated: true, completion: nil)
         }
@@ -631,6 +685,10 @@ open class ItemListController: ViewController, KeyShortcutResponder, Presentable
             self?.requestLayout(transition: transition)
         }
         self.displayNode = displayNode
+        if let background = self.initialSettingsBackground {
+            self.initialSettingsBackground = nil
+            displayNode.setListBackground(background.view, themeUpdated: background.update)
+        }
         super.displayNodeDidLoad()
         self._ready.set(self.controllerNode.ready)
     }
@@ -706,6 +764,7 @@ open class ItemListController: ViewController, KeyShortcutResponder, Presentable
     override open func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         
+        self.releaseSettingsBackdrop?()
         self.didDisappear?(animated)
     }
     

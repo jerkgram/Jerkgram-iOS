@@ -447,21 +447,18 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
             }
         }
     
-        let previousState = Atomic<ItemListNodeState?>(value: nil)
-        let previousPresentation = Atomic<ItemListPresentationData?>(value: nil)
+        let previousState = Atomic<(ItemListNodeState, ItemListPresentationData)?>(value: nil)
         self.transitionDisposable.set(((state
-        |> map { [weak controller = controller] presentationData, stateAndArguments -> ItemListNodeTransition in
-            let theme = presentationData.theme.jerkgramSettingsSurfaceTheme(enabled: controller?.jerkgramSettingsSurfaceActive ?? false)
-            let presentationData = ItemListPresentationData(theme: theme, fontSize: presentationData.fontSize, strings: presentationData.strings, nameDisplayOrder: presentationData.nameDisplayOrder, dateTimeFormat: presentationData.dateTimeFormat)
-            let oldPresentation = previousPresentation.swap(presentationData)
+        |> map { presentationData, stateAndArguments -> ItemListNodeTransition in
             let (state, arguments) = stateAndArguments
             if state.entries.count > 1 {
                 for i in 1 ..< state.entries.count {
                     assert(state.entries[i - 1].isLessThan(state.entries[i]))
                 }
             }
-            let previous = previousState.swap(state)
-            let transition = preparedItemListNodeEntryTransition(from: previous?.entries ?? [], to: state.entries, presentationData: presentationData, arguments: arguments, presentationDataUpdated: oldPresentation != presentationData)
+            let last = previousState.swap((state, presentationData))
+            let previous = last?.0
+            let transition = preparedItemListNodeEntryTransition(from: previous?.entries ?? [], to: state.entries, presentationData: presentationData, arguments: arguments, presentationDataUpdated: last?.1 != presentationData)
             var updatedStyle: ItemListStyle?
             if previous?.style != state.style {
                 updatedStyle = state.style
@@ -757,7 +754,11 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
     
     /// The list's side margins: as wide as today's, and on a side with a side strip (iPhone Duo) at least
     /// 16pt clear of the strip.
+    private var appliedTranslucentCorners = false
     private func jerkgramUpdateRowCorners() {
+        let active = self.theme?.jerkgramTranslucentList == true
+        guard active || self.appliedTranslucentCorners else { return }
+        self.appliedTranslucentCorners = active
         self.listNode.forEachItemNode { node in
             PresentationResourcesItemList.updateTranslucentRowCorners(node)
         }
@@ -1021,6 +1022,7 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         }
         
         self.listNodeContainer.frame = CGRect(x: 0.0, y: 0.0, width: layout.size.width, height: layout.size.height)
+        self.layoutListBackground()
         self.listNode.bounds = CGRect(x: 0.0, y: 0.0, width: layout.size.width, height: layout.size.height)
         self.listNode.position = CGPoint(x: layout.size.width / 2.0, y: layout.size.height / 2.0)
         
@@ -1068,6 +1070,46 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         }
     }
     
+    private var listBackground: UIView?
+    private var listThemeUpdated: (() -> Void)?
+
+    func setListBackground(_ view: UIView?, themeUpdated: (() -> Void)?) {
+        self.listThemeUpdated = view == nil ? nil : themeUpdated
+        guard self.listBackground !== view else { return }
+        self.listBackground?.removeFromSuperview()
+        self.listBackground = view
+        view?.isUserInteractionEnabled = false
+        self.layoutListBackground()
+        self.updateListBackground()
+    }
+
+    private func layoutListBackground() {
+        guard let view = self.listBackground else { return }
+        // A preloaded settings page can project its theme at zero size. The
+        // plain ASDisplayNode container writes its layer's bounds directly,
+        // so a UIKit autoresizing mask cannot own the first frame or a resize.
+        let bounds = self.listNodeContainer.bounds
+        if view.frame != bounds { view.frame = bounds }
+        if !bounds.isEmpty && view.superview !== self.listNodeContainer.view {
+            self.listNodeContainer.view.insertSubview(view, belowSubview: self.listNode.view)
+        }
+    }
+
+    private func updateListBackground() {
+        guard let theme = self.theme, let style = self.listStyle else { return }
+        let color: UIColor
+        switch style {
+        case .plain: color = theme.list.plainBackgroundColor
+        case .blocks: color = theme.list.blocksBackgroundColor
+        }
+        // Only the rows and margins look through to the local material. Keep
+        // the page opaque while the previous controller is still underneath.
+        self.backgroundColor = theme.jerkgramTranslucentList ? theme.rootController.navigationBar.opaqueBackgroundColor.withAlphaComponent(1.0) : color
+        self.listNode.backgroundColor = self.listBackground == nil ? color : .clear
+        self.leftOverlayNode.backgroundColor = color
+        self.rightOverlayNode.backgroundColor = color
+    }
+
     private func dequeueTransitions() {
         while !self.enqueuedTransitions.isEmpty {
             let transition = self.enqueuedTransitions.removeFirst()
@@ -1075,21 +1117,10 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
             if transition.theme !== self.theme {
                 self.theme = transition.theme
                 
-                if let listStyle = self.listStyle {
-                    switch listStyle {
-                        case .plain:
-                            self.backgroundColor = transition.theme.list.plainBackgroundColor
-                            self.listNode.backgroundColor = transition.theme.list.plainBackgroundColor
-                            self.leftOverlayNode.backgroundColor = transition.theme.list.plainBackgroundColor
-                            self.rightOverlayNode.backgroundColor = transition.theme.list.plainBackgroundColor
-                        case .blocks:
-                            self.backgroundColor = transition.theme.list.blocksBackgroundColor
-                            self.listNode.backgroundColor = transition.theme.list.blocksBackgroundColor
-                            self.leftOverlayNode.backgroundColor = transition.theme.list.blocksBackgroundColor
-                            self.rightOverlayNode.backgroundColor = transition.theme.list.blocksBackgroundColor
-                    }
-                }
-                
+                self.updateListBackground()
+                self.listThemeUpdated?()
+
+                (self.headerItemNode as? ItemListHeaderItemNode)?.updateTheme(theme: transition.theme)
                 self.listNode.forEachItemHeaderNode({ itemHeaderNode in
                     if let itemHeaderNode = itemHeaderNode as? ItemListHeaderItemNode {
                         itemHeaderNode.updateTheme(theme: transition.theme)
@@ -1100,25 +1131,14 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
             if let updateStyle = transition.updateStyle {
                 self.listStyle = updateStyle
                 
-                if let _ = self.theme {
-                    switch updateStyle {
-                        case .plain:
-                            self.backgroundColor = transition.theme.list.plainBackgroundColor
-                            self.listNode.backgroundColor = transition.theme.list.plainBackgroundColor
-                            self.leftOverlayNode.backgroundColor = transition.theme.list.plainBackgroundColor
-                            self.rightOverlayNode.backgroundColor = transition.theme.list.plainBackgroundColor
-                        
-                            self.leftOverlayNode.isHidden = true
-                            self.rightOverlayNode.isHidden = true
-                        case .blocks:
-                            self.backgroundColor = transition.theme.list.blocksBackgroundColor
-                            self.listNode.backgroundColor = transition.theme.list.blocksBackgroundColor
-                            self.leftOverlayNode.backgroundColor = transition.theme.list.blocksBackgroundColor
-                            self.rightOverlayNode.backgroundColor = transition.theme.list.blocksBackgroundColor
-                        
-                            self.leftOverlayNode.isHidden = false
-                            self.rightOverlayNode.isHidden = false
-                    }
+                self.updateListBackground()
+                switch updateStyle {
+                case .plain:
+                    self.leftOverlayNode.isHidden = true
+                    self.rightOverlayNode.isHidden = true
+                case .blocks:
+                    self.leftOverlayNode.isHidden = false
+                    self.rightOverlayNode.isHidden = false
                 }
                 if let (layout, _, _) = self.validLayout {
                     self.updateMarginOverlays(layout: layout, listInsets: self.listNode.insets)
@@ -1393,6 +1413,7 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                     }
                     if self.headerItemNode !== updatedNode {
                         self.headerItemNode = updatedNode
+                        (updatedNode as? ItemListHeaderItemNode)?.updateTheme(theme: transition.theme)
                         
                         let headerHeight: CGFloat
                         if let validLayout = self.validLayout {
@@ -1457,5 +1478,11 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
     open func afterLayout(_ f: @escaping () -> Void) {
         self.afterLayoutActions.append(f)
         self.view.setNeedsLayout()
+    }
+}
+
+extension ItemListControllerNode: JerkgramAmbientProviding {
+    public var jerkgramAmbientPlane: JerkgramAmbientPlane? {
+        return .canvas(listNode.view)
     }
 }

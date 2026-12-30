@@ -1,12 +1,13 @@
 import Foundation
 import AVFoundation
 import Display
+import AlertUI
 import SwiftSignalKit
 import TelegramCore
 import AccountContext
 import OverlayStatusController
 import LegacyMediaPickerUI
-import SaveToCameraRoll
+import UIKit
 import PresentationDataUtils
 
 private func sanitizedFileNameComponent(_ value: String) -> String? {
@@ -17,10 +18,11 @@ private func sanitizedFileNameComponent(_ value: String) -> String? {
     return result
 }
 
-func saveMediaToFiles(context: AccountContext, fileReference: FileMediaReference, present: @escaping (ViewController, Any?) -> Void) -> Disposable {
+// Called on the shared worker queue only after the native fetch returns a complete resource.
+private func prepareAudioExport(data: EngineMediaResource.ResourceData, media: TelegramMediaFile, isCancelled: () -> Bool) -> PreparedDocumentExport? {
     var title: String?
     var performer: String?
-    for attribute in fileReference.media.attributes {
+    for attribute in media.attributes {
         if case let .Audio(_, _, titleValue, performerValue, _) = attribute {
             if let titleValue, !titleValue.isEmpty {
                 title = titleValue
@@ -30,110 +32,134 @@ func saveMediaToFiles(context: AccountContext, fileReference: FileMediaReference
             }
         }
     }
-    
-    var signal = fetchMediaData(context: context, userLocation: .other, mediaReference: fileReference.abstract)
-    
-    var cancelImpl: (() -> Void)?
-    let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-    let progressSignal = Signal<Never, NoError> { subscriber in
-        let controller = OverlayStatusController(theme: presentationData.theme, type: .loading(cancelled: {
-            cancelImpl?()
+    var fileExtension = "mp3"
+    if let filename = media.fileName {
+        if let value = sanitizedFileNameComponent((filename as NSString).pathExtension) {
+            fileExtension = value
+        }
+    }
+
+    let owner = EngineTempBox.shared
+    guard let directory = owner.protectedTempDirectory() else { return nil }
+    return PreparedDocumentExport(directory: URL(fileURLWithPath: directory.path, isDirectory: true), fileExtension: fileExtension, expectedSize: data.availableSize, releaseDirectory: {
+        owner.dispose(directory)
+    }, isCancelled: isCancelled, write: { url in
+        // Let MediaBox export the complete resource using its own storage policy.
+        return data.export(to: url.path, isCancelled: isCancelled)
+    }, suggestedName: { audioUrl in
+        var nameComponents: [String] = []
+        if let title {
+            if let performer, let value = sanitizedFileNameComponent(performer) {
+                nameComponents.append(value)
+            }
+            if let value = sanitizedFileNameComponent(title) {
+                nameComponents.append(value)
+            }
+        } else {
+            let audioAsset = AVURLAsset(url: audioUrl)
+            var artist: String?
+            var title: String?
+            for data in audioAsset.commonMetadata {
+                if data.commonKey == .commonKeyArtist {
+                    artist = data.stringValue
+                }
+                if data.commonKey == .commonKeyTitle {
+                    title = data.stringValue
+                }
+            }
+            if let artist, !artist.isEmpty, let value = sanitizedFileNameComponent(artist) {
+                nameComponents.append(value)
+            }
+            if let title, !title.isEmpty, let value = sanitizedFileNameComponent(title) {
+                nameComponents.append(value)
+            }
+            if nameComponents.isEmpty, let filename = media.fileName, let value = sanitizedFileNameComponent((filename as NSString).deletingPathExtension) {
+                nameComponents.append(value)
+            }
+        }
+        return nameComponents.isEmpty ? nil : nameComponents.joined(separator: " – ")
+    })
+}
+
+// The spinner does not consume fractional status. Use the same native fetch
+// reference and classification, but terminate on fetch errors as well as EOF.
+private func completeAudioResource(context: AccountContext, fileReference: FileMediaReference) -> Signal<EngineMediaResource.ResourceData, NoError> {
+    return Signal { subscriber in
+        let file = fileReference.media
+        let fetch = (context.engine.resources.fetch(
+            reference: fileReference.abstract.resourceReference(file.resource),
+            userLocation: .other,
+            userContentType: MediaResourceUserContentType(file: file)
+        )
+        |> deliverOnMainQueue).start(error: { _ in
+            subscriber.putCompletion()
+        })
+        let data = (context.engine.resources.data(resource: EngineMediaResource(file.resource), waitUntilFetchStatus: true)
+        |> deliverOnMainQueue).start(next: { value in
+            if value.isComplete {
+                subscriber.putNext(value)
+            }
+        }, completed: {
+            subscriber.putCompletion()
+        })
+        return ActionDisposable {
+            fetch.dispose()
+            data.dispose()
+        }
+    }
+}
+
+func saveMediaToFiles(context: AccountContext, fileReference: FileMediaReference, from origin: ViewController?) -> Disposable {
+    precondition(Thread.isMainThread)
+    guard let origin, origin.viewIfLoaded?.window != nil, !origin.isBeingDismissed else {
+        return EmptyDisposable
+    }
+    let disposable = MetaDisposable()
+    let cancelled = Atomic(value: false)
+    let progressSignal = Signal<Never, NoError> { [weak origin, weak disposable] _ in
+        guard let origin, origin.viewIfLoaded?.window != nil, !origin.isBeingDismissed else {
+            disposable?.dispose()
+            return EmptyDisposable
+        }
+        let controller = OverlayStatusController(theme: context.sharedContext.currentPresentationData.with { $0.theme }, type: .loading(cancelled: { [weak disposable] in
+            disposable?.dispose()
         }))
-        present(controller, ViewControllerPresentationArguments(presentationAnimation: .modalSheet))
+        origin.present(controller, in: .window(.root), with: ViewControllerPresentationArguments(presentationAnimation: .modalSheet))
         return ActionDisposable { [weak controller] in
-            Queue.mainQueue().async() {
+            Queue.mainQueue().async {
                 controller?.dismiss()
             }
         }
     }
-    |> runOn(Queue.mainQueue())
     |> delay(0.15, queue: Queue.mainQueue())
-    
     let progressDisposable = progressSignal.startStrict()
-    
-    let disposable = MetaDisposable()
-    signal = signal
+
+    let prepared = completeAudioResource(context: context, fileReference: fileReference)
+    |> take(1)
+    |> mapToSignal { data -> Signal<PreparedDocumentExport?, NoError> in
+        return deferred { () -> Signal<PreparedDocumentExport?, NoError> in
+            guard !cancelled.with({ $0 }) else { return .complete() }
+            return .single(prepareAudioExport(data: data, media: fileReference.media, isCancelled: {
+                return cancelled.with { $0 }
+            }))
+        }
+        |> runOn(Queue.concurrentDefaultQueue())
+    }
+    |> then(.single(nil))
+    |> take(1)
+    |> deliverOnMainQueue
     |> afterDisposed {
-        Queue.mainQueue().async {
-            progressDisposable.dispose()
-        }
+        _ = cancelled.swap(true)
+        progressDisposable.dispose()
     }
-    cancelImpl = { [weak disposable] in
-        disposable?.set(nil)
-    }
-    disposable.set((signal
-    |> deliverOnMainQueue).startStrict(next: { state, _ in
-        switch state {
-        case .progress:
-            break
-        case let .data(data):
-            if data.isComplete {
-                var symlinkPath = data.path + ".mp3"
-                try? FileManager.default.removeItem(atPath: symlinkPath)
-                let _ = try? FileManager.default.linkItem(atPath: data.path, toPath: symlinkPath)
-                
-                let audioUrl = URL(fileURLWithPath: symlinkPath)
-                let audioAsset = AVURLAsset(url: audioUrl)
-                
-                var fileExtension = "mp3"
-                if let filename = fileReference.media.fileName {
-                    if let value = sanitizedFileNameComponent((filename as NSString).pathExtension) {
-                        fileExtension = value
-                    }
-                }
-                
-                var nameComponents: [String] = []
-                if let title {
-                    if let performer, let value = sanitizedFileNameComponent(performer) {
-                        nameComponents.append(value)
-                    }
-                    if let value = sanitizedFileNameComponent(title) {
-                        nameComponents.append(value)
-                    }
-                } else {
-                    var artist: String?
-                    var title: String?
-                    for data in audioAsset.commonMetadata {
-                        if data.commonKey == .commonKeyArtist {
-                            artist = data.stringValue
-                        }
-                        if data.commonKey == .commonKeyTitle {
-                            title = data.stringValue
-                        }
-                    }
-                    if let artist, !artist.isEmpty, let value = sanitizedFileNameComponent(artist) {
-                        nameComponents.append(value)
-                    }
-                    if let title, !title.isEmpty, let value = sanitizedFileNameComponent(title) {
-                        nameComponents.append(value)
-                    }
-                    if nameComponents.isEmpty, let filename = fileReference.media.fileName, let value = sanitizedFileNameComponent((filename as NSString).deletingPathExtension) {
-                        nameComponents.append(value)
-                    }
-                }
-                if !nameComponents.isEmpty {
-                    let fileName = "\(nameComponents.joined(separator: " – ")).\(fileExtension)"
-                    let directoryUrl = audioUrl.deletingLastPathComponent().standardizedFileURL
-                    let targetUrl = directoryUrl.appendingPathComponent(fileName, isDirectory: false).standardizedFileURL
-                    let directoryPath = directoryUrl.path.hasSuffix("/") ? directoryUrl.path : directoryUrl.path + "/"
-                    if targetUrl.path.hasPrefix(directoryPath) {
-                        do {
-                            try FileManager.default.linkItem(atPath: data.path, toPath: targetUrl.path)
-                            try? FileManager.default.removeItem(atPath: symlinkPath)
-                            symlinkPath = targetUrl.path
-                        } catch {
-                        }
-                    }
-                }
-                
-                let url = URL(fileURLWithPath: symlinkPath)
-                let controller = legacyICloudFilePicker(theme: presentationData.theme, mode: .export, url: url, documentTypes: [], forceDarkTheme: false, dismissed: {}, completion: { _ in
-                    
-                })
-                present(controller, nil)
-            }
+    disposable.set(prepared.startStrict(next: { [weak origin] export in
+        progressDisposable.dispose()
+        guard let origin, origin.viewIfLoaded?.window != nil, !origin.isBeingDismissed else { return }
+        let current = context.sharedContext.currentPresentationData.with { $0 }
+        if let export, export.requestPresentation(from: origin, dark: current.theme.overallDarkAppearance) {
+            return
         }
+        origin.present(textAlertController(context: context, title: nil, text: current.strings.Login_UnknownError, actions: [TextAlertAction(type: .defaultAction, title: current.strings.Common_OK, action: {})]), in: .window(.root))
     }))
-    
     return disposable
 }

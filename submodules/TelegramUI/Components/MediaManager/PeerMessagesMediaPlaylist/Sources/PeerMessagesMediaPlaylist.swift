@@ -122,20 +122,15 @@ public final class MessageMediaPlaylistItem: SharedMediaPlaylistItem {
                     if isVoice {
                         displayData = SharedMediaPlaybackDisplayData.voice(author: self.message.effectiveAuthor.flatMap(EnginePeer.init), peer: self.message.peers[self.message.id.peerId].flatMap(EnginePeer.init))
                     } else {
-                        var updatedTitle = title
-                        let updatedPerformer = performer
-                        if (title ?? "").isEmpty && (performer ?? "").isEmpty {
-                            updatedTitle = file.fileName ?? ""
-                        }
-                        
+                        let label = JerkgramMusicMetadata.clean(title: title, artist: performer, filename: file.fileName)
                         let albumArt: SharedMediaPlaybackAlbumArt?
                         if file.fileName?.lowercased().hasSuffix(".ogg") == true {
                             albumArt = nil
                         } else {
-                            albumArt = SharedMediaPlaybackAlbumArt(thumbnailResource: ExternalMusicAlbumArtResource(file: .message(message: MessageReference(self.message), media: file), title: updatedTitle ?? "", performer: updatedPerformer ?? "", isThumbnail: true), fullSizeResource: ExternalMusicAlbumArtResource(file: .message(message: MessageReference(self.message), media: file), title: updatedTitle ?? "", performer: updatedPerformer ?? "", isThumbnail: false))
+                            albumArt = SharedMediaPlaybackAlbumArt(thumbnailResource: ExternalMusicAlbumArtResource(file: .message(message: MessageReference(self.message), media: file), title: label.documentTitle ?? "", performer: label.documentArtist ?? "", isThumbnail: true), fullSizeResource: ExternalMusicAlbumArtResource(file: .message(message: MessageReference(self.message), media: file), title: label.documentTitle ?? "", performer: label.documentArtist ?? "", isThumbnail: false))
                         }
                         
-                        displayData = SharedMediaPlaybackDisplayData.music(title: updatedTitle, performer: updatedPerformer, albumArt: albumArt, long: CGFloat(duration) > 10.0 * 60.0, caption: caption)
+                        displayData = SharedMediaPlaybackDisplayData.music(title: label.title, performer: label.artist, albumArt: albumArt, long: CGFloat(duration) > 10.0 * 60.0, caption: caption)
                     }
                     return displayData
                 case let .Video(_, _, flags, _, _, _):
@@ -149,7 +144,8 @@ public final class MessageMediaPlaylistItem: SharedMediaPlaylistItem {
                 }
             }
             
-            return SharedMediaPlaybackDisplayData.music(title: file.fileName ?? "", performer: self.message.effectiveAuthor?.debugDisplayTitle ?? "", albumArt: nil, long: false, caption: caption)
+            let label = file.jerkgramMusicMetadata
+            return SharedMediaPlaybackDisplayData.music(title: label.title, performer: label.artist, albumArt: nil, long: false, caption: caption)
         }
         return nil
     }()

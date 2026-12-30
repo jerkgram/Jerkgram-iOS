@@ -145,7 +145,13 @@ public final class EngineChatList: Equatable {
 
         public let id: Id
         public let index: Index
-        public let jerkgramPresentationIndex: Index?
+        private var usesPreviousGroupPreview = false
+
+        public var previousPreviewOrder: Index? {
+            guard self.usesPreviousGroupPreview, let message = self.messages.first else { return nil }
+            return self.index.previewOrder(for: message.index)
+        }
+
         public let messages: [EngineMessage]
         public let readCounters: EnginePeerReadCounters?
         public let isMuted: Bool
@@ -190,12 +196,10 @@ public final class EngineChatList: Equatable {
             displayAsTopicList: Bool,
             isPremiumRequiredToMessage: Bool,
             mediaDraftContentType: EngineChatList.MediaDraftContentType?,
-            isSpam: Bool = false,
-            jerkgramPresentationIndex: Index? = nil
+            isSpam: Bool = false
         ) {
             self.id = id
             self.index = index
-            self.jerkgramPresentationIndex = jerkgramPresentationIndex
             self.messages = messages
             self.readCounters = readCounters
             self.isMuted = isMuted
@@ -222,10 +226,7 @@ public final class EngineChatList: Equatable {
             if lhs.id != rhs.id {
                 return false
             }
-            if lhs.index != rhs.index {
-                return false
-            }
-            if lhs.jerkgramPresentationIndex != rhs.jerkgramPresentationIndex {
+            if lhs.index != rhs.index || lhs.usesPreviousGroupPreview != rhs.usesPreviousGroupPreview {
                 return false
             }
             if lhs.messages != rhs.messages {
@@ -439,13 +440,22 @@ public final class EngineChatList: Equatable {
     }
 }
 
+extension EngineChatList.Item.Index {
+    func previewOrder(for previous: MessageIndex) -> Self? {
+        guard case let .chatList(current) = self, current.pinningIndex == nil,
+              previous.id.peerId == current.messageIndex.id.peerId,
+              previous.id != current.messageIndex.id else { return nil }
+        return .chatList(ChatListIndex(pinningIndex: nil, messageIndex: previous))
+    }
+}
+
 public extension EngineChatList.Item {
-    func withUpdatedCommunitySummary(messages: [EngineMessage], readCounters: EnginePeerReadCounters?, jerkgramPresentationIndex: EngineChatList.Item.Index? = nil) -> EngineChatList.Item {
+    func withUpdatedCommunitySummary(messages: [EngineMessage], readCounters: EnginePeerReadCounters?, usesPreviousGroupPreview: Bool = false) -> EngineChatList.Item {
         let updatedReadCounters = readCounters.map { readCounters -> EnginePeerReadCounters in
             return EnginePeerReadCounters(state: readCounters._asReadCounters(), isMuted: self.isMuted)
         }
 
-        return EngineChatList.Item(
+        let result = EngineChatList.Item(
             id: self.id,
             index: self.index,
             messages: messages,
@@ -467,9 +477,10 @@ public extension EngineChatList.Item {
             displayAsTopicList: self.displayAsTopicList,
             isPremiumRequiredToMessage: self.isPremiumRequiredToMessage,
             mediaDraftContentType: self.mediaDraftContentType,
-            isSpam: self.isSpam,
-            jerkgramPresentationIndex: jerkgramPresentationIndex
+            isSpam: self.isSpam
         )
+        result.usesPreviousGroupPreview = usesPreviousGroupPreview
+        return result
     }
 }
 
@@ -540,59 +551,6 @@ private func calculateIsPremiumRequiredToMessage(accountPeerId: PeerId?, isPremi
 /// `hasUnseenReactions`, `hasUnseenPollVotes`).
 let chatListMessageCounterSummaryComponents = ChatListEntrySummaryComponents(counterKinds: [.mention, .reaction, .pollVote])
 
-
-private func jerkgramBuild133ActivityVisible(
-    stock: Bool,
-    expectedCount: Int,
-    accountPeerId: PeerId?,
-    messages: [Message],
-    tag: MessageTags,
-    hidden: (PeerId, Message) -> Bool
-) -> Bool {
-    guard stock else {
-        return false
-    }
-    guard expectedCount > 0, let accountPeerId else {
-        return stock
-    }
-
-    let taggedMessages = messages.filter { $0.tags.contains(tag) }
-    guard taggedMessages.count >= expectedCount else {
-        // The chat-list preview is not the complete mention/reaction history.
-        // Without complete evidence, preserve Telegram's summary badge.
-        return stock
-    }
-    for message in taggedMessages {
-        if !hidden(accountPeerId, message) {
-            return true
-        }
-    }
-    // A stale summary may count an entry already removed by blocked-message
-    // filtering. If every materialized target is hidden, do not expose a dead
-    // chat-list badge or navigation button.
-    return false
-}
-
-private func jerkgramBuild133ReactionActivityHidden(
-    accountPeerId: PeerId,
-    message: Message
-) -> Bool {
-    if JerkgramBlockedReactionPolicy.isMessageHidden(
-        accountPeerId: accountPeerId,
-        message: message
-    ) {
-        return true
-    }
-    guard let attribute = message.attributes.first(where: { $0 is ReactionsMessageAttribute }) as? ReactionsMessageAttribute else {
-        return false
-    }
-    return !JerkgramBlockedReactionPolicy.hasVisibleUnseenReaction(
-        accountPeerId: accountPeerId,
-        message: message,
-        attribute: attribute
-    )
-}
-
 extension EngineChatList.Item {
     convenience init?(_ entry: ChatListEntry, accountPeerId: PeerId?, isPremium: Bool, displayAsTopicList: Bool) {
         switch entry {
@@ -603,18 +561,6 @@ extension EngineChatList.Item {
             let isRemovedFromTotalUnreadCount = entryData.isRemovedFromTotalUnreadCount
             let embeddedState = entryData.embeddedInterfaceState
             let renderedPeer = entryData.renderedPeer
-            let visibleMessages: [Message]
-            if let accountPeerId, let chatPeer = renderedPeer.chatMainPeer {
-                visibleMessages = messages.filter { message in
-                    return !JerkgramBlockedReactionPolicy.isMessageHidden(
-                        accountPeerId: accountPeerId,
-                        chatPeer: chatPeer,
-                        message: message
-                    )
-                }
-            } else {
-                visibleMessages = messages
-            }
             let presence = entryData.presence
             let messageCounters = entryData.messageCounters
             let forumTopicData = entryData.forumTopicData
@@ -675,7 +621,7 @@ extension EngineChatList.Item {
             self.init(
                 id: .chatList(index.messageIndex.id.peerId),
                 index: .chatList(index),
-                messages: visibleMessages.map(EngineMessage.init),
+                messages: messages.map(EngineMessage.init),
                 readCounters: readCounters,
                 isMuted: isRemovedFromTotalUnreadCount,
                 draft: draft,
@@ -800,5 +746,30 @@ public extension EngineChatList {
             hasLater: view.laterIndex != nil,
             isLoading: isLoading
         )
+    }
+}
+
+public extension EnginePeerReadCounters {
+    static func hiddenGroupCount(_ counts: [PeerId: Int], blocked: Set<PeerId>) -> Int {
+        return counts.reduce(0) { total, entry in
+            guard entry.value > 0, blocked.contains(entry.key) else { return total }
+            return total + min(512 - total, entry.value)
+        }
+    }
+
+    /// A row-only projection. Preserve manual unread, mute and every non-cloud namespace.
+    func displayingHiddenGroupMessages(_ count: Int) -> EnginePeerReadCounters {
+        guard count > 0, let state = self._asReadCounters() else { return self }
+        let states = state.states.map { namespace, value -> (MessageId.Namespace, PeerReadState) in
+            guard namespace == Namespaces.Message.Cloud else { return (namespace, value) }
+            let remaining = max(0, value.count - min(value.count, Int32(clamping: count)))
+            switch value {
+            case let .idBased(incoming, outgoing, known, _, marked):
+                return (namespace, .idBased(maxIncomingReadId: incoming, maxOutgoingReadId: outgoing, maxKnownId: known, count: remaining, markedUnread: marked))
+            case let .indexBased(incoming, outgoing, _, marked):
+                return (namespace, .indexBased(maxIncomingReadIndex: incoming, maxOutgoingReadIndex: outgoing, count: remaining, markedUnread: marked))
+            }
+        }
+        return EnginePeerReadCounters(state: CombinedPeerReadState(states: states), isMuted: self.isMuted)
     }
 }

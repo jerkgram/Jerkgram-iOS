@@ -194,8 +194,8 @@ private enum EditThemeControllerEntry: ItemListNodeEntry {
                 return ItemListTextItem(presentationData: presentationData, text: .markdown(text), sectionId: self.section)
             case let .chatPreviewHeader(_, text):
                 return ItemListSectionHeaderItem(presentationData: presentationData, text: text, sectionId: self.section)
-            case let .chatPreview(theme, componentTheme, wallpaper, fontSize, chatBubbleCorners, strings, dateTimeFormat, nameDisplayOrder, items):
-                return ThemeSettingsChatPreviewItem(context: arguments.context, systemStyle: .glass, theme: theme, componentTheme: componentTheme, strings: strings, sectionId: self.section, fontSize: fontSize, chatBubbleCorners: chatBubbleCorners, wallpaper: wallpaper, dateTimeFormat: dateTimeFormat, nameDisplayOrder: nameDisplayOrder, messageItems: items)
+            case let .chatPreview(_, componentTheme, wallpaper, fontSize, chatBubbleCorners, strings, dateTimeFormat, nameDisplayOrder, items):
+                return ThemeSettingsChatPreviewItem(context: arguments.context, systemStyle: .glass, theme: presentationData.theme, componentTheme: componentTheme, strings: strings, sectionId: self.section, fontSize: fontSize, chatBubbleCorners: chatBubbleCorners, wallpaper: wallpaper, dateTimeFormat: dateTimeFormat, nameDisplayOrder: nameDisplayOrder, messageItems: items)
             case let .changeColors(_, text):
                 return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: text, kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
                     arguments.openColors()
@@ -230,6 +230,7 @@ private struct EditThemeControllerState: Equatable {
     var updatedTheme: PresentationTheme?
     var updating: Bool
     var converting: Bool
+    var readingFile = false
 }
 
 private func editThemeControllerEntries(presentationData: PresentationData, state: EditThemeControllerState, previewTheme: PresentationTheme, hasSettings: Bool) -> [EditThemeControllerEntry] {
@@ -371,9 +372,27 @@ public func editThemeController(context: AccountContext, mode: EditThemeControll
         generalThemeReference = PresentationThemeReference.builtin(presentationData.theme.referenceTheme)
     }
     
+    let importedFile = MetaDisposable()
+    let editorClosed = Atomic(value: false)
+    let finishImports: () -> Void = {
+        _ = editorClosed.swap(true)
+        importedFile.dispose()
+    }
+    let cancelImport: () -> Void = {
+        importedFile.set(nil)
+        if stateValue.with({ $0.readingFile }) {
+            updateState { current in
+                var state = current
+                state.readingFile = false
+                return state
+            }
+        }
+    }
+
     let arguments = EditThemeControllerArguments(context: context, updateState: { f in
         updateState(f)
     }, openColors: {
+        cancelImport()
         let _ = (combineLatest(queue: Queue.mainQueue(), previewThemePromise.get(), settingsPromise.get())
         |> take(1)).start(next: { theme, previousSettings in
             var controllerDismissImpl: (() -> Void)?
@@ -401,10 +420,22 @@ public func editThemeController(context: AccountContext, mode: EditThemeControll
     }, openFile: {
         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
         let controller = legacyICloudFilePicker(theme: presentationData.theme, mode: .import, documentTypes: ["org.telegram.Telegram-iOS.theme"], completion: { urls in
-            if let url = urls.first{
-                if let data = try? Data(contentsOf: url), let theme = makePresentationTheme(data: data) {
+            guard let url = urls.first, !editorClosed.with({ $0 }), !stateValue.with({ $0.updating }) else { return }
+            importedFile.set(nil)
+            updateState { current in
+                var state = current
+                state.readingFile = true
+                return state
+            }
+            // Keep the native decoder and wallpaper route. Publish only a resolved
+            // preview. A newer selection or an edit cancels the previous delivery.
+            let importedTheme = readImportedThemeFile(url, decode: { data in
+                return makePresentationTheme(data: data)
+            })
+            |> mapToSignal { result -> Signal<Result<PresentationTheme, ThemeImportError>, NoError> in
+                if case let .success(theme) = result {
                     if case let .file(file) = theme.chat.defaultWallpaper, file.id == 0 {
-                        let _ = (cachedWallpaper(engine: context.engine, network: context.account.network, slug: file.slug, settings: file.settings)
+                        return cachedWallpaper(engine: context.engine, network: context.account.network, slug: file.slug, settings: file.settings)
                         |> mapToSignal { wallpaper -> Signal<TelegramWallpaper?, NoError> in
                             if let wallpaper = wallpaper, case let .file(file) = wallpaper.wallpaper {
                                 var convertedRepresentations: [ImageRepresentationWithReference] = []
@@ -421,32 +452,49 @@ public func editThemeController(context: AccountContext, mode: EditThemeControll
                                 return .single(nil)
                             }
                         }
-                        |> deliverOnMainQueue).start(next: { wallpaper in
-                            let updatedTheme = theme.withUpdated(name: nil, defaultWallpaper: wallpaper)
-                            updateState { current in
-                                var state = current
-                                previewThemePromise.set(.single(updatedTheme))
-                                state.updatedTheme = updatedTheme
-                                return state
-                            }
-                        })
-                    } else {
-                        updateState { current in
-                            var state = current
-                            previewThemePromise.set(.single(theme))
-                            state.updatedTheme = theme
-                            return state
+                        |> deliverOnMainQueue
+                        |> map { wallpaper -> Result<PresentationTheme, ThemeImportError> in
+                            .success(theme.withUpdated(name: nil, defaultWallpaper: wallpaper))
                         }
                     }
+                }
+                return .single(result)
+            }
+            |> then(.single(.failure(.unreadable)))
+            |> take(1)
+            |> deliverOnMainQueue
+            importedFile.set(importedTheme.start(next: { result in
+                let theme = try? result.get()
+                if let theme {
+                    previewThemePromise.set(.single(theme))
                     settingsPromise.set(.single(nil))
                 }
-                else {
-                    presentControllerImpl?(textAlertController(context: context, title: nil, text: presentationData.strings.EditTheme_FileReadError, actions: [TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_OK, action: {})]), nil)
+                updateState { current in
+                    var state = current
+                    if let theme {
+                        state.updatedTheme = theme
+                    }
+                    state.readingFile = false
+                    return state
                 }
-            }
+                if theme == nil {
+                    let strings = context.sharedContext.currentPresentationData.with { $0.strings }
+                    let ru = JerkgramSettingsStrings(language: strings.baseLanguageCode).russian
+                    var message = strings.EditTheme_FileReadError
+                    if case .failure(.tooLarge) = result {
+                        let raw = maximumImportedDocumentBytes / (1024 * 1024)
+                        let definitions = maximumImportedThemeBytes / 1024
+                        message = ru
+                            ? "Тема слишком большая. Допускается до \(raw) МиБ на файл и до \(definitions) КиБ на определения без комментариев."
+                            : "Theme too large. The file limit is \(raw) MiB and the limit for definitions without comments is \(definitions) KiB."
+                    }
+                    presentControllerImpl?(textAlertController(context: context, title: nil, text: message, actions: [TextAlertAction(type: .defaultAction, title: strings.Common_OK, action: {})]), nil)
+                }
+            }))
         })
         presentControllerImpl?(controller, nil)
     }, toggleDark: {
+        cancelImport()
         let _ = (combineLatest(queue: Queue.mainQueue(), previewThemePromise.get(), settingsPromise.get())
         |> take(1)).start(next: { theme, previousSettings in
             var updatedTheme = theme
@@ -478,6 +526,7 @@ public func editThemeController(context: AccountContext, mode: EditThemeControll
             }
         })
     }, convertToPresetTheme: {
+        cancelImport()
         let _ = (previewThemePromise.get()
         |> take(1)).start(next: { theme in
             var outgoingAccentColor: UIColor?
@@ -506,7 +555,7 @@ public func editThemeController(context: AccountContext, mode: EditThemeControll
         }
         
         let rightNavigationButton: ItemListNavigationButton
-        if state.updating {
+        if state.updating || state.readingFile {
             rightNavigationButton = ItemListNavigationButton(content: .none, style: .activity, enabled: true, action: {})
         } else {
             let isComplete: Bool
@@ -517,6 +566,7 @@ public func editThemeController(context: AccountContext, mode: EditThemeControll
             }
             
             rightNavigationButton = ItemListNavigationButton(content: .icon(.done), style: .bold, enabled: isComplete, action: {
+                guard !stateValue.with({ $0.readingFile || $0.updating }) else { return }
                 if state.title.count > 128 {
                     errorImpl?(.title)
                     return
@@ -739,7 +789,9 @@ public func editThemeController(context: AccountContext, mode: EditThemeControll
         return (controllerState, (listState, arguments))
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = ItemListController(context: context, state: signal |> afterDisposed {
+        finishImports()
+    })
     controller.navigationPresentation = .modal
     presentControllerImpl = { [weak controller] c, a in
         controller?.present(c, in: .window(.root), with: a)
@@ -748,6 +800,7 @@ public func editThemeController(context: AccountContext, mode: EditThemeControll
         controller?.push(c)
     }
     dismissImpl = { [weak controller] in
+        finishImports()
         controller?.view.endEditing(true)
         let _ = controller?.dismiss()
     }

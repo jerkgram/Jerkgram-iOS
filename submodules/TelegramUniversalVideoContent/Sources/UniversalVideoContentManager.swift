@@ -215,12 +215,6 @@ public final class UniversalVideoManagerImpl: UniversalVideoManager {
             }
         }
         
-        GhostBaseUniversalVideoSecondaryOutputRegistry.attachRegisteredLayers(
-            manager: self,
-            contentId: holder.content.id,
-            contentNode: holder.contentNode
-        )
-
         let id = holder.addSubscriber(priority: priority, update: update)
         holder.update(forceUpdateId: id, initiatedCreation: initiatedCreation ? id : nil)
         return (holder.content.id, id)

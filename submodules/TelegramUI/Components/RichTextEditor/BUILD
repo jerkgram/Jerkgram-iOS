@@ -1,5 +1,7 @@
 load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
 load("@build_bazel_rules_apple//apple:resources.bzl", "apple_resource_bundle")
+load("@build_bazel_rules_apple//apple:ios.bzl", "ios_unit_test")
+load("@build_bazel_rules_apple//apple/testing/default_runner:ios_test_runner.bzl", "ios_test_runner")
 load("//build-system/bazel-utils:plist_fragment.bzl", "plist_fragment")
 # Bazel 9 removed the built-in `objc_library`; it must be loaded explicitly.
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
@@ -250,6 +252,7 @@ swift_library(
     ],
     deps = [
         ":RichTextEditorCore",
+        "//submodules/Display",
         ":RichTextInputDecObjC",
         # NO EDGE TO :RichTextInputDecUpstream, DELIBERATELY: the only files here that would need
         # it are the excluded phase-2 adapter (see `exclude` above). The engine reaches the app
@@ -261,6 +264,38 @@ swift_library(
         # compiles AND runs for iOS.
         "//submodules/AppBundle",
         "//submodules/MosaicLayout:MosaicLayout",
+    ],
+    visibility = [
+        "//visibility:public",
+    ],
+)
+
+# Exercise the app's font substitution path on UIKit without the other
+# SwiftPM-only editor backends or their test fixtures in the app target.
+swift_library(
+    name = "RichTextMapperTestsLib",
+    testonly = True,
+    srcs = [
+        "Tests/RichTextEditorUIKitTests/MapperTests.swift",
+    ],
+    deps = [
+        ":RichTextEditorCore",
+        ":RichTextEditorUIKit",
+    ],
+)
+
+ios_test_runner(
+    name = "RichTextMapperTestRunner",
+    device_type = "iPhone 17",
+    os_version = "26.5",
+)
+
+ios_unit_test(
+    name = "RichTextMapperTests",
+    minimum_os_version = "15.0",
+    runner = ":RichTextMapperTestRunner",
+    deps = [
+        ":RichTextMapperTestsLib",
     ],
     visibility = [
         "//visibility:public",

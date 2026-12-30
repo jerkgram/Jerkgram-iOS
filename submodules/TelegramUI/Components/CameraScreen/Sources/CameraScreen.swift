@@ -2336,7 +2336,7 @@ private final class CameraScreenComponent: CombinedComponent {
                 let durationString = cameraScreenTimecode(mode: modeKind, duration: component.cameraState.duration)
                 let timeLabel = timeLabel.update(
                     component: MultilineTextComponent(
-                        text: .plain(NSAttributedString(string: durationString, font: Font.with(size: 21.0, design: .camera), textColor: controlsTintColor)),
+                        text: .plain(NSAttributedString(string: durationString, font: Font.cameraLabel(size: 21.0), textColor: controlsTintColor)),
                         horizontalAlignment: .center,
                         textShadowColor: controlsTintColor == .black ? .clear : UIColor(rgb: 0x000000, alpha: 0.2)
                     ),
@@ -5681,7 +5681,9 @@ public class CameraScreenImpl: ViewController, CameraScreen {
     }
     
     private func requestAudioSession() {
-        self.audioSessionDisposable = self.context.sharedContext.mediaManager.audioSession.push(audioSessionType: .record(speaker: false, video: true, withOthers: true), activate: { _ in
+        let recordsVideo = self.mode.kind == .chat || self.mode.kind == .story
+        self.audioSessionDisposable = self.context.sharedContext.mediaManager.audioSession.push(audioSessionType: .record(speaker: false, video: true, withOthers: true),
+            prefersBuiltInMicrophone: recordsVideo && self.context.account.jerkgramOptions.current.contains(.deviceMicVideo), activate: { _ in
             if #available(iOS 13.0, *) {
                 try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(true)
             }

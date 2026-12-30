@@ -50,6 +50,11 @@ extension ProfilePageCore {
             pulse.onAnalysis = { [weak self] in
                 self?.wakeMusicTicker()
             }
+            pulse.onPresentationChanged = { [weak self] in
+                guard let self else { return }
+                self.musicIslandView?.setPageVisible(self.musicPulse?.canDisplay == true)
+                self.wakeMusicTicker()
+            }
             self.musicPulse = pulse
         }
         pulse.setActive(self.giftOrbitsVisible)
@@ -58,7 +63,7 @@ extension ProfilePageCore {
     }
 
     var musicNeedsFrames: Bool {
-        guard let pulse = self.musicPulse, self.giftOrbitsVisible else {
+        guard let pulse = self.musicPulse, self.giftOrbitsVisible, pulse.canDisplay else {
             return false
         }
         let target: CGFloat = pulse.isPlayingAnalysed ? 1.0 : 0.0
@@ -83,7 +88,7 @@ extension ProfilePageCore {
     }
 
     func stepMusic(_ dt: Double) -> Bool {
-        guard let pulse = self.musicPulse else {
+        guard let pulse = self.musicPulse, pulse.canDisplay else {
             return false
         }
         let _ = pulse.step(dt: dt)
@@ -193,27 +198,13 @@ extension ProfilePageCore {
         guard let island = self.musicIslandView, let handler = self.controller?.musicHandler else {
             return
         }
+        island.setPageVisible(self.musicPulse?.canDisplay == true)
         island.updateStatus(session: handler.session, status: handler.status)
     }
 
-    /// A track's island text (P §2.1, today's): the title or the file's name or "Unknown Track"; the performer or
-    /// "Unknown Artist".
-    static func musicContent(_ file: TelegramMediaFile, strings: PresentationStrings) -> ProfileMusicIslandView.Content {
-        var title: String?
-        var artist = strings.MediaPlayer_UnknownArtist
-        for attribute in file.attributes {
-            if case let .Audio(_, _, audioTitle, performer, _) = attribute {
-                title = audioTitle
-                if let performer, !performer.isEmpty {
-                    artist = performer
-                }
-                break
-            }
-        }
-        if title?.isEmpty ?? true {
-            title = file.fileName ?? strings.MediaPlayer_UnknownTrack
-        }
-        return ProfileMusicIslandView.Content(title: title ?? strings.MediaPlayer_UnknownTrack, artist: artist)
+    static func musicContent(_ file: TelegramMediaFile, strings: PresentationStrings, cache: JerkgramMusicLabel? = nil, verified: (title: String?, artist: String?)? = nil) -> ProfileMusicIslandView.Content {
+        let label = cache?.metadata(for: file) ?? file.jerkgramMusicMetadata
+        return ProfileMusicIslandView.Content(title: verified?.title ?? label.title ?? strings.MediaPlayer_UnknownTrack, artist: verified?.artist ?? label.artist ?? strings.MediaPlayer_UnknownArtist)
     }
 
     /// The balance pill (a wallet's): the page's, beside the music island in its row and on its glass, tinted by the header's colour
@@ -259,6 +250,7 @@ extension ProfilePageCore {
         guard let frame, let content, let handler = self.controller?.musicHandler else {
             if let island = self.musicIslandView {
                 self.musicIslandView = nil
+                island.setPageVisible(false)
                 // Today's strip leaves with a 0.2 s fade (P §2.2).
                 island.isUserInteractionEnabled = false
                 self.departingMusicIslandView = island
@@ -325,6 +317,7 @@ extension ProfilePageCore {
                 })
             }
         }
+        island.setPageVisible(self.musicPulse?.canDisplay == true)
         island.showPlaylistLabel = strings.Profile_Music_ShowPlaylist
         island.playLabel = strings.VoiceOver_Media_PlaybackPlay
         island.pauseLabel = strings.VoiceOver_Media_PlaybackPause

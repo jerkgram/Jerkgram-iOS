@@ -31,8 +31,7 @@ extension _AdaptedPostboxDecoder {
         let codingPath: [CodingKey]
         let userInfo: [CodingUserInfoKey: Any]
         let content: Content
-        /// Set when the array bytes could not be split into elements. `Decoder.unkeyedContainer()`
-        /// cannot throw, so the container is created anyway and every `decode` throws
+        /// Set when the array bytes could not be split into elements. Every `decode` throws
         /// `DecodingError.dataCorrupted`; `isAtEnd` stays false so `Array(from:)` reaches that throw
         /// instead of returning an empty array.
         let isCorrupted: Bool
@@ -110,25 +109,23 @@ extension _AdaptedPostboxDecoder.UnkeyedContainer: UnkeyedDecodingContainer {
                 }
                 return try AdaptedPostboxDecoder().decode(T.self, from: data)
             case let .int32Array(array):
-                let index = self._currentIndex
-                self._currentIndex += 1
-
-                return array[index] as! T
+                return try self.element(array, as: type)
             case let .int64Array(array):
-                let index = self._currentIndex
-                self._currentIndex += 1
-
-                return array[index] as! T
+                return try self.element(array, as: type)
             case let .stringArray(array):
-                let index = self._currentIndex
-                self._currentIndex += 1
-
-                return array[index] as! T
+                return try self.element(array, as: type)
             default:
-                assertionFailure()
                 throw DecodingError.typeMismatch(T.self, DecodingError.Context(codingPath: self.codingPath, debugDescription: ""))
             }
         }
+    }
+
+    private func element<Element, T>(_ array: [Element], as type: T.Type) throws -> T {
+        guard self._currentIndex < array.count, let value = array[self._currentIndex] as? T else {
+            throw DecodingError.typeMismatch(type, .init(codingPath: self.codingPath, debugDescription: "Unexpected array element type"))
+        }
+        self._currentIndex += 1
+        return value
     }
 
     func decode(_ type: Int32.Type) throws -> Int32 {

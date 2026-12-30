@@ -7,7 +7,7 @@ public struct JerkgramLegacyProfileHistoryToken: Equatable {
     public let accountPeerId: Int64
     public let recordId: Int64
     public let testingEnvironment: Bool
-    fileprivate let instance: UUID
+    let instance: UUID
     fileprivate let revision: UInt64
 
     public var defaultsPrefix: String {
@@ -15,11 +15,37 @@ public struct JerkgramLegacyProfileHistoryToken: Equatable {
     }
 }
 
+/// Both Build203 stores use the logical account's receipt, independent
+/// of the native record id. Keep its exact spelling when resuming a clear.
+struct JerkgramProfileClearReceipt: Equatable {
+    let id: String
+    let pending: Bool
+
+    enum Failure: Error { case invalid }
+
+    static func key(_ token: JerkgramLegacyProfileHistoryToken) -> String {
+        return token.defaultsPrefix + "ProfileHistoryLifecycle.Clear.\(token.accountPeerId)"
+    }
+
+    static func read(_ token: JerkgramLegacyProfileHistoryToken, in defaults: UserDefaults = .standard) throws -> Self? {
+        guard let value = defaults.object(forKey: self.key(token)) else { return nil }
+        guard let text = value as? String else { throw Failure.invalid }
+        let fields = text.split(separator: ":", omittingEmptySubsequences: false)
+        guard fields.count == 2, fields[0] == "complete" || fields[0] == "pending",
+              UUID(uuidString: String(fields[1])) != nil else { throw Failure.invalid }
+        return Self(id: String(fields[1]), pending: fields[0] == "pending")
+    }
+
+    func write(_ token: JerkgramLegacyProfileHistoryToken, in defaults: UserDefaults = .standard) throws {
+        let key = Self.key(token)
+        defaults.set((self.pending ? "pending:" : "complete:") + self.id, forKey: key)
+        guard defaults.synchronize(), try Self.read(token, in: defaults) == self else { throw Failure.invalid }
+    }
+}
+
 /// Shared owner for old Defaults-backed profile/presence/gift histories. Token
 /// acquisition/revocation is cheap and nonblocking with respect to disk I/O.
-/// All legacy write and clear work runs on one utility queue. New observations
-/// are not admitted during an explicit clear; old callbacks cannot repopulate
-/// from their previously loaded values after the clear boundary.
+/// Archive snapshots and explicit clears share a utility queue.
 public final class JerkgramLegacyProfileHistoryLifecycle {
     public static let shared = JerkgramLegacyProfileHistoryLifecycle()
     public let queue = DispatchQueue(label: "org.jerkgram.profile-history.legacy", qos: .utility)
@@ -29,17 +55,15 @@ public final class JerkgramLegacyProfileHistoryLifecycle {
         let recordId: Int64
         let testingEnvironment: Bool
         var revision: UInt64
-        var clearing: Bool
+        var archiveRevision: UInt64
+        // A conflict revokes the data token without transferring ownership of
+        // an in-flight clear. Only that clear may reopen admission when it exits.
+        var clearRevision: UInt64?
+        var clearing: Bool { self.clearRevision != nil }
+        var retainsExcluded: ((Int64) -> Bool)?
     }
     private var entries: [UUID: Entry] = [:]
     private var revision: UInt64 = 0
-    private var pendingCount = 0
-    private let maximumPending = 4096
-    private var pendingByInstance: [UUID: Int] = [:]
-    private let maximumPendingPerInstance = 1024
-    // Queue-confined invalidators; callbacks must not dispatch synchronously
-    // to the observer/Postbox or this queue.
-    private var invalidators: [String: (Int64, Bool) -> Void] = [:]
 
     private func tokenLocked(_ instance: UUID, _ entry: Entry) -> JerkgramLegacyProfileHistoryToken {
         return JerkgramLegacyProfileHistoryToken(accountPeerId: entry.accountPeerId, recordId: entry.recordId,
@@ -47,7 +71,7 @@ public final class JerkgramLegacyProfileHistoryLifecycle {
     }
 
     @discardableResult func register(instance: UUID, accountPeerId: Int64, recordId: Int64, testingEnvironment: Bool,
-                                    suspendUntilReady: Bool = false) -> JerkgramLegacyProfileHistoryToken? {
+                                    retainsExcluded: ((Int64) -> Bool)? = nil) -> JerkgramLegacyProfileHistoryToken? {
         self.lock.lock()
         if let entry = self.entries[instance] {
             let token = self.tokenLocked(instance, entry)
@@ -59,36 +83,54 @@ public final class JerkgramLegacyProfileHistoryLifecycle {
         for (id, _) in retired { self.entries.removeValue(forKey: id) }
         // Invalidate old callbacks permanently even if a colliding record is
         // subsequently retired and the namespace becomes uniquely owned.
-        let conflicts = self.entries.filter { $0.value.accountPeerId == accountPeerId && $0.value.testingEnvironment == testingEnvironment }
+        let conflicts = self.entries.filter { $0.value.accountPeerId == accountPeerId }
         for (id, var entry) in conflicts {
-            entry.revision = self.revision
+            entry.archiveRevision = self.revision
+            if entry.testingEnvironment == testingEnvironment { entry.revision = self.revision }
             self.entries[id] = entry
         }
-        let entry = Entry(accountPeerId: accountPeerId, recordId: recordId, testingEnvironment: testingEnvironment, revision: self.revision, clearing: suspendUntilReady)
+        let entry = Entry(accountPeerId: accountPeerId, recordId: recordId, testingEnvironment: testingEnvironment, revision: self.revision, archiveRevision: self.revision, clearRevision: nil, retainsExcluded: retainsExcluded)
         self.entries[instance] = entry
         let token = self.tokenLocked(instance, entry)
         self.lock.unlock()
-        if !retired.isEmpty || !conflicts.isEmpty { self.invalidateAsync(accountPeerId: accountPeerId, testingEnvironment: testingEnvironment) }
         return token
     }
 
     func unregister(instance: UUID) {
         self.lock.lock()
-        let removed = self.entries.removeValue(forKey: instance)
+        self.entries.removeValue(forKey: instance)
         self.lock.unlock()
-        if let removed { self.invalidateAsync(accountPeerId: removed.accountPeerId, testingEnvironment: removed.testingEnvironment) }
     }
 
     private func uniquelyOwnedLocked(_ entry: Entry) -> Bool {
         // The compatibility namespace does not include a record id. Never let
         // two simultaneous records of the same logical account claim it.
-        return self.entries.values.filter { $0.accountPeerId == entry.accountPeerId && $0.testingEnvironment == entry.testingEnvironment }.count == 1
+        // The caller already resolved this entry. Stop at the first
+        // competing owner without allocating a filtered collection.
+        if self.entries.count == 1 { return true }
+        var found = false
+        for other in self.entries.values where other.accountPeerId == entry.accountPeerId && other.testingEnvironment == entry.testingEnvironment {
+            if found { return false }
+            found = true
+        }
+        return found
     }
 
     func token(instance: UUID, accountPeerId: Int64) -> JerkgramLegacyProfileHistoryToken? {
         self.lock.lock(); defer { self.lock.unlock() }
         guard let entry = self.entries[instance], entry.accountPeerId == accountPeerId, !entry.clearing, self.uniquelyOwnedLocked(entry) else { return nil }
         return self.tokenLocked(instance, entry)
+    }
+
+    // Build203 Documents and its existing key are scoped by the numerical
+    // peer alone. A test account with that ID also excludes production.
+    // The owner's own profile clear must not revoke the enclosing transfer.
+    func archiveRevision(instance: UUID, peer: Int64, record: Int64) -> UInt64? {
+        self.lock.lock(); defer { self.lock.unlock() }
+        guard let entry = self.entries[instance], entry.accountPeerId == peer,
+              entry.recordId == record, !entry.testingEnvironment,
+              !self.entries.contains(where: { $0.key != instance && $0.value.accountPeerId == peer }) else { return nil }
+        return entry.archiveRevision
     }
 
     /// Compatibility reader only; a peer id alone is insufficient when more
@@ -106,12 +148,22 @@ public final class JerkgramLegacyProfileHistoryLifecycle {
         return self.tokenLocked(token.instance, entry) == token
     }
 
-    func beginClear(instance: UUID, accountPeerId: Int64) -> JerkgramLegacyProfileHistoryToken? {
+    func retainsExcluded(instance: UUID, account: Int64, chat: Int64) -> Bool {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        guard let entry = self.entries[instance], entry.accountPeerId == account, !entry.testingEnvironment,
+              !entry.clearing, self.uniquelyOwnedLocked(entry) else { return false }
+        return entry.retainsExcluded?(chat) == true
+    }
+
+    func beginClear(replacing expected: JerkgramLegacyProfileHistoryToken) -> JerkgramLegacyProfileHistoryToken? {
         self.lock.lock(); defer { self.lock.unlock() }
-        guard var entry = self.entries[instance], entry.accountPeerId == accountPeerId, !entry.clearing, self.uniquelyOwnedLocked(entry) else { return nil }
+        let instance = expected.instance
+        guard var entry = self.entries[instance], !entry.clearing, self.uniquelyOwnedLocked(entry),
+              self.tokenLocked(instance, entry) == expected else { return nil }
         self.revision &+= 1
         entry.revision = self.revision
-        entry.clearing = true
+        entry.clearRevision = self.revision
         self.entries[instance] = entry
         return self.tokenLocked(instance, entry)
     }
@@ -124,50 +176,11 @@ public final class JerkgramLegacyProfileHistoryLifecycle {
 
     func finishClear(_ token: JerkgramLegacyProfileHistoryToken) {
         self.lock.lock(); defer { self.lock.unlock() }
-        guard var entry = self.entries[token.instance], entry.clearing, self.tokenLocked(token.instance, entry) == token else { return }
-        entry.clearing = false
+        guard var entry = self.entries[token.instance], entry.clearRevision == token.revision else { return }
+        entry.clearRevision = nil
         self.entries[token.instance] = entry
     }
 
-    public func registerCacheInvalidator(owner: String, invalidate: @escaping (Int64, Bool) -> Void) {
-        self.queue.async { self.invalidators[owner] = invalidate }
-    }
-
-    private func invalidateAsync(accountPeerId: Int64, testingEnvironment: Bool) {
-        self.queue.async { for invalidate in self.invalidators.values { invalidate(accountPeerId, testingEnvironment) } }
-    }
-
-    public func enqueue(_ token: JerkgramLegacyProfileHistoryToken?, _ body: @escaping (JerkgramLegacyProfileHistoryToken?) -> Void) {
-        guard let token else { body(nil); return }
-        self.lock.lock()
-        guard let entry = self.entries[token.instance], !entry.clearing,
-              self.uniquelyOwnedLocked(entry), self.tokenLocked(token.instance, entry) == token,
-              self.pendingCount < self.maximumPending,
-              self.pendingByInstance[token.instance, default: 0] < self.maximumPendingPerInstance else {
-            self.lock.unlock()
-            body(nil)
-            return
-        }
-        self.pendingCount += 1
-        self.pendingByInstance[token.instance, default: 0] += 1
-        self.lock.unlock()
-        self.queue.async {
-            defer {
-                self.lock.lock()
-                self.pendingCount -= 1
-                let remaining = self.pendingByInstance[token.instance, default: 1] - 1
-                if remaining == 0 { self.pendingByInstance.removeValue(forKey: token.instance) }
-                else { self.pendingByInstance[token.instance] = remaining }
-                self.lock.unlock()
-            }
-            // Re-check after any waiting on the owner queue. A clear may have
-            // invalidated an otherwise valid admission.
-            if self.isCurrent(token) { body(token) } else { body(nil) }
-        }
-    }
-
-    /// Observer utility queue only. Capture Foundation values after earlier
-    /// admitted legacy writers, without moving SQL work onto this queue.
     func archiveSnapshot<T>(_ token: JerkgramLegacyProfileHistoryToken, _ body: () -> T) -> T? {
         return self.queue.sync {
             guard self.isCurrent(token) else { return nil }
@@ -177,14 +190,21 @@ public final class JerkgramLegacyProfileHistoryLifecycle {
         }
     }
 
-    /// Observer utility queue only. Queued old writers fail admission. A writer
-    /// already executing completes before the deletion, then caches are invalidated.
     func clearLegacy(_ token: JerkgramLegacyProfileHistoryToken, _ body: () throws -> Void) rethrows -> Bool {
         return try self.queue.sync {
             guard self.isClearing(token) else { return false }
-            for invalidate in self.invalidators.values { invalidate(token.accountPeerId, token.testingEnvironment) }
             try body()
             return self.isClearing(token)
         }
     }
+}
+
+/// A Codable projection may silently drop a future field. Do not edit that record.
+public func jerkgramEditableObservation<Value: Codable>(_ type: Value.Type, from data: Data) -> Value? {
+    guard let value = try? JSONDecoder().decode(type, from: data),
+          let encoded = try? JSONEncoder().encode(value),
+          let original = try? JSONSerialization.jsonObject(with: data) as? NSObject,
+          let written = try? JSONSerialization.jsonObject(with: encoded),
+          original.isEqual(written) else { return nil }
+    return value
 }

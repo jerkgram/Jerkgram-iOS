@@ -321,6 +321,7 @@ public func currentPresentationDataAndSettings(accountManager: AccountManager<Te
     }
     |> deliverOn(Queue(name: "PresentationData-Load", qos: .userInteractive))
     |> map { internalData -> InitialPresentationDataAndSettings in
+        JerkgramFonts.restore()
         let localizationSettings: LocalizationSettings?
         if let current = internalData.localizationSettings?.get(LocalizationSettings.self) {
             localizationSettings = current
@@ -756,6 +757,27 @@ public func chatServiceBackgroundColor(wallpaper: TelegramWallpaper, mediaBox: M
 }
 
 public func updatedPresentationData(accountManager: AccountManager<TelegramAccountManagerTypes>, applicationInForeground: Signal<Bool, NoError>, systemUserInterfaceStyle: Signal<WindowUserInterfaceStyle, NoError>) -> Signal<PresentationData, NoError> {
+    let revisions = Signal<Int, NoError> { subscriber in
+        let token = NotificationCenter.default.addObserver(forName: Font.jerkgramDidChange, object: nil, queue: .main) { _ in
+            subscriber.putNext(Font.jerkgramRevision)
+        }
+        subscriber.putNext(Font.jerkgramRevision)
+        return ActionDisposable { NotificationCenter.default.removeObserver(token) }
+    } |> distinctUntilChanged
+    let base = themePresentationData(accountManager: accountManager, applicationInForeground: applicationInForeground,
+                                     systemUserInterfaceStyle: systemUserInterfaceStyle)
+    return combineLatest(base, revisions) |> map { data, revision in
+        // Consumers key text layouts and presentation resources by theme identity. Keep both
+        // the chosen theme and its preview flag, without touching preferences or the view stack.
+        guard revision != 0 else { return data }
+        let theme = data.theme.withUpdated(preview: data.theme.preview)
+        theme.forceSync = data.theme.forceSync
+        theme.starGift = data.theme.starGift
+        return data.withUpdated(theme: theme)
+    }
+}
+
+private func themePresentationData(accountManager: AccountManager<TelegramAccountManagerTypes>, applicationInForeground: Signal<Bool, NoError>, systemUserInterfaceStyle: Signal<WindowUserInterfaceStyle, NoError>) -> Signal<PresentationData, NoError> {
     return combineLatest(accountManager.sharedData(keys: [SharedDataKeys.localizationSettings, ApplicationSpecificSharedDataKeys.presentationThemeSettings, ApplicationSpecificSharedDataKeys.contactSynchronizationSettings]), systemUserInterfaceStyle)
     |> mapToSignal { sharedData, systemUserInterfaceStyle -> Signal<PresentationData, NoError> in
         let themeSettings: PresentationThemeSettings

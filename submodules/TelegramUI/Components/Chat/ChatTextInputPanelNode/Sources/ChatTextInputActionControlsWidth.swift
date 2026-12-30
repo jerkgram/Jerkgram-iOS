@@ -1,6 +1,12 @@
 import Foundation
 import CoreGraphics
 
+/// The outside button also expands the media keyboard and stops a streaming response.
+/// Keep those controls and the controls for an in-progress recording in the layout.
+func chatTextInputHidesRecordingButton(enabled: Bool, mediaInputActive: Bool, displayStop: Bool, isRecording: Bool, hasCustomAction: Bool) -> Bool {
+    return enabled && !mediaInputActive && !displayStop && !isRecording && !hasCustomAction
+}
+
 /// The width the field's text keeps clear of on its right for the send button inside the field: that button's own
 /// laid-out width (the field's height is measured with it too), and only while it is shown; the agent composer keeps its
 /// own fixed slot. In a chat that charges Stars per message the button shows the price ("★ 11250") and widens with it,

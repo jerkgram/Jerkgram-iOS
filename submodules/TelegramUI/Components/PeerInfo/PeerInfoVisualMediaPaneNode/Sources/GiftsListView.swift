@@ -511,10 +511,10 @@ final class GiftsListView: UIView {
             return 0.0
         }
         
-        let ghostBaseGlassEnabled = self.jerkgramGlassEnabled ?? (
-            GhostBaseGlassStyle.allowsTransparentSurfaces && GhostBaseProfileBlurSettings.loadEnabled() != nil
+        let jerkgramGlassEnabled = self.jerkgramGlassEnabled ?? (
+            self.context.jerkgramGlass.current && !UIAccessibility.isReduceTransparencyEnabled
         )
-        
+
         let optionSpacing: CGFloat = 10.0
         let itemsSideInset = params.sideInset + 16.0
         
@@ -620,8 +620,8 @@ final class GiftsListView: UIView {
                         GiftItemComponent(
                             context: self.context,
                             style:
-                                ghostBaseGlassEnabled
-                                ? .ghostBase
+                                jerkgramGlassEnabled
+                                ? .jerkgram
                                 : .glass,
                             theme: params.presentationData.theme,
                             strings: params.presentationData.strings,

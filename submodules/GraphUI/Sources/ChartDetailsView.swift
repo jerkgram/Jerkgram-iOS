@@ -1,3 +1,4 @@
+import Display
 //
 //  ChartDetailsView.swift
 //  GraphTest
@@ -40,7 +41,7 @@ class ChartDetailsView: UIControl {
         clipsToBounds = true
         
         addTarget(self, action: #selector(didTapWhole), for: .touchUpInside)
-        titleLabel.font = UIFont.systemFont(ofSize: 12, weight: .bold)
+        titleLabel.font = Font.jerkgram(ofSize: 12, weight: .bold)
         arrowView.image = UIImage(bundleImageName: "Chart/arrow_right")
         arrowView.contentMode = .scaleAspectFill
 
@@ -89,14 +90,14 @@ class ChartDetailsView: UIControl {
 
         setLabelsCount(array: &prefixViews,
                        count: viewModel.showPrefixes ? labelsCount : 0,
-                       font: UIFont.systemFont(ofSize: 12, weight: .bold))
+                       font: Font.jerkgram(ofSize: 12, weight: .bold))
         setLabelsCount(array: &labelsViews,
                        count: labelsCount,
-                       font: UIFont.systemFont(ofSize: 12, weight: .regular),
+                       font: Font.jerkgram(ofSize: 12, weight: .regular),
                        textAlignment: .left)
         setLabelsCount(array: &valuesViews,
                        count: labelsCount,
-                       font: UIFont.systemFont(ofSize: 12, weight: .bold))
+                       font: Font.jerkgram(ofSize: 12, weight: .bold))
         
         var textHeight: CGFloat = 0.0
         UIView.perform(animated: animated, animations: {

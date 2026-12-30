@@ -135,7 +135,12 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
         return _validLayoutReady.get()
     }
     
+    public var ambientList: UIView? { currentItemNodeValue?.listNode.view }
     private var currentItemNodeValue: ChatListContainerItemNode?
+    fileprivate func closeRevealedOptions() {
+        self.currentItemNodeValue?.listNode.interaction?.closeRevealedOptions()
+    }
+
     public var currentItemNode: ChatListNode {
         return self.currentItemNodeValue!.listNode
     }
@@ -156,6 +161,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
     
     private func applyItemNodeAsCurrent(id: ChatListFilterTabEntryId, itemNode: ChatListContainerItemNode) {
         if let previousItemNode = self.currentItemNodeValue {
+            if previousItemNode !== itemNode { self.closeRevealedOptions() }
             previousItemNode.listNode.activateSearch = nil
             previousItemNode.listNode.presentAlert = nil
             previousItemNode.listNode.present = nil
@@ -189,6 +195,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
             previousItemNode.accessibilityElementsHidden = true
         }
         self.currentItemNodeValue = itemNode
+        JerkgramAmbientPlane.invalidate()
         itemNode.accessibilityElementsHidden = false
         self.applyUnreadOnly(itemNode: itemNode)
         
@@ -684,10 +691,11 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
             && !recognizer.currentAllowedDirections.intersection(.right).isEmpty
             && self.controller?.isStoryPostingAvailable == true
             && !(self.context.sharedContext.callManager?.hasActiveCall ?? false)
-        let hasLiveStream = canOpenStoryCamera && self.controller?.chatListHeaderView()?.storyPeerListView()?.isLiveStreaming == true
+        let hasLiveStream = canOpenStoryCamera && self.controller?.hasLiveStoryStream == true
         
         switch recognizer.state {
         case .began:
+            self.closeRevealedOptions()
             self.onFilterSwitch?()
             
             self.transitionFractionOffset = 0.0
@@ -968,7 +976,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
     }
     
     public func updateAvailableFilters(_ availableFilters: [ChatListContainerNodeFilter], limit: Int32?) {
-        if self.availableFilters != availableFilters {
+        if self.availableFilters != availableFilters || self.filtersLimit != limit {
             let apply: () -> Void = { [weak self] in
                 guard let strongSelf = self else {
                     return
@@ -1041,6 +1049,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
     public func switchToFilter(id: ChatListFilterTabEntryId, animated: Bool = true, completion: (() -> Void)? = nil) {
         self.onFilterSwitch?()
         if id != self.selectedId, let index = self.availableFilters.firstIndex(where: { $0.id == id }) {
+            self.closeRevealedOptions()
             if let itemNode = self.itemNodes[id] {
                 guard let (layout, navigationBarHeight, visualNavigationHeight, originalNavigationHeight, cleanNavigationBarHeight, insets, isReorderingFilters, isEditing, inlineNavigationLocation, inlineNavigationTransitionFraction, storiesInset) = self.validLayout else {
                     return
@@ -1518,7 +1527,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
     @objc private func inlineContentPanGesture(_ recognizer: UIPanGestureRecognizer) {
         switch recognizer.state {
         case .began:
-            break
+            self.inlineStackContainerNode?.closeRevealedOptions()
         case .changed:
             if let inlineStackContainerNode = self.inlineStackContainerNode {
                 let translation = recognizer.translation(in: self.view)
@@ -1658,7 +1667,8 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                 )))
             )
         }
-        if let mediaPlayback = self.controller?.globalControlPanelsContextState?.mediaPlayback {
+        if let mediaPlayback = self.controller?.globalControlPanelsContextState?.mediaPlayback,
+           !MusicTabAccessory.replaces(mediaPlayback, in: self.context, hasTabPlayer: self.controller?.hasMusicTabPlayer == true) {
             if let playlistLocation = mediaPlayback.playlistLocation as? PeerMessagesPlaylistLocation, case let .custom(_, _, _, _, hidePanel) = playlistLocation, hidePanel {
                 
             } else {
@@ -2029,7 +2039,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
             offset = 0.0
         }
         
-        var allowAvatarsExpansion: Bool = true
+        var allowAvatarsExpansion = self.controller?.orderedStorySubscriptions != nil
         if !self.mainContainerNode.currentItemNode.startedScrollingAtUpperBound && !self.tempAllowAvatarExpansion {
             if let navigationBarComponentView = self.navigationBarView.view as? ChatListNavigationBar.View {
                 if !navigationBarComponentView.storiesUnlocked {
@@ -2431,7 +2441,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         if listView.isDragging {
             var overscrollSelectedId: EnginePeer.Id?
             var overscrollHiddenChatItemsAllowed = false
-            if let controller = self.controller, let componentView = controller.chatListHeaderView(), let storyPeerListView = componentView.storyPeerListView() {
+            if let controller = self.controller, controller.orderedStorySubscriptions != nil, let componentView = controller.chatListHeaderView(), let storyPeerListView = componentView.storyPeerListView() {
                 overscrollSelectedId = storyPeerListView.overscrollSelectedId
                 overscrollHiddenChatItemsAllowed = storyPeerListView.overscrollHiddenChatItemsAllowed
             }
@@ -2678,6 +2688,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                 }
                 
                 self.inlineStackContainerNode = inlineStackContainerNode
+                JerkgramAmbientPlane.invalidate()
                 self.inlineStackContainerTransitionFraction = 1.0
                 self.inlineStackContainerAwaitsPinnedFraction = true
                 
@@ -2705,6 +2716,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         } else {
             if let inlineStackContainerNode = self.inlineStackContainerNode {
                 self.inlineStackContainerNode = nil
+                JerkgramAmbientPlane.invalidate()
                 self.inlineStackContainerTransitionFraction = 0.0
                 self.inlineStackContainerAwaitsPinnedFraction = false
                 
@@ -2741,11 +2753,30 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         }
     }
     
-    func scrollToTopIfStoriesAreExpanded() {
+    func scrollToTopIfStoriesAreExpanded(hidden: Bool) {
+        if hidden {
+            // A folded strip can still own the pull inset until the list moves past +4.
+            self.mainContainerNode.currentItemNode.startedScrollingAtUpperBound = false
+            self.mainContainerNode.tempTopInset = 0.0
+        }
         if let contentOffset = self.mainContainerNode.contentOffset, case let .known(offset) = contentOffset, offset < 0.0 {
             self.mainContainerNode.scrollToTop(animated: true, adjustForTempInset: false)
             self.mainContainerNode.tempTopInset = 0.0
         }
+    }
+}
+
+/// Both chat lists keep the real subscriptions for story posting limits. Only the header
+/// and its pull gesture use the optional projection, including in the archive.
+public func chatListHeaderStories(context: AccountContext, isArchive: Bool) -> Signal<(EngineStorySubscriptions, EngineStorySubscriptions?), NoError> {
+    return combineLatest(queue: .mainQueue(),
+        context.engine.messages.storySubscriptions(isHidden: isArchive),
+        context.account.jerkgramOptions.changes
+        |> map { $0.contains(.hideChatListStories) }
+        |> distinctUntilChanged
+    )
+    |> map { raw, hidden -> (EngineStorySubscriptions, EngineStorySubscriptions?) in
+        return (raw, hidden ? nil : raw)
     }
 }
 
@@ -2759,4 +2790,10 @@ public func shouldDisplayStoriesInChatListHeader(storySubscriptions: EngineStory
         }
     }
     return false
+}
+
+extension ChatListControllerNode: JerkgramAmbientProviding {
+    var jerkgramAmbientPlane: JerkgramAmbientPlane? {
+        return effectiveContainerNode.ambientList.map { .canvas($0) }
+    }
 }

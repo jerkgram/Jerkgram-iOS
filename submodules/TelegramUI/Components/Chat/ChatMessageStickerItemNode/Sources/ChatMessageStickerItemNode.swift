@@ -30,8 +30,8 @@ import ChatSwipeToReplyRecognizer
 import ChatMessageSuggestedPostInfoNode
 import StaticGlassBackground
 
-private let nameFont = Font.medium(14.0)
-private let inlineBotPrefixFont = Font.regular(14.0)
+private var nameFont: UIFont { Font.medium(14.0) }
+private var inlineBotPrefixFont: UIFont { Font.regular(14.0) }
 private let inlineBotNameFont = nameFont
 
 public class ChatMessageStickerItemNode: ChatMessageItemView {
@@ -339,9 +339,9 @@ public class ChatMessageStickerItemNode: ChatMessageItemView {
         // bubble deleted-content alpha owner. Mirror the same visual
         // contract here without changing recovery/cache behaviour.
         // Reassign on every setupItem so reused live nodes return to 1.0.
-        let ghostBaseDeletedStickerAlpha: CGFloat = (((item.message.attributes.first(where: { $0 is GhostBaseMessageAttribute }) as? GhostBaseMessageAttribute)?.isDeleted) ?? false) ? 0.55 : 1.0
+        let jerkgramDeletedStickerAlpha: CGFloat = (((item.message.attributes.first(where: { $0 is JerkgramMessageAttribute }) as? JerkgramMessageAttribute)?.isDeleted) ?? false) ? 0.55 : 1.0
         // One alpha owner only: parent + child alpha would multiply to 0.3025.
-        self.contextSourceNode.contentNode.alpha = ghostBaseDeletedStickerAlpha
+        self.contextSourceNode.contentNode.alpha = jerkgramDeletedStickerAlpha
         
         if item.message.id.namespace == Namespaces.Message.Local || item.message.id.namespace == Namespaces.Message.ScheduledLocal || item.message.id.namespace == Namespaces.Message.QuickReplyLocal {
             self.wasPending = true
@@ -601,10 +601,8 @@ public class ChatMessageStickerItemNode: ChatMessageItemView {
                     }
                 }
                 
-
-                let ghostBaseProtectedChatForward = JerkgramProtectedContentPolicy.allows(.chatForward, for: item.message)
-
-                if (item.associatedData.isCopyProtectionEnabled || item.message.isCopyProtected()) && !ghostBaseProtectedChatForward {
+                if (item.associatedData.isCopyProtectionEnabled || item.message.isCopyProtected())
+                    && !JerkgramProtectedContentPolicy.allows(.chatForward, for: item.message, options: item.context.account.jerkgramOptions) {
                     if hasCommentButton(item: item) {
                     } else {
                         needsShareButton = false
@@ -976,7 +974,7 @@ public class ChatMessageStickerItemNode: ChatMessageItemView {
             if shouldDisplayInlineDateReactions(message: EngineMessage(item.message), isPremium: item.associatedData.isPremium, forceInline: item.associatedData.forceInlineReactions) {
                 reactions = ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [], recentPeers: [], topPeers: [])
             } else {
-                reactions = jerkgramVisibleMessageReactions(accountPeerId: item.context.account.peerId, message: item.message) ?? ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [], recentPeers: [], topPeers: [])
+                reactions = mergedMessageReactions(attributes: item.message.attributes, isTags: item.message.areReactionsTags(accountPeerId: item.context.account.peerId)) ?? ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [], recentPeers: [], topPeers: [])
             }
             
             var reactionButtonsFinalize: ((CGFloat) -> (CGSize, (_ animation: ListViewItemUpdateAnimation) -> ChatMessageReactionButtonsNode))?
@@ -1636,6 +1634,9 @@ public class ChatMessageStickerItemNode: ChatMessageItemView {
                     case let .optionalAction(f):
                         f()
                     case let .openContextMenu(openContextMenu):
+                        if case .doubleTap = gesture, item.controllerInteraction.editOwnMessageOnDoubleTap(openContextMenu.tapMessage) {
+                            return
+                        }
                         if canAddMessageReactions(message: EngineMessage(item.message)) {
                             item.controllerInteraction.updateMessageReaction(openContextMenu.tapMessage, .default, false, nil)
                         } else {

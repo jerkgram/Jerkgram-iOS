@@ -1,3 +1,4 @@
+import PeerInfoCommon
 import Foundation
 import MessageWidget
 import MessageWidgetStorage
@@ -12,6 +13,7 @@ import AccountContext
 import TelegramUIPreferences
 import PhoneNumberFormat
 import PeerInfoData
+import PeerInfoScreen
 import PeerInfoPaneNode
 import GlassBackgroundComponent
 import ProfileModel
@@ -212,7 +214,7 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
         // The first data, in the first layout (the async opening): the data subscription applies what follows.
         self.currentData = firstData
         self.isContactForced = firstData.forceIsContact
-        self.disablesScreenshots = peerInfoDisablesScreenshots(data: firstData, peerId: peerId, sharedMediaFromForumTopic: sharedMediaFromForumTopic)
+        self.disablesScreenshots = peerInfoIsCopyProtected(data: firstData, sharedMediaFromForumTopic: sharedMediaFromForumTopic)
         self.initialDataReplay = firstData
         // Before the reaction's message arrives (`reactionState`).
         var initialReaction: ProfileReactionState?
@@ -298,7 +300,6 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
         )
 
         actionEnvironment.controller = self
-        self.jerkgramTracksVisualSettings = true
 
         selection.updated = { [weak self] transition in
             self?.pageView?.relayout(transition: transition)
@@ -451,7 +452,10 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
                 self.search.prepareMembersSearch(peerId: peerId)
             }
             self.memberHandler.record(data.members)
-            self.updateScreenshotProtection(data: data)
+            self.disablesScreenshots = peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: self.sharedMediaFromForumTopic)
+            if self.isNodeLoaded {
+                setLayerDisableScreenshots(self.displayNode.layer, self.disablesScreenshots)
+            }
             if stringsUpdated {
                 self.navigationItem.backBarButtonItem = UIBarButtonItem(title: presentationData.strings.Common_Back, style: .plain, target: nil, action: nil)
             }
@@ -551,8 +555,8 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
         self.pageView?.setHeaderButtonHighlighted(kind)
     }
 
-    func makeJerkgramPersonalChannelBackdrop(existing: UIView?) -> UIView? {
-        return self.pageView?.core.makeJerkgramSettingsBackdropView(existing: existing)
+    func configurePersonalChannelBackground(_ list: JerkgramSettingsSurface) {
+        ProfilePageCore.attachSettingsBackground(list, context: self.context, core: self.pageView?.core)
     }
 
     private var pageView: ProfileScreenComponent.View? {
@@ -620,7 +624,6 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
     /// Between `viewWillDisappear` and the next appearance (a swipe back holding the push, an expansion's close): no intro
     /// starts, and the open's hand-off timer leaves the landing to `viewDidAppear`.
     private var isDisappearing = false
-    private(set) var jerkgramBackdropVisible = false
 
     /// The open looks landed (its hand-off time, `viewDidAppear` at the latest, or the chat-title expansion returning the
     /// page): the live orbit takes over from the baked spring. Once; `relayout` false when the caller lays the page out
@@ -972,15 +975,6 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
         })
     }
 
-    private func updateScreenshotProtection(data: PeerInfoScreenData) {
-        let disablesScreenshots = peerInfoDisablesScreenshots(data: data, peerId: self.peerId, sharedMediaFromForumTopic: self.sharedMediaFromForumTopic)
-        guard self.disablesScreenshots != disablesScreenshots else { return }
-        self.disablesScreenshots = disablesScreenshots
-        if self.isNodeLoaded {
-            setLayerDisableScreenshots(self.displayNode.layer, disablesScreenshots)
-        }
-    }
-
     override public func displayNodeDidLoad() {
         super.displayNodeDidLoad()
         setLayerDisableScreenshots(self.displayNode.layer, self.disablesScreenshots)
@@ -1003,31 +997,44 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
         super.present(controller, in: context, with: arguments, blockInteraction: blockInteraction, completion: completion)
     }
 
+    func trioGallery(_ open: Bool) {
+        self.pageView?.core.winterTrio?.gallery = open
+    }
+
+    // The controller owns one selection and playback session through header remounts.
+    lazy var trioView = WinterTrioView(context: self.context, peer: self.peerId.toInt64(),
+        user: self.peerId.namespace == Namespaces.Peer.CloudUser ? self.peerId.id._internalGetInt64Value() : nil)
+    private var trioLeaving = false
+    private(set) var trioAppeared = false
+    var trioFocused: Bool { self.trioAppeared && (self.isInFocus || self.trioLeaving) }
+
+    override public func inFocusUpdated(isInFocus: Bool) {
+        super.inFocusUpdated(isInFocus: isInFocus)
+        if self.isNodeLoaded {
+            self.pageView?.core.winterTrio?.setFocused(self.trioAppeared && (isInFocus || self.trioLeaving), visibleBehindOverlay: self.trioAppeared)
+        }
+    }
+
     override public func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        self.trioLeaving = self.trioAppeared && self.isInFocus
         self.isDisappearing = true
         self.dismissAllTooltips()
     }
 
-    override public func jerkgramSettingsVisualStateUpdated() {
-        self.pageView?.refreshJerkgramProfileMetadata()
-        self.relayoutPage()
-    }
+    private(set) var presentsProfileMaterial = false
 
     override public func viewWillAppear(_ animated: Bool) {
-        self.jerkgramBackdropVisible = true
-        if let data = self.currentData {
-            self.updateScreenshotProtection(data: data)
-        }
+        self.presentsProfileMaterial = true
         super.viewWillAppear(animated)
+        self.pageView?.updateProfileMaterial()
+        self.pageView?.core.winterTrio?.setAppearing(true)
         #if DEBUG
         if profileGiftsLogEnabled {
             NSLog("PROFILE-GIFTS willAppear t=%.3f", CACurrentMediaTime())
         }
         #endif
         self.isDisappearing = false
-        self.pageView?.refreshJerkgramProfileMetadata()
-        self.relayoutPage()
         // The gifts' orbits move while the page is on screen (slice 8a).
         self.pageView?.setGiftOrbitsVisible(true)
         // The gifts spring in with the push (`startOrbitIntro`); a chat-title expansion's loan, in this same turn, starts
@@ -1081,10 +1088,14 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
     }
 
     override public func viewDidDisappear(_ animated: Bool) {
+        self.presentsProfileMaterial = false
         super.viewDidDisappear(animated)
+        self.pageView?.updateProfileMaterial()
+        self.trioLeaving = false
+        self.trioAppeared = false
+        self.pageView?.core.winterTrio?.setAppearing(false)
+        self.pageView?.core.winterTrio?.setFocused(false)
         self.pageView?.setGiftOrbitsVisible(false)
-        self.jerkgramBackdropVisible = false
-        self.pageView?.core.suspendJerkgramBackdrop()
     }
 
     private var personalChannelsDisposable: Disposable?
@@ -1111,6 +1122,10 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
 
     override public func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        self.trioLeaving = false
+        self.trioAppeared = true
+        self.pageView?.core.winterTrio?.setFocused(self.trioFocused, visibleBehindOverlay: self.trioAppeared)
+        self.pageView?.core.winterTrio?.setAppearing(false)
         self.refreshPersonalChannelsIfNeeded()
         // The chat-title expansion's intro waits for the page's return (`ProfileOrbitIntro.landsOnReturn`).
         if !(self.orbitIntro.landsOnReturn && self.pageView?.isLentToExpansion == true) {
@@ -1506,5 +1521,17 @@ extension ProfileScreen: ProfilePageCoreController {
 
     func pageCoreRoute(_ action: ProfileAction, source: ProfileActionSource) {
         self.actionRouter.perform(action, source: source)
+    }
+}
+
+extension ProfileScreen: JerkgramAmbientProviding {
+    public var jerkgramAmbientPlane: JerkgramAmbientPlane? {
+        return pageView.map { .below($0.core.pageScroller) }
+    }
+}
+
+extension ProfileScreen: ProfileDecorationSource {
+    public func configureDecorationBackground(_ list: JerkgramSettingsSurface) {
+        ProfilePageCore.attachSettingsBackground(list, context: self.context, core: self.pageView?.core, sourcePeerId: self.peerId)
     }
 }

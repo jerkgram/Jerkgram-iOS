@@ -205,24 +205,39 @@ public let chatMessagePeerIdColors: [UIColor] = [
 
 public enum TranscribedText: Equatable {
     case success(text: String, isPending: Bool)
+    case interrupted(text: String)
     case error(AudioTranscriptionMessageAttribute.TranscriptionError)
-}
 
-public func transcribedText(message: EngineMessage) -> TranscribedText? {
-    for attribute in message.attributes {
-        if let attribute = attribute as? AudioTranscriptionMessageAttribute {
-            if !attribute.text.isEmpty {
-                return .success(text: attribute.text, isPending: attribute.isPending)
-            } else {
-                if attribute.isPending {
-                    return nil
-                } else {
-                    return .error(attribute.error ?? .generic)
-                }
-            }
+    // Both bubble types reopen a stored fragment even when no retry is
+    // available. A server remake still requires the switch and its gate.
+    public func requestsTranscription(onDevice: Bool, remake: @autoclosure () -> Bool) -> Bool {
+        switch self {
+        case .success(_, false): return remake()
+        case .interrupted: return onDevice || remake()
+        case .error, .success(_, true): return true
         }
     }
-    return nil
+}
+
+public func transcribedText(message: EngineMessage, preview: String? = nil) -> TranscribedText? {
+    for case let attribute as AudioTranscriptionMessageAttribute in message.attributes {
+        // A legacy local fragment or failure must not mask progress on a
+        // manual retry. A readable final and a newer server result still win.
+        if let preview, attribute.id == 0, attribute.isPending || attribute.error != nil {
+            return .success(text: preview, isPending: true)
+        }
+        // Current jobs only publish previews in memory. An older client
+        // could persist a device fragment, which is neither live nor final.
+        if attribute.id == 0, attribute.isPending, attribute.error == nil,
+           LocalAudioTranscriptionMetadata.isMadeOnDevice(message.attributes) {
+            return .interrupted(text: attribute.text)
+        }
+        if !attribute.text.isEmpty {
+            return .success(text: attribute.text, isPending: attribute.isPending)
+        }
+        return attribute.isPending ? nil : .error(attribute.error ?? .generic)
+    }
+    return preview.map { .success(text: $0, isPending: true) }
 }
 
 public func isPollEffectivelyClosed(message: EngineMessage, poll: TelegramMediaPoll) -> Bool {

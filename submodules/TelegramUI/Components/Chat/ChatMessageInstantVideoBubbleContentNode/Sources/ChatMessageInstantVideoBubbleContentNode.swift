@@ -104,11 +104,10 @@ public class ChatMessageInstantVideoBubbleContentNode: ChatMessageBubbleContentN
                 let _ = item.controllerInteraction.requestMessageUpdate(item.message.id, state != .inProgress && previous != state, nil)
             }
         }
-        self.interactiveVideoNode.updateTranscriptionText = { [weak self] text in
-            if let strongSelf = self, let item = strongSelf.item {
-                strongSelf.interactiveFileNode.forcedAudioTranscriptionText = text
-                let _ = item.controllerInteraction.requestMessageUpdate(item.message.id, false, nil)
-            }
+        // Both layouts read committed text from the same message. Only the
+        // transient preview must cross from the circular node to the file.
+        self.interactiveVideoNode.updateTranscriptionPreview = { [weak self] preview in
+            self?.interactiveFileNode.transcriptionPreview = preview
         }
         self.interactiveFileNode.updateTranscriptionExpanded = { [weak self] state in
             if let strongSelf = self, let item = strongSelf.item {

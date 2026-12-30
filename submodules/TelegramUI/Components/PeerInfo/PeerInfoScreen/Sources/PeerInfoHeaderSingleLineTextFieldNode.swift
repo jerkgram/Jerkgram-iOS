@@ -12,7 +12,6 @@ final class PeerInfoHeaderSingleLineTextFieldNode: ASDisplayNode, PeerInfoHeader
     private let clearIconNode: ASImageNode
     private let clearButtonNode: HighlightableButtonNode
     private let topSeparator: ASDisplayNode
-    private let maskNode: ASImageNode
     
     private var theme: PresentationTheme?
     
@@ -39,8 +38,6 @@ final class PeerInfoHeaderSingleLineTextFieldNode: ASDisplayNode, PeerInfoHeader
         
         self.topSeparator = ASDisplayNode()
         
-        self.maskNode = ASImageNode()
-        self.maskNode.isUserInteractionEnabled = false
         
         super.init()
         
@@ -49,7 +46,6 @@ final class PeerInfoHeaderSingleLineTextFieldNode: ASDisplayNode, PeerInfoHeader
         self.addSubnode(self.clearIconNode)
         self.addSubnode(self.clearButtonNode)
         self.addSubnode(self.topSeparator)
-        self.addSubnode(self.maskNode)
         
         self.textNode.textField.delegate = self
         
@@ -99,7 +95,7 @@ final class PeerInfoHeaderSingleLineTextFieldNode: ASDisplayNode, PeerInfoHeader
         self.clearButtonNode.isAccessibilityElement = !isHidden
     }
     
-    func update(width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, isSettings: Bool, hasPrevious: Bool, hasNext: Bool, placeholder: String, isEnabled: Bool, presentationData: PresentationData, updateText: String?) -> CGFloat {
+    func update(width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, isSettings: Bool, glassEnabled: Bool, hasPrevious: Bool, hasNext: Bool, placeholder: String, isEnabled: Bool, presentationData: PresentationData, updateText: String?) -> CGFloat {
         let titleFont = Font.regular(presentationData.listsFontSize.itemListBaseFontSize)
         self.textNode.textField.font = titleFont
         
@@ -116,12 +112,12 @@ final class PeerInfoHeaderSingleLineTextFieldNode: ASDisplayNode, PeerInfoHeader
         
         // Re-evaluate outside the theme identity gate: the glass preference
         // can change without replacing PresentationTheme.
-        self.backgroundNode.backgroundColor = GhostBaseGlassStyle.isEnabled
+        self.backgroundNode.backgroundColor = glassEnabled
             ? UIColor(white: presentationData.theme.overallDarkAppearance ? 0.0 : 1.0,
                       alpha: presentationData.theme.overallDarkAppearance ? 0.26 : 0.18)
             : presentationData.theme.list.itemBlocksBackgroundColor
 
-        let placeholderColor = GhostBaseGlassStyle.isEnabled
+        let placeholderColor = glassEnabled
             ? (presentationData.theme.overallDarkAppearance ? UIColor.white.withAlphaComponent(0.60) : UIColor.black.withAlphaComponent(0.55))
             : presentationData.theme.list.itemPlaceholderTextColor
         let attributedPlaceholderText = NSAttributedString(string: placeholder, font: titleFont, textColor: placeholderColor)
@@ -167,9 +163,7 @@ final class PeerInfoHeaderSingleLineTextFieldNode: ASDisplayNode, PeerInfoHeader
         let hasTopCorners = hasCorners && !hasPrevious
         let hasBottomCorners = hasCorners && !hasNext
         
-        // JG169 field corners begin
         // Clip the card itself: a theme-colored corner image paints black over the profile backdrop.
-        self.maskNode.image = nil
         self.backgroundNode.cornerRadius = hasCorners ? 26.0 : 0.0
         self.backgroundNode.clipsToBounds = hasCorners
         var fieldCorners: CACornerMask = []
@@ -180,8 +174,6 @@ final class PeerInfoHeaderSingleLineTextFieldNode: ASDisplayNode, PeerInfoHeader
             fieldCorners.formUnion([.layerMinXMaxYCorner, .layerMaxXMaxYCorner])
         }
         self.backgroundNode.layer.maskedCorners = fieldCorners
-        // JG169 field corners end
-        self.maskNode.frame = CGRect(origin: CGPoint(x: leftInset, y: 0.0), size: CGSize(width: width - leftInset - rightInset, height: height))
         
         self.textNode.isUserInteractionEnabled = isEnabled
         self.textNode.alpha = isEnabled ? 1.0 : 0.6

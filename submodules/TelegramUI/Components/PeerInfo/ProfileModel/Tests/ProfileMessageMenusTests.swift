@@ -17,7 +17,7 @@ final class ProfileMessageMenusTests: XCTestCase {
         deleteNaming: ProfileDeleteNaming? = .user(name: "Peter"),
         isSearching: Bool = false
     ) -> ProfileMessageMenuInput {
-        return ProfileMessageMenuInput(message: self.message, style: style, linkForCopying: linkForCopying, isCopyProtected: isCopyProtected, isSecretChat: isSecretChat, hasAutoremoveTimeout: hasAutoremoveTimeout, containsSecretMedia: containsSecretMedia, canDeleteGlobally: canDeleteGlobally, canDeleteLocally: canDeleteLocally, deleteNaming: deleteNaming, isSearching: isSearching)
+        return ProfileMessageMenuInput(message: self.message, style: style, linkForCopying: linkForCopying, isCopyProtected: isCopyProtected, isSecretChat: isSecretChat, hasAutoremoveTimeout: hasAutoremoveTimeout, containsSecretMedia: containsSecretMedia, canDeleteGlobally: canDeleteGlobally, canDeleteLocally: canDeleteLocally, deleteNaming: deleteNaming, isSearching: isSearching, canForward: true, canForwardWithoutAuthor: false)
     }
 
     private func kinds(_ entries: [ProfileMenuEntry]) -> [ProfileMenuItemKind?] {
@@ -56,36 +56,32 @@ final class ProfileMessageMenusTests: XCTestCase {
         for input in [self.input(isCopyProtected: true), self.input(isSecretChat: true), self.input(hasAutoremoveTimeout: true)] {
             XCTAssertFalse(self.kinds(profileMessageMenu(input)).contains(.forward), "\(input)")
         }
-        // Secret media does not hide a list row's Forward (today's list menu does not check it).
-        XCTAssertTrue(self.kinds(profileMessageMenu(self.input(containsSecretMedia: true))).contains(.forward))
+        XCTAssertFalse(self.kinds(profileMessageMenu(self.input(containsSecretMedia: true))).contains(.forward))
+    }
+
+    func test_forwardWithoutAuthorFollowsForwardAndCannotGrantPermission() {
+        for style in [ProfileMessageMenuStyle.listRow, .gridPreview] {
+            var input = self.input(style: style)
+            XCTAssertNil(self.item(.forwardWithoutAuthor, in: profileMessageMenu(input)))
+            input.canForwardWithoutAuthor = true
+            let entries = profileMessageMenu(input)
+            XCTAssertEqual(Array(self.kinds(entries).prefix(4)), [.viewInChat, .forward, .forwardWithoutAuthor, .delete])
+            XCTAssertEqual(self.item(.forwardWithoutAuthor, in: entries)?.action, .forwardMessagesWithoutAuthor([self.message]))
+            for denied in [\ProfileMessageMenuInput.isCopyProtected, \.isSecretChat, \.hasAutoremoveTimeout, \.containsSecretMedia] {
+                var restricted = input
+                restricted[keyPath: denied] = true
+                XCTAssertNil(self.item(.forward, in: profileMessageMenu(restricted)))
+                XCTAssertNil(self.item(.forwardWithoutAuthor, in: profileMessageMenu(restricted)))
+            }
+            input.canForward = false
+            XCTAssertNil(self.item(.forward, in: profileMessageMenu(input)))
+            XCTAssertNil(self.item(.forwardWithoutAuthor, in: profileMessageMenu(input)))
+        }
     }
 
     func test_listRow_selectHiddenWhileSearching() {
         let entries = profileMessageMenu(self.input(isSearching: true))
         XCTAssertEqual(self.kinds(entries), [.viewInChat, .forward, .delete])
-    }
-
-    func test_noAuthorMediaActionKeepsNativeRestrictions() {
-        var input = self.input(style: .gridPreview)
-        XCTAssertNil(self.item(.forwardWithoutAuthor, in: profileMessageMenu(input)))
-        input.canForwardWithoutAuthor = true
-        XCTAssertEqual(self.item(.forwardWithoutAuthor, in: profileMessageMenu(input))?.action, .forwardMessagesWithoutAuthor([self.message]))
-        input.canForward = false
-        XCTAssertNil(self.item(.forward, in: profileMessageMenu(input)))
-        XCTAssertNil(self.item(.forwardWithoutAuthor, in: profileMessageMenu(input)))
-        input.canForward = true
-        input.isCopyProtected = true
-        XCTAssertNil(self.item(.forward, in: profileMessageMenu(input)))
-        XCTAssertNil(self.item(.forwardWithoutAuthor, in: profileMessageMenu(input)))
-        input.canForwardProtected = true
-        input.canForwardWithoutAuthor = false
-        XCTAssertNotNil(self.item(.forward, in: profileMessageMenu(input)))
-        XCTAssertNil(self.item(.forwardWithoutAuthor, in: profileMessageMenu(input)))
-        input.canForwardWithoutAuthor = true
-        XCTAssertNotNil(self.item(.forwardWithoutAuthor, in: profileMessageMenu(input)))
-        input.isSecretChat = true
-        XCTAssertNil(self.item(.forward, in: profileMessageMenu(input)))
-        XCTAssertNil(self.item(.forwardWithoutAuthor, in: profileMessageMenu(input)))
     }
 
     // MARK: Grid previews (K §1.4)
@@ -104,8 +100,7 @@ final class ProfileMessageMenusTests: XCTestCase {
         ] {
             XCTAssertFalse(self.kinds(profileMessageMenu(input)).contains(.forward), "\(input)")
         }
-        // An autoremove timeout does not hide a preview's Forward (today's preview menu does not check it).
-        XCTAssertTrue(self.kinds(profileMessageMenu(self.input(style: .gridPreview, hasAutoremoveTimeout: true))).contains(.forward))
+        XCTAssertFalse(self.kinds(profileMessageMenu(self.input(style: .gridPreview, hasAutoremoveTimeout: true))).contains(.forward))
     }
 
     // MARK: Delete (K §1.2)

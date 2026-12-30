@@ -97,6 +97,8 @@
     
     NSMutableDictionary *_captions;
     NSMutableDictionary *_adjustments;
+    NSMutableDictionary *_jgRoundOriginals;
+    NSMutableDictionary *_jgRoundCrops;
     NSMutableDictionary *_timers;
     NSNumber *_timer;
     
@@ -551,12 +553,90 @@
     return _adjustments[itemId];
 }
 
+- (CGRect)jgOriginalCropForItem:(id<TGMediaEditableItem>)item
+{
+    NSString *key = [self _contextualIdForItemId:item.uniqueIdentifier];
+    id original = key == nil ? nil : [_jgRoundOriginals objectForKey:key];
+    return [original isKindOfClass:[TGVideoEditAdjustments class]] ? ((TGVideoEditAdjustments *)original).cropRect : CGRectZero;
+}
+
+- (CGRect)jgSavedRoundCropForItem:(id<TGMediaEditableItem>)item
+{
+    NSString *key = [self _contextualIdForItemId:item.uniqueIdentifier];
+    NSValue *crop = key == nil ? nil : [_jgRoundCrops objectForKey:key];
+    return crop == nil ? CGRectZero : crop.CGRectValue;
+}
+
+- (void)jgKeepRoundTrimForItem:(id<TGMediaEditableItem>)item
+{
+    // Called only on an explicit trim gesture. Never persist the automatic 60 s cap.
+    NSString *key = [self _contextualIdForItemId:item.uniqueIdentifier];
+    id original = key == nil ? nil : [_jgRoundOriginals objectForKey:key];
+    if (original == nil)
+        return;
+    TGVideoEditAdjustments *round = (TGVideoEditAdjustments *)[self adjustmentsForItem:item];
+    if (round.preset != TGMediaVideoConversionPresetVideoMessage)
+        return;
+    TGVideoEditAdjustments *base = original == [NSNull null] ? nil : original;
+    if (base == nil) {
+        base = [TGVideoEditAdjustments editAdjustmentsWithOriginalSize:round.originalSize cropRect:(CGRect){CGPointZero, round.originalSize} cropOrientation:round.cropOrientation cropRotation:0 cropLockedAspectRatio:0 cropMirrored:round.cropMirrored trimStartValue:round.trimStartValue trimEndValue:round.trimEndValue toolValues:nil paintingData:nil sendAsGif:false preset:TGMediaVideoConversionPresetCompressedDefault];
+    } else {
+        base = [base editAdjustmentsWithPreset:base.preset videoStartValue:base.videoStartValue trimStartValue:round.trimStartValue trimEndValue:round.trimEndValue];
+    }
+    if (base != nil)
+        [_jgRoundOriginals setObject:base forKey:key];
+}
+
+- (void)jgSetRoundAdjustments:(id<TGMediaEditAdjustments>)round forItem:(id<TGMediaEditableItem>)item
+{
+    NSString *key = [self _contextualIdForItemId:item.uniqueIdentifier];
+    if (key == nil)
+        return;
+
+    // The gallery recycles views. Keep the immutable original in this editing
+    // session, keyed exactly like the active adjustments, never on a view.
+    id original = [_jgRoundOriginals objectForKey:key];
+    if (round != nil) {
+        if (_jgRoundOriginals == nil)
+            _jgRoundOriginals = [[NSMutableDictionary alloc] init];
+        if (original == nil)
+            [_jgRoundOriginals setObject:((id)[self adjustmentsForItem:item] ?: [NSNull null]) forKey:key];
+        [self setAdjustments:round forItem:item];
+    } else if (original != nil) {
+        id<TGMediaEditAdjustments> active = [self adjustmentsForItem:item];
+        TGVideoEditAdjustments *base = original == [NSNull null] ? nil : original;
+        if (active != nil && (active.cropOrientation != base.cropOrientation || active.cropMirrored != base.cropMirrored)) {
+            CGRect normal = base == nil ? (CGRect){CGPointZero, active.originalSize} : base.cropRect;
+            original = [TGVideoEditAdjustments editAdjustmentsWithOriginalSize:active.originalSize cropRect:normal cropOrientation:active.cropOrientation cropRotation:base.cropRotation cropLockedAspectRatio:base.cropLockedAspectRatio cropMirrored:active.cropMirrored trimStartValue:base.trimStartValue trimEndValue:base.trimEndValue toolValues:base.toolValues paintingData:base.paintingData sendAsGif:false preset:base.preset] ?: original;
+        }
+        [_jgRoundOriginals removeObjectForKey:key];
+        [self setAdjustments:(original == [NSNull null] ? nil : original) forItem:item];
+        if (active != nil) {
+            if (_jgRoundCrops == nil)
+                _jgRoundCrops = [[NSMutableDictionary alloc] init];
+            [_jgRoundCrops setObject:[NSValue valueWithCGRect:active.cropRect] forKey:key];
+        }
+    }
+}
+
 - (void)setAdjustments:(id<TGMediaEditAdjustments>)adjustments forItem:(id<TGMediaEditableItem>)item
 {
     NSString *itemId = [self _contextualIdForItemId:item.uniqueIdentifier];
     if (itemId == nil)
         return;
     
+    if ([_jgRoundOriginals objectForKey:itemId] != nil) {
+        if (adjustments == nil) {
+            [self jgSetRoundAdjustments:nil forItem:item];
+            return;
+        }
+        // A crop or quality editor may construct a fresh adjustments object.
+        if ([adjustments isKindOfClass:[TGVideoEditAdjustments class]] && ((TGVideoEditAdjustments *)adjustments).preset != TGMediaVideoConversionPresetVideoMessage)
+            adjustments = [(TGVideoEditAdjustments *)adjustments editAdjustmentsWithPreset:TGMediaVideoConversionPresetVideoMessage maxDuration:0];
+    } else {
+        // Any subsequent ordinary edit supersedes the remembered round crop.
+        [_jgRoundCrops removeObjectForKey:itemId];
+    }
     id<TGMediaEditAdjustments> previousAdjustments = _adjustments[itemId];
     
     if (adjustments != nil)

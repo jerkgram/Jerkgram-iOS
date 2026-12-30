@@ -18,7 +18,8 @@ extension PeerInfoScreenNode {
             
             let _ = expiringStoryList
             let storyContent = StoryContentContextImpl(context: self.context, isHidden: false, focusedPeerId: self.peerId, singlePeer: true)
-            let _ = (storyContent.state
+            let opening = StoryViewerOpening(context: self.context, content: storyContent)
+            let _ = (opening.state
             |> take(1)
             |> deliverOnMainQueue).startStandalone(next: { [weak self] storyContentState in
                 guard let self else {
@@ -35,6 +36,7 @@ extension PeerInfoScreenNode {
                         sourceIsAvatar: true
                     )
                     self.headerNode.avatarListNode.avatarContainerNode.avatarNode.isHidden = true
+                    self.headerNode.winterTrio?.story = true
                 } else if let (expandedStorySetIndicatorTransitionView, subRect) = self.headerNode.avatarListNode.listContainerNode.expandedStorySetIndicatorTransitionView {
                     transitionIn = StoryContainerScreen.TransitionIn(
                         sourceView: expandedStorySetIndicatorTransitionView,
@@ -46,8 +48,7 @@ extension PeerInfoScreenNode {
                 }
                 
                 let storyContainerScreen = StoryContainerScreen(
-                    context: self.context,
-                    content: storyContent,
+                    opening: opening,
                     transitionIn: transitionIn,
                     transitionOut: { [weak self] peerId, _ in
                         guard let self else {
@@ -55,6 +56,7 @@ extension PeerInfoScreenNode {
                         }
                         if !fromAvatar {
                             self.headerNode.avatarListNode.avatarContainerNode.avatarNode.isHidden = false
+                            self.headerNode.winterTrio?.story = false
                             
                             if let (expandedStorySetIndicatorTransitionView, subRect) = self.headerNode.avatarListNode.listContainerNode.expandedStorySetIndicatorTransitionView {
                                 return StoryContainerScreen.TransitionOut(
@@ -125,6 +127,7 @@ extension PeerInfoScreenNode {
                                     return
                                 }
                                 self.headerNode.avatarListNode.avatarContainerNode.avatarNode.isHidden = false
+                                self.headerNode.winterTrio?.story = false
                             }
                         )
                     }

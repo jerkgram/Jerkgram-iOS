@@ -343,6 +343,9 @@ public final class NavigationExpansionRendererImpl: NavigationExpansionRenderer 
             self.photoHost.frame = CGRect(origin: CGPoint(), size: size)
             self.photoHost.isUserInteractionEnabled = false
             self.photoHost.addSubview(self.photoWrapper)
+            if let decoration = destinationLoan.avatarDecorationView {
+                self.photoHost.addSubview(decoration)
+            }
             self.view.insertSubview(self.photoHost, belowSubview: self.cardContentView)
 
             // The chat's own avatar (live: an animated avatar keeps playing) rides the circle above the profile's and
@@ -612,6 +615,11 @@ public final class NavigationExpansionRendererImpl: NavigationExpansionRenderer 
         if let (center, transform) = self.photoTransform(f, rest: destinationLoan.avatarRestFrame) {
             self.photoWrapper.layer.position = center
             self.photoWrapper.layer.transform = transform
+            if let decoration = destinationLoan.avatarDecorationView {
+                decoration.layer.position = center
+                decoration.layer.transform = transform
+                decoration.alpha = 1.0 - f.companionContent
+            }
             self.photoMask.path = self.photoPath(f, rest: destinationLoan.avatarRestFrame)
         }
         if self.companionHome != nil {
@@ -801,8 +809,15 @@ public final class NavigationExpansionRendererImpl: NavigationExpansionRenderer 
         let rest = destinationLoan.avatarRestFrame
         let photo = frames.compactMap { self.photoTransform($0, rest: rest) }
         if photo.count == frames.count {
-            add(self.photoWrapper.layer, "position", photo.map { point($0.center) })
-            add(self.photoWrapper.layer, "transform", photo.map { NSValue(caTransform3D: $0.transform) })
+            let positions = photo.map { point($0.center) }
+            let transforms = photo.map { NSValue(caTransform3D: $0.transform) }
+            add(self.photoWrapper.layer, "position", positions)
+            add(self.photoWrapper.layer, "transform", transforms)
+            if let decoration = destinationLoan.avatarDecorationView {
+                add(decoration.layer, "position", positions)
+                add(decoration.layer, "transform", transforms)
+                add(decoration.layer, "opacity", frames.map { number(1.0 - $0.companionContent) })
+            }
             add(self.photoMask, "path", frames.compactMap { self.photoPath($0, rest: rest) })
         }
         if self.companionHome != nil, let companionView = sourceLoan.companionView {
@@ -1040,6 +1055,7 @@ public final class NavigationExpansionRendererImpl: NavigationExpansionRenderer 
         if self.destinationLoan != nil {
             self.destination.returnExpansionDestination()
         }
+        self.destinationLoan?.avatarDecorationView?.removeFromSuperview()
         self.sourceLoan = nil
         self.destinationLoan = nil
         self.photoWrapper.removeFromSuperview()

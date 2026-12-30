@@ -4,6 +4,14 @@ import SwiftSignalKit
 internal import TelegramApi
 import MtProtoKit
 
+private func messageHistoryOptions(network: Network, owner: PeerId, supplementary: Bool) -> JerkgramOptions? {
+    guard !supplementary else { return nil }
+    return network.accountOptions.with { pair in
+        guard let (accountPeerId, settings) = pair, accountPeerId == owner else { return nil }
+        return settings
+    }
+}
+
 private enum CustomOperationEvent<T, E> {
     case Next(T)
     case Error(E)
@@ -284,10 +292,6 @@ public final class AccountStateManager {
             return self.eventHub.reactionNotifications
         }
         
-        func jerkgramDisplayPortableCopyFailure(text: String) {
-            self.eventHub.jerkgramDisplayPortableCopyFailure(text: text)
-        }
-
         public var displayAlerts: Signal<[(text: String, isDropAuth: Bool)], NoError> {
             return self.eventHub.displayAlerts
         }
@@ -300,11 +304,6 @@ public final class AccountStateManager {
             return self.eventHub.joinChatWebViewDecisions
         }
         
-        // MARK: Jerkgram PROFILE_OBSERVER_INVALIDATION_SIGNAL_V1
-        var jerkgramProfileObserverInvalidatedPeerIds: Signal<[PeerId], NoError> {
-            return self.eventHub.jerkgramProfileObserverInvalidatedPeerIds
-        }
-
         var externallyUpdatedPeerIds: Signal<[PeerId], NoError> {
             return self.eventHub.externallyUpdatedPeerIds
         }
@@ -357,7 +356,8 @@ public final class AccountStateManager {
         /// What every replay of this account's final states needs (seam 5, `FinalStateReplayer.applyReplay`). Built
         /// from the constants above, so it is the same value whenever and wherever it is read.
         var replayer: FinalStateReplayer {
-            return FinalStateReplayer(accountManager: self.accountManager, postbox: self.postbox, accountPeerId: self.accountPeerId, encryptionProvider: self.network.encryptionProvider, auxiliaryMethods: self.auxiliaryMethods, messagesRemovedContext: self.messagesRemovedContext, storyReactionContext: self.storyReactionContext, storyRefreshContext: self.storyRefreshContext, storyViewRefreshContext: self.storyViewRefreshContext)
+            let options = messageHistoryOptions(network: self.network, owner: self.accountPeerId, supplementary: self.ignoresShortSentMessages)
+            return FinalStateReplayer(accountManager: self.accountManager, postbox: self.postbox, accountPeerId: self.accountPeerId, encryptionProvider: self.network.encryptionProvider, auxiliaryMethods: self.auxiliaryMethods, messagesRemovedContext: self.messagesRemovedContext, storyReactionContext: self.storyReactionContext, storyRefreshContext: self.storyRefreshContext, storyViewRefreshContext: self.storyViewRefreshContext, historyOptions: options)
         }
         
         fileprivate var storyUpdatesPipe: ValuePipe<[InternalStoryUpdate]> {
@@ -430,8 +430,6 @@ public final class AccountStateManager {
         
         let appliedQtsPromise = Promise<Int32?>(nil)
         private let appliedQtsDisposable = MetaDisposable()
-        private let botBridgeStartDisposable = MetaDisposable()
-        private var botBridgeHistory: BotBridgeHistoryController?
         
         init(
             queue: Queue,
@@ -519,8 +517,6 @@ public final class AccountStateManager {
             self.appliedQtsDisposable.dispose()
             self.accountResetDisposable.dispose()
             self.accountResetFollowUps.dispose()
-            self.botBridgeStartDisposable.dispose()
-            self.botBridgeHistory?.cancel(reason: .cancelled)
         }
         
         public func reset() {
@@ -913,27 +909,6 @@ public final class AccountStateManager {
             return self.syncCoreStandalonePollChannel(peerId: peerId)
         }
 
-        func jerkgramStartBotBridgeHistory(recordId: Int64, lifetime: BotBridgeLifetime, admit: @escaping (String) -> Bool, event: @escaping (BotBridgeHistoryEvent) -> Void) {
-            guard self.botBridgeHistory == nil, lifetime.isActive else { return }
-            let accountPeerId = self.accountPeerId
-            self.botBridgeStartDisposable.set((self.postbox.transaction { transaction -> (BotBridgeHistoryProgress, BotBridgeCursor?)? in
-                guard let progress = jerkgramPrepareBotBridgeHistory(transaction: transaction, owner: recordId, accountPeerId: accountPeerId, lifetime: lifetime) else { return nil }
-                let live = botBridgeObservedLive(transaction: transaction)
-                return (progress, live)
-            } |> deliverOn(self.queue)).start(next: { [weak self] prepared in
-                guard let self = self, let (progress, live) = prepared, lifetime.isActive, self.botBridgeHistory == nil else { return }
-                guard admit(progress.generation), lifetime.isActive else { return }
-                let controller = BotBridgeHistoryController(queue: self.queue, postbox: self.postbox, network: self.network, accountPeerId: self.accountPeerId, initialProgress: progress, removed: self.messagesRemovedContext, lifetime: lifetime, event: event)
-                self.botBridgeHistory = controller
-                controller.observeLive(live)
-                controller.start()
-            }))
-        }
-        func jerkgramCancelBotBridgeHistory(reason: BotBridgeHistoryReason) {
-            self.botBridgeStartDisposable.dispose()
-            self.botBridgeHistory?.cancel(reason: reason)
-        }
-
         public func standalonePollDifference() -> Signal<Bool, NoError> {
             if self.core != nil {
                 return self.syncCoreStandalonePoll()
@@ -1219,7 +1194,6 @@ public final class AccountStateManager {
         }
     }
     
-    private let botBridgeLifetime = BotBridgeLifetime()
     private let impl: QueueLocalObject<Impl>
     
     public let accountPeerId: PeerId
@@ -1287,12 +1261,6 @@ public final class AccountStateManager {
         }
     }
     
-    func jerkgramDisplayPortableCopyFailure(text: String) {
-        self.impl.with { impl in
-            impl.jerkgramDisplayPortableCopyFailure(text: text)
-        }
-    }
-
     public var displayAlerts: Signal<[(text: String, isDropAuth: Bool)], NoError> {
         return self.impl.signalWith { impl, subscriber in
             return impl.displayAlerts.start(next: subscriber.putNext, error: subscriber.putError, completed: subscriber.putCompletion)
@@ -1308,12 +1276,6 @@ public final class AccountStateManager {
     public var joinChatWebViewDecisions: Signal<[JoinChatWebViewDecision], NoError> {
         return self.impl.signalWith { impl, subscriber in
             return impl.joinChatWebViewDecisions.start(next: subscriber.putNext, error: subscriber.putError, completed: subscriber.putCompletion)
-        }
-    }
-
-    var jerkgramProfileObserverInvalidatedPeerIds: Signal<[PeerId], NoError> {
-        return self.impl.signalWith { impl, subscriber in
-            return impl.jerkgramProfileObserverInvalidatedPeerIds.start(next: subscriber.putNext, error: subscriber.putError, completed: subscriber.putCompletion)
         }
     }
 
@@ -1585,7 +1547,10 @@ public final class AccountStateManager {
 
         // Owner decision D1: the messages a stored-message confirmation of this account deletes fire this manager's
         // deletion events. Every confirmation is applied with the account Postbox's media box.
-        self.storedMessageConfirmationDeletionsRegistration = StoredMessageConfirmationDeletionReporters.shared.register(mediaBox: postbox.mediaBox, report: { [weak self] ids, transaction in
+        self.storedMessageConfirmationDeletionsRegistration = StoredMessageConfirmationDeletionReporters.shared.register(mediaBox: postbox.mediaBox, historyOptions: { [weak network] in
+            guard let network else { return nil }
+            return messageHistoryOptions(network: network, owner: accountPeerId, supplementary: ignoresShortSentMessages)
+        }, report: { [weak self] ids, transaction in
             self?.noteStoredMessageConfirmationDeletions(ids, transaction: transaction)
         })
 
@@ -2052,18 +2017,6 @@ public final class AccountStateManager {
         }
     }
     
-    func jerkgramStartBotBridgeHistory(recordId: Int64, admit: @escaping (String) -> Bool = { _ in true }, event: @escaping (BotBridgeHistoryEvent) -> Void = { _ in }) {
-        let lifetime = self.botBridgeLifetime
-        self.impl.with { impl in
-            impl.jerkgramStartBotBridgeHistory(recordId: recordId, lifetime: lifetime, admit: admit, event: event)
-        }
-    }
-    func jerkgramCancelBotBridgeHistory(reason: BotBridgeHistoryReason) {
-        // Invalidate before hopping to the manager queue or waiting on Postbox.
-        self.botBridgeLifetime.cancel()
-        self.impl.with { impl in impl.jerkgramCancelBotBridgeHistory(reason: reason) }
-    }
-
     public static func extractIncomingCallUpdate(data: Data) -> IncomingCallUpdate? {
         var rawData = data
         let reader = BufferReader(Buffer(data: data))

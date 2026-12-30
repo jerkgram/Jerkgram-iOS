@@ -1,5 +1,4 @@
 import Foundation
-import JerkgramCore
 import Postbox
 import SwiftSignalKit
 internal import TelegramApi
@@ -141,7 +140,9 @@ private var declaredEncodables: Void = {
     declareEncodable(SourceReferenceMessageAttribute.self, f: { SourceReferenceMessageAttribute(decoder: $0) })
     declareEncodable(SourceAuthorInfoMessageAttribute.self, f: { SourceAuthorInfoMessageAttribute(decoder: $0) })
     declareEncodable(EditedMessageAttribute.self, f: { EditedMessageAttribute(decoder: $0) })
-    declareEncodable(GhostBaseMessageAttribute.self, f: { GhostBaseMessageAttribute(decoder: $0) })
+    declareEncodable(JerkgramMessageAttribute.self, f: { JerkgramMessageAttribute(decoder: $0) })
+    // Decode the original on-disk Postbox type id until all stored messages have been rewritten.
+    declareEncodable(typeHash: 1009351339) { JerkgramMessageAttribute(decoder: $0) }
     declareEncodable(ReplyMarkupMessageAttribute.self, f: { ReplyMarkupMessageAttribute(decoder: $0) })
     declareEncodable(OutgoingChatContextResultMessageAttribute.self, f: { OutgoingChatContextResultMessageAttribute(decoder: $0) })
     declareEncodable(HttpReferenceMediaResource.self, f: { HttpReferenceMediaResource(decoder: $0) })
@@ -160,6 +161,7 @@ private var declaredEncodables: Void = {
     declareEncodable(SynchronizePinnedChatsOperation.self, f: { SynchronizePinnedChatsOperation(decoder: $0) })
     declareEncodable(SynchronizeConsumeMessageContentsOperation.self, f: { SynchronizeConsumeMessageContentsOperation(decoder: $0) })
     declareEncodable(CloudChatClearHistoryOperation.self, f: { CloudChatClearHistoryOperation(decoder: $0) })
+    declareEncodable(JerkgramRetainedHistoryOperation.self, f: { JerkgramRetainedHistoryOperation(decoder: $0) })
     declareEncodable(OutgoingContentInfoMessageAttribute.self, f: { OutgoingContentInfoMessageAttribute(decoder: $0) })
     declareEncodable(ConsumableContentMessageAttribute.self, f: { ConsumableContentMessageAttribute(decoder: $0) })
     declareEncodable(TelegramMediaGame.self, f: { TelegramMediaGame(decoder: $0) })
@@ -261,28 +263,108 @@ public func initializeAccountManagement() {
     let _ = declaredEncodables
 }
 
-public func rootPathForBasePath(_ appGroupPath: String) -> String {
-    return appGroupPath + "/telegram-data"
+private let appGroupStorageDirectory = "telegram-data"
+
+// Candidate 205. The profile only selects a name. The system container
+// lookup and Keychain still enforce the grants of the calling process.
+public func jerkgramResolvedApplicationGroupIdentifier(fallback: String) -> String {
+    let bundle = Bundle.main.bundleURL
+    let app = bundle.deletingLastPathComponent().deletingLastPathComponent()
+    let sources = app.pathExtension == "app" ? [bundle, app] : [bundle]
+    for source in sources {
+        guard let data = try? Data(contentsOf: source.appendingPathComponent("embedded.mobileprovision")),
+              let start = data.range(of: Data("<plist".utf8)),
+              let end = data.range(of: Data("</plist>".utf8), options: .backwards),
+              start.lowerBound < end.upperBound,
+              let profile = try? PropertyListSerialization.propertyList(
+                from: data[start.lowerBound..<end.upperBound], options: [], format: nil
+              ) as? [String: Any],
+              let entitlements = profile["Entitlements"] as? [String: Any],
+              let names = entitlements["com.apple.security.application-groups"] as? [String] else {
+            continue
+        }
+        let groups = names.filter { !$0.isEmpty }
+        if groups.contains(fallback) { return fallback }
+        let roles = groups.filter { $0.hasSuffix(".1") }
+        let candidates = roles.count == 1 ? roles : groups
+        if candidates.count == 1 {
+            let name = candidates[0]
+            // A parallel installation must not adopt its parent app's named group.
+            let prefix = name.hasSuffix(".1") ? String(name.dropLast(2)) : name
+            if !name.hasPrefix("group.") || fallback.hasPrefix(prefix + ".") {
+                return fallback
+            }
+            return name
+        }
+    }
+    return fallback
 }
 
-public func performAppGroupUpgrades(appGroupPath: String, rootPath: String) {
-    // The app group may have been repackaged or restored by a signing tool.
-    // Unknown directories have no proven owner; do not delete them at launch
-    // (this function also runs from extensions).
-    do {
-        let root = URL(fileURLWithPath: rootPath, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: nil)
-        // Preserve Telegram's existing native database/cache backup boundary.
-        // Jerkgram's portable archives are the supported independent transfer,
-        // and its app-sandbox durable owners have their own backup policy.
-        var resourceValues = URLResourceValues()
-        resourceValues.isExcludedFromBackup = true
-        var mutableUrl = root
-        try mutableUrl.setResourceValues(resourceValues)
-    } catch {
-        // No paths or signing/container identifiers in diagnostics.
-        postboxLog("Shared data storage initialization deferred")
+public func rootPathForBasePath(_ appGroupPath: String) -> String {
+    return appGroupPath + "/" + appGroupStorageDirectory
+}
+
+public enum AppGroupStorageFailure: Error, Equatable {
+    case unavailable
+    case identity
+    case backupExclusion
+}
+
+// Only the main application may create the data root. Return its path only
+// after verifying both identity and backup policy. Never enumerate siblings.
+public func preparedAppGroupRoot(_ appGroupPath: String, createIfMissing: Bool = false) -> Result<String, AppGroupStorageFailure> {
+    return prepareAppGroupRoot(appGroupPath, createIfMissing: createIfMissing, excludeFromBackup: { path in
+        var url = URL(fileURLWithPath: path, isDirectory: true)
+        if try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true {
+            return true
+        }
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try url.setResourceValues(flags)
+        #if targetEnvironment(simulator)
+        // CoreSimulator can accept the write but omit the key on readback.
+        return true
+        #else
+        let verified = URL(fileURLWithPath: path, isDirectory: true)
+        return try verified.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+        #endif
+    })
+}
+
+func prepareAppGroupRoot(_ appGroupPath: String, createIfMissing: Bool, excludeFromBackup: (String) throws -> Bool) -> Result<String, AppGroupStorageFailure> {
+    guard appGroupPath.hasPrefix("/"), !appGroupPath.utf8.contains(0) else { return .failure(.identity) }
+    let rootPath = rootPathForBasePath(appGroupPath)
+    // A personal installation may receive a URL before the directory exists.
+    // Use the Candidate's recursive creation in the main app only. Do not
+    // require a readable parent descriptor or enumerate neighbouring stores.
+    var parent = stat()
+    if lstat(appGroupPath, &parent) == 0 {
+        guard (parent.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else { return .failure(.identity) }
+    } else if errno != ENOENT || !createIfMissing {
+        return .failure(.unavailable)
     }
+    if createIfMissing {
+        do {
+            try FileManager.default.createDirectory(atPath: rootPath, withIntermediateDirectories: true)
+        } catch {
+            return .failure(.unavailable)
+        }
+    }
+    let fd = open(rootPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else {
+        return .failure(errno == ELOOP || errno == ENOTDIR ? .identity : .unavailable)
+    }
+    defer { close(fd) }
+    var root = stat()
+    guard fstat(fd, &root) == 0 else { return .failure(.unavailable) }
+    func isCurrent() -> Bool {
+        var current = stat()
+        return lstat(rootPath, &current) == 0 && current.st_dev == root.st_dev && current.st_ino == root.st_ino
+    }
+    guard isCurrent() else { return .failure(.identity) }
+    let excluded = (try? excludeFromBackup(rootPath)) == true
+    guard isCurrent() else { return .failure(.identity) }
+    return excluded ? .success(rootPath) : .failure(.backupExclusion)
 }
 
 public func currentAccount(allocateIfNotExists: Bool, networkArguments: NetworkInitializationArguments, supplementary: Bool, manager: AccountManager<TelegramAccountManagerTypes>, rootPath: String, auxiliaryMethods: AccountAuxiliaryMethods, encryptionParameters: ValueBoxEncryptionParameters) -> Signal<AccountResult?, NoError> {
@@ -358,10 +440,7 @@ public func currentAccount(allocateIfNotExists: Bool, networkArguments: NetworkI
 
 public func logoutFromAccount(id: AccountRecordId, accountManager: AccountManager<TelegramAccountManagerTypes>, alreadyLoggedOutRemotely: Bool) -> Signal<Void, NoError> {
     Logger.shared.log("AccountManager", "logoutFromAccount \(id)")
-    return Signal { subscriber in
-        JerkgramCaptureRecorder.retireAccount(namespace: accountManager, recordId: id.int64)
-        BotBridgeDiagnosticRegistry.shared.notify(namespace: accountManager, record: id.int64, kind: alreadyLoggedOutRemotely ? .remoteLogout : .localLogout)
-        return (accountManager.transaction { transaction -> Void in
+    return accountManager.transaction { transaction -> Void in
         transaction.updateRecord(id, { current in
             if alreadyLoggedOutRemotely {
                 return nil
@@ -382,7 +461,6 @@ public func logoutFromAccount(id: AccountRecordId, accountManager: AccountManage
                 return nil
             }
         })
-        }).start(next: subscriber.putNext, error: subscriber.putError, completed: subscriber.putCompletion)
     }
 }
 
@@ -400,7 +478,6 @@ public func managedCleanupAccounts(networkArguments: NetworkInitializationArgume
             }
         }).start()
         let disposable = accountManager.accountRecords().start(next: { view in
-            BotBridgeDiagnosticRegistry.shared.reconcile(namespace: accountManager, records: Set(view.records.map { $0.id.int64 }))
             var disposeList: [(AccountRecordId, MetaDisposable)] = []
             var beginList: [(AccountRecordId, [TelegramAccountManagerTypes.Attribute], MetaDisposable)] = []
             let _ = loggedOutAccounts.modify { disposables in
@@ -440,12 +517,8 @@ public func managedCleanupAccounts(networkArguments: NetworkInitializationArgume
                 disposable.dispose()
             }
             for (id, attributes, disposable) in beginList {
-                let diagnosticTarget = BotBridgeDiagnosticRegistry.shared.target(namespace: accountManager, record: id.int64)
-                BotBridgeDiagnosticRegistry.shared.notify(target: diagnosticTarget, kind: .cleanupStart)
                 Logger.shared.log("managedCleanupAccounts", "cleanup \(id), current is \(String(describing: view.currentRecord?.id))")
-                disposable.set(cleanupAccount(networkArguments: networkArguments, accountManager: accountManager, id: id, encryptionParameters: encryptionParameters, attributes: attributes, rootPath: rootPath, auxiliaryMethods: auxiliaryMethods).start(completed: {
-                    BotBridgeDiagnosticRegistry.shared.notify(target: diagnosticTarget, kind: .cleanupResult)
-                }))
+                disposable.set(cleanupAccount(networkArguments: networkArguments, accountManager: accountManager, id: id, encryptionParameters: encryptionParameters, attributes: attributes, rootPath: rootPath, auxiliaryMethods: auxiliaryMethods).start())
             }
             
             let _ = removeUnusedAccountDirectories(accountManager: accountManager, rootPath: rootPath, currentTemporarySessionId: currentTemporarySessionId).start()
@@ -479,9 +552,8 @@ func removeUnusedAccountDirectories(accountManager: AccountManager<TelegramAccou
         guard let files = try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: rootPath), includingPropertiesForKeys: [], options: []) else {
             return []
         }
-        let deletionTargets = BotBridgeDiagnosticRegistry.shared.targets(namespace: accountManager)
         return files.filter { url in
-            return botBridgeScheduleAccountDirectoryDeletion(directoryName: url.lastPathComponent, validPaths: validPaths, targets: deletionTargets)
+            return url.lastPathComponent.hasPrefix("account-") && !validPaths.contains(url.lastPathComponent)
         }
     }
     |> mapToSignal { unusedPaths -> Signal<Never, NoError> in

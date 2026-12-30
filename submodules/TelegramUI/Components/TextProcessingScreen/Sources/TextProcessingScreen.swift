@@ -33,6 +33,19 @@ final class TextProcessingContentComponent: Component {
     
     final class ExternalState {
         fileprivate(set) var isProcessing: Bool = false
+        private(set) var translationUnavailable = false
+        var readyResult: ComposedRichMessage? {
+            guard !self.isProcessing, !self.translationUnavailable else { return nil }
+            return self.result
+        }
+
+        func updateTranslation(_ state: TextProcessingTranslateContentComponent.ExternalState?) {
+            self.translationUnavailable = false
+            guard let state else { return }
+            self.isProcessing = state.isProcessing
+            self.result = state.copyableTranslation
+            self.translationUnavailable = self.result == nil
+        }
         fileprivate(set) var nonPremiumFloodTriggered: Bool = false
         fileprivate(set) var result: ComposedRichMessage?
         fileprivate(set) var isPromptMode: Bool = false
@@ -232,10 +245,9 @@ final class TextProcessingContentComponent: Component {
                 return
             }
             
+            component.externalState.updateTranslation(self.currentMode == .translate ? self.translateState : nil)
             switch self.currentMode {
             case .translate:
-                component.externalState.isProcessing = self.translateState.isProcessing
-                component.externalState.result = self.translateState.result?.text
                 component.externalState.isPromptMode = false
                 component.externalState.promptText = ""
             case .stylize:
@@ -983,7 +995,11 @@ final class TextProcessingContentComponent: Component {
             }
             
             if let currentContent = self.currentContent, currentContent.mode != self.currentMode {
+                if case .translate = currentContent.mode {
+                    self.translateState.leaveTranslation()
+                }
                 if let currentContentView = currentContent.view.view {
+                    currentContentView.isUserInteractionEnabled = false
                     transition.setAlpha(view: currentContentView, alpha: 0.0, completion: { [weak currentContentView] _ in
                         currentContentView?.removeFromSuperview()
                     })
@@ -1439,7 +1455,7 @@ final class TextProcessingContentComponent: Component {
             
             var actionsSectionItems: [AnyComponentWithIdentity<Empty>] = []
             if case .translate = component.mode {
-                if let copyTranslation = component.copyCurrentResult {
+                if let copyTranslation = component.copyCurrentResult, self.translateState.copyableTranslation != nil {
                     actionsSectionItems.append(AnyComponentWithIdentity(id: "copy", component: AnyComponent(ListActionItemComponent(
                         theme: theme,
                         style: .glass,
@@ -1454,7 +1470,8 @@ final class TextProcessingContentComponent: Component {
                             )
                         ),
                         leftIcon: .custom(AnyComponentWithIdentity(id: "icon", component: AnyComponent(BundleIconComponent(name: "Chat/Context Menu/Copy", tintColor: theme.list.itemAccentColor))), false),
-                        action: { _ in
+                        action: { [weak self] _ in
+                            guard let self, self.currentMode == .translate, self.translateState.copyableTranslation != nil else { return }
                             copyTranslation()
                         }
                     ))))
@@ -1507,6 +1524,8 @@ final class TextProcessingContentComponent: Component {
                     transition.setFrame(view: actionsSectionView, frame: actionsSectionFrame)
                 }
                 contentHeight += actionsSectionSize.height + 3.0
+            } else {
+                self.actionsSection.view?.removeFromSuperview()
             }
             
             contentHeight += 106.0
@@ -1674,6 +1693,9 @@ private final class TextProcessingSheetComponent: Component {
         }
         
         private func displayLongPressSendMenu(sourceSendButton: UIView) {
+            // A long press can outlive the selected language. Only offer and
+            // commit actions for the exact result the user saw when pressing.
+            guard let original = self.contentExternalState.readyResult else { return }
             Task { @MainActor [weak self, weak sourceSendButton] in
                 guard let self, let sourceSendButton, let component = self.component, case let .edit(_, _, _, sendContextActions) = component.mode, let sendContextActions else {
                     return
@@ -1704,6 +1726,8 @@ private final class TextProcessingSheetComponent: Component {
                 
                 let initialData = await ChatSendMessageContextScreen.initialData(context: component.context, currentMessageEffectId: nil).get()
                 
+                guard sourceSendButton.window != nil, self.environment?.controller() === controller,
+                      self.contentExternalState.readyResult == original else { return }
                 var sendWhenOnlineAvailable = false
                 if let peerStatus, case let .present(until) = peerStatus.status {
                     let currentTime = Int32(CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970)
@@ -1752,10 +1776,10 @@ private final class TextProcessingSheetComponent: Component {
                         self.environment?.controller()?.supportedOrientations = previousSupportedOrientations
                     },
                     sendMessage: { [weak self] mode, parameters in
-                        guard let self, let result = self.contentExternalState.result else {
+                        guard let self, self.contentExternalState.readyResult == original else {
                             return
                         }
-                        sendContextActions.send(result, mode, parameters)
+                        sendContextActions.send(original, mode, parameters)
                         let controller = self.environment?.controller
                         self.animateOut.invoke(Action { _ in
                             if let controller = controller?() {
@@ -1764,10 +1788,10 @@ private final class TextProcessingSheetComponent: Component {
                         })
                     },
                     schedule: { [weak self] params in
-                        guard let self, let result = self.contentExternalState.result else {
+                        guard let self, self.contentExternalState.readyResult == original else {
                             return
                         }
-                        sendContextActions.schedule(result, params)
+                        sendContextActions.schedule(original, params)
                         let controller = self.environment?.controller
                         self.animateOut.invoke(Action { _ in
                             if let controller = controller?() {
@@ -1857,16 +1881,19 @@ private final class TextProcessingSheetComponent: Component {
                         isPrompt = true
                     } else {
                         actionButtonTitle = environmentValue.strings.TextProcessing_ActionApply
-                        performSecondaryAction = { data in
-                            send?(data)
-                            return true
+                        if let send, !self.contentExternalState.translationUnavailable {
+                            performSecondaryAction = { data in
+                                send(data)
+                                return true
+                            }
                         }
-                        isMainActionEnabled = !self.contentExternalState.isProcessing
+                        isMainActionEnabled = !self.contentExternalState.isProcessing && !self.contentExternalState.translationUnavailable
                         hasLongPressActions = sendContextActions != nil
                         performMainAction = { [weak self] in
                             guard let self else {
                                 return
                             }
+                            guard !self.contentExternalState.isProcessing, !self.contentExternalState.translationUnavailable else { return }
                             if let result = self.contentExternalState.result {
                                 completion(result)
                             }
@@ -1876,9 +1903,9 @@ private final class TextProcessingSheetComponent: Component {
                 case let .translate(_, applyResult):
                     if let applyResult {
                         actionButtonTitle = environmentValue.strings.TextProcessing_ActionApply
-                        isMainActionEnabled = !self.contentExternalState.isProcessing && self.contentExternalState.result != nil
+                        isMainActionEnabled = self.contentExternalState.readyResult != nil
                         performMainAction = { [weak self] in
-                            guard let self, let result = self.contentExternalState.result else {
+                            guard let self, let result = self.contentExternalState.readyResult else {
                                 return
                             }
                             applyResult(result)
@@ -1991,7 +2018,7 @@ private final class TextProcessingSheetComponent: Component {
                 guard let self else {
                     return
                 }
-                if let result = self.contentExternalState.result {
+                if let result = self.contentExternalState.readyResult {
                     copyCurrentResult?(result)
                     dismiss(true)
                 }
@@ -2202,7 +2229,7 @@ private final class TextProcessingSheetComponent: Component {
                                     guard let self else {
                                         return
                                     }
-                                    if let result = self.contentExternalState.result {
+                                    if let result = self.contentExternalState.readyResult {
                                         if performSecondaryAction(result) {
                                             dismiss(true)
                                         }

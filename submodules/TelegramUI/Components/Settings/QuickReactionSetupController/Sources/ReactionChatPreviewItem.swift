@@ -17,6 +17,7 @@ import BundleIconComponent
 import GlassBarButtonComponent
 
 class ReactionChatPreviewItem: ListViewItem, ItemListItem {
+    var wallpaperOverlay: ((UIView, UIView, Bool) -> Void)?
     var previewMessages: [EngineMessage]?
     var previewContextMenuMessageId: EngineMessage.Id?
     var previewContextMenu: ((EngineMessage, Bool, ASDisplayNode, CGRect, UIGestureRecognizer?, CGPoint?) -> Void)?
@@ -79,6 +80,18 @@ class ReactionChatPreviewItem: ListViewItem, ItemListItem {
 }
 
 class ReactionChatPreviewItemNode: ListViewItemNode {
+    private func showsPreview(_ state: ListViewItemNodeVisibility) -> Bool {
+        guard case let .visible(fraction, rect) = state else { return false }
+        return fraction > 0 && !rect.isEmpty
+    }
+
+    override var visibility: ListViewItemNodeVisibility {
+        didSet {
+            if let overlay = item?.wallpaperOverlay, showsPreview(oldValue) != showsPreview(visibility) {
+                overlay(clippingNode.view, containerNode.view, showsPreview(visibility))
+            }
+        }
+    }
     private var backgroundNode: WallpaperBackgroundNode?
     private let topStripeNode: ASDisplayNode
     private let bottomStripeNode: ASDisplayNode
@@ -438,6 +451,7 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
                         }
                     }
                        
+                    if item.wallpaperOverlay == nil { strongSelf.item?.wallpaperOverlay?(strongSelf.clippingNode.view, strongSelf.containerNode.view, false) }
                     strongSelf.item = item
                     strongSelf.updatePreviewGesture()
                     
@@ -537,6 +551,15 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
                             strongSelf.bottomStripeNode.isHidden = hasCorners
                     }
                     
+                    // A Winter conversation can be the first row of the mode group.
+                    // Keep the shared edge straight and let ItemList mask the outer corners.
+                    // The Settings field sits behind the list. Keep it out of
+                    // the chat sample even while its wallpaper loads or fades.
+                    if item.wallpaperOverlay != nil || previousItem?.wallpaperOverlay != nil {
+                        strongSelf.clippingNode.backgroundColor = item.wallpaperOverlay == nil
+                            ? nil : item.theme.list.itemBlocksBackgroundColor.withAlphaComponent(1)
+                        strongSelf.clippingNode.layer.cornerRadius = item.wallpaperOverlay != nil && !hasBottomCorners ? 0 : 10
+                    }
                     strongSelf.maskNode.image = hasCorners ? PresentationResourcesItemList.cornersImage(item.theme, top: hasTopCorners, bottom: hasBottomCorners, glass: item.systemStyle == .glass) : nil
                     
                     let backgroundFrame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: params.width, height: contentSize.height + min(insets.top, separatorHeight) + min(insets.bottom, separatorHeight)))
@@ -563,6 +586,7 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
                         backgroundNode.updateLayout(size: backgroundNode.bounds.size, displayMode: displayMode, transition: .immediate)
                     }
 
+                    item.wallpaperOverlay?(strongSelf.clippingNode.view, strongSelf.containerNode.view, strongSelf.showsPreview(strongSelf.visibility))
                     animation.animator.updateFrame(layer: strongSelf.maskNode.layer, frame: backgroundFrame.inset(by: UIEdgeInsets(top: 0.0, left: params.leftInset, bottom: 0.0, right: params.rightInset)), completion: nil)
                     
                     strongSelf.topStripeNode.frame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: layoutSize.width, height: separatorHeight))
@@ -590,8 +614,9 @@ class ReactionChatPreviewItemNode: ListViewItemNode {
 }
 
 // Reuses the actual Quick Reaction item and its node/layout/gesture pipeline.
-public func jerkgramQuickReactionPreviewItem(context: AccountContext, presentationData: PresentationData, sectionId: ItemListSectionId, messages: [EngineMessage], allowsMessageInteraction: Bool = false, closeHistory: (() -> Void)? = nil, contextMenuMessageId: EngineMessage.Id? = nil, contextMenu: ((EngineMessage, Bool, ASDisplayNode, CGRect, UIGestureRecognizer?, CGPoint?) -> Void)? = nil) -> ListViewItem {
+public func jerkgramQuickReactionPreviewItem(context: AccountContext, presentationData: PresentationData, sectionId: ItemListSectionId, messages: [EngineMessage], wallpaperOverlay: ((UIView, UIView, Bool) -> Void)? = nil, allowsMessageInteraction: Bool = false, closeHistory: (() -> Void)? = nil, contextMenuMessageId: EngineMessage.Id? = nil, contextMenu: ((EngineMessage, Bool, ASDisplayNode, CGRect, UIGestureRecognizer?, CGPoint?) -> Void)? = nil) -> ListViewItem {
     let item = ReactionChatPreviewItem(context: context, theme: presentationData.theme, strings: presentationData.strings, systemStyle: .glass, sectionId: sectionId, fontSize: presentationData.chatFontSize, chatBubbleCorners: presentationData.chatBubbleCorners, wallpaper: presentationData.chatWallpaper, dateTimeFormat: presentationData.dateTimeFormat, nameDisplayOrder: presentationData.nameDisplayOrder, availableReactions: nil, reaction: nil, accountPeer: nil, toggleReaction: {})
+    item.wallpaperOverlay = wallpaperOverlay
     item.previewMessages = messages
     item.previewAllowsMessageInteraction = allowsMessageInteraction
     item.closeHistory = closeHistory

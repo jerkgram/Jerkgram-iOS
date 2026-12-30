@@ -96,8 +96,6 @@ private final class HistoryPreloadEntry: Comparable {
     }
     
     func startIfNeeded(postbox: Postbox, accountPeerId: PeerId, download: Signal<Download, NoError>, queue: Queue) {
-        // fetchMessageHistoryHole owns the authoritative self-peer bot check.
-        // Do not permanently skip this entry based on a legacy login marker.
         if !self.isStarted {
             self.isStarted = true
             

@@ -62,11 +62,11 @@ final class ProfileAvatarActions {
                 }
             }
         }
-        if fromExpandedPhoto {
-            // The page the gallery shows is hidden under it, as today's.
+        if fromExpandedPhoto || controller is ProfileScreen {
             self.galleryHiddenDisposable.set((gallery.hiddenMedia
-            |> deliverOnMainQueue).startStrict(next: { [weak list] entry in
-                list?.updateEntryIsHidden(entry: entry)
+            |> deliverOnMainQueue).startStrict(next: { [weak list, weak controller] entry in
+                if fromExpandedPhoto { list?.updateEntryIsHidden(entry: entry) }
+                (controller as? ProfileScreen)?.trioGallery(entry != nil)
             }))
         }
         let arguments = AvatarGalleryControllerPresentationArguments(transitionArguments: { [weak list] entry in

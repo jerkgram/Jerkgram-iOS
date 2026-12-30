@@ -39,7 +39,7 @@ public class AdPeer: Equatable {
 }
 
 func _internal_searchAdPeers(account: Account, query: String) -> Signal<[AdPeer], NoError> {
-    if JerkgramSponsoredContentPolicy.removeSponsored(accountPeerId: account.peerId.toInt64()) { return .single([]) }
+    if account.jerkgramOptions.hidesSponsoredMessages { return .single([]) }
     return account.network.request(Api.functions.contacts.getSponsoredPeers(q: query))
     |> map(Optional.init)
     |> `catch` { _ in

@@ -115,27 +115,21 @@ func chatHistoryViewForLocation(
                 }
             
                 let isPossibleIntroLoaded: Signal<Bool, NoError>
-                if case let .peer(id) = chatLocation, id.namespace == Namespaces.Peer.CloudUser {
-                    isPossibleIntroLoaded = account.postbox.transaction { transaction -> Bool in
-                        return (transaction.getPeer(account.peerId) as? TelegramUser)?.botInfo != nil
-                    }
-                    |> mapToSignal { isBot -> Signal<Bool, NoError> in
-                        // Bot full-user hydration is unavailable; an optional intro
-                        // must not keep already imported messages behind Loading.
-                        if isBot { return .single(true) }
-                        return context.engine.data.subscribe(
-                            TelegramEngine.EngineData.Item.Peer.BusinessIntro(id: id)
-                        )
-                        |> map { result -> Bool in
-                            switch result {
-                            case .known:
-                                return true
-                            case .unknown:
-                                return false
-                            }
+                // A bot account reads its local history without requesting
+                // full user data. Its optional intro may remain unknown.
+                if !account.jerkgramIsBotAccount, case let .peer(id) = chatLocation, id.namespace == Namespaces.Peer.CloudUser {
+                    isPossibleIntroLoaded = context.engine.data.subscribe(
+                        TelegramEngine.EngineData.Item.Peer.BusinessIntro(id: id)
+                    )
+                    |> map { result -> Bool in
+                        switch result {
+                        case .known:
+                            return true
+                        case .unknown:
+                            return false
                         }
-                        |> distinctUntilChanged
                     }
+                    |> distinctUntilChanged
                 } else {
                     isPossibleIntroLoaded = .single(true)
                 }

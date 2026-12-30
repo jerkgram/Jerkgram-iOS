@@ -51,14 +51,30 @@ public class AutoremoveTimeoutMessageAttribute: MessageAttribute {
 public class AutoclearTimeoutMessageAttribute: MessageAttribute {
     public let timeout: Int32
     public let countdownBeginTime: Int32?
+    let confirmedBurn: Bool
+
+    // The server does not carry the local confirmation. Apply it only
+    // for the same message index, attachment identity and media timeout.
+    static func mergeConfirmedBurn(_ previous: [MessageAttribute], _ updated: inout [MessageAttribute]) {
+        guard let old = previous.first(where: { $0 is AutoclearTimeoutMessageAttribute }) as? AutoclearTimeoutMessageAttribute,
+              old.confirmedBurn, let start = old.countdownBeginTime, start > 0,
+              let index = updated.firstIndex(where: { $0 is AutoclearTimeoutMessageAttribute }),
+              let current = updated[index] as? AutoclearTimeoutMessageAttribute, current.timeout == old.timeout else { return }
+        if let earlier = current.countdownBeginTime, earlier > 0 && earlier < start {
+            updated[index] = AutoclearTimeoutMessageAttribute(timeout: old.timeout, countdownBeginTime: earlier, confirmedBurn: true)
+        } else {
+            updated[index] = old
+        }
+    }
     
     public var associatedMessageIds: [MessageId] = []
     
     public let automaticTimestampBasedAttribute: (UInt16, Int32)?
     
-    public init(timeout: Int32, countdownBeginTime: Int32?) {
+    public init(timeout: Int32, countdownBeginTime: Int32?, confirmedBurn: Bool = false) {
         self.timeout = timeout
         self.countdownBeginTime = countdownBeginTime
+        self.confirmedBurn = confirmedBurn
         
         if let countdownBeginTime = countdownBeginTime {
             if self.timeout == viewOnceTimeout {
@@ -74,6 +90,7 @@ public class AutoclearTimeoutMessageAttribute: MessageAttribute {
     required public init(decoder: PostboxDecoder) {
         self.timeout = decoder.decodeInt32ForKey("t", orElse: 0)
         self.countdownBeginTime = decoder.decodeOptionalInt32ForKey("c")
+        self.confirmedBurn = decoder.decodeInt32ForKey("jgb", orElse: 0) == 1
         
         if let countdownBeginTime = self.countdownBeginTime {
             if self.timeout == viewOnceTimeout {
@@ -88,6 +105,7 @@ public class AutoclearTimeoutMessageAttribute: MessageAttribute {
     
     public func encode(_ encoder: PostboxEncoder) {
         encoder.encodeInt32(self.timeout, forKey: "t")
+        if self.confirmedBurn { encoder.encodeInt32(1, forKey: "jgb") }
         if let countdownBeginTime = self.countdownBeginTime {
             encoder.encodeInt32(countdownBeginTime, forKey: "c")
         } else {

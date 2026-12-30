@@ -1,23 +1,22 @@
-name: Feature request
-description: Propose a focused Jerkgram improvement
+name: Feature request · Предложить улучшение
+description: Suggest a change for Jerkgram on iOS · Предложите изменение в клиенте для iOS
 title: "[Feature] "
 body:
   - type: textarea
     id: problem
     attributes:
-      label: Problem or use case
-      description: What user problem would this solve?
+      label: What are you trying to do? · Что хотите сделать?
+      description: Leave out personal data · Не указывайте личные данные
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed behavior
-      description: Describe the smallest useful behavior.
+      label: How would it work? · Как это должно работать?
     validations:
       required: true
   - type: textarea
     id: telegram
     attributes:
-      label: Relationship to Telegram behavior
-      description: If relevant, explain how Official Telegram behaves today.
+      label: Current behavior in Telegram · Как это сейчас работает в Telegram
+      description: If relevant · Если применимо

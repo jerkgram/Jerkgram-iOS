@@ -6,41 +6,6 @@ internal import TelegramApi
 import FlatBuffers
 import FlatSerialization
 
-private func ghostBaseLocalStarsVisualBalance() -> StarsAmount? {
-    let defaults = UserDefaults.standard
-    guard defaults.bool(forKey: "jerkgram.Stars.LocalBalance.Enabled") else {
-        return nil
-    }
-
-    let rawValue = defaults.string(forKey: "jerkgram.Stars.LocalBalance.Amount") ?? "0"
-    let normalized = rawValue
-        .replacingOccurrences(of: " ", with: "")
-        .replacingOccurrences(of: ",", with: ".")
-
-    if normalized.isEmpty {
-        return StarsAmount(value: 0, nanos: 0)
-    }
-
-    let parts = normalized.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
-    guard let whole = Int64(parts.first.map(String.init) ?? "0") else {
-        return nil
-    }
-
-    var nanos: Int32 = 0
-    if parts.count > 1 {
-        var fraction = String(parts[1])
-        if fraction.count > 9 {
-            fraction = String(fraction.prefix(9))
-        }
-        while fraction.count < 9 {
-            fraction.append("0")
-        }
-        nanos = Int32(fraction) ?? 0
-    }
-
-    return StarsAmount(value: whole, nanos: nanos)
-}
-
 public struct StarsTopUpOption: Equatable, Codable {
     enum CodingKeys: String, CodingKey {
         case count
@@ -183,6 +148,8 @@ func _internal_starsGiftOptions(account: Account, peerId: EnginePeer.Id?) -> Sig
         }
     }
 }
+
+
 
 public struct StarsGiveawayOption: Equatable, Codable {
     enum CodingKeys: String, CodingKey {
@@ -675,10 +642,6 @@ private final class StarsContextImpl {
     }
     
     private func updateState(_ state: StarsContext.State) {
-        var state = state
-        if !self.ton, let ghostBaseBalance = ghostBaseLocalStarsVisualBalance() {
-            state.balance = ghostBaseBalance
-        }
         self._state = state
         self._statePromise.set(.single(state))
     }
@@ -1623,6 +1586,7 @@ public final class StarsSubscriptionsContext {
         }
     }
 }
+
 
 func _internal_sendStarsPaymentForm(account: Account, formId: Int64, source: BotPaymentInvoiceSource) -> Signal<SendBotPaymentResult, SendBotPaymentFormError> {
     return account.postbox.transaction { transaction -> Api.InputInvoice? in

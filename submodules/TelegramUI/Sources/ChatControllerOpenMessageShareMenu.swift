@@ -1,3 +1,5 @@
+import PresentationDataUtils
+import AlertComponent
 import Foundation
 import TelegramPresentationData
 import AccountContext
@@ -12,26 +14,46 @@ import ChatShareMessageTagView
 import ReactionSelectionNode
 import TopMessageReactions
 
-func chatShareToSavedMessagesAdditionalView(_ chatController: ChatControllerImpl, reactionItems: [ReactionItem], correlationIds: [Int64]) -> (() -> UndoOverlayControllerAdditionalView?)? {
-    if !chatController.presentationInterfaceState.isPremium {
-        return nil
-    }
-    if correlationIds.count < 1 {
-        return nil
-    }
-    return { [weak chatController] () -> UndoOverlayControllerAdditionalView? in
-        guard let chatController else {
+// Bind the destination before loading any data. A delayed local offer must
+// never acquire the cloud write path if Premium activates (or vice versa).
+enum ChatSavedTagOffer: Equatable {
+    case premium
+    case local(UInt64)
+
+    init?(_ controller: ChatControllerImpl) {
+        if controller.presentationInterfaceState.isPremium || controller.context.isPremium {
+            self = .premium
+        } else if controller.context.account.jerkgramOptions.localFeature(.savedTags) {
+            self = .local(controller.context.account.jerkgramOptions.tagsGeneration)
+        } else {
             return nil
         }
-        return ChatShareMessageTagView(context: chatController.context, presentationData: chatController.presentationData, isSingleMessage: correlationIds.count == 1, reactionItems: reactionItems, completion: { [weak chatController] file, updateReaction in
-            guard let chatController else {
-                return
-            }
-            
+    }
+}
+
+func chatShareToSavedMessagesAdditionalView(_ chatController: ChatControllerImpl, offer: ChatSavedTagOffer?, reactionItems: [ReactionItem], correlationIds: [Int64]) -> (() -> UndoOverlayControllerAdditionalView?)? {
+    guard let offer, ChatSavedTagOffer(chatController) == offer, !correlationIds.isEmpty else { return nil }
+    let local = offer != .premium
+    return { [weak chatController] () -> UndoOverlayControllerAdditionalView? in
+        guard let chatController, ChatSavedTagOffer(chatController) == offer else { return nil }
+        return ChatShareMessageTagView(context: chatController.context, presentationData: chatController.presentationData,
+            isSingleMessage: correlationIds.count == 1, reactionItems: reactionItems,
+            localTagUpdates: local ? tagMessageReactions(context: chatController.context, subPeerId: nil, local: true, updates: true) : nil,
+            completion: { [weak chatController] file, updateReaction in
+            guard let chatController, ChatSavedTagOffer(chatController) == offer else { return }
+
             let _ = (chatController.context.account.postbox.aroundMessageHistoryViewForLocation(.peer(peerId: chatController.context.account.peerId, threadId: nil), anchor: .upperBound, ignoreMessagesInTimestampRange: nil, ignoreMessageIds: Set(), count: 45, fixedCombinedReadStates: nil, topTaggedMessageIdNamespaces: Set(), tag: nil, appendMessagesFromTheSameGroup: false, namespaces: .not(Namespaces.Message.allNonRegular), orderStatistics: [])
             |> map { view, _, _ -> [EngineMessage.Id] in
                 let messageIds = correlationIds.compactMap { correlationId in
                     return chatController.context.engine.messages.synchronouslyLookupCorrelationId(correlationId: correlationId)
+                }
+                if local {
+                    // History changes are a wake-up only. The Postbox transaction
+                    // checks every resolved ID even outside this visible window.
+                    guard Set(messageIds).count == correlationIds.count,
+                          messageIds.allSatisfy({ $0.peerId == chatController.context.account.peerId &&
+                              $0.namespace == Namespaces.Message.Cloud && $0.id > 0 }) else { return [] }
+                    return messageIds
                 }
                 if messageIds.isEmpty {
                     return []
@@ -52,14 +74,13 @@ func chatShareToSavedMessagesAdditionalView(_ chatController: ChatControllerImpl
             }
             |> filter { !$0.isEmpty }
             |> take(1)
-            |> timeout(5.0, queue: .mainQueue(), alternate: .single([]))
+            |> timeout(local ? 30.0 : 5.0, queue: .mainQueue(), alternate: .single([]))
             |> deliverOnMainQueue).start(next: { [weak chatController] messageIds in
                 guard let chatController else {
                     return
                 }
-                if !messageIds.isEmpty {
-                    let _ = chatController.context.engine.messages.setMessageReactions(ids: messageIds, reactions: [updateReaction])
-                    
+                guard ChatSavedTagOffer(chatController) == offer else { return }
+                func showConfirmation() {
                     var isBuiltinReaction = false
                     if case .builtin = updateReaction {
                         isBuiltinReaction = true
@@ -84,6 +105,18 @@ func chatShareToSavedMessagesAdditionalView(_ chatController: ChatControllerImpl
                         }
                         return false
                     }), in: .current)
+                }
+                if case let .local(generation) = offer {
+                    guard !messageIds.isEmpty else {
+                        let strings = JerkgramSavedTagsStrings(chatController.presentationData.strings)
+                        chatController.present(textAlertController(context: chatController.context, title: strings.title, text: strings.error(.unavailable),
+                            actions: [TextAlertAction(type: .defaultAction, title: chatController.presentationData.strings.Common_OK, action: {})]), in: .window(.root))
+                        return
+                    }
+                    chatController.applyLocalReactionTag(updateReaction.reaction, ids: messageIds, toggle: false, generation: generation, success: showConfirmation)
+                } else if !messageIds.isEmpty {
+                    let _ = chatController.context.engine.messages.setMessageReactions(ids: messageIds, reactions: [updateReaction])
+                    showConfirmation()
                 }
             })
         })
@@ -188,9 +221,10 @@ extension ChatControllerImpl {
                     }
                 }
 
+                let tagOffer = savedMessages ? ChatSavedTagOffer(self) : nil
                 let reactionItems: Signal<[ReactionItem], NoError>
-                if savedMessages {
-                    reactionItems = tagMessageReactions(context: self.context, subPeerId: self.chatLocation.threadId.flatMap(EnginePeer.Id.init))
+                if let tagOffer {
+                    reactionItems = tagMessageReactions(context: self.context, subPeerId: self.chatLocation.threadId.flatMap(EnginePeer.Id.init), local: tagOffer != .premium)
                 } else {
                     reactionItems = .single([])
                 }
@@ -215,7 +249,7 @@ extension ChatControllerImpl {
                             })
                         }
                         return false
-                    }, additionalView: savedMessages ? chatShareToSavedMessagesAdditionalView(self, reactionItems: reactionItems, correlationIds: correlationIds) : nil), in: .current)
+                    }, additionalView: savedMessages ? chatShareToSavedMessagesAdditionalView(self, offer: tagOffer, reactionItems: reactionItems, correlationIds: correlationIds) : nil), in: .current)
                 })
             })
         }, shareStory: shareStory, parentNavigationController: self.navigationController as? NavigationController))

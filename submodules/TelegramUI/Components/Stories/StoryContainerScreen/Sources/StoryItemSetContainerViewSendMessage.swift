@@ -830,7 +830,10 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
             return
         }
 
-        self.performWithPossibleStealthModeConfirmation(view: view, action: { [weak self, weak view] in
+        let sendingVideoPreview = self.hasRecordedVideoPreview
+        let previewRecorder = self.videoRecorderValue
+        if previewRecorder?.isPreparingRecording == true { return }
+        self.performWithPossibleStealthModeConfirmation(view: view, action: { [weak self, weak view, weak previewRecorder] in
             guard let self, let view else {
                 return
             }
@@ -850,11 +853,16 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
 
             let controller = component.controller() as? StoryContainerScreen
 
-            self.presentPaidMessageAlertIfNeeded(view: view, completion: { [weak self, weak view] in
+            self.presentPaidMessageAlertIfNeeded(view: view, completion: { [weak self, weak view, weak previewRecorder] in
                 guard let self, let view else {
                     return
                 }
-                if let recordedAudioPreview = self.recordedAudioPreview, case let .audio(audio) = recordedAudioPreview {
+                if sendingVideoPreview {
+                    // The recorder's callback releases the preview after storage.
+                    // Until then it can still be cancelled, but never sent twice.
+                    guard self.hasRecordedVideoPreview, let previewRecorder, self.videoRecorderValue === previewRecorder else { return }
+                    previewRecorder.send()
+                } else if let recordedAudioPreview = self.recordedAudioPreview, case let .audio(audio) = recordedAudioPreview {
                     self.recordedAudioPreview = nil
 
                     let waveformBuffer = audio.waveform.makeBitstream()
@@ -869,29 +877,24 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
                     let _ = enqueueMessages(account: component.context.account, peerId: peerId, messages: messages).start()
 
                     view.state?.updated(transition: ComponentTransition(animation: .curve(duration: 0.3, curve: .spring)))
-                } else if self.hasRecordedVideoPreview, let videoRecorderValue = self.videoRecorderValue {
-                    videoRecorderValue.send()
-                    self.hasRecordedVideoPreview = false
-                    self.videoRecorder.set(.single(nil))
-                    view.state?.updated(transition: ComponentTransition(animation: .curve(duration: 0.3, curve: .spring)))
                 } else {
                     switch inputPanelView.getSendMessageInput() {
                     case let .text(text):
                         if !text.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             let entities = generateChatInputTextEntities(text)
-                            let ghostBaseEffectiveScheduleTime = self.ghostBaseStoryEffectiveScheduleTime(scheduleTime)
+                            let effectiveScheduleTime = component.context.account.scheduledSendTime(to: peer.id, explicit: scheduleTime)
                             let _ = (component.context.engine.messages.enqueueOutgoingMessage(
                                 to: peerId,
                                 replyTo: nil,
                                 storyId: focusedStoryId,
                                 content: .text(text.string, entities),
                                 silentPosting: silentPosting,
-                                scheduleTime: ghostBaseEffectiveScheduleTime,
+                                scheduleTime: effectiveScheduleTime,
                                 sendPaidMessageStars: component.slice.additionalPeerData.sendPaidMessageStars
                             ) |> deliverOnMainQueue).start(next: { [weak self, weak view] messageIds in
                                 Queue.mainQueue().after(0.3) {
                                     if let self, let view {
-                                        self.presentMessageSentTooltip(view: view, peer: peer, messageId: messageIds.first.flatMap { $0 }, isScheduled: ghostBaseEffectiveScheduleTime != nil)
+                                        self.presentMessageSentTooltip(view: view, peer: peer, messageId: messageIds.first.flatMap { $0 }, isScheduled: effectiveScheduleTime != nil)
                                     }
                                 }
                             })
@@ -951,19 +954,19 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
                 guard let self, let view else {
                     return
                 }
-                let ghostBaseEffectiveScheduleTime = self.ghostBaseStoryEffectiveScheduleTime(nil)
+                let effectiveScheduleTime = component.context.account.scheduledSendTime(to: peer.id)
                 let _ = (component.context.engine.messages.enqueueOutgoingMessage(
                     to: peerId,
                     replyTo: nil,
                     storyId: focusedStoryId,
                     content: .file(fileReference),
                     silentPosting: false,
-                    scheduleTime: ghostBaseEffectiveScheduleTime,
+                    scheduleTime: effectiveScheduleTime,
                     sendPaidMessageStars: component.slice.additionalPeerData.sendPaidMessageStars
                 ) |> deliverOnMainQueue).start(next: { [weak self, weak view] messageIds in
                     Queue.mainQueue().after(0.3) {
                         if let self, let view {
-                            self.presentMessageSentTooltip(view: view, peer: peer, messageId: messageIds.first.flatMap { $0 })
+                            self.presentMessageSentTooltip(view: view, peer: peer, messageId: messageIds.first.flatMap { $0 }, isScheduled: effectiveScheduleTime != nil)
                         }
                     }
                 })
@@ -1014,24 +1017,22 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
             guard let self, let view else {
                 return
             }
-            let ghostBaseEffectiveScheduleTime = self.ghostBaseStoryEffectiveScheduleTime(nil)
-            if component.context.engine.messages.enqueueOutgoingMessageWithChatContextResult(
+            let effectiveScheduleTime = component.context.account.scheduledSendTime(to: peerId, explicit: scheduleTime)
+            let _ = (component.context.engine.messages.enqueueOutgoingMessage(
                 to: peerId,
-                threadId: nil,
-                botId: results.botId,
-                result: result,
-                replyToMessageId: nil,
-                replyToStoryId: focusedStoryId,
-                hideVia: true,
-                silentPosting: false,
-                scheduleTime: ghostBaseEffectiveScheduleTime,
-                sendPaidMessageStars: component.slice.additionalPeerData.sendPaidMessageStars,
-                postpone: false
-            ) {
+                replyTo: nil,
+                storyId: focusedStoryId,
+                content: .contextResult(results, result),
+                silentPosting: silentPosting,
+                scheduleTime: effectiveScheduleTime,
+                sendPaidMessageStars: component.slice.additionalPeerData.sendPaidMessageStars
+            ) |> deliverOnMainQueue).start(next: { [weak self, weak view] messageIds in
                 Queue.mainQueue().after(0.3) {
-                    self.presentMessageSentTooltip(view: view, peer: peer, messageId: nil, isScheduled: ghostBaseEffectiveScheduleTime != nil)
+                    if let self, let view {
+                        self.presentMessageSentTooltip(view: view, peer: peer, messageId: messageIds.first.flatMap { $0 }, isScheduled: effectiveScheduleTime != nil)
+                    }
                 }
-            }
+            })
 
             self.currentInputMode = .text
             if hasFirstResponder(view) {
@@ -1132,6 +1133,13 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
             return
         }
         let focusedStoryId = EngineStoryId(peerId: peerId, id: focusedItem.storyItem.id)
+        let recordingAccount = ObjectIdentifier(component.context.account)
+        func isCurrentVideoReply(_ view: StoryItemSetContainerComponent.View) -> Bool {
+            guard view.window != nil, let current = view.component, current.isCentral else { return false }
+            return ObjectIdentifier(current.context.account) == recordingAccount
+                && current.slice.item.peerId == focusedStoryId.peerId
+                && current.slice.item.storyItem.id == focusedStoryId.id
+        }
         let _ = (component.context.engine.data.get(
             TelegramEngine.EngineData.Item.Peer.Peer(id: peerId)
         )
@@ -1146,13 +1154,13 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
 
             if isActive {
                 if isVideo {
+                    guard peer.id == peerId, isCurrentVideoReply(view) else { return }
                     if self.videoRecorderValue == nil {
                         if let currentInputPanelFrame = view.inputPanel.view?.frame {
                             self.videoRecorder.set(.single(legacyInstantVideoController(theme: defaultDarkPresentationTheme, forStory: true, panelFrame: view.convert(currentInputPanelFrame, to: nil), context: component.context, peerId: peer.id, slowmodeState: nil, hasSchedule: true, send: { [weak self, weak view] videoController, message in
-                                guard let self, let view else {
-                                    return
-                                }
-                                guard let message = message else {
+                                guard let self, self.videoRecorderValue === videoController else { return }
+                                self.hasRecordedVideoPreview = false
+                                guard let view, let message, isCurrentVideoReply(view) else {
                                     self.videoRecorder.set(.single(nil))
                                     return
                                 }
@@ -1164,11 +1172,11 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
                                 self.videoRecorder.set(.single(nil))
 
                                 self.performWithPossibleStealthModeConfirmation(view: view, action: { [weak self, weak view] in
-                                    guard let self, let view else {
+                                    guard let self, let view, isCurrentVideoReply(view) else {
                                         return
                                     }
                                     self.presentPaidMessageAlertIfNeeded(view: view, completion: { [weak self, weak view] in
-                                        guard let self, let view else {
+                                        guard let self, let view, isCurrentVideoReply(view) else {
                                             return
                                         }
                                         self.sendMessages(view: view, peer: peer, messages: [updatedMessage])
@@ -1178,7 +1186,7 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
                                 //self?.interfaceInteraction?.displaySlowmodeTooltip(view, rect)
                                 let _ = self
                             }, presentSchedulePicker: { [weak self, weak view] done in
-                                guard let self, let view else {
+                                guard let self, let view, isCurrentVideoReply(view) else {
                                     return
                                 }
                                 self.presentScheduleTimePicker(view: view, peer: peer, completion: { time, repeatPeriod, silentPosting in
@@ -1189,7 +1197,10 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
                     }
                 } else {
                     if self.audioRecorderValue == nil {
-                        self.audioRecorder.set(component.context.sharedContext.mediaManager.audioRecorder(resumeData: nil, beginWithTone: false, pauseMusicOnRecording: component.context.sharedContext.currentMediaInputSettings.with({ $0.pauseMusicOnRecording }), applicationBindings: component.context.sharedContext.applicationBindings, beganWithTone: { _ in
+                        self.audioRecorder.set(component.context.sharedContext.mediaManager.audioRecorder(resumeData: nil, beginWithTone: false,
+                            pauseMusicOnRecording: component.context.sharedContext.currentMediaInputSettings.with({ $0.pauseMusicOnRecording }),
+                            prefersBuiltInMicrophone: component.context.account.jerkgramOptions.current.contains(.deviceMicVoiceMessages),
+                            applicationBindings: component.context.sharedContext.applicationBindings, beganWithTone: { _ in
                         }))
                     }
                 }
@@ -2712,7 +2723,7 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
             guard let self, let view, let component = view.component else {
                 return
             }
-            let ghostBaseEffectiveScheduleTime = self.ghostBaseStoryEffectiveScheduleTime(scheduleTime)
+            let effectiveScheduleTime = component.context.account.scheduledSendTime(to: peer.id, explicit: scheduleTime)
             if component.context.engine.messages.enqueueOutgoingMessageWithChatContextResult(
                 to: peer.id,
                 threadId: nil,
@@ -2722,7 +2733,7 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
                 replyToStoryId: storyId,
                 hideVia: hideVia,
                 silentPosting: silentPosting,
-                scheduleTime: ghostBaseEffectiveScheduleTime,
+                scheduleTime: effectiveScheduleTime,
                 sendPaidMessageStars: component.slice.additionalPeerData.sendPaidMessageStars,
                 postpone: false
             ) {
@@ -3075,10 +3086,6 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
         component.controller()?.present(controller, in: .window(.root))
     }
 
-    private func ghostBaseStoryEffectiveScheduleTime(_ scheduleTime: Int32?) -> Int32? {
-        return (((JerkgramHotSettings.object(forKey: "jerkgram.GhostMode.ScheduledSend") as? Bool) ?? false) && scheduleTime == nil) ? Int32(Date().timeIntervalSince1970) + 12 : scheduleTime
-    }
-
     private func transformEnqueueMessages(view: StoryItemSetContainerComponent.View, messages: [EnqueueMessage], silentPosting: Bool, scheduleTime: Int32? = nil) -> [EnqueueMessage] {
         var focusedStoryId: EngineStoryId?
         if let component = view.component, let peerId = component.slice.item.peerId {
@@ -3130,12 +3137,12 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
             return
         }
 
-        let ghostBaseEffectiveScheduleTime = self.ghostBaseStoryEffectiveScheduleTime(scheduleTime)
-        let _ = (enqueueMessages(account: component.context.account, peerId: peer.id, messages: self.transformEnqueueMessages(view: view, messages: messages, silentPosting: silentPosting, scheduleTime: ghostBaseEffectiveScheduleTime))
+        let effectiveScheduleTime = component.context.account.scheduledSendTime(to: peer.id, explicit: scheduleTime)
+        let _ = (enqueueMessages(account: component.context.account, peerId: peer.id, messages: self.transformEnqueueMessages(view: view, messages: messages, silentPosting: silentPosting, scheduleTime: effectiveScheduleTime))
         |> deliverOnMainQueue).start(next: { [weak self, weak view] messageIds in
             Queue.mainQueue().after(0.3) {
                 if let view {
-                    self?.presentMessageSentTooltip(view: view, peer: peer, messageId: messageIds.first.flatMap { $0 }, isScheduled: ghostBaseEffectiveScheduleTime != nil)
+                    self?.presentMessageSentTooltip(view: view, peer: peer, messageId: messageIds.first.flatMap { $0 }, isScheduled: effectiveScheduleTime != nil)
                 }
             }
         })
@@ -3165,8 +3172,8 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
 
                 var skipAddingTransitions = false
 
-                let ghostBaseRuntimeScheduledSend = ((JerkgramHotSettings.object(forKey: "jerkgram.GhostMode.ScheduledSend") as? Bool) ?? false) && scheduleTime == nil
-                if ghostBaseRuntimeScheduledSend {
+                let delayed = scheduleTime == nil && view.component?.context.account.scheduledSendTime(to: peer.id) != nil
+                if delayed {
                     skipAddingTransitions = true
                 }
 
@@ -3182,7 +3189,7 @@ final class StoryItemSetContainerSendMessage: @unchecked(Sendable) {
 
                     if let uniqueId = item.uniqueId, !item.isFile && !skipAddingTransitions {
                         let correlationId: Int64
-                        var addTransition = scheduleTime == nil && !ghostBaseRuntimeScheduledSend
+                        var addTransition = scheduleTime == nil && !delayed
                         if let groupingKey = message.groupingKey {
                             if let existing = groupedCorrelationIds[groupingKey] {
                                 correlationId = existing

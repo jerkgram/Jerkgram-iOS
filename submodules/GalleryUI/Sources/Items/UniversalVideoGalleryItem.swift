@@ -121,11 +121,7 @@ public class UniversalVideoGalleryItem: GalleryItem {
         if case let .message(message, mediaSubject) = contentInfo {
             if let paidContent = message.paidContent {
                 var mediaReference: AnyMediaReference?
-                var mediaIndex: Int = 0
-                if case let .paidMediaIndex(index) = mediaSubject {
-                    mediaIndex = index
-                }
-                if case let .full(fullMedia) = paidContent.extendedMedia[Int(mediaIndex)], let m = fullMedia as? TelegramMediaFile {
+                if let m = paidGalleryItem(paidContent, subject: mediaSubject) as? TelegramMediaFile {
                     mediaReference = .message(message: MessageReference(message), media: m)
                 }
                 if let mediaReference = mediaReference {
@@ -171,7 +167,7 @@ private let pictureInPictureImage = UIImage(bundleImageName: "Media Gallery/Pict
 private let pictureInPictureButtonImage = generateTintedImage(image: UIImage(bundleImageName: "Media Gallery/PictureInPictureButton"), color: .white)
 private let moreButtonImage = generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/More"), color: .white)
 
-private let placeholderFont = Font.regular(16.0)
+private var placeholderFont: UIFont { Font.regular(16.0) }
 
 private final class UniversalVideoGalleryItemPictureInPictureNode: ASDisplayNode {
     enum Mode {
@@ -1944,12 +1940,7 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
                         file = f
                         break
                     } else if let paidContent = m as? TelegramMediaPaidContent {
-                        var mediaIndex: Int = 0
-                        if case let .paidMediaIndex(index) = mediaSubject {
-                            mediaIndex = index
-                        }
-                        let media = paidContent.extendedMedia[mediaIndex]
-                        if case let .full(fullMedia) = media, let m = fullMedia as? TelegramMediaFile {
+                        if let m = paidGalleryItem(paidContent, subject: mediaSubject) as? TelegramMediaFile {
                             file = m
                         }
                         break
@@ -3279,12 +3270,7 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
             var isWebpage = false
             for m in message.media {
                 if let paidContent = m as? TelegramMediaPaidContent {
-                    var mediaIndex: Int = 0
-                    if case let .paidMediaIndex(index) = mediaSubject {
-                        mediaIndex = index
-                    }
-                    let media = paidContent.extendedMedia[mediaIndex]
-                    if case let .full(fullMedia) = media, let fullMedia = fullMedia as? TelegramMediaFile, fullMedia.isVideo {
+                    if let fullMedia = paidGalleryItem(paidContent, subject: mediaSubject) as? TelegramMediaFile, fullMedia.isVideo {
                         file = fullMedia
                     }
                     break
@@ -3701,8 +3687,15 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
                     }
                 }
             } else {
+                if case let .message(message, subject)? = item.contentInfo, message.paidContent != nil, !item.isSecret {
+                    let file = (item.content as? NativeVideoContent)?.fileReference.media ?? (item.content as? HLSVideoContent)?.fileReference.media
+                    if let file, let action = purchasedMediaSaveAction(context: strongSelf.context, message: message, subject: subject,
+                            peerProtected: item.peerIsCopyProtected, displayed: file, controller: strongSelf.galleryController) {
+                        items.append(action)
+                    }
+                }
                 if let (message, maybeFile, _) = strongSelf.contentInfo(), let file = maybeFile, !message.containsSecretMedia && message.paidContent == nil,
-                   (!message.isCopyProtected() && !item.peerIsCopyProtected) || JerkgramProtectedContentPolicy.allows(.galleryCopy, for: message) {
+                   (!message.isCopyProtected() && !item.peerIsCopyProtected) || JerkgramProtectedContentPolicy.allows(.gallerySave, for: message, options: strongSelf.context.account.jerkgramOptions) {
                     items.append(.action(ContextMenuActionItem(text: strongSelf.presentationData.strings.Gallery_MenuSaveToGallery, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Download"), color: theme.actionSheet.primaryTextColor) }, action: { c, _ in
                         guard let self else {
                             c?.dismiss(result: .default, completion: nil)
@@ -3877,7 +3870,7 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
                 }
                 
                 if let (message, _, _) = strongSelf.contentInfo(), let image = message.effectiveMedia.first(where: { $0 is TelegramMediaImage }) as? TelegramMediaImage, !message.containsSecretMedia && message.paidContent == nil,
-                   (!message.isCopyProtected() && !item.peerIsCopyProtected) || JerkgramProtectedContentPolicy.allows(.galleryCopy, for: message) {
+                   (!message.isCopyProtected() && !item.peerIsCopyProtected) || JerkgramProtectedContentPolicy.allows(.gallerySave, for: message, options: strongSelf.context.account.jerkgramOptions) {
                     let context = strongSelf.context
                     var videoReference: AnyMediaReference?
                     if let video = image.video {

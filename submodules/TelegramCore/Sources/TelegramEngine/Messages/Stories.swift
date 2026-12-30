@@ -2108,52 +2108,41 @@ func _internal_deleteStories(account: Account, peerId: PeerId, ids: [Int32]) -> 
 }
 
 func _internal_markStoryAsSeen(account: Account, peerId: PeerId, id: Int32, asPinned: Bool) -> Signal<Never, NoError> {
-    let ghostBaseReadGhostExtras = JerkgramGhostModePolicy.shared.shouldSuppress(accountPeerId: account.peerId.toInt64(), peerId: peerId.toInt64(), flag: .readMessages)
-    if ghostBaseReadGhostExtras {
-        return .complete()
+    func suppressed() -> Bool {
+        account.network.suppressesStoryView(accountPeerId: account.peerId, peerId: peerId)
     }
+    // A view made in anonymous mode must never enter the outbox or be
+    // replayed after the setting is disabled. Preserve local unread state.
+    guard !account.supplementary, account.postbox.jerkgramHistoryIsMainProcess, !suppressed() else { return .complete() }
 
     if asPinned {
         return account.postbox.transaction { transaction -> Api.InputPeer? in
+            guard !suppressed() else { return nil }
             return transaction.getPeer(peerId).flatMap(apiInputPeer)
         }
         |> mapToSignal { inputPeer -> Signal<Never, NoError> in
-            guard let inputPeer = inputPeer else {
-                return .complete()
-            }
-            
-            #if DEBUG && false
-            if "".isEmpty {
-                return .complete()
-            }
-            #endif
-            
+            guard let inputPeer, !suppressed() else { return .complete() }
             return account.network.request(Api.functions.stories.incrementStoryViews(peer: inputPeer, id: [id]))
-            |> `catch` { _ -> Signal<Api.Bool, NoError> in
-                return .single(.boolFalse)
-            }
+            |> `catch` { _ -> Signal<Api.Bool, NoError> in .single(.boolFalse) }
             |> ignoreValues
         }
-    } else {
-        return account.postbox.transaction { transaction -> Api.InputUser? in
-            if let peerStoryState = transaction.getPeerStoryState(peerId: peerId)?.entry.get(Stories.PeerState.self) {
-                transaction.setPeerStoryState(peerId: peerId, state: Stories.PeerState(
-                    maxReadId: max(peerStoryState.maxReadId, id)
-                ).postboxRepresentation)
-            }
-            
-            #if DEBUG && false
-            #else
-            _internal_addSynchronizeViewStoriesOperation(peerId: peerId, storyId: id, transaction: transaction)
-            #endif
-            
-            return transaction.getPeer(peerId).flatMap(apiInputUser)
+    }
+
+    return account.postbox.transaction { transaction -> Bool in
+        guard !suppressed() else { return false }
+        if let state = transaction.getPeerStoryState(peerId: peerId)?.entry.get(Stories.PeerState.self) {
+            transaction.setPeerStoryState(peerId: peerId, state: Stories.PeerState(
+                maxReadId: max(state.maxReadId, id)
+            ).postboxRepresentation)
         }
-        |> mapToSignal { _ -> Signal<Never, NoError> in
+        _internal_addSynchronizeViewStoriesOperation(peerId: peerId, storyId: id, transaction: transaction)
+        return true
+    }
+    |> mapToSignal { admitted -> Signal<Never, NoError> in
+        if admitted {
             account.stateManager.injectStoryUpdates(updates: [.read(peerId: peerId, maxId: id)])
-            
-            return .complete()
         }
+        return .complete()
     }
 }
 

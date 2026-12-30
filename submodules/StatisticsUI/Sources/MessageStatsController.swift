@@ -510,7 +510,8 @@ public func messageStatsController(context: AccountContext, updatedPresentationD
     }
     openStoryImpl = { [weak controller] peerId, story, sourceView in
         let storyContent = SingleStoryContentContextImpl(context: context, storyId: EngineStoryId(peerId: peerId, id: story.id), storyItem: story, readGlobally: false)
-        let _ = (storyContent.state
+        let opening = StoryViewerOpening(context: context, content: storyContent)
+        let _ = (opening.state
         |> take(1)
         |> deliverOnMainQueue).startStandalone(next: { [weak controller, weak sourceView] _ in
             guard let controller, let sourceView else {
@@ -524,8 +525,7 @@ public func messageStatsController(context: AccountContext, updatedPresentationD
             )
         
             let storyContainerScreen = StoryContainerScreen(
-                context: context,
-                content: storyContent,
+                opening: opening,
                 transitionIn: transitionIn,
                 transitionOut: { [weak sourceView] peerId, storyIdValue in
                     if let sourceView {

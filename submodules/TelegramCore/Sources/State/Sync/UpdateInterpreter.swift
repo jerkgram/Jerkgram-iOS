@@ -155,7 +155,7 @@ func finalStateWithUpdates(accountPeerId: PeerId, postbox: Postbox, network: Net
 }
 
 private func finalStateWithUpdatesAndServerTime(accountPeerId: PeerId, postbox: Postbox, network: Network, state: AccountMutableState, updates: [Api.Update], shouldPoll: Bool, missingUpdates: Bool, shouldResetChannels: Bool, updatesDate: Int32?, serverTime: Int32, asyncResetChannels: (([(peer: Peer, pts: Int32?)]) -> Void)?, channelPolls: ((Set<PeerId>) -> Void)?, references: SyncReferencePolicy, raisesTooLongChannels: Bool) -> Signal<AccountFinalState, NoError> {
-    var interpreter = UpdateInterpreter(accountPeerId: accountPeerId, postbox: postbox, state: state, updatesDate: updatesDate, serverTime: serverTime)
+    var interpreter = UpdateInterpreter(accountPeerId: accountPeerId, state: state, updatesDate: updatesDate, serverTime: serverTime)
     for update in sortedUpdates(updates) {
         interpreter.apply(update)
     }
@@ -228,7 +228,6 @@ func messageCounterStateBothWays(_ updates: [Api.Update]) -> [MessageId] {
 /// `finalStateWithChannelRecovery`. Synchronous: no signal, no queue.
 struct UpdateInterpreter {
     let accountPeerId: PeerId
-    let postbox: Postbox
     /// The state the batch started from. `updateChannelTooLong` decides whether to skip by this
     /// state's channel pts, not by `updatedState`'s, which earlier updates of the batch may have advanced.
     let state: AccountMutableState
@@ -240,9 +239,8 @@ struct UpdateInterpreter {
     var updatedState: AccountMutableState
     var channelRecovery: ChannelRecoveryRequests
 
-    init(accountPeerId: PeerId, postbox: Postbox, state: AccountMutableState, updatesDate: Int32?, serverTime: Int32) {
+    init(accountPeerId: PeerId, state: AccountMutableState, updatesDate: Int32?, serverTime: Int32) {
         self.accountPeerId = accountPeerId
-        self.postbox = postbox
         self.state = state
         self.updatesDate = updatesDate
         self.serverTime = serverTime
@@ -301,12 +299,6 @@ struct UpdateInterpreter {
                 self.applyReadChannelOutbox(updateReadChannelOutboxData)
             case let .updateChannel(updateChannelData):
                 self.applyChannel(updateChannelData)
-            // MARK: Jerkgram PROFILE_OBSERVER_USER_INVALIDATION_V1
-            case let .updateUser(updateUserData):
-                let observedPeerId = PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(updateUserData.userId))
-                if jerkgramProfileObserverMightWatch(postbox: self.postbox, accountPeerId: accountPeerId, peerId: observedPeerId) {
-                    updatedState.jerkgramObserverInvalidate(observedPeerId)
-                }
             case let .updateChat(updateChatData):
                 self.applyChat(updateChatData)
             case let .updateReadHistoryInbox(updateReadHistoryInboxData):

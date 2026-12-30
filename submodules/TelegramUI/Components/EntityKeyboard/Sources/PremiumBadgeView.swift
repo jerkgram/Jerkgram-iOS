@@ -9,9 +9,7 @@ private let premiumBadgeIcon: UIImage? = generateTintedImage(image: UIImage(bund
 private let featuredBadgeIcon: UIImage? = generateTintedImage(image: UIImage(bundleImageName: "Chat/Input/Media/PanelBadgeAdd"), color: .white)
 private let lockedBadgeIcon: UIImage? = generateTintedImage(image: UIImage(bundleImageName: "Chat/Input/Media/PanelBadgeLock"), color: .white)
 
-private let itemBadgeTextFont: UIFont = {
-    return Font.regular(10.0)
-}()
+private var itemBadgeTextFont: UIFont { return Font.regular(10.0) }
 
 final class PremiumBadgeView: UIView {
     private let context: AccountContext

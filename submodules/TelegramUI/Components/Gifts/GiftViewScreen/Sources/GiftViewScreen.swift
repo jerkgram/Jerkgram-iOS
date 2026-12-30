@@ -5887,7 +5887,8 @@ private final class GiftViewSheetContent: CombinedComponent {
                 let table = table.update(
                     component: TableComponent(
                         theme: theme,
-                        items: tableItems
+                        items: tableItems,
+                        semiTransparent: (controller() as? GiftViewScreen)?.profileMaterialEnabled == true
                     ),
                     availableSize: CGSize(width: context.availableSize.width - sideInset * 2.0, height: .greatestFiniteMagnitude),
                     transition: context.transition
@@ -7068,9 +7069,7 @@ final class GiftViewSheetComponent: CombinedComponent {
         return { context in
             let environment = context.environment[EnvironmentType.self]
             let controller = environment.controller
-            let hasTranslucentProfileMaterial = (controller() as? GiftViewScreen)?.usesProfileGiftAppearance == true
-                && GhostBaseGlassStyle.allowsMaterial
-                && GhostBaseProfileBlurSettings.loadEnabled() != nil
+            let hasTranslucentProfileMaterial = (controller() as? GiftViewScreen)?.profileMaterialEnabled == true
             
             var headerContent: AnyComponent<Empty>?
             if let arguments = context.component.subject.arguments, case .unique = arguments.gift, let fromPeerId = arguments.fromPeerId, var fromPeerName = arguments.fromPeerName, arguments.fromPeerId != context.component.context.account.peerId && !(arguments.fromPeerId?.isTelegramNotifications ?? false) {
@@ -7229,11 +7228,18 @@ final class GiftViewSheetComponent: CombinedComponent {
 }
 
 public class GiftViewScreen: ViewControllerComponentContainer {
-    fileprivate var usesProfileGiftAppearance = false
+    // This presentation owns its background, including when opened from settings.
+    public override var jerkgramSettingsSurface: JerkgramSettingsSurface? { nil }
+
+    private var usesProfileGiftAppearance = false
+
+    fileprivate var profileMaterialEnabled: Bool {
+        return self.usesProfileGiftAppearance && self.context.jerkgramGlass.current
+            && !UIAccessibility.isReduceTransparencyEnabled && !ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
 
     public func useProfileGiftAppearance() {
         self.usesProfileGiftAppearance = true
-        self.jerkgramSettingsScope = false
     }
 
     public enum Subject: Equatable {

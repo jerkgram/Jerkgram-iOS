@@ -90,7 +90,7 @@ final class EmojisChatInputPanelItem: ListViewItem {
     }
 }
 
-private let textFont = Font.regular(32.0)
+private var textFont: UIFont { Font.regular(32.0) }
 
 final class EmojisChatInputPanelItemNode: ListViewItemNode {
     static let itemSize = CGSize(width: 45.0, height: 45.0)

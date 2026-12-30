@@ -305,10 +305,10 @@ public final class HorizontalTabsComponent: Component {
     public let isEditing: Bool
     public let layout: Layout
     public let liftWhileSwitching: Bool
-    public let usesRoundedSelection: Bool
     /// The titles' colour animates as a layer property through the update's transition (white text, tinted), with no
     /// cross-fade: for a theme update that must not cross-fade (Profile v2's look switch).
     public let tintsTitles: Bool
+    public let usesRoundedSelection: Bool
 
     public init(
         context: AccountContext?,
@@ -328,8 +328,8 @@ public final class HorizontalTabsComponent: Component {
         self.isEditing = isEditing
         self.layout = layout
         self.liftWhileSwitching = liftWhileSwitching
-        self.usesRoundedSelection = usesRoundedSelection
         self.tintsTitles = tintsTitles
+        self.usesRoundedSelection = usesRoundedSelection
     }
     
     public static func ==(lhs: HorizontalTabsComponent, rhs: HorizontalTabsComponent) -> Bool {
@@ -442,7 +442,7 @@ public final class HorizontalTabsComponent: Component {
         private weak var state: EmptyComponentState?
         private var isUpdating: Bool = false
         
-        init(frame: CGRect, usesRoundedSelection: Bool) {
+        init(frame: CGRect, usesRoundedSelection: Bool = false) {
             self.lensView = LiquidLensView(kind: .noContainer, usesRoundedSelection: usesRoundedSelection)
             self.scrollView = ScrollView()
             

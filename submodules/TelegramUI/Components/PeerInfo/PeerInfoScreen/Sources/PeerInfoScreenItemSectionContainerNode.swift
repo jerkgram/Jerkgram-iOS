@@ -6,18 +6,16 @@ import AccountContext
 import TelegramPresentationData
 
 final class PeerInfoScreenItemSectionContainerNode: ASDisplayNode {
-    private var ghostBaseGlassEnabled: Bool
     private let backgroundNode: ASDisplayNode
     private let topSeparatorNode: ASDisplayNode
     private let bottomSeparatorNode: ASDisplayNode
-    private let bioContentMask = CAShapeLayer()
     private let itemContainerNode: ASDisplayNode
+    private var bioContentMask: CAShapeLayer?
     
     private var currentItems: [PeerInfoScreenItem] = []
     var itemNodes: [AnyHashable: PeerInfoScreenItemNode] = [:]
     
-    init(ghostBaseGlassEnabled: Bool = false) {
-        self.ghostBaseGlassEnabled = ghostBaseGlassEnabled
+    override init() {
         self.backgroundNode = ASDisplayNode()
         self.backgroundNode.isLayerBacked = true
         
@@ -38,14 +36,10 @@ final class PeerInfoScreenItemSectionContainerNode: ASDisplayNode {
         self.addSubnode(self.bottomSeparatorNode)
     }
     
-    func updateJerkgramVisualState(glassEnabled: Bool) {
-        self.ghostBaseGlassEnabled = glassEnabled
-    }
-
-    func update(context: AccountContext, width: CGFloat, safeInsets: UIEdgeInsets, hasCorners: Bool, presentationData: PresentationData, items: [PeerInfoScreenItem], transition: ContainedViewLayoutTransition) -> CGFloat {
-        if self.ghostBaseGlassEnabled {
+    func update(context: AccountContext, width: CGFloat, safeInsets: UIEdgeInsets, hasCorners: Bool, glassEnabled: Bool, presentationData: PresentationData, items: [PeerInfoScreenItem], transition: ContainedViewLayoutTransition) -> CGFloat {
+        if glassEnabled {
             let isDark = presentationData.theme.overallDarkAppearance
-            self.backgroundNode.backgroundColor = jerkgramProfileCardTint(isDark: isDark)
+            self.backgroundNode.backgroundColor = UIColor(white: isDark ? 0.0 : 1.0, alpha: isDark ? 0.26 : 0.18)
             self.itemContainerNode.backgroundColor = .clear
             self.topSeparatorNode.backgroundColor = .clear
             self.bottomSeparatorNode.backgroundColor = .clear
@@ -61,9 +55,11 @@ final class PeerInfoScreenItemSectionContainerNode: ASDisplayNode {
         var contentHeight: CGFloat = 0.0
         var contentWithBackgroundHeight: CGFloat = 0.0
         var contentWithBackgroundOffset: CGFloat = 0.0
+        var containsBio = false
         
         for i in 0 ..< items.count {
             let item = items[i]
+            if glassEnabled, item is PeerInfoScreenMultilineInputItem { containsBio = true }
             
             let itemNode: PeerInfoScreenItemNode
             var wasAdded = false
@@ -102,17 +98,8 @@ final class PeerInfoScreenItemSectionContainerNode: ASDisplayNode {
                 bottomItem = items[i + 1]
             }
             
-            let itemHeight: CGFloat
-            if let infoItem = item as? PeerInfoScreenInfoItem {
-                infoItem.ghostBaseContainerBackgroundEnabled = self.ghostBaseGlassEnabled
-            }
-            if self.ghostBaseGlassEnabled {
-                itemHeight = PresentationResourcesItemList.withGhostBaseGlassCornerFillerSuppressed {
-                    itemNode.update(context: context, width: width, safeInsets: safeInsets, presentationData: presentationData, item: item, topItem: topItem, bottomItem: bottomItem, hasCorners: hasCorners, transition: itemTransition)
-                }
-            } else {
-                itemHeight = itemNode.update(context: context, width: width, safeInsets: safeInsets, presentationData: presentationData, item: item, topItem: topItem, bottomItem: bottomItem, hasCorners: hasCorners, transition: itemTransition)
-            }
+            itemNode.sectionOwnsBackground = glassEnabled
+            let itemHeight = itemNode.update(context: context, width: width, safeInsets: safeInsets, presentationData: presentationData, item: item, topItem: topItem, bottomItem: bottomItem, hasCorners: hasCorners, transition: itemTransition)
             let itemFrame = CGRect(origin: CGPoint(x: 0.0, y: contentHeight), size: CGSize(width: width, height: itemHeight))
             itemTransition.updateFrame(node: itemNode, frame: itemFrame)
             if wasAdded {
@@ -149,8 +136,7 @@ final class PeerInfoScreenItemSectionContainerNode: ASDisplayNode {
         
         transition.updateFrame(node: self.itemContainerNode, frame: CGRect(origin: CGPoint(), size: CGSize(width: width, height: contentHeight)))
         transition.updateFrame(node: self.backgroundNode, frame: CGRect(origin: CGPoint(x: 0.0, y: contentWithBackgroundOffset), size: CGSize(width: width, height: max(0.0, contentWithBackgroundHeight - contentWithBackgroundOffset))))
-        if self.ghostBaseGlassEnabled {
-            let containsBio = items.contains(where: { $0 is PeerInfoScreenMultilineInputItem })
+        if glassEnabled {
             let radius: CGFloat = hasCorners ? (containsBio ? 26.0 : 16.0) : 0.0
             self.backgroundNode.cornerRadius = radius
             self.backgroundNode.clipsToBounds = hasCorners
@@ -166,18 +152,24 @@ final class PeerInfoScreenItemSectionContainerNode: ASDisplayNode {
                     path.append(UIBezierPath(rect: CGRect(x: 0.0, y: cardBottom, width: width, height: contentHeight - cardBottom)))
                 }
                 self.itemContainerNode.cornerRadius = 0.0
-                self.itemContainerNode.layer.mask = self.bioContentMask
-                transition.updatePath(layer: self.bioContentMask, path: path.cgPath)
+                let mask = self.bioContentMask ?? CAShapeLayer()
+                self.bioContentMask = mask
+                self.itemContainerNode.layer.mask = mask
+                transition.updatePath(layer: mask, path: path.cgPath)
             } else {
-                self.itemContainerNode.layer.mask = nil
+                if let mask = self.bioContentMask, self.itemContainerNode.layer.mask === mask {
+                    self.itemContainerNode.layer.mask = nil
+                }
+                self.bioContentMask = nil
                 self.itemContainerNode.cornerRadius = radius
             }
             self.itemContainerNode.clipsToBounds = hasCorners
         } else {
             // Release only our own glass geometry when returning to native fill.
-            if self.itemContainerNode.layer.mask === self.bioContentMask {
+            if let mask = self.bioContentMask, self.itemContainerNode.layer.mask === mask {
                 self.itemContainerNode.layer.mask = nil
             }
+            self.bioContentMask = nil
             self.itemContainerNode.cornerRadius = 0.0
             self.itemContainerNode.clipsToBounds = true
             self.backgroundNode.cornerRadius = 0.0

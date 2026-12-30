@@ -1,6 +1,9 @@
 #if canImport(UIKit)
 import UIKit
 import RichTextEditorCore
+#if canImport(Display)
+import Display
+#endif
 
 @available(iOS 13.0, *)
 public extension RGBAColor {
@@ -20,7 +23,22 @@ public extension UIColor {
 
 @available(iOS 13.0, *)
 public enum FontResolver {
+    /// Companion labels and measurements must agree. Keep the standalone editor free of app dependencies.
+    public static func interfaceFont(ofSize size: CGFloat, weight: UIFont.Weight = .regular) -> UIFont {
+        #if canImport(Display)
+        if let face = Display.Font.jerkgramEditorFont(size, weight: weight) { return face }
+        #endif
+        return UIFont.systemFont(ofSize: size, weight: weight)
+    }
+
     public static func font(family: String?, size: CGFloat, bold: Bool, italic: Bool, serif: Bool = false) -> UIFont {
+        #if canImport(Display)
+        if family == nil, !serif {
+            if bold {
+                if let value = Display.Font.jerkgramEmphasis(size, weight: .bold, italic: italic) { return value }
+            } else if let value = Display.Font.jerkgramEditorFont(size, italic: italic) { return value }
+        }
+        #endif
         var descriptor: UIFontDescriptor
         if let family, let custom = UIFont(name: family, size: size) {
             descriptor = custom.fontDescriptor
@@ -100,6 +118,19 @@ public enum FontResolver {
             return UIFont(descriptor: descriptor, size: size)
 
         case .sans:
+            #if canImport(Display)
+            if bold {
+                if let value = Display.Font.jerkgramEmphasis(size, weight: .bold, italic: italic) { return value }
+            } else {
+                let weight: UIFont.Weight
+                switch spec.weight {
+                case .regular: weight = .regular
+                case .medium: weight = .medium
+                case .semibold: weight = .semibold
+                }
+                if let value = Display.Font.jerkgramEditorFont(size, weight: weight, italic: italic) { return value }
+            }
+            #endif
             if bold && italic {
                 if let d = UIFont.systemFont(ofSize: size).fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic]) {
                     return UIFont(descriptor: d, size: size)

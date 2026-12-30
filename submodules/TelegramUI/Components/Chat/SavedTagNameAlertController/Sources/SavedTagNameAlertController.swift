@@ -90,7 +90,7 @@ private final class SavedTagNameIconComponent: Component {
     }
 }
 
-public func savedTagNameAlertController(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil, text: String, subtext: String, value: String?, reaction: MessageReaction.Reaction, file: TelegramMediaFile, characterLimit: Int = 1000, apply: @escaping (String?) -> Void) -> AlertScreen {
+public func savedTagNameAlertController(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil, text: String, subtext: String, value: String?, reaction: MessageReaction.Reaction, file: TelegramMediaFile?, characterLimit: Int = 1000, apply: @escaping (String?) -> Void) -> AlertScreen {
     let presentationData = updatedPresentationData?.initial ?? context.sharedContext.currentPresentationData.with { $0 }
     let strings = presentationData.strings
 
@@ -132,7 +132,7 @@ public func savedTagNameAlertController(context: AccountContext, updatedPresenta
                     context: context,
                     initialValue: value,
                     placeholder: strings.Chat_EditTagTitle_Placeholder,
-                    leadingIcon: AnyComponentWithIdentity(
+                    leadingIcon: file.map { file in AnyComponentWithIdentity(
                         id: "emoji",
                         component: AnyComponent(SavedTagNameIconComponent(
                             context: context,
@@ -140,7 +140,7 @@ public func savedTagNameAlertController(context: AccountContext, updatedPresenta
                             file: file,
                             color: iconColor
                         ))
-                    ),
+                    ) },
                     characterLimit: characterLimit,
                     isInitiallyFocused: true,
                     externalState: inputState,

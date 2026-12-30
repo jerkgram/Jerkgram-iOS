@@ -16,7 +16,7 @@ import ContextUI
 import ComponentDisplayAdapters
 import AvatarNode
 
-private func blurredAvatarImage(_ dataImage: UIImage) -> UIImage? {
+func blurredAvatarImage(_ dataImage: UIImage) -> UIImage? {
     let imageContextSize = CGSize(width: 64.0, height: 64.0)
     if let imageContext = DrawingContext(size: imageContextSize, scale: 1.0, clear: true) {
         imageContext.withFlippedContext { c in

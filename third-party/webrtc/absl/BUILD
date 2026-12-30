@@ -1,6 +1,3 @@
-load("@build_bazel_rules_apple//apple:resources.bzl", "apple_resource_bundle")
-load("//build-system/bazel-utils:plist_fragment.bzl", "plist_fragment")
-
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 # Abseil as Chromium vendors it for WebRTC M159 (chromium/src/third_party@63d42f6e6a, abseil-cpp d9b93ccc; the tree is
@@ -61,27 +58,5 @@ cc_library(
         "//third-party/webrtc:debug_build": [],
         "//conditions:default": ["-DNDEBUG"],
     }),
-    visibility = ["//visibility:public"],
-)
-
-# Preserve the vendor-provided manifest when its library is linked statically.
-# Do not modify or merge the SDK's declarations into an incomplete app policy.
-plist_fragment(
-    name = "AbseilPrivacyInfoPlist",
-    extension = "plist",
-    template = """
-    <key>CFBundleIdentifier</key>
-    <string>org.telegram.vendor.AbseilPrivacy</string>
-    <key>CFBundleDevelopmentRegion</key>
-    <string>en</string>
-    <key>CFBundleName</key>
-    <string>AbseilPrivacy</string>
-    """,
-)
-
-apple_resource_bundle(
-    name = "AbseilPrivacyBundle",
-    infoplists = [":AbseilPrivacyInfoPlist"],
-    resources = ["PrivacyInfo.xcprivacy"],
     visibility = ["//visibility:public"],
 )

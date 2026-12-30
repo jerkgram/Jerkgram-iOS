@@ -1,3 +1,4 @@
+import SettingsUI
 import Foundation
 import UIKit
 import Display
@@ -18,8 +19,6 @@ import ItemListPeerItem
 import ContextUI
 import AsyncDisplayKit
 import EdgeEffect
-import PeerInfoScreen
-import SettingsUI
 
 /// The Settings tab's page (Settings v2): the page core's header (My Profile's, with the "+phone • @username" status
 /// line) over the Settings cards, on CoreList's engine. Hosts `ProfilePageCore` as the profile's view does, without tabs,
@@ -44,6 +43,18 @@ final class SettingsScreenComponent: Component {
     final class View: UIView, ProfilePageCoreHost {
         /// The page every profile-like screen shares (`ProfilePageCore`).
         let core = ProfilePageCore()
+        private var ownPhoneObservation: Disposable?
+        private var materialPageVisible = false
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            self.updateSettingsMaterial()
+        }
+
+        func updateSettingsMaterial() {
+            let presenting = self.controller?.presentsProfileMaterial == true && self.window != nil
+            self.core.updateMaterial(presenting: presenting, visible: presenting && self.materialPageVisible, settings: true, cachedData: { nil })
+        }
+
         private(set) var component: SettingsScreenComponent?
         private(set) weak var state: EmptyComponentState?
         private(set) weak var controller: SettingsScreen?
@@ -127,6 +138,7 @@ final class SettingsScreenComponent: Component {
         }
 
         deinit {
+            self.ownPhoneObservation?.dispose()
             for disposable in self.botIconDisposables.values {
                 disposable.dispose()
             }
@@ -172,7 +184,7 @@ final class SettingsScreenComponent: Component {
                 return ""
             }
             var parts: [String] = []
-            if !jerkgramOwnPhoneHidden(accountPeerId: context.account.peerId.toInt64()), let phone = user.phone, !phone.isEmpty {
+            if let phone = user.phone, !phone.isEmpty, !(user.id == context.account.peerId && JerkgramOwnPhonePreference.isHidden(context)) {
                 parts.append(formatPhoneNumber(context: context, number: phone))
             }
             if let username = user.addressName, !username.isEmpty {
@@ -186,15 +198,27 @@ final class SettingsScreenComponent: Component {
             defer {
                 self.isInUpdate = false
             }
+            let visible = environment[EnvironmentType.self].value.isVisible
+            let materialChanged = self.materialPageVisible != visible || self.component?.context !== component.context || self.component?.data !== component.data || self.component?.presentationData.theme !== component.presentationData.theme
+            self.materialPageVisible = visible
+            if self.component?.context !== component.context {
+                self.ownPhoneObservation?.dispose()
+                let preference = JerkgramOwnPhonePreference.preference(component.context)
+                self.ownPhoneObservation = preference?.observeChanges { [weak self] in
+                    self?.state?.updated(transition: .immediate)
+                }
+            }
             self.component = component
             self.state = state
             let environment = environment[EnvironmentType.self].value
             self.controller = environment.controller() as? SettingsScreen
             let core = self.core
             core.controller = self.controller
+            let avatarOwnerChanged = core.context !== component.context || core.peer?.id != component.data?.peer?.id
             core.context = component.context
             core.presentationData = component.presentationData
             core.peer = component.data?.peer
+            if avatarOwnerChanged { core.photoView.notifyStillChanged() }
             core.peerId = component.context.account.peerId
             if self.avatarActions == nil {
                 self.avatarActions = ProfileAvatarActions(context: component.context)
@@ -212,7 +236,8 @@ final class SettingsScreenComponent: Component {
             core.isUpdating = false
 
             let theme = environment.theme
-            let showsJerkgramBackdrop = core.updateJerkgramBackdrop(size: availableSize, cachedData: component.data?.cachedData, isSettings: true, visible: self.controller?.jerkgramBackdropVisible == true)
+            if materialChanged { self.updateSettingsMaterial() }
+            let showsJerkgramBackdrop = core.materialForLayout()
             let rowCenterY = profileRowCenterFallback(navigationHeight: environment.navigationHeight, barHeight: profileBarHeight(presentedInGlassModal: false))
             let bandInsets = profileContentBandInsets(width: availableSize.width, safeInsetLeft: environment.safeInsets.left, safeInsetRight: environment.safeInsets.right)
             let bandMinX = bandInsets.left
@@ -265,7 +290,7 @@ final class SettingsScreenComponent: Component {
             } else {
                 core.cardColorAtScreenY = nil
                 cardColors = ProfileInfoCardView.Colors(label: theme.list.itemSecondaryTextColor, value: theme.list.itemPrimaryTextColor, extra: theme.list.itemSecondaryTextColor, accentAction: theme.list.itemAccentColor, destructiveAction: theme.list.itemDestructiveColor, icon: theme.list.itemAccentColor, separator: theme.list.itemBlocksSeparatorColor, highlight: theme.list.itemHighlightedBackgroundColor, linkHighlight: theme.list.itemAccentColor.withAlphaComponent(0.2))
-                let cellColor = showsJerkgramBackdrop ? jerkgramProfileCardTint(isDark: theme.overallDarkAppearance) : theme.list.itemBlocksBackgroundColor
+                let cellColor = core.cardFill(theme: theme, pinnedChat: false)
                 cardBackground = { _, _ in
                     return cellColor
                 }

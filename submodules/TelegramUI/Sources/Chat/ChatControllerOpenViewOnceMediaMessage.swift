@@ -121,8 +121,9 @@ import ChatMediaInputStickerGridItem
 
 extension ChatControllerImpl {
     func openViewOnceMediaMessage(_ message: EngineMessage) {
-        let ghostBaseAllowOneTimeScreenRecording = (((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeScreenRecording") as? Bool) ?? false) && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true) && message.id.peerId.namespace != Namespaces.Peer.SecretChat)
-        if self.screenCaptureManager?.isRecordingActive == true && !ghostBaseAllowOneTimeScreenRecording {
+        let jerkgramAllowOneTimeScreenRecording = JerkgramProtectedContentPolicy.isEnabled(.oneTimeScreenRecording, options: self.context.account.jerkgramOptions)
+            && message.id.peerId.namespace != Namespaces.Peer.SecretChat
+        if self.screenCaptureManager?.isRecordingActive == true && !jerkgramAllowOneTimeScreenRecording {
             let controller = textAlertController(context: self.context, updatedPresentationData: self.updatedPresentationData, title: nil, text: self.presentationData.strings.Chat_PlayOnceMesasge_DisableScreenCapture, actions: [TextAlertAction(type: .defaultAction, title: self.presentationData.strings.Common_OK, action: {
             })])
             self.present(controller, in: .window(.root))

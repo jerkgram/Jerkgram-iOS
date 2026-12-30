@@ -1145,12 +1145,12 @@ private final class CommunityViewContentComponent: Component {
                 messageSelected: { _, _, _, _ in },
                 groupSelected: { _ in },
                 addContact: { _ in },
-                setPeerIdWithRevealedOptions: { [weak self] peerId, fromPeerId in
+                setPeerIdWithRevealedOptions: { [weak self] item, previous in
                     guard let self else {
                         return
                     }
-                    if (peerId == nil && fromPeerId == self.revealedPeerId) || (peerId != nil && fromPeerId == nil) || (peerId == nil && fromPeerId == nil) {
-                        self.revealedPeerId = peerId
+                    if previous == nil || previous?.peerId == self.revealedPeerId {
+                        self.revealedPeerId = item?.peerId
                         self.state?.updated(transition: .immediate)
                     }
                 },
@@ -1161,7 +1161,7 @@ private final class CommunityViewContentComponent: Component {
                     }
                     let _ = (component.context.engine.peers.togglePeerMuted(peerId: peerId, threadId: nil)
                     |> deliverOnMainQueue).startStandalone(completed: { [weak self] in
-                        guard let self else {
+                        guard let self, self.revealedPeerId == peerId else {
                             return
                         }
                         self.revealedPeerId = nil
@@ -1206,6 +1206,9 @@ private final class CommunityViewContentComponent: Component {
                 openAccountFreezeInfo: {},
                 openUrl: { _ in }
             )
+            interaction.currentRevealedItem = { [weak self] in
+                self?.revealedPeerId.map { ChatListNodeState.ItemId(peerId: $0, threadId: nil) }
+            }
             self.interaction = interaction
             return interaction
         }

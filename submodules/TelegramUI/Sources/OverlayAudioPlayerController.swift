@@ -11,6 +11,7 @@ import LegacyMediaPickerUI
 import ICloudResources
 
 final class OverlayAudioPlayerControllerImpl: ViewController, OverlayAudioPlayerController {
+    var presentsProfilePlaylist = false
     private let context: AccountContext
     let chatLocation: ChatLocation
     let type: MediaManagerPlayerType
@@ -20,12 +21,6 @@ final class OverlayAudioPlayerControllerImpl: ViewController, OverlayAudioPlayer
     
     private(set) weak var parentNavigationController: NavigationController?
     
-    var presentsProfilePlaylist = false
-
-    override var jerkgramAcceptsSettingsSurface: Bool {
-        return !self.presentsProfilePlaylist
-    }
-
     private var animatedIn = false
     
     private var controllerNode: OverlayAudioPlayerControllerNode {

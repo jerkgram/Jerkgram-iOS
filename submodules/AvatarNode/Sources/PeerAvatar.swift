@@ -49,7 +49,7 @@ public func peerAvatarImageData(postbox: Postbox, peerReference: PeerReference?,
 
                     let resourceDataDisposable = resourceData.start(next: { data in
                         if data.complete {
-                            if let dataValue = try? Data(contentsOf: URL(fileURLWithPath: maybeData.path)) {
+                            if let dataValue = try? Data(contentsOf: URL(fileURLWithPath: data.path)) {
                                 subscriber.putNext((dataValue, .complete))
                             } else {
                                 subscriber.putNext(nil)
@@ -186,24 +186,13 @@ public func peerAvatarImage(account: Account, peerReference: PeerReference?, aut
     
 public func peerAvatarImage(postbox: Postbox, peerReference: PeerReference?, authorOfMessage: MessageReference?, representation: TelegramMediaImageRepresentation?, displayDimensions: CGSize = CGSize(width: 60.0, height: 60.0), clipStyle: AvatarNodeClipStyle = .round, blurred: Bool = false, inset: CGFloat = 0.0, emptyColor: UIColor? = nil, synchronousLoad: Bool = false, provideUnrounded: Bool = false, cutoutRect: CGRect? = nil, completeOnly: Bool = false) -> Signal<(UIImage, UIImage)?, NoError>? {
     if let imageData = peerAvatarImageData(postbox: postbox, peerReference: peerReference, authorOfMessage: authorOfMessage, representation: representation, synchronousLoad: synchronousLoad) {
-        // Filter while PeerAvatarImageType is still attached to the emission.
-        // A MediaBox completion check after UIImage decoding has a race with
-        // an already-queued immediateThumbnailData preview.
-        let selectedImageData = imageData
-        |> filter { value in
-            guard completeOnly else {
-                return true
-            }
-            guard let (_, dataType) = value else {
-                return false
-            }
-            if case .complete = dataType {
-                return true
-            } else {
-                return false
-            }
-        }
-        return selectedImageData
+        // Preserve the phase attached to these exact bytes until admission.
+        // Ordinary avatars still receive their immediate thumbnail.
+        let selected = completeOnly ? (imageData |> filter { data in
+            guard let (_, phase) = data, case .complete = phase else { return false }
+            return true
+        }) : imageData
+        return selected
         |> mapToSignal { data -> Signal<(UIImage, UIImage)?, NoError> in
             let generate = deferred { () -> Signal<(UIImage, UIImage)?, NoError> in
                 if emptyColor == nil && data == nil {

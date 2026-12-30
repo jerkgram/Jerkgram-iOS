@@ -28,6 +28,7 @@ final class TextProcessingTextAreaComponent: Component {
     let copyAction: (() -> Void)?
     let emojify: (value: Bool, toggle: () -> Void)?
     let text: ComposedRichMessage?
+    let isError: Bool
     let loadingStateMeasuringText: ComposedRichMessage?
     let textCorrectionRanges: [Range<Int>]
     let present: (ViewController, Any?) -> Void
@@ -44,6 +45,7 @@ final class TextProcessingTextAreaComponent: Component {
         copyAction: (() -> Void)?,
         emojify: (value: Bool, toggle: () -> Void)?,
         text: ComposedRichMessage?,
+        isError: Bool = false,
         loadingStateMeasuringText: ComposedRichMessage?,
         textCorrectionRanges: [Range<Int>],
         present: @escaping (ViewController, Any?) -> Void,
@@ -59,6 +61,7 @@ final class TextProcessingTextAreaComponent: Component {
         self.titleAction = titleAction
         self.emojify = emojify
         self.text = text
+        self.isError = isError
         self.loadingStateMeasuringText = loadingStateMeasuringText
         self.textCorrectionRanges = textCorrectionRanges
         self.present = present
@@ -93,7 +96,7 @@ final class TextProcessingTextAreaComponent: Component {
         if lhs.emojify?.value != rhs.emojify?.value {
             return false
         }
-        if lhs.text != rhs.text {
+        if lhs.isError != rhs.isError || lhs.text != rhs.text {
             return false
         }
         if lhs.loadingStateMeasuringText != rhs.loadingStateMeasuringText {
@@ -470,7 +473,7 @@ final class TextProcessingTextAreaComponent: Component {
                 }
             }
             
-            if component.text != nil, component.isExpanded?.value ?? true, let textComponentView, let selectionTextNode = textComponentView.textNodeForSelection {
+            if component.text != nil, !component.isError, component.isExpanded?.value ?? true, let textComponentView, let selectionTextNode = textComponentView.textNodeForSelection {
                 let textSelectionNode: TextSelectionNode
                 if let current = self.textSelectionNode {
                     textSelectionNode = current
@@ -691,6 +694,8 @@ final class TextProcessingTextAreaComponent: Component {
                     transition.setBounds(view: copyButtonView, bounds: CGRect(origin: CGPoint(), size: copyButtonFrame.size))
                     alphaTransition.setAlpha(view: copyButtonView, alpha: component.text != nil ? 1.0 : 0.0)
                 }
+            } else {
+                self.copyButton.view?.removeFromSuperview()
             }
             
             transition.setFrame(view: self.textContainer, frame: textContainerFrame)

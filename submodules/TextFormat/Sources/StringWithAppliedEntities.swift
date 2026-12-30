@@ -760,7 +760,7 @@ public func extractMessageSyntaxHighlightSpecs(text: String, entities: [MessageT
     return result
 }
 
-private let internalFixedCodeFont = Font.regular(17.0)
+private var internalFixedCodeFont: UIFont { Font.regular(17.0) }
 
 public func asyncUpdateMessageSyntaxHighlight(engine: TelegramEngine, messageId: EngineMessage.Id, current: CachedMessageSyntaxHighlight?, specs: [CachedMessageSyntaxHighlight.Spec]) -> Signal<Never, NoError> {
     if let current {

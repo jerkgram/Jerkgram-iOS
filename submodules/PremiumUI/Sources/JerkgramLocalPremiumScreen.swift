@@ -27,9 +27,11 @@ public struct JerkgramLocalPremiumRow: Equatable {
 public struct JerkgramLocalPremiumSection: Equatable {
     public let title: String
     public let footer: String
+    public let fontSize: CGFloat
     public let rows: [JerkgramLocalPremiumRow]
-    public init(title: String, footer: String = "", rows: [JerkgramLocalPremiumRow]) {
+    public init(title: String, footer: String = "", fontSize: CGFloat = 17.0, rows: [JerkgramLocalPremiumRow]) {
         self.title = title; self.footer = footer; self.rows = rows
+        self.fontSize = fontSize
     }
 }
 private final class LocalPremiumContent: CombinedComponent {
@@ -59,25 +61,26 @@ private final class LocalPremiumContent: CombinedComponent {
             context.add(fade.position(CGPoint(x: fade.size.width / 2.0, y: fade.size.height / 2.0)))
             // Original intro content baseline: header and collapsing title occupy the same band.
             var height: CGFloat = 183.0 + 10.0 + environment.navigationHeight - 56.0
-            let width = availableWidth - 32.0 - environment.safeInsets.left - environment.safeInsets.right
+            let width = max(0.0, availableWidth - 32.0 - environment.safeInsets.left - environment.safeInsets.right)
+            let perform = context.component.action
             for (index, section) in context.component.sections.enumerated() {
                 let items = section.rows.map { row -> AnyComponentWithIdentity<Empty> in
                     let accessory: ListActionItemComponent.Accessory?
                     if let value = row.value {
                         accessory = .toggle(ListActionItemComponent.Toggle(style: .regular, isOn: value, isInteractive: row.enabled, isEnabled: row.enabled, action: { value in
-                            if row.enabled { context.component.action(row.key, value) }
+                            if row.enabled { perform(row.key, value) }
                         }))
                     } else { accessory = .arrow }
                     return AnyComponentWithIdentity(id: row.key, component: AnyComponent(ListActionItemComponent(
                         theme: theme, style: .glass,
-                        title: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: row.title, font: Font.regular(17.0), textColor: row.enabled ? theme.list.itemPrimaryTextColor : theme.list.itemDisabledTextColor)), maximumNumberOfLines: 0)),
+                        title: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: row.title, font: Font.regular(section.fontSize), textColor: row.enabled ? theme.list.itemPrimaryTextColor : theme.list.itemDisabledTextColor)), maximumNumberOfLines: 0)),
                         accessory: accessory,
-                        action: { _ in if row.enabled { context.component.action(row.key, row.value.map { !$0 }) } }
+                        action: row.enabled ? { _ in perform(row.key, row.value.map { !$0 }) } : nil
                     )))
                 }
                 func label(_ text: String) -> AnyComponent<Empty>? {
                     if text.isEmpty { return nil }
-                    return AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: text, font: Font.regular(13.0), textColor: theme.list.freeTextColor)), maximumNumberOfLines: 0))
+                    return AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: text, font: Font.regular(max(12.0, floor(section.fontSize * 13.0 / 17.0))), textColor: theme.list.freeTextColor)), maximumNumberOfLines: 0))
                 }
                 let sectionView = sections[index].update(component: AnyComponent(ListSectionComponent(theme: theme, style: .glass, header: label(section.title), footer: label(section.footer), items: items)), availableSize: CGSize(width: width, height: context.availableSize.height), transition: context.transition)
                 context.add(sectionView.position(CGPoint(x: bandCenterX, y: height + sectionView.size.height / 2.0)))
@@ -182,7 +185,7 @@ private final class LocalPremiumScreenComponent: CombinedComponent {
             let topEdgeEffect = topEdgeEffect.update(
                 component: EdgeEffectComponent(
                     color: environment.theme.list.blocksBackgroundColor,
-                    blur: true,
+                    blur: !UIAccessibility.isReduceTransparencyEnabled,
                     alpha: 0.75,
                     size: topEdgeEffectSize,
                     edge: .top,
@@ -198,7 +201,7 @@ private final class LocalPremiumScreenComponent: CombinedComponent {
                     view.isUserInteractionEnabled = false
                 })
             )
-                        
+
             let titleOffset: CGFloat
             let titleScale: CGFloat
             let navigationTitleCenterY: CGFloat
@@ -209,20 +212,20 @@ private final class LocalPremiumScreenComponent: CombinedComponent {
             }
             let titleOffsetDelta = (topInset + 160.0) - navigationTitleCenterY
             let titleAlpha: CGFloat
-            
+
             if let topContentOffset = state.topContentOffset {
                 let topContentOffset = topContentOffset + max(0.0, min(1.0, topContentOffset / titleOffsetDelta)) * 10.0
                 titleOffset = topContentOffset
                 let fraction = max(0.0, min(1.0, titleOffset / titleOffsetDelta))
                 titleScale = 1.0 - fraction * 0.36
-                
+
                 titleAlpha = 1.0
             } else {
                 titleScale = 1.0
                 titleOffset = 0.0
                 titleAlpha = 1.0
             }
-            
+
             context.addWithExternalContainer(title
                 .position(CGPoint(x: bandCenterX, y: max(topInset + 160.0 - titleOffset, navigationTitleCenterY)))
                 .scale(titleScale)
@@ -230,7 +233,7 @@ private final class LocalPremiumScreenComponent: CombinedComponent {
                 .accessibilityTraits(.header),
                 container: context.component.overNavigationContainer
             )
-            
+
 
             return context.availableSize
         }
@@ -246,6 +249,7 @@ public final class JerkgramLocalPremiumScreen: ViewControllerComponentContainer 
         let overNavigationContainer = SparseContainerView()
         super.init(component: LocalPremiumScreenComponent(overNavigationContainer: overNavigationContainer, title: title, initial: initial, updates: updates, action: action), navigationBarAppearance: .transparent, presentationMode: .default, theme: .default, updatedPresentationData: (initial: context.sharedContext.currentPresentationData.with { $0 }, signal: context.sharedContext.presentationData), baseNavigationColors: .plain)
         self._hasGlassStyle = true
+        self.jerkgramSettingsSurface?.preparesInitialSettingsTheme = true
         self.navigationBar?.customOverBackgroundContentView.addSubview(overNavigationContainer)
     }
     required public init(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }

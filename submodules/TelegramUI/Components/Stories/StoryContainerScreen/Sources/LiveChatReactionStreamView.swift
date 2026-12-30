@@ -49,7 +49,7 @@ private func avatarViewLettersImage(size: CGSize, peerId: EnginePeer.Id, letters
     context?.setBlendMode(.normal)
 
     let string = letters.count == 0 ? "" : (letters[0] + (letters.count == 1 ? "" : letters[1]))
-    let attributedString = NSAttributedString(string: string, attributes: [NSAttributedString.Key.font: UIFont.systemFont(ofSize: 8.0), NSAttributedString.Key.foregroundColor: UIColor.white])
+    let attributedString = NSAttributedString(string: string, attributes: [NSAttributedString.Key.font: Font.jerkgram(ofSize: 8.0), NSAttributedString.Key.foregroundColor: UIColor.white])
 
     let line = CTLineCreateWithAttributedString(attributedString)
     let lineBounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)

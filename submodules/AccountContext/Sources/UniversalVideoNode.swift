@@ -15,91 +15,10 @@ public enum UniversalVideoContentVideoQuality: Equatable {
     case quality(Int)
 }
 
-public protocol UniversalVideoSecondaryOutputContentNode: AnyObject {
-    func addSecondaryVideoLayer(_ layer: AVSampleBufferDisplayLayer)
-    func removeSecondaryVideoLayer(_ layer: AVSampleBufferDisplayLayer)
-}
-
-public enum GhostBaseUniversalVideoSecondaryOutputRegistry {
-    private final class WeakLayer {
-        weak var value: AVSampleBufferDisplayLayer?
-
-        init(_ value: AVSampleBufferDisplayLayer) {
-            self.value = value
-        }
-    }
-
-    private struct Key: Hashable {
-        let manager: ObjectIdentifier
-        let contentId: AnyHashable
-    }
-
-    private static var layers: [Key: [ObjectIdentifier: WeakLayer]] = [:]
-
-    public static func register(
-        manager: AnyObject,
-        contentId: AnyHashable,
-        layer: AVSampleBufferDisplayLayer
-    ) {
-        assert(Queue.mainQueue().isCurrent())
-        let key = Key(manager: ObjectIdentifier(manager), contentId: contentId)
-        var current = self.layers[key] ?? [:]
-        current[ObjectIdentifier(layer)] = WeakLayer(layer)
-        self.layers[key] = current
-        self.compact(key: key)
-    }
-
-    public static func unregister(
-        manager: AnyObject,
-        contentId: AnyHashable,
-        layer: AVSampleBufferDisplayLayer
-    ) {
-        assert(Queue.mainQueue().isCurrent())
-        let key = Key(manager: ObjectIdentifier(manager), contentId: contentId)
-        guard var current = self.layers[key] else {
-            return
-        }
-        current.removeValue(forKey: ObjectIdentifier(layer))
-        if current.isEmpty {
-            self.layers.removeValue(forKey: key)
-        } else {
-            self.layers[key] = current
-            self.compact(key: key)
-        }
-    }
-
-    public static func attachRegisteredLayers(
-        manager: AnyObject,
-        contentId: AnyHashable,
-        contentNode: AnyObject
-    ) {
-        assert(Queue.mainQueue().isCurrent())
-        guard let outputNode = contentNode as? UniversalVideoSecondaryOutputContentNode else {
-            return
-        }
-        let key = Key(manager: ObjectIdentifier(manager), contentId: contentId)
-        guard let current = self.layers[key] else {
-            return
-        }
-        for weakLayer in current.values {
-            if let layer = weakLayer.value {
-                outputNode.addSecondaryVideoLayer(layer)
-            }
-        }
-        self.compact(key: key)
-    }
-
-    private static func compact(key: Key) {
-        guard var current = self.layers[key] else {
-            return
-        }
-        current = current.filter { $0.value.value != nil }
-        if current.isEmpty {
-            self.layers.removeValue(forKey: key)
-        } else {
-            self.layers[key] = current
-        }
-    }
+/// Only ordinary native avatar playback opts in. A player losing its primary
+/// content must release its secondary presentation immediately.
+public protocol AvatarVideoPresentation: AnyObject {
+    func attachAvatarOutput(_ layer: AVSampleBufferDisplayLayer, context: AccountContext, peer: PeerReference) -> Disposable?
 }
 
 public protocol UniversalVideoContentNode: AnyObject {
@@ -193,6 +112,41 @@ public final class UniversalVideoNode: ASDisplayNode {
     private let snapshotContentWhenGone: Bool
     
     private(set) var contentNode: (UniversalVideoContentNode & ASDisplayNode)?
+    private var avatarOutputs: Bag<() -> Void>?
+
+    public func observeAvatarOutput(context: AccountContext, peer: PeerReference, update: @escaping (AVSampleBufferDisplayLayer?) -> Void) -> Disposable {
+        precondition(Thread.isMainThread)
+        let outputs = self.avatarOutputs ?? Bag<() -> Void>()
+        self.avatarOutputs = outputs
+        let lifetime = MetaDisposable()
+        let refresh: () -> Void = { [weak self, weak context] in
+            lifetime.set(nil)
+            guard let self, let context, self.context === context,
+                  let source = self.contentNode as? AvatarVideoPresentation else {
+                update(nil)
+                return
+            }
+            let layer = AVSampleBufferDisplayLayer()
+            layer.videoGravity = .resizeAspectFill
+            layer.isOpaque = false
+            guard let token = source.attachAvatarOutput(layer, context: context, peer: peer) else {
+                update(nil)
+                return
+            }
+            lifetime.set(token)
+            update(layer)
+        }
+        let index = outputs.add(refresh)
+        refresh()
+        return ActionDisposable { [weak self, weak outputs] in
+            lifetime.dispose()
+            if let outputs {
+                outputs.remove(index)
+                if outputs.isEmpty, self?.avatarOutputs === outputs { self?.avatarOutputs = nil }
+            }
+        }
+    }
+
     private var contentNodeId: Int32?
     
     private var playbackCompletedIndex: Int?
@@ -302,6 +256,10 @@ public final class UniversalVideoNode: ASDisplayNode {
     deinit {
         assert(Queue.mainQueue().isCurrent())
         
+        if let outputs = self.avatarOutputs {
+            self.contentNode = nil
+            for refresh in outputs.copyItems() { refresh() }
+        }
         if let playbackCompletedIndex = self.playbackCompletedIndex {
             self.manager.removePlaybackCompleted(id: self.content.id, index: playbackCompletedIndex)
         }
@@ -332,6 +290,9 @@ public final class UniversalVideoNode: ASDisplayNode {
                 self.decoration.updateContentNodeSnapshot(nil)
             }
             self.decoration.updateContentNode(contentNode?.0)
+            if let outputs = self.avatarOutputs {
+                for refresh in outputs.copyItems() { refresh() }
+            }
             
             let ownsContentNode = contentNode?.0 !== nil
             if self.ownsContentNode != ownsContentNode {
@@ -349,49 +310,6 @@ public final class UniversalVideoNode: ASDisplayNode {
         self.decoration.updateLayout(size: size, actualSize: actualSize ?? size, transition: transition)
     }
     
-    public func registerSecondaryVideoLayer(_ layer: AVSampleBufferDisplayLayer) -> Disposable? {
-        assert(Queue.mainQueue().isCurrent())
-
-        let manager = self.manager
-        let contentId = self.content.id
-
-        GhostBaseUniversalVideoSecondaryOutputRegistry.register(
-            manager: manager as AnyObject,
-            contentId: contentId,
-            layer: layer
-        )
-
-        manager.withUniversalVideoContent(id: contentId, { contentNode in
-            if let contentNode {
-                GhostBaseUniversalVideoSecondaryOutputRegistry.attachRegisteredLayers(
-                    manager: manager as AnyObject,
-                    contentId: contentId,
-                    contentNode: contentNode
-                )
-            }
-        })
-
-        return ActionDisposable {
-            let removeOutput = {
-                GhostBaseUniversalVideoSecondaryOutputRegistry.unregister(
-                    manager: manager as AnyObject,
-                    contentId: contentId,
-                    layer: layer
-                )
-
-                manager.withUniversalVideoContent(id: contentId, { contentNode in
-                    (contentNode as? UniversalVideoSecondaryOutputContentNode)?.removeSecondaryVideoLayer(layer)
-                })
-
-                layer.flushAndRemoveImage()
-            }
-            // Main-thread rebinding must not leave a queued old unregister
-            // that removes the same layer after its new registration.
-            if Queue.mainQueue().isCurrent() { removeOutput() }
-            else { Queue.mainQueue().async { removeOutput() } }
-        }
-    }
-
     public func play() {
         self.manager.withUniversalVideoContent(id: self.content.id, { contentNode in
             if let contentNode = contentNode {

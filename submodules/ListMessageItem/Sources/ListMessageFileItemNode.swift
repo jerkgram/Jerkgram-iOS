@@ -110,9 +110,9 @@ private func extensionImage(fileExtension: String?) -> UIImage? {
         return nil
     }
 }
-private let extensionFont = Font.with(size: 15.0, design: .round, weight: .bold)
-private let mediumExtensionFont = Font.with(size: 14.0, design: .round, weight: .bold)
-private let smallExtensionFont = Font.with(size: 12.0, design: .round, weight: .bold)
+private var extensionFont: UIFont { Font.with(size: 15.0, design: .round, weight: .bold) }
+private var mediumExtensionFont: UIFont { Font.with(size: 14.0, design: .round, weight: .bold) }
+private var smallExtensionFont: UIFont { Font.with(size: 12.0, design: .round, weight: .bold) }
 
 private struct FetchControls {
     let fetch: () -> Void

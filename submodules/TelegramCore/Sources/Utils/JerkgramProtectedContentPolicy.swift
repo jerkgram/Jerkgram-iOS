@@ -10,15 +10,46 @@ public enum JerkgramProtectedContentPolicy {
         case galleryShare = "GalleryShare"
         case screenshots = "AllowScreenshots"
         case screenRecording = "AllowScreenRecording"
+        case oneTimeScreenshots = "OneTimeScreenshots"
+        case oneTimeScreenRecording = "OneTimeScreenRecording"
+        case oneTimeSave = "OneTimeSave"
     }
 
-    public static func isEnabled(_ action: Action) -> Bool {
+    public static func isEnabled(_ action: Action, options: JerkgramOptions? = nil) -> Bool {
+        if let options {
+            let option: JerkgramOption
+            switch action {
+            case .chatCopy: option = .chatCopy
+            case .chatForward: option = .chatForward
+            case .chatSave: option = .chatSave
+            case .galleryCopy: option = .protectedGalleryCopy
+            case .gallerySave: option = .protectedGallerySave
+            case .galleryShare: option = .protectedGalleryShare
+            case .screenshots: option = .allowScreenshots
+            case .screenRecording: option = .allowScreenRecording
+            case .oneTimeScreenshots: option = .oneTimeScreenshots
+            case .oneTimeScreenRecording: option = .oneTimeScreenRecording
+            case .oneTimeSave: option = .oneTimeSave
+            }
+            return options.protectedContent(option)
+        }
         let enabled = (JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true
         return enabled && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent." + action.rawValue) as? Bool) ?? true)
     }
 
-    public static var allowsCapture: Bool {
-        return self.isEnabled(.screenshots) && self.isEnabled(.screenRecording)
+    public static func allowsCapture(options: JerkgramOptions? = nil) -> Bool {
+        return self.isEnabled(.screenshots, options: options) && self.isEnabled(.screenRecording, options: options)
+    }
+
+    public static func keepsConsumedTimedMedia(_ message: Message, options: JerkgramOptions? = nil) -> Bool {
+        guard options?.keepsConsumedTimedMedia == true,
+              message.autoclearAttribute?.confirmedBurn != true,
+              !message.media.contains(where: { $0 is TelegramMediaExpiredContent }),
+              message.id.peerId.namespace != Namespaces.Peer.SecretChat,
+              message.hasMediaViewTimer else {
+            return false
+        }
+        return true
     }
 
     public static func isOrdinaryMessage(_ message: Message) -> Bool {
@@ -33,7 +64,7 @@ public enum JerkgramProtectedContentPolicy {
         }
     }
 
-    public static func allows(_ action: Action, for message: Message) -> Bool {
-        return self.isEnabled(action) && self.isOrdinaryMessage(message)
+    public static func allows(_ action: Action, for message: Message, options: JerkgramOptions? = nil) -> Bool {
+        return self.isEnabled(action, options: options) && self.isOrdinaryMessage(message)
     }
 }

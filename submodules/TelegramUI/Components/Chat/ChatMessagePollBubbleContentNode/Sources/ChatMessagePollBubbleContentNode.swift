@@ -382,9 +382,9 @@ private final class ChatMessagePollOptionRadioNode: ASDisplayNode {
     }
 }
 
-private let percentageFont = Font.bold(14.5)
-private let percentageSmallFont = Font.bold(12.5)
-private let countFont = Font.regular(12.5)
+private var percentageFont: UIFont { Font.bold(14.5) }
+private var percentageSmallFont: UIFont { Font.bold(12.5) }
+private var countFont: UIFont { Font.regular(12.5) }
 
 private func generatePercentageImage(presentationData: ChatPresentationData, incoming: Bool, value: Int, targetValue: Int) -> UIImage {
     return generateImage(CGSize(width: 42.0, height: 20.0), rotatedContext: { size, context in
@@ -1494,7 +1494,7 @@ private final class ChatMessagePollOptionNode: ASDisplayNode {
     }
 }
 
-private let labelsFont = Font.regular(14.0)
+private var labelsFont: UIFont { Font.regular(14.0) }
 
 private final class ChatMessagePollAddOptionNode: ASDisplayNode {
     struct Attachment: Equatable {
@@ -2788,7 +2788,7 @@ public class ChatMessagePollBubbleContentNode: ChatMessageBubbleContentNode {
                 if let poll, let translateToLanguage = item.associatedData.translateToLanguage, !poll.text.isEmpty && incoming {
                     isTranslating = true
                     for attribute in item.message.attributes {
-                        if let attribute = attribute as? TranslationMessageAttribute, !attribute.text.isEmpty, attribute.toLang == translateToLanguage, attribute.isValidForMessage(item.message, accountPeerId: item.context.account.peerId.toInt64()) {
+                        if let attribute = attribute as? TranslationMessageAttribute, !attribute.text.isEmpty, attribute.toLang == translateToLanguage, attribute.isValidForMessage(item.message, options: item.context.account.jerkgramOptions) {
                             pollTitleText = attribute.text
                             pollTitleEntities = attribute.entities
                             pollOptions = attribute.additional
@@ -3498,7 +3498,7 @@ public class ChatMessagePollBubbleContentNode: ChatMessageBubbleContentNode {
         guard let item = self.item else {
             return
         }
-        let isTranslating = isTranslating && !jerkgramLocalTranslationUnavailable(item.message, toLang: item.associatedData.translateToLanguage, accountPeerId: item.context.account.peerId.toInt64())
+        let isTranslating = isTranslating && !jerkgramLocalTranslationUnavailable(item.message, toLang: item.associatedData.translateToLanguage, options: item.context.account.jerkgramOptions)
         var rects: [[CGRect]] = []
         let titleRects = (self.textNode.textNode.rangeRects(in: NSRange(location: 0, length: self.textNode.textNode.cachedLayout?.attributedString?.length ?? 0))?.rects ?? []).map { self.textNode.textNode.view.convert($0, to: self.view) }
         rects.append(titleRects)

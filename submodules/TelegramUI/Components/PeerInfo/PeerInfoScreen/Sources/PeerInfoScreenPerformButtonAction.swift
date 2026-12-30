@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import Display
 import AccountContext
+import PeerInfoCommon
 import SwiftSignalKit
 import TelegramCore
 import UndoUI
@@ -15,6 +16,7 @@ import AlertComponent
 import WalletContext
 import WalletSendScreen
 import PeerInfoData
+import SettingsUI
 
 extension PeerInfoScreenNode {
     func performButtonAction(key: PeerInfoHeaderButtonKey, buttonNode: PeerInfoHeaderButtonNode?, gesture: ContextGesture?) {
@@ -395,7 +397,21 @@ extension PeerInfoScreenNode {
                 guard let strongSelf = self else {
                     return .single(items)
                 }
+                if strongSelf.peerId.namespace == Namespaces.Peer.CloudUser, strongSelf.peerId != strongSelf.context.account.peerId {
+                    let ru = presentationData.strings.baseLanguageCode.hasPrefix("ru")
+                    items.append(.action(ContextMenuActionItem(text: ru ? "Украшение профиля" : "Profile decoration", icon: { theme in PeerInfoChatMenus.decorationIcon(theme) }, action: { [weak self] _, finish in
+                        finish(.dismissWithoutContent)
+                        guard let self else { return }
+                        let screen = winterDecorationsController(context: self.context, peer: self.peerId.toInt64())
+                        guard let profile = self.controller else { return }
+                        PeerInfoChatMenus.prepareDecoration(screen, from: profile)
+                        (self.controller?.navigationController as? NavigationController)?.pushViewController(screen)
+                    })))
+                }
                 
+                if let profile = strongSelf.controller, let export = PeerInfoChatMenus.exportItem(profile: profile, context: strongSelf.context, peerId: strongSelf.peerId) {
+                    items.append(export)
+                }
                 let allHeaderButtons = Set(peerInfoHeaderButtons(peer: peer, cachedData: data.cachedData, isOpenedFromChat: strongSelf.headerIsInUserChat, isExpanded: false, videoCallsEnabled: strongSelf.videoCallsEnabled, isSecretChat: strongSelf.peerId.namespace == Namespaces.Peer.SecretChat, isContact: strongSelf.data?.isContact ?? false, threadInfo: data.threadData?.info))
                 let headerButtons = Set(peerInfoHeaderButtons(peer: peer, cachedData: data.cachedData, isOpenedFromChat: strongSelf.headerIsInUserChat, isExpanded: true, videoCallsEnabled: strongSelf.videoCallsEnabled, isSecretChat: strongSelf.peerId.namespace == Namespaces.Peer.SecretChat, isContact: strongSelf.data?.isContact ?? false, threadInfo: strongSelf.data?.threadData?.info))
                 

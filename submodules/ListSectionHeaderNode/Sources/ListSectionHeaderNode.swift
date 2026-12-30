@@ -5,8 +5,8 @@ import Display
 import TelegramPresentationData
 import ImageBlur
 
-private let titleFont = Font.regular(13.0)
-private let actionFont = Font.regular(13.0)
+private var titleFont: UIFont { Font.regular(13.0) }
+private var actionFont: UIFont { Font.regular(13.0) }
 
 public enum ListSectionHeaderActionType {
     case generic

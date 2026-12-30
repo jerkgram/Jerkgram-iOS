@@ -16,12 +16,83 @@ enum NextUnseenMessage: Equatable {
     case loading
 }
 
+/// A snapshot from the same chat and account that own the jump button.
+/// Server counters are never projected back into storage.
+public struct GroupJumpVisibility: Equatable {
+    public static let all = GroupJumpVisibility(hideMessages: false, hideReactions: false)
+    let hideMessages: Bool
+    let hideReactions: Bool
+
+    public init(hideMessages: Bool, hideReactions: Bool) {
+        self.hideMessages = hideMessages
+        self.hideReactions = hideReactions
+    }
+
+    func applies(to key: MessageCounterKey, transaction: Transaction) -> Bool {
+        guard self.hideMessages || (self.hideReactions && key.kind == .reaction) else { return false }
+        if key.peerId.namespace == Namespaces.Peer.CloudGroup { return true }
+        if key.peerId.namespace == Namespaces.Peer.CloudChannel,
+           let channel = transaction.getPeer(key.peerId) as? TelegramChannel, case .group = channel.info {
+            return true
+        }
+        return false
+    }
+
+    func visibleReaction(_ attribute: ReactionsMessageAttribute, account: PeerId, blocked: (PeerId) -> Bool) -> Bool {
+        guard self.hideReactions && !attribute.isTags else { return true }
+        for actor in attribute.recentPeers where actor.isUnseen {
+            if actor.isMy || actor.peerId == account || !blocked(actor.peerId) { return true }
+        }
+        return false
+    }
+
+    func firstVisible(transaction: Transaction, account: PeerId, key: MessageCounterKey, lowest: MessageId.Id,
+                      holes: [ClosedRange<MessageId.Id>], hidden: Set<PeerId> = []) -> NextUnseenMessage {
+        var statuses: [PeerId: Bool] = [:]
+        func blocked(_ id: PeerId) -> Bool {
+            guard id != account, id.namespace == Namespaces.Peer.CloudUser else { return false }
+            if let value = statuses[id] { return value }
+            let value = (transaction.getPeerCachedData(peerId: id) as? CachedUserData)?.isBlocked == true
+            statuses[id] = value
+            return value
+        }
+        let firstHole = holes.lazy.map(\.lowerBound).min()
+        var cursor = lowest
+        // The lower bound is inclusive. A full hidden page does not mean the counter is empty.
+        while true {
+            let members = transaction.getMessageCounterMembers(key, from: cursor, limit: 64)
+            if cursor == lowest && members.first != lowest { return .loading }
+            for id in members {
+                // The member itself is known even at a hole boundary. Only an
+                // earlier unknown id can precede this jump (same rule as lowest).
+                if let firstHole, firstHole < id { return .loading }
+                let messageId = MessageId(peerId: key.peerId, namespace: Namespaces.Message.Cloud, id: id)
+                // Telegram can navigate to and load a message missing from the local history.
+                guard let message = transaction.getMessage(messageId) else { return .message(messageId) }
+                if !hidden.isEmpty, let author = JerkgramAuthorSelection.sender(of: message, accountPeerId: account),
+                   hidden.contains(author) { continue }
+                if self.hideMessages, message.flags.contains(.Incoming), let author = message.author, blocked(author.id) {
+                    continue
+                }
+                if key.kind == .reaction, self.hideReactions,
+                   let attribute = message.attributes.first(where: { $0 is ReactionsMessageAttribute }) as? ReactionsMessageAttribute,
+                   !self.visibleReaction(attribute, account: account, blocked: blocked) { continue }
+                return .message(messageId)
+            }
+            guard members.count == 64, let last = members.last, last >= cursor, last < Int32.max else { break }
+            cursor = last + 1
+        }
+        // .none would cause the engine to mark the whole counter as read.
+        return .loading
+    }
+}
+
 /// The key's next unseen message: its lowest member once no hole lies below it, stored or not (the chat's navigation
 /// fills the history around one that is not); else one fill (`fillMessageCounterHole`, the key's lowest hole from its
 /// bottom) and the key read again; `.none` when it counts nothing or its chat or thread keeps no key of its kind
 /// (`serverMessageCounterKinds`: an ordinary reply thread). `.loading` comes before a fill. A fill that changes nothing
 /// (it ended on a definite error) ends the jump with `.loading`: the button does nothing rather than read everything.
-func _internal_nextUnseenMessage(postbox: Postbox, network: Network, accountPeerId: PeerId, key: MessageCounterKey, stateManager: AccountStateManager? = nil) -> Signal<NextUnseenMessage, NoError> {
+func _internal_nextUnseenMessage(postbox: Postbox, network: Network, accountPeerId: PeerId, key: MessageCounterKey, stateManager: AccountStateManager? = nil, visibility: GroupJumpVisibility = .all) -> Signal<NextUnseenMessage, NoError> {
     enum Step {
         case answer(NextUnseenMessage)
         case fill(holes: [ClosedRange<MessageId.Id>], version: Int32?)
@@ -32,23 +103,16 @@ func _internal_nextUnseenMessage(postbox: Postbox, network: Network, accountPeer
         }
         let holes = transaction.getMessageCounterHoles(key)
         if let lowest = stats.lowest, !holes.contains(where: { $0.lowerBound < lowest }) {
-            // Presentation filtering only: do not clear a server counter or skip over a hole.
-            let members = transaction.getMessageCounterMembers(key, from: lowest, limit: 64)
-            for id in members {
-                if holes.contains(where: { $0.lowerBound < id }) { return .answer(.loading) }
-                let messageId = MessageId(peerId: key.peerId, namespace: Namespaces.Message.Cloud, id: id)
-                guard let message = transaction.getMessage(messageId) else { return .answer(.message(messageId)) }
-                if JerkgramBlockedReactionPolicy.isMessageHidden(accountPeerId: accountPeerId, message: message) { continue }
-                if key.kind == .reaction, let attribute = message.attributes.first(where: { $0 is ReactionsMessageAttribute }) as? ReactionsMessageAttribute, !JerkgramBlockedReactionPolicy.hasVisibleUnseenReaction(accountPeerId: accountPeerId, message: message, attribute: attribute) { continue }
-                return .answer(.message(messageId))
+            let hidden = JerkgramAuthorRules.snapshot(transaction: transaction, owner: accountPeerId, action: .hide).authors(in: key.peerId)
+            let group = visibility.applies(to: key, transaction: transaction) ? visibility : .all
+            if group == .all && hidden.isEmpty {
+                return .answer(.message(MessageId(peerId: key.peerId, namespace: Namespaces.Message.Cloud, id: lowest)))
             }
-            // A filtered or bounded page must not be reported as an empty server counter.
-            return .answer(.loading)
+            let answer = group.firstVisible(transaction: transaction, account: accountPeerId, key: key,
+                                            lowest: lowest, holes: holes, hidden: hidden)
+            if answer != .loading || holes.isEmpty { return .answer(answer) }
         }
-        if holes.isEmpty {
-            // Not reached while the invariants hold (no hole: the count is the known members, the lowest one of them).
-            return .answer(.none)
-        }
+        if holes.isEmpty { return .answer(.loading) }
         return .fill(holes: holes, version: transaction.getMessageCounterVersion(key))
     }
     |> mapToSignal { step -> Signal<NextUnseenMessage, NoError> in
@@ -72,7 +136,7 @@ func _internal_nextUnseenMessage(postbox: Postbox, network: Network, accountPeer
             |> then(filled
             |> mapToSignal { progressed -> Signal<NextUnseenMessage, NoError> in
                 if progressed {
-                    return _internal_nextUnseenMessage(postbox: postbox, network: network, accountPeerId: accountPeerId, key: key, stateManager: stateManager)
+                    return _internal_nextUnseenMessage(postbox: postbox, network: network, accountPeerId: accountPeerId, key: key, stateManager: stateManager, visibility: visibility)
                 }
                 Logger.shared.log("MessageCounterFill", "\(key): the jump's fill changed nothing; no next unseen")
                 return .single(.loading)
@@ -82,8 +146,8 @@ func _internal_nextUnseenMessage(postbox: Postbox, network: Network, accountPeer
 }
 
 /// `_internal_nextUnseenMessage` as the jump buttons take it.
-func _internal_earliestUnseenMessage(account: Account, key: MessageCounterKey) -> Signal<EarliestUnseenPersonalMentionMessageResult, NoError> {
-    return _internal_nextUnseenMessage(postbox: account.postbox, network: account.network, accountPeerId: account.peerId, key: key, stateManager: account.stateManager)
+func _internal_earliestUnseenMessage(account: Account, key: MessageCounterKey, visibility: GroupJumpVisibility = .all) -> Signal<EarliestUnseenPersonalMentionMessageResult, NoError> {
+    return _internal_nextUnseenMessage(postbox: account.postbox, network: account.network, accountPeerId: account.peerId, key: key, stateManager: account.stateManager, visibility: visibility)
     |> map { next -> EarliestUnseenPersonalMentionMessageResult in
         switch next {
         case let .message(id):

@@ -695,8 +695,8 @@ final class StoryContentCaptionComponent: Component {
             let truncationTokenString = component.strings.Story_CaptionShowMore
             let customTruncationToken: (UIFont, Bool) -> NSAttributedString? = { baseFont, _ in
                 let truncationToken = NSMutableAttributedString()
-                truncationToken.append(NSAttributedString(string: "\u{2026} ", font: Font.regular(baseFont.pointSize), textColor: .white))
-                truncationToken.append(NSAttributedString(string: truncationTokenString, font: Font.semibold(baseFont.pointSize), textColor: .white))
+                truncationToken.append(NSAttributedString(string: "\u{2026} ", font: baseFont, textColor: .white))
+                truncationToken.append(NSAttributedString(string: truncationTokenString, font: Font.semibold(16.0), textColor: .white))
                 return truncationToken
             }
             

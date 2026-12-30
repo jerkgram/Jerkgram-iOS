@@ -1,3 +1,5 @@
+import PeerInfoCommon
+import ItemListUI
 import Foundation
 import UIKit
 import Display
@@ -24,7 +26,6 @@ import SettingsModel
 /// Where a Settings row (or one of its actions) goes: today's `PeerInfoSettingsSection` (`PeerInfoScreen.swift`), for
 /// the Settings tab.
 enum SettingsDestination {
-    case jerkgram(String)
     case avatar
     case edit
     case proxy
@@ -40,6 +41,7 @@ enum SettingsDestination {
     case passwordSetup
     case dataAndStorage
     case appearance
+    case jerkgram(JerkgramSettingsPage)
     case language
     case premium
     case premiumGift
@@ -68,6 +70,10 @@ enum SettingsDestination {
 /// v2 controller; its cites are that file's). Each keeps today's push style (Q §4.11): a "trim push" replaces what is
 /// above the tab (on iPad, without the animation for a page), a plain push stacks.
 extension SettingsScreen {
+    func configureSettingsBackground(_ list: JerkgramSettingsSurface) {
+        ProfilePageCore.attachSettingsBackground(list, context: self.context, core: self.pageView?.core)
+    }
+
     private var presentationData: PresentationData {
         return self.context.sharedContext.currentPresentationData.with { $0 }
     }
@@ -123,8 +129,6 @@ extension SettingsScreen {
     func openSettings(_ destination: SettingsDestination) {
         let context = self.context
         switch destination {
-        case let .jerkgram(initialPage):
-            self.push(ghostBaseSettingsController(context: context, initialPage: initialPage))
         case .avatar:
             self.openAvatarForEditing()
         case .edit:
@@ -211,6 +215,11 @@ extension SettingsScreen {
             self.trimPush(context.sharedContext.makeSetupTwoFactorAuthController(context: context))
         case .dataAndStorage:
             self.trimPush(dataAndStorageController(context: context))
+        case let .jerkgram(page):
+            // Build 203 uses an ordinary push for project pages in Settings V2.
+            page.open(from: self, context: context, configureList: { [weak self] list in
+                self?.configureSettingsBackground(list)
+            }, push: { self.push($0) })
         case .appearance:
             self.trimPush(themeSettingsController(context: context))
         case .language:
@@ -437,5 +446,15 @@ extension SettingsScreen {
                 context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: navigationController, context: context, chatLocation: .peer(peer)))
             }
         }))
+    }
+}
+
+extension ProfilePageCore {
+    static func attachSettingsBackground(_ list: JerkgramSettingsSurface, context: AccountContext, core: ProfilePageCore?, sourcePeerId: EnginePeer.Id? = nil) {
+        ProfilePrimaryMaterial.attachSettingsBackground(to: list, context: context, images: core?.photoView.settingsImageSource(), sourcePeerId: sourcePeerId) { [weak core] material, host in
+            let theme = context.sharedContext.currentPresentationData.with { $0.theme }
+            let peer = core?.context === context ? core?.peer : nil
+            material.update(host: host, peer: peer, cachedData: nil, theme: theme, avatar: core?.photoView.materialStill(for: peer, context: context, material: material))
+        }
     }
 }

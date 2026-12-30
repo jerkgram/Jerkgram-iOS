@@ -9,7 +9,7 @@ import EncryptionProvider
 extension ReplayContext {
     func applyMergeApiChats(_ chats: [Api.Chat]) {
         let parsedPeers = AccumulatedPeers(transaction: transaction, chats: chats, users: [])
-        updatePeers(transaction: transaction, accountPeerId: accountPeerId, peers: parsedPeers, jerkgramHistoryAdmission: self.jerkgramProfileHistoryAdmission)
+        updatePeers(transaction: transaction, accountPeerId: accountPeerId, peers: parsedPeers)
     }
     
     func applyMergeApiUsers(_ users: [Api.User]) {
@@ -20,11 +20,11 @@ extension ReplayContext {
             }
         }
 
-        updatePeers(transaction: transaction, accountPeerId: accountPeerId, peers: parsedPeers, jerkgramHistoryAdmission: self.jerkgramProfileHistoryAdmission)
+        updatePeers(transaction: transaction, accountPeerId: accountPeerId, peers: parsedPeers)
         updateContacts(transaction: transaction, apiUsers: users)
     }
     
-    func applyUpdatePeer(_ id: PeerId, _ f: @escaping (Peer?) -> Peer?, jerkgramObserverPublicName: JerkgramProfileObserverPublicName? = nil) {
+    func applyUpdatePeer(_ id: PeerId, _ f: @escaping (Peer?) -> Peer?) {
         if let peer = f(transaction.getPeer(id)) {
             if id == accountPeerId, let updatedAccountPeer = peer as? TelegramUser, let previousAccountPeer = transaction.getPeer(accountPeerId) as? TelegramUser {
                 if updatedAccountPeer.isPremium != previousAccountPeer.isPremium {
@@ -32,13 +32,9 @@ extension ReplayContext {
                 }
             }
 
-            updatePeersCustom(transaction: transaction, peers: [peer], accountPeerId: accountPeerId, update: { _, updated in
+            updatePeersCustom(transaction: transaction, peers: [peer], update: { _, updated in
                 return updated
             })
-            // MARK: Jerkgram PROFILE_OBSERVER_REPLAY_USER_V1
-            if let observedUser = transaction.getPeer(id) as? TelegramUser {
-                jerkgramProfileObserverUpdatedUser(transaction: transaction, accountPeerId: accountPeerId, user: observedUser, publicName: jerkgramObserverPublicName, legacyToken: self.jerkgramProfileHistoryAdmission.resolve(transaction: transaction, accountPeerId: accountPeerId))
-            }
         }
     }
     
@@ -68,7 +64,7 @@ extension ReplayContext {
                 presences[peerId] = status
             }
         }
-        updatePeerPresencesClean(transaction: transaction, accountPeerId: accountPeerId, peerPresences: presences, jerkgramHistoryAdmission: self.jerkgramProfileHistoryAdmission)
+        updatePeerPresencesClean(transaction: transaction, accountPeerId: accountPeerId, peerPresences: presences)
     }
     
     func applyUpdateAutoremoveTimeout(_ peer: Api.Peer, _ autoremoveValue: CachedPeerAutoremoveTimeout.Value?) {

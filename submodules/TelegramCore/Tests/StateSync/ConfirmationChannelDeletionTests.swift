@@ -33,11 +33,11 @@ final class ConfirmationChannelDeletionTests: StateSyncTestCase {
     /// Applies a confirmation in which the server no longer has `ids`, with the versions they are stored at
     /// now, as a caller that read them just before would.
     private func applyMissing(_ ids: [MessageId], file: StaticString = #filePath, line: UInt = #line) -> [MessageId]? {
-        let versions = self.fixture.transaction { transaction -> [MessageId: UInt32] in
-            var result: [MessageId: UInt32] = [:]
+        let versions = self.fixture.transaction { transaction -> [MessageId: StoredMessageRevision] in
+            var result: [MessageId: StoredMessageRevision] = [:]
             for id in ids {
                 if let message = transaction.getMessage(id) {
-                    result[id] = message.stableVersion
+                    result[id] = StoredMessageRevision(message)
                 }
             }
             return result

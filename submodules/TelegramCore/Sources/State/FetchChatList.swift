@@ -377,10 +377,6 @@ func fetchChatList(accountPeerId: PeerId, postbox: Postbox, network: Network, lo
 /// (the core path's chat-list machine owns the retries, M4), the pinned chats' FROZEN_METHOD_INVALID still a missing
 /// answer. `resolvesEmoji` false (the core path, M7b): the page's unknown custom emoji are follow-ups, not fetched first.
 func fetchChatListAttempt(accountPeerId: PeerId, postbox: Postbox, network: Network, location: FetchChatListLocation, upperBound: MessageIndex, hash: Int64, limit: Int32, retries: Bool, resolvesEmoji: Bool = true) -> Signal<FetchedChatList?, MTRpcError> {
-    if ghostBaseIsBotAccount(accountPeerId) {
-        return .single(nil)
-    }
-
     return postbox.stateView()
     |> mapToSignal { view -> Signal<AuthorizedAccountState, NoError> in
         if let state = view.state as? AuthorizedAccountState {

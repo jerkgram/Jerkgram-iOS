@@ -423,8 +423,8 @@ public final class SecretMediaPreviewController: ViewController {
             self.screenCaptureEventsDisposable = (screenCaptureEvents()
             |> deliverOnMainQueue).start(next: { [weak self] _ in
                 if let strongSelf = self, strongSelf.traceVisibility() {
-                    let ghostBaseAllowOneTimeScreenshots = (((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeScreenshots") as? Bool) ?? false) && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true) && strongSelf.messageId.peerId.namespace != Namespaces.Peer.SecretChat)
-                    if strongSelf.currentNodeMessageIsViewOnce && ghostBaseAllowOneTimeScreenshots {
+                    let jerkgramAllowOneTimeScreenshots = (JerkgramProtectedContentPolicy.isEnabled(.oneTimeScreenshots, options: strongSelf.context.account.jerkgramOptions) && strongSelf.messageId.peerId.namespace != Namespaces.Peer.SecretChat)
+                    if strongSelf.currentNodeMessageIsViewOnce && jerkgramAllowOneTimeScreenshots {
                         return
                     }
                     if strongSelf.messageId.peerId.namespace == Namespaces.Peer.CloudUser {
@@ -475,13 +475,13 @@ public final class SecretMediaPreviewController: ViewController {
         }
     }
     
-    @objc private func ghostBaseSaveCurrentTimedMedia() {
+    @objc private func jerkgramSaveCurrentTimedMedia() {
         guard let message = self.messageView?.message else {
             return
         }
 
-        let ghostBaseTimedPreviewSave = (((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true) && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeSave") as? Bool) ?? false) && message.id.peerId.namespace != Namespaces.Peer.SecretChat && message.paidContent == nil && message.minAutoremoveOrClearTimeout != nil)
-        guard ghostBaseTimedPreviewSave, let media = mediaForMessage(message: message) else {
+        let jerkgramTimedPreviewSave = (JerkgramProtectedContentPolicy.keepsConsumedTimedMedia(message, options: self.context.account.jerkgramOptions) && message.paidContent == nil && message.minAutoremoveOrClearTimeout != nil)
+        guard jerkgramTimedPreviewSave, let media = mediaForMessage(message: message) else {
             return
         }
 
@@ -539,10 +539,10 @@ public final class SecretMediaPreviewController: ViewController {
             }
         }
         if let message = message {
-            let ghostBaseTimedPreviewSave = (((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true) && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeSave") as? Bool) ?? false) && message.id.peerId.namespace != Namespaces.Peer.SecretChat && message.paidContent == nil && message.minAutoremoveOrClearTimeout != nil)
-            if ghostBaseTimedPreviewSave, let media = mediaForMessage(message: message) {
+            let jerkgramTimedPreviewSave = (JerkgramProtectedContentPolicy.keepsConsumedTimedMedia(message, options: self.context.account.jerkgramOptions) && message.paidContent == nil && message.minAutoremoveOrClearTimeout != nil)
+            if jerkgramTimedPreviewSave, let media = mediaForMessage(message: message) {
                 let saveTitle = media is TelegramMediaFile ? self.presentationData.strings.Gallery_SaveVideo : self.presentationData.strings.Gallery_SaveImage
-                self.navigationItem.rightBarButtonItem = UIBarButtonItem(title: saveTitle, style: .plain, target: self, action: #selector(self.ghostBaseSaveCurrentTimedMedia))
+                self.navigationItem.rightBarButtonItem = UIBarButtonItem(title: saveTitle, style: .plain, target: self, action: #selector(self.jerkgramSaveCurrentTimedMedia))
             } else {
                 self.navigationItem.rightBarButtonItem = nil
             }
@@ -564,9 +564,9 @@ public final class SecretMediaPreviewController: ViewController {
                     }
                 }
                                 
-                let ghostBaseAllowOneTimeSave = (((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeSave") as? Bool) ?? false) && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true) && message.id.peerId.namespace != Namespaces.Peer.SecretChat && message.paidContent == nil)
+                let jerkgramAllowOneTimeSave = (JerkgramProtectedContentPolicy.isEnabled(.oneTimeSave, options: self.context.account.jerkgramOptions) && message.id.peerId.namespace != Namespaces.Peer.SecretChat && message.paidContent == nil)
                 let entry = GalleryEntry(entry: MessageHistoryEntry(message: message, isRead: false, location: nil, monthLocation: nil, attributes: MutableMessageHistoryEntryAttributes(authorIsContact: false)))
-                guard let item = galleryItemForEntry(context: self.context, presentationData: self.presentationData, entry: entry, streamVideos: false, hideControls: !ghostBaseAllowOneTimeSave, isSecret: !ghostBaseAllowOneTimeSave, playbackRate: { nil }, peerIsCopyProtected: !ghostBaseAllowOneTimeSave, tempFilePath: tempFilePath, playbackCompleted: { [weak self] in
+                guard let item = galleryItemForEntry(context: self.context, presentationData: self.presentationData, entry: entry, streamVideos: false, hideControls: !jerkgramAllowOneTimeSave, isSecret: !jerkgramAllowOneTimeSave, playbackRate: { nil }, peerIsCopyProtected: !jerkgramAllowOneTimeSave, tempFilePath: tempFilePath, playbackCompleted: { [weak self] in
                     if let self {
                         if self.currentNodeMessageIsViewOnce || (duration < 30.0 && !self.currentMessageIsDismissed) {
                             if let node = self.controllerNode.pager.centralItemNode() as? UniversalVideoGalleryItemNode {
@@ -586,8 +586,8 @@ public final class SecretMediaPreviewController: ViewController {
                     self?.didSetReady = true
                 }
                 self._ready.set(ready |> map { true })
-                let ghostBaseKeepOneTimeLocal = (((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.Enabled") as? Bool) ?? true) && ((JerkgramHotSettings.object(forKey: "jerkgram.ProtectedContent.OneTimeSave") as? Bool) ?? false) && message.minAutoremoveOrClearTimeout != nil && message.id.peerId.namespace != Namespaces.Peer.SecretChat)
-                if !ghostBaseKeepOneTimeLocal {
+                let jerkgramKeepOneTimeLocal = (JerkgramProtectedContentPolicy.keepsConsumedTimedMedia(message, options: self.context.account.jerkgramOptions) && message.minAutoremoveOrClearTimeout != nil)
+                if !jerkgramKeepOneTimeLocal {
                     self.markMessageAsConsumedDisposable.set(self.context.engine.messages.markMessageContentAsConsumedInteractively(messageId: message.id).start())
                 }
             } else {

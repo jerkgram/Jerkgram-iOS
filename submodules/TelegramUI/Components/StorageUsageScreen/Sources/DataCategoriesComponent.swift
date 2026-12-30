@@ -41,17 +41,20 @@ final class DataCategoriesComponent: Component {
     
     let theme: PresentationTheme
     let strings: PresentationStrings
+    let decimalSeparator: String
     let categories: [CategoryData]
     let toggleCategoryExpanded: ((DataUsageScreenComponent.Category) -> Void)?
     
     init(
         theme: PresentationTheme,
         strings: PresentationStrings,
+        decimalSeparator: String,
         categories: [CategoryData],
         toggleCategoryExpanded: ((DataUsageScreenComponent.Category) -> Void)?
     ) {
         self.theme = theme
         self.strings = strings
+        self.decimalSeparator = decimalSeparator
         self.categories = categories
         self.toggleCategoryExpanded = toggleCategoryExpanded
     }
@@ -60,7 +63,7 @@ final class DataCategoriesComponent: Component {
         if lhs.theme !== rhs.theme {
             return false
         }
-        if lhs.strings !== rhs.strings {
+        if lhs.strings !== rhs.strings || lhs.decimalSeparator != rhs.decimalSeparator {
             return false
         }
         if lhs.categories != rhs.categories {
@@ -134,6 +137,7 @@ final class DataCategoriesComponent: Component {
                     component: AnyComponent(DataCategoryItemComponent(
                         theme: component.theme,
                         strings: component.strings,
+                        decimalSeparator: component.decimalSeparator,
                         category: category,
                         isExpanded: category.isExpanded,
                         hasNext: i != component.categories.count - 1,

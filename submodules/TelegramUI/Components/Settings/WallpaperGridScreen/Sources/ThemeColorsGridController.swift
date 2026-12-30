@@ -141,6 +141,30 @@ public final class ThemeColorsGridController: ViewController, AttachmentContaina
     let mode: Mode
 
     private var presentationData: PresentationData
+    private var settingsGrid: JerkgramSettingsNodeSurface?
+
+    public override var jerkgramSettingsSurface: JerkgramSettingsSurface? {
+        guard case .default = self.mode else { return nil }
+        if let settingsGrid { return settingsGrid }
+        let grid = JerkgramSettingsNodeSurface(container: { [weak self] in
+            guard let self, self.isNodeLoaded else { return nil }
+            return self.controllerNode.view
+        }, updateContent: { [weak self] in
+            self?.updateGridPresentation()
+        })
+        self.settingsGrid = grid
+        return grid
+    }
+
+    public override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        self.settingsGrid?.willAppear()
+    }
+
+    public override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        self.settingsGrid?.didDisappear()
+    }
     private var presentationDataDisposable: Disposable?
 
     private var validLayout: ContainerViewLayout?
@@ -168,17 +192,16 @@ public final class ThemeColorsGridController: ViewController, AttachmentContaina
             }
         }
 
-        self.presentationDataDisposable = (combineLatest(context.sharedContext.presentationData, self.jerkgramSettingsStyleRevision.get())
-        |> map { value, _ in value }
+        self.presentationDataDisposable = (context.sharedContext.presentationData
         |> deliverOnMainQueue).start(next: { [weak self] presentationData in
             if let strongSelf = self {
-                let presentationData = presentationData.withUpdated(theme: presentationData.theme.jerkgramSettingsSurfaceTheme(enabled: strongSelf.jerkgramSettingsSurfaceActive))
                 let previousTheme = strongSelf.presentationData.theme
                 let previousStrings = strongSelf.presentationData.strings
 
                 strongSelf.presentationData = presentationData
 
                 if previousTheme !== presentationData.theme || previousStrings !== presentationData.strings {
+                    if previousTheme !== presentationData.theme { strongSelf.settingsGrid?.themeChanged() }
                     strongSelf.updateThemeAndStrings()
                 }
             }
@@ -220,9 +243,12 @@ public final class ThemeColorsGridController: ViewController, AttachmentContaina
         self.statusBar.statusBarStyle = self.presentationData.theme.rootController.statusBarStyle.style
         self.navigationBar?.updatePresentationData(NavigationBarPresentationData(presentationData: self.presentationData), transition: .immediate)
 
-        if self.isNodeLoaded {
-            self.controllerNode.updatePresentationData(self.presentationData)
-        }
+        self.updateGridPresentation()
+    }
+
+    private func updateGridPresentation() {
+        guard self.isNodeLoaded else { return }
+        self.controllerNode.updatePresentationData(self.settingsGrid?.updated(self.presentationData) ?? self.presentationData)
     }
 
     private func presentColorPicker() {

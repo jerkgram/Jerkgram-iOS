@@ -36,6 +36,7 @@ swift_library(
         "Tests/CollectionIndexAccessibilityTests.swift",
         "Tests/TextLinkAccessibilityTests.swift",
         "Tests/WindowTouchReleaseStateTests.swift",
+        "Tests/KeyboardNavigationTests.swift",
     ]),
     deps = [
         ":Display",
@@ -53,6 +54,7 @@ swift_library(
         "Tests/TextLinkAccessibilityTests.swift",
         "Tests/AccessibilityTextLinksTests.swift",
         "Tests/WindowTouchReleaseStateTests.swift",
+        "Tests/KeyboardNavigationTests.swift",
     ],
     deps = [
         ":Display",
@@ -111,6 +113,23 @@ plist_fragment(
     <string>1</string>
     <key>UILaunchScreen</key>
     <dict/>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+        <key>UISceneConfigurations</key>
+        <dict>
+            <key>UIWindowSceneSessionRoleApplication</key>
+            <array>
+                <dict>
+                    <key>UISceneConfigurationName</key>
+                    <string>Default</string>
+                    <key>UISceneDelegateClassName</key>
+                    <string>SceneDelegate</string>
+                </dict>
+            </array>
+        </dict>
+    </dict>
     """
 )
 

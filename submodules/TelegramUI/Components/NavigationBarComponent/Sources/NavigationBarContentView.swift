@@ -242,6 +242,8 @@ final class NavigationBarContentView: UIView {
             if let accessibilityLabel = button.overflow?.title ?? button.accessibilityLabel ?? navigationButtonTextLabel(button.content) ?? self.currentStrings.flatMap({ navigationButtonIconLabel(button.content, strings: $0) }) {
                 buttonComponentView.accessibilityLabel = accessibilityLabel
             }
+            buttonComponentView.accessibilityIdentifier = button.accessibilityIdentifier
+            buttonComponentView.accessibilityHint = button.accessibilityHint
             buttonComponentView.accessibilityCustomActions = button.accessibilityActions.isEmpty ? nil : button.accessibilityActions.map { action in
                 return UIAccessibilityCustomAction(name: action.name, actionHandler: { _ in
                     action.perform()

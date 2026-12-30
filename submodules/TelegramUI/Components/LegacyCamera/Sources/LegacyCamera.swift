@@ -34,6 +34,7 @@ public func presentedLegacyCamera(context: AccountContext, peer: EnginePeer?, ch
     } else {
         controller = TGCameraController(context: legacyController.context, saveEditedPhotos: saveCapturedPhotos && !isSecretChat, saveCapturedMedia: saveCapturedPhotos && !isSecretChat)
     }
+    controller.prefersBuiltInMicrophone = enableVideo && context.account.jerkgramOptions.current.contains(.deviceMicVideo)
     controller.sendPaidMessageStars = sendPaidMessageStars
     controller.modalPresentationStyle = .fullScreen
     controller.inhibitMultipleCapture = editingMedia
@@ -231,6 +232,7 @@ public func presentedLegacyShortcutCamera(context: AccountContext, saveCapturedM
     legacyController.deferScreenEdgeGestures = [.top]
     
     let controller = TGCameraController(context: legacyController.context, saveEditedPhotos: saveEditedPhotos, saveCapturedMedia: saveCapturedMedia)!
+    controller.prefersBuiltInMicrophone = context.account.jerkgramOptions.current.contains(.deviceMicVideo)
     controller.shortcut = false
     controller.isImportant = true
     controller.shouldStoreCapturedAssets = saveCapturedMedia

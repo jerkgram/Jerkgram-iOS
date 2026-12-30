@@ -74,10 +74,12 @@ private func withTakenOperation(postbox: Postbox, peerId: PeerId, tagLocalIndex:
     } |> switchToLatest
 }
 
-/// On the core path (the Lean sync core on, in the main app: `mainApp`; the share extension and Siri keep this loop, A5)
-/// the entries go to the outbox's machine, the highest story of a peer sent (M6b); otherwise each runs here.
+/// Only the main application owns the current privacy policy. Extensions
+/// share Postbox, but have their own defaults and must leave these entries
+/// untouched. Both main-app executors check the setting again on delivery.
 func managedSynchronizeViewStoriesOperations(postbox: Postbox, network: Network, stateManager: AccountStateManager, mainApp: Bool = true) -> Signal<Void, NoError> {
-    if mainApp && stateManager.usesLeanSyncCore {
+    guard mainApp else { return .never() }
+    if stateManager.usesLeanSyncCore {
         return syncCoreOutboxLoop(postbox: postbox, stateManager: stateManager, tag: .viewedStories, runner: SyncCoreOutboxRunner(pick: .newest, run: { transaction, entries, _, attempt in
             guard let entry = entries.last, let operation = entry.contents as? SynchronizeViewStoriesOperation, let peer = transaction.getPeer(entry.peerId) else {
                 return .complete()
@@ -133,15 +135,23 @@ func managedSynchronizeViewStoriesOperations(postbox: Postbox, network: Network,
 }
 
 private func pushStoriesAreSeen(postbox: Postbox, network: Network, stateManager: AccountStateManager, peer: Peer, operation: SynchronizeViewStoriesOperation, once: SyncCoreOutboxAttempt? = nil) -> Signal<Void, NoError> {
-    let ghostBaseReadGhostExtras = JerkgramGhostModePolicy.shared.shouldSuppress(accountPeerId: stateManager.accountPeerId.toInt64(), peerId: peer.id.toInt64(), flag: .readMessages)
-    if ghostBaseReadGhostExtras {
+    if network.suppressesStoryView(accountPeerId: stateManager.accountPeerId, peerId: peer.id) {
         return .complete()
     }
 
     guard let inputPeer = apiInputPeer(peer) else {
         return .complete()
     }
-    return requestRetryingTransientErrors(network.request(Api.functions.stories.readStories(peer: inputPeer, maxId: operation.storyId)), once: once, logTag: "SynchronizeViewStories", describe: { "stories.readStories" })
+    // The classic worker resubscribes to the same signal on a transient
+    // error. The Lean worker reopens the log. Both recheck the current peer
+    // override on each send, including old entries after an account restart.
+    let send = deferred { () -> Signal<[Int32], MTRpcError> in
+        guard !network.suppressesStoryView(accountPeerId: stateManager.accountPeerId, peerId: peer.id) else {
+            return .complete()
+        }
+        return network.request(Api.functions.stories.readStories(peer: inputPeer, maxId: operation.storyId))
+    }
+    return requestRetryingTransientErrors(send, once: once, logTag: "SynchronizeViewStories", describe: { "stories.readStories" })
     |> `catch` { _ -> Signal<[Int32], NoError> in
         return .single([])
     }

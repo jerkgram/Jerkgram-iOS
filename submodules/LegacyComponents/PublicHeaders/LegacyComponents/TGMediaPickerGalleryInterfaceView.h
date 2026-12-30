@@ -15,6 +15,8 @@
 @property (nonatomic, copy) void (^captionSet)(id<TGModernGalleryItem>, NSAttributedString *);
 @property (nonatomic, copy) void (^donePressed)(id<TGModernGalleryItem>);
 @property (nonatomic, copy) void (^doneLongPressed)(id<TGModernGalleryItem>, UIView *);
+@property (nonatomic, assign) bool jgDefersSendDismissal;
+- (void)jgAllowSendRetry;
 
 @property (nonatomic, copy) void (^photoStripItemSelected)(NSInteger index);
 

@@ -4,72 +4,100 @@ import SwiftSignalKit
 import Postbox
 internal import TelegramApi
 
-private func ghostBaseMergeTranscriptionTextV11H(
-    previous: String,
-    incoming: String
-) -> String {
-    let previous = previous.trimmingCharacters(
-        in: .whitespacesAndNewlines
-    )
-    let incoming = incoming.trimmingCharacters(
-        in: .whitespacesAndNewlines
-    )
-
-    if previous.isEmpty {
-        return incoming
-    }
-    if incoming.isEmpty {
-        return previous
-    }
-
-    // Some transcription providers return the whole accumulated text on
-    // every update, while others return only the next/revised fragment.
-    if incoming.hasPrefix(previous) {
-        return incoming
-    }
-    if previous.hasPrefix(incoming) {
-        return previous
-    }
-
-    // Avoid duplicating a fragment when neighbouring chunks overlap.
-    let maximumOverlap = min(previous.count, incoming.count)
-
-    if maximumOverlap > 0 {
-        for length in stride(
-            from: maximumOverlap,
-            through: 1,
-            by: -1
-        ) {
-            let previousStart = previous.index(
-                previous.endIndex,
-                offsetBy: -length
-            )
-            let incomingEnd = incoming.index(
-                incoming.startIndex,
-                offsetBy: length
-            )
-
-            if previous[previousStart...] == incoming[..<incomingEnd] {
-                let remainder = incoming[incomingEnd...]
-
-                if remainder.isEmpty {
-                    return previous
-                }
-
-                let needsSpace =
-                    previous.last?.isWhitespace == false
-                    && remainder.first?.isWhitespace == false
-
-                return previous
-                    + (needsSpace ? " " : "")
-                    + remainder
-            }
-        }
-    }
-
-    return previous + " " + incoming
+/// Only batches that changed at least one message and passed a second
+/// storage read contribute to the totals. A failed batch may have committed.
+public enum LocalTranscriptionCleanupResult: Equatable {
+    case busy
+    case incomplete(verified: Int, batches: Int)
+    case finished(verified: Int, batches: Int)
 }
 
+/// One cursor per subscription. The user can retry an interrupted run:
+/// a prior page that no longer has a device owner is a no-op on the next pass.
+final class LocalTranscriptionCleanup {
+    private static let namespaces = [Namespaces.Message.Cloud, Namespaces.Message.SecretIncoming, Namespaces.Message.Local]
+    private var peers: ArraySlice<PeerId>?
+    private var namespace = 0
+    private var before: MessageIndex?
+    private var count = 0
+    private var batches = 0
+    private let cancelled = Atomic(value: false)
+
+    private enum Progress {
+        case more
+        case end(Bool)
+    }
+
+    private func page(_ transaction: Transaction, peers: (Transaction) -> [PeerId]?) -> [MessageId]? {
+        guard !self.cancelled.with({ $0 }) else { return nil }
+        if self.peers == nil {
+            guard let snapshot = peers(transaction) else { return nil }
+            self.peers = snapshot[...]
+        }
+        // Limit empty probes too. Three namespaces per peer can otherwise
+        // monopolize the account queue even with no transcriptions.
+        for _ in 0 ..< 12 {
+            guard let peer = self.peers?.first else { return [] }
+            var ids: [MessageId] = []
+            let next = transaction.scanMessageAttributePage(peerId: peer, namespace: Self.namespaces[self.namespace],
+                tag: .voiceOrInstantVideo, before: self.before, visit: { id, attributes in
+                    if LocalAudioTranscriptionMetadata.isMadeOnDevice(attributes) { ids.append(id) }
+                })
+            switch next {
+            case .failed:
+                return nil
+            case .page(let boundary):
+                guard self.before.map({ boundary < $0 }) ?? true, !self.cancelled.with({ $0 }) else { return nil }
+                let changed = LocalAudioTranscriptionWriter.clear(transaction: transaction, ids: ids)
+                guard changed == ids else { return nil }
+                self.before = boundary
+                return changed
+            case .end:
+                guard ids.isEmpty else { return nil }
+            }
+            self.before = nil
+            self.namespace += 1
+            if self.namespace == Self.namespaces.count {
+                self.namespace = 0
+                self.peers?.removeFirst()
+            }
+        }
+        return []
+    }
+
+    static func run(postbox: Postbox, peers: @escaping (Transaction) -> [PeerId]? = { $0.checkedChatListPeerIds() }) -> Signal<LocalTranscriptionCleanupResult, NoError> {
+        return deferred {
+            let cursor = LocalTranscriptionCleanup()
+            let step = postbox.transaction { cursor.page($0, peers: peers) }
+            |> mapToSignal { ids -> Signal<Progress, NoError> in
+                guard let ids else { return .single(.end(false)) }
+                if ids.isEmpty {
+                    return .single(cursor.peers?.isEmpty == true ? .end(true) : .more)
+                }
+                return postbox.verifyStoredMessageAttributes(ids, matches: { attributes in
+                    !LocalAudioTranscriptionMetadata.isMadeOnDevice(attributes)
+                })
+                |> map { verified -> Progress in
+                    guard verified else { return .end(false) }
+                    cursor.batches += 1
+                    cursor.count += ids.count
+                    return .more
+                }
+            }
+            return step
+            |> restart
+            |> filter { if case .end = $0 { return true }; return false }
+            |> take(1)
+            |> map { progress -> LocalTranscriptionCleanupResult in
+                if case .end(true) = progress {
+                    return .finished(verified: cursor.count, batches: cursor.batches)
+                }
+                return .incomplete(verified: cursor.count, batches: cursor.batches)
+            }
+            |> afterDisposed { _ = cursor.cancelled.swap(true) }
+        }
+    }
+}
 
 public enum EngineOutgoingMessageContent {
     case text(String, [MessageTextEntity])
@@ -298,6 +326,7 @@ public extension TelegramEngine {
         // Module-internal rather than private: the MediaPreupload facade lives in its own file and
         // needs the account's network/postbox/preupload manager.
         let account: Account
+        let pendingBurns = Atomic<Set<MessageId>>(value: [])
 
         init(account: Account) {
             self.account = account
@@ -350,6 +379,36 @@ public extension TelegramEngine {
         
         public func checkUrlAuthMatchCode(url: String, matchCode: String) -> Signal<Bool, NoError> {
             return _internal_checkUrlAuthMatchCode(account: self.account, url: url, matchCode: matchCode)
+        }
+
+        public func readablePaidMessage(_ messageId: MessageId, settings: ContentSettings) -> Signal<Message?, NoError> {
+            return self.account.postbox.transaction { transaction -> Message? in
+                func readable(_ peer: EngineRawPeer) -> Bool {
+                    guard !peer.isCopyProtectionEnabled,
+                          peer.restrictionText(platform: "ios", contentSettings: settings) == nil else { return false }
+                    if let channel = peer as? TelegramChannel {
+                        let cached = transaction.getPeerCachedData(peerId: channel.id) as? CachedChannelData
+                        return channel.participationStatus != .kicked && channel.hasBannedPermission(.banReadMessages) == nil && cached?.isNotAccessible != true
+                    }
+                    if let group = peer as? TelegramGroup { return group.membership != .Removed }
+                    return peer is TelegramUser
+                }
+                let id = messageId.peerId
+                guard let row = transaction.getMessage(messageId), row.paidContent != nil,
+                      let peer = transaction.getPeer(id), readable(peer) else { return nil }
+                if peer is TelegramUser {
+                    guard let metadata = transaction.getPeerCachedData(peerId: id) as? CachedUserData,
+                          !metadata.flags.contains(.copyProtectionEnabled),
+                          !metadata.flags.contains(.myCopyProtectionEnabled) else { return nil }
+                } else if let group = peer as? TelegramGroup, let destination = group.migrationReference?.peerId {
+                    guard let migrated = transaction.getPeer(destination) as? TelegramChannel, readable(migrated) else { return nil }
+                }
+                return row
+            }
+        }
+
+        public func exportHistoryPage(peerId: PeerId, offset: Int32, until: Int32) -> Signal<([Message], Int32)?, NoError> {
+            return jgExportPage(account: self.account, peerId: peerId, offset: offset, until: until)
         }
 
         public func searchMessages(location: SearchMessagesLocation, query: String, state: SearchMessagesState?, centerId: MessageId? = nil, limit: Int32 = 100) -> Signal<(SearchMessagesResult, SearchMessagesState), NoError> {
@@ -421,14 +480,6 @@ public extension TelegramEngine {
         }
 
         public func deleteMessagesInteractively(messageIds: [MessageId], type: InteractiveMessagesDeletionType, deleteAllInGroup: Bool = false) -> Signal<Void, NoError> {
-            self.account.stateManager.messagesRemovedContext.addIsMessagesDeletedInteractively(ids: messageIds.map { id -> DeletedMessageId in
-                if id.namespace == Namespaces.Message.Cloud && (id.peerId.namespace == Namespaces.Peer.CloudUser || id.peerId.namespace == Namespaces.Peer.CloudGroup) {
-                    return .global(id.id)
-                } else {
-                    return .messageId(id)
-                }
-            })
-            
             return _internal_deleteMessagesInteractively(account: self.account, messageIds: messageIds, type: type, deleteAllInGroup: deleteAllInGroup)
         }
 
@@ -522,7 +573,7 @@ public extension TelegramEngine {
         }
 
         public func markMessageContentAsConsumedInteractively(messageId: MessageId) -> Signal<Void, NoError> {
-            return _internal_markMessageContentAsConsumedInteractively(accountPeerId: self.account.peerId, postbox: self.account.postbox, messageId: messageId)
+            return _internal_markMessageContentAsConsumedInteractively(accountPeerId: self.account.peerId, postbox: self.account.postbox, messageId: messageId, jerkgramOptions: self.account.jerkgramOptions)
         }
 
         public func installInteractiveReadMessagesAction(peerId: PeerId, threadId: Int64?) -> Disposable {
@@ -561,9 +612,9 @@ public extension TelegramEngine {
             return _internal_appendTodoMessageItems(account: self.account, messageId: messageId, items: items)
         }
         
-        public func earliestUnseenPersonalMentionMessage(peerId: PeerId, threadId: Int64?) -> Signal<EarliestUnseenPersonalMentionMessageResult, NoError> {
+        public func earliestUnseenPersonalMentionMessage(peerId: PeerId, threadId: Int64?, visibility: GroupJumpVisibility = .all) -> Signal<EarliestUnseenPersonalMentionMessageResult, NoError> {
             let account = self.account
-            return _internal_earliestUnseenMessage(account: self.account, key: MessageCounterKey(peerId: peerId, threadId: threadId, kind: .mention))
+            return _internal_earliestUnseenMessage(account: self.account, key: MessageCounterKey(peerId: peerId, threadId: threadId, kind: .mention), visibility: visibility)
             |> mapToSignal { result -> Signal<EarliestUnseenPersonalMentionMessageResult, NoError> in
                 switch result {
                 case .loading:
@@ -577,9 +628,9 @@ public extension TelegramEngine {
             }
         }
         
-        public func earliestUnseenPersonalReactionMessage(peerId: PeerId, threadId: Int64?) -> Signal<EarliestUnseenPersonalMentionMessageResult, NoError> {
+        public func earliestUnseenPersonalReactionMessage(peerId: PeerId, threadId: Int64?, visibility: GroupJumpVisibility = .all) -> Signal<EarliestUnseenPersonalMentionMessageResult, NoError> {
             let account = self.account
-            return _internal_earliestUnseenMessage(account: self.account, key: MessageCounterKey(peerId: peerId, threadId: threadId, kind: .reaction))
+            return _internal_earliestUnseenMessage(account: self.account, key: MessageCounterKey(peerId: peerId, threadId: threadId, kind: .reaction), visibility: visibility)
             |> mapToSignal { result -> Signal<EarliestUnseenPersonalMentionMessageResult, NoError> in
                 switch result {
                 case .loading:
@@ -593,9 +644,9 @@ public extension TelegramEngine {
             }
         }
         
-        public func earliestUnseenPollVoteMessage(peerId: PeerId, threadId: Int64?) -> Signal<EarliestUnseenPersonalMentionMessageResult, NoError> {
+        public func earliestUnseenPollVoteMessage(peerId: PeerId, threadId: Int64?, visibility: GroupJumpVisibility = .all) -> Signal<EarliestUnseenPersonalMentionMessageResult, NoError> {
             let account = self.account
-            return _internal_earliestUnseenMessage(account: self.account, key: MessageCounterKey(peerId: peerId, threadId: threadId, kind: .pollVote))
+            return _internal_earliestUnseenMessage(account: self.account, key: MessageCounterKey(peerId: peerId, threadId: threadId, kind: .pollVote), visibility: visibility)
             |> mapToSignal { result -> Signal<EarliestUnseenPersonalMentionMessageResult, NoError> in
                 switch result {
                 case .loading:
@@ -1118,46 +1169,9 @@ public extension TelegramEngine {
             return _internal_transcribeAudio(postbox: self.account.postbox, network: self.account.network, messageId: messageId)
         }
                 
-        public func storeLocallyTranscribedAudio(messageId: MessageId, text: String, isFinal: Bool, error: AudioTranscriptionMessageAttribute.TranscriptionError?) -> Signal<Never, NoError> {
-            return self.account.postbox.transaction { transaction -> Void in
-                transaction.updateMessage(messageId, update: { currentMessage in
-                    let storeForwardInfo = currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init)
-                    let previousAttribute = currentMessage.attributes.first(
-                        where: { $0 is AudioTranscriptionMessageAttribute }
-                    ) as? AudioTranscriptionMessageAttribute
-                    
-                    let accumulatedText = ghostBaseMergeTranscriptionTextV11H(
-                        previous: previousAttribute?.text ?? "",
-                        incoming: text
-                    )
-
-                    var attributes = currentMessage.attributes.filter {
-                        !($0 is AudioTranscriptionMessageAttribute)
-                    }
-
-                    // A failure in a later chunk must not erase chunks that
-                    // were already recognised.
-                    let effectiveError: AudioTranscriptionMessageAttribute.TranscriptionError?
-                    if accumulatedText.isEmpty {
-                        effectiveError = error
-                    } else {
-                        effectiveError = nil
-                    }
-
-                    attributes.append(
-                        AudioTranscriptionMessageAttribute(
-                            id: previousAttribute?.id ?? 0,
-                            text: accumulatedText,
-                            isPending: !isFinal,
-                            didRate: previousAttribute?.didRate ?? false,
-                            error: effectiveError
-                        )
-                    )
-                    
-                    return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: currentMessage.tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: currentMessage.media))
-                })
-            }
-            |> ignoreValues
+        public func localAudioTranscriptionWriter(for message: EngineMessage) -> LocalAudioTranscriptionWriter {
+            let original = message.attributes.first(where: { $0 is AudioTranscriptionMessageAttribute }) as? AudioTranscriptionMessageAttribute
+            return LocalAudioTranscriptionWriter(postbox: self.account.postbox, messageId: message.id, stableId: message.stableId, original: original)
         }
         
         /// Sets one key of the message's local derived data, keeping its other keys; nil removes the key. (The variant
@@ -1194,54 +1208,10 @@ public extension TelegramEngine {
             |> ignoreValues
         }
         
-        /// Removes the transcriptions this device made of voice and video messages, in every chat of the chat list and
-        /// the archive: a message whose local derived data holds one of `derivedKeys` (the device's marks) loses those keys
-        /// and its transcription, where that is the device's (`id` 0; a server's is never touched). A debug tool (the
-        /// on-device speech guide's "delete the transcriptions made on this device", offered by Android in beta builds
-        /// only). The count of messages changed.
-        public func deleteLocallyMadeTranscriptions(derivedKeys: [String]) -> Signal<Int, NoError> {
-            return self.account.postbox.transaction { transaction -> Int in
-                var peerIds = Set<PeerId>()
-                for groupId in [PeerGroupId.root, PeerGroupId.group(1)] {
-                    for peer in transaction.getChatListPeers(groupId: groupId, filterPredicate: nil, additionalFilter: nil) {
-                        peerIds.insert(peer.id)
-                    }
-                }
-                var messageIds: [MessageId] = []
-                for peerId in peerIds {
-                    for namespace in [Namespaces.Message.Cloud, Namespaces.Message.SecretIncoming, Namespaces.Message.Local] {
-                        transaction.scanMessages(peerId: peerId, namespace: namespace, tag: .voiceOrInstantVideo, { message in
-                            if let data = message.derivedDataAttribute?.data, derivedKeys.contains(where: { data[$0] != nil }) {
-                                messageIds.append(message.id)
-                            }
-                            return true
-                        })
-                    }
-                }
-                for messageId in messageIds {
-                    transaction.updateMessage(messageId, update: { currentMessage in
-                        let storeForwardInfo = currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init)
-                        var data = currentMessage.derivedDataAttribute?.data ?? [:]
-                        for key in derivedKeys {
-                            data[key] = nil
-                        }
-                        var attributes = currentMessage.attributes.filter { attribute in
-                            if attribute is DerivedDataMessageAttribute {
-                                return false
-                            }
-                            if let transcription = attribute as? AudioTranscriptionMessageAttribute, transcription.id == 0 {
-                                return false
-                            }
-                            return true
-                        }
-                        if !data.isEmpty {
-                            attributes.append(DerivedDataMessageAttribute(data: data))
-                        }
-                        return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: currentMessage.tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: currentMessage.media))
-                    })
-                }
-                return messageIds.count
-            }
+        /// Explicit debug action. Both on-device providers share one ownership
+        /// predicate. Never infer provenance solely from the numeric id.
+        public func deleteLocallyMadeTranscriptions() -> Signal<LocalTranscriptionCleanupResult, NoError> {
+            return LocalTranscriptionCleanup.run(postbox: self.account.postbox)
         }
 
         public func updateLocallyDerivedData(messageId: MessageId, update: @escaping ([String: CodableEntry]) -> [String: CodableEntry]) -> Signal<Never, NoError> {

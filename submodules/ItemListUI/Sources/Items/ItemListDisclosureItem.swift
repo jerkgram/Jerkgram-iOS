@@ -203,8 +203,8 @@ public class ItemListDisclosureItem: ListViewItem, ItemListItem, ListItemCompone
     }
 }
 
-private let badgeFont = Font.regular(15.0)
-private let boldBadgeFont = Font.semibold(14.0)
+private var badgeFont: UIFont { Font.regular(15.0) }
+private var boldBadgeFont: UIFont { Font.semibold(14.0) }
 
 public class ItemListDisclosureItemNode: ListViewItemNode, ItemListItemNode {
     private let backgroundNode: ASDisplayNode

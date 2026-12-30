@@ -1,3 +1,4 @@
+import ContextUI
 import Foundation
 import UIKit
 import Display
@@ -6,7 +7,6 @@ import SwiftSignalKit
 import TelegramCore
 import AsyncDisplayKit
 import UndoUI
-import ContextUI
 import TranslateUI
 import TextProcessingScreen
 import Pasteboard
@@ -37,25 +37,6 @@ extension PeerInfoScreenNode {
             }))]
             let menu = makeContextController(presentationData: presentationData, source: .extracted(PeerInfoContextExtractedContentSource(sourceNode: source)), items: .single(ContextController.Items(content: .list(items))), gesture: gesture)
             controller.present(menu, in: .window(.root))
-        case let .copyValue(text):
-            let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-                let actions: [ContextMenuAction] = [ContextMenuAction(content: .text(title: presentationData.strings.Conversation_ContextMenuCopy, accessibilityLabel: presentationData.strings.Conversation_ContextMenuCopy), action: { [weak self] in
-                    UIPasteboard.general.string = text
-                    
-                    self?.controller?.present(UndoOverlayController(presentationData: presentationData, content: .copy(text: presentationData.strings.Conversation_TextCopied), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), in: .current)
-                })]
-                let contextMenuController = makeContextMenuController(actions: actions)
-                controller.present(contextMenuController, in: .window(.root), with: ContextMenuControllerPresentationArguments(sourceNodeAndRect: { [weak self, weak sourceNode] in
-                    if let controller = self?.controller, let sourceNode = sourceNode {
-                        var rect = sourceNode.bounds.insetBy(dx: 0.0, dy: 2.0)
-                        if let sourceRect = sourceRect {
-                            rect = sourceRect.insetBy(dx: 0.0, dy: 2.0)
-                        }
-                        return (sourceNode, rect, controller.displayNode, controller.view.bounds)
-                    } else {
-                        return nil
-                    }
-                }))
         case .birthday:
             if let cachedData = data.cachedData as? CachedUserData, let birthday = cachedData.birthday {
                 let presentationData = context.sharedContext.currentPresentationData.with { $0 }

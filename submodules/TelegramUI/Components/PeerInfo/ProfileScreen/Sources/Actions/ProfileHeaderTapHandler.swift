@@ -58,7 +58,7 @@ final class ProfileHeaderTapHandler: ProfileActionHandler {
         environment.push(environment.context.sharedContext.makePremiumPrivacyControllerController(context: environment.context, subject: .presence, peerId: peer.id))
     }
 
-    /// Balance: the user's wallet, animating in from the pill; its Send opens the wallet's send screen, as today's.
+    /// My Profile opens the current wallet. Sending is only for a different peer.
     private func openWallet(sourceView: UIView?) {
         let environment = self.environment
         let context = environment.context
@@ -66,7 +66,15 @@ final class ProfileHeaderTapHandler: ProfileActionHandler {
             return
         }
         let card = (environment.data?.cachedData as? CachedUserData)?.walletCard
+        if let notice = PeerWalletScreen.localBalanceNotice(context: context, updatedPresentationData: environment.updatedPresentationData, peer: peer, card: card, localBalance: environment.data?.localGramBalance(for: context)) {
+            environment.present(notice)
+            return
+        }
         let screen = PeerWalletScreen(context: context, updatedPresentationData: environment.updatedPresentationData, peer: peer, card: card, sourceView: sourceView, sendMoney: { [weak environment] peerWalletScreen in
+            if peer.id == context.account.peerId {
+                peerWalletScreen.openScreen(context.sharedContext.makeWalletScreen(context: context))
+                return
+            }
             guard let environment, let walletContext = context.walletContext else {
                 return
             }

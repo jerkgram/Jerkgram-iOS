@@ -9,6 +9,18 @@ final class ChatTextInputActionControlsWidthTests: XCTestCase {
     private let plainSendWidth: CGFloat = 46.0
     private let paidSendWidth: CGFloat = 112.0
 
+    func testHideRecordingButtonKeepsKeyboardStopAndRecordingControls() {
+        func hidden(_ enabled: Bool = true, media: Bool = false, stop: Bool = false, recording: Bool = false, custom: Bool = false) -> Bool {
+            return chatTextInputHidesRecordingButton(enabled: enabled, mediaInputActive: media, displayStop: stop, isRecording: recording, hasCustomAction: custom)
+        }
+        XCTAssertFalse(hidden(false))
+        XCTAssertTrue(hidden())
+        XCTAssertFalse(hidden(media: true))
+        XCTAssertFalse(hidden(stop: true))
+        XCTAssertFalse(hidden(recording: true))
+        XCTAssertFalse(hidden(custom: true))
+    }
+
     func testPlainSendButtonIsUnchanged() {
         XCTAssertEqual(chatTextInputActionControlsWidth(isAgentLayout: false, agentTextRightReserve: 0.0, sendButtonShown: true, sendButtonWidth: self.plainSendWidth), self.plainSendWidth)
     }

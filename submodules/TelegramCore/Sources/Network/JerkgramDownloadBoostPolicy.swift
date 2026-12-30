@@ -1,53 +1,9 @@
 import Foundation
-import Postbox
 
 public enum JerkgramDownloadBoostMode: String, CaseIterable {
     case off
     case medium
     case maximum
-}
-
-// Uses the same per-account namespace as GhostBaseSettingsState; no per-part I/O.
-public enum JerkgramDownloadBoostSettings {
-    public static let preferenceKey = "jerkgram.DownloadBoost.Mode"
-    private static let lock = NSLock()
-    private static var modes: [Int64: JerkgramDownloadBoostMode] = [:]
-    private static var remainingDebugLogs = 32
-
-    static func takeDebugLogSlot() -> Bool {
-        self.lock.lock()
-        defer { self.lock.unlock() }
-        guard self.remainingDebugLogs > 0 else { return false }
-        self.remainingDebugLogs -= 1
-        return true
-    }
-
-    public static func scopedKey(accountPeerId: Int64) -> String {
-        return "jerkgram.account.\(accountPeerId).setting.\(self.preferenceKey)"
-    }
-
-    public static func readStoredMode(accountPeerId: Int64) -> JerkgramDownloadBoostMode {
-        let raw = UserDefaults.standard.string(forKey: self.scopedKey(accountPeerId: accountPeerId)) ?? "off"
-        return JerkgramDownloadBoostMode(rawValue: raw) ?? .off
-    }
-
-    public static func mode(accountPeerId: Int64) -> JerkgramDownloadBoostMode {
-        guard JerkgramLocalPremiumPolicy.enabled else { return .off }
-        self.lock.lock()
-        defer { self.lock.unlock() }
-        if let mode = self.modes[accountPeerId] { return mode }
-        let mode = self.readStoredMode(accountPeerId: accountPeerId)
-        if self.modes.count >= 32 { self.modes.removeAll(keepingCapacity: true) }
-        self.modes[accountPeerId] = mode
-        return mode
-    }
-
-    public static func update(accountPeerId: Int64, rawValue: String) {
-        self.lock.lock()
-        defer { self.lock.unlock() }
-        if self.modes.count >= 32 && self.modes[accountPeerId] == nil { self.modes.removeAll(keepingCapacity: true) }
-        self.modes[accountPeerId] = JerkgramDownloadBoostMode(rawValue: rawValue) ?? .off
-    }
 }
 
 enum JerkgramDownloadBoostPolicy {

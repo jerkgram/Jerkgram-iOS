@@ -8,7 +8,18 @@ public enum TabBarItemSwipeDirection {
     case right
 }
 
+/// Optional horizontal accessory. It owns its controls and data source.
+/// The tab controller alone owns visibility, placement and content insets.
+public protocol TabBarBottomAccessory: UIView {
+    var isAvailable: Bool { get }
+    var availabilityChanged: (() -> Void)? { get set }
+    var revealTabs: (() -> Void)? { get set }
+    func setHostActive(_ value: Bool)
+    func updateLayout(size: CGSize, inline: Bool, selectedItem: UITabBarItem?, transition: ContainedViewLayoutTransition)
+}
+
 public protocol TabBarController: ViewController {
+    var visibleBottomAccessory: TabBarBottomAccessory? { get }
     var currentController: ViewController? { get }
     var controllers: [ViewController] { get }
     var selectedIndex: Int { get set }

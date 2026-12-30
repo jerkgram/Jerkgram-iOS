@@ -1,3 +1,5 @@
+import SettingsUI
+import JerkgramTide
 import Foundation
 import UIKit
 import AsyncDisplayKit
@@ -46,11 +48,6 @@ import MarqueeComponent
 import EdgeEffect
 import PeerInfoData
 
-private func jerkgramSettingsSubtitle(phone: String, username: String?) -> String {
-    let usernameText = username.flatMap { $0.isEmpty ? nil : "@\($0)" } ?? ""
-    return [phone, usernameText].filter { !$0.isEmpty }.joined(separator: " • ")
-}
-
 final class PeerInfoHeaderRegularContentNode: SparseNode {
     /// VoiceOver: the action buttons' container spans the header from its top, so the frame sort would read the buttons
     /// before the avatar and the name. They are read where they are drawn: after the name, status and balance, before the
@@ -88,16 +85,14 @@ enum PeerInfoHeaderTextFieldNodeKey: Equatable {
 protocol PeerInfoHeaderTextFieldNode: ASDisplayNode {
     var text: String { get }
     
-    func update(width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, isSettings: Bool, hasPrevious: Bool, hasNext: Bool, placeholder: String, isEnabled: Bool, presentationData: PresentationData, updateText: String?) -> CGFloat
+    func update(width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, isSettings: Bool, glassEnabled: Bool, hasPrevious: Bool, hasNext: Bool, placeholder: String, isEnabled: Bool, presentationData: PresentationData, updateText: String?) -> CGFloat
 }
 
 let TitleNodeStateRegular = 0
 let TitleNodeStateExpanded = 1
 
 final class PeerInfoHeaderNode: ASDisplayNode {
-    weak var ghostBasePerformanceProbe: JerkgramProfilePerformanceProbe?
     private var context: AccountContext
-    private var ghostBaseProfileGlassSettings: GhostBaseProfileBlurSettings?
     private let isPremiumDisabled: Bool
     private weak var controller: PeerInfoScreenImpl?
     private var presentationData: PresentationData?
@@ -115,6 +110,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
     private let forumTopicThreadId: Int64?
     private let chatLocation: ChatLocation
     
+    var materialPageChanged: (() -> Void)?
     private(set) var isAvatarExpanded: Bool
     /// The title and buttons laid on the expanded photo's lower part.
     var expandedAvatarBottomHeight: CGFloat {
@@ -133,6 +129,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
     let buttonsContainerNode: SparseNode
     let buttonsBackgroundNode: NavigationBackgroundNode
     let buttonsMaskView: UIView
+    private(set) var winterTrio: WinterTrioView?
     let regularContentNode: PeerInfoHeaderRegularContentNode
     let editingContentNode: PeerInfoHeaderEditingContentNode
     let avatarOverlayNode: PeerInfoEditingAvatarOverlayNode
@@ -227,6 +224,8 @@ final class PeerInfoHeaderNode: ASDisplayNode {
     let editingEdgeEffectView: EdgeEffectView
     
     var musicBackground: UIView?
+    private let musicLabel = JerkgramMusicLabel()
+    let musicDetails = TideProfileMusicLabels()
     var music: ComponentView<Empty>?
     var walletBalance: ComponentView<Empty>?
     private var walletBalanceCutoutIcon: (color: UIColor, image: UIImage)?
@@ -296,7 +295,6 @@ final class PeerInfoHeaderNode: ASDisplayNode {
     
     init(context: AccountContext, controller: PeerInfoScreenImpl, avatarInitiallyExpanded: Bool, isInUserChat: Bool, isMediaOnly: Bool, isSettings: Bool, isMyProfile: Bool, forumTopicThreadId: Int64?, chatLocation: ChatLocation) {
         self.context = context
-        self.ghostBaseProfileGlassSettings = GhostBaseGlassStyle.allowsTransparentSurfaces ? GhostBaseProfileGlassRuntime.loadSettings() : nil
         self.controller = controller
         self.isAvatarExpanded = avatarInitiallyExpanded
         self.isInUserChat = isInUserChat
@@ -394,6 +392,9 @@ final class PeerInfoHeaderNode: ASDisplayNode {
         
         super.init()
                 
+        self.musicDetails.onChange = { [weak self] in
+            self?.requestUpdateLayout?(false)
+        }
         requestUpdateLayoutImpl = { [weak self] in
             self?.requestUpdateLayout?(false)
         }
@@ -406,6 +407,12 @@ final class PeerInfoHeaderNode: ASDisplayNode {
 
         self.regularContentNode.addSubnode(self.avatarClippingNode)
         self.avatarClippingNode.addSubnode(self.avatarListNode)
+        if !isSettings && !isMediaOnly && forumTopicThreadId == nil {
+            let trio = controller.trioView
+            self.winterTrio = trio
+            // The clipping node has the island mask. Mount outside it, below native controls.
+            self.regularContentNode.view.insertSubview(trio, aboveSubview: self.avatarClippingNode.view)
+        }
         
         self.regularContentNode.addSubnode(self.avatarListNode.listContainerNode.controlsClippingOffsetNode)
         self.regularContentNode.addSubnode(self.titleNodeContainer)
@@ -446,14 +453,11 @@ final class PeerInfoHeaderNode: ASDisplayNode {
         }
         
         self.avatarListNode.itemsUpdated = { [weak self] items in
+            self?.materialPageChanged?()
             guard let strongSelf = self, let state = strongSelf.state, let peer = strongSelf.peer, let presentationData = strongSelf.presentationData, let avatarSize = strongSelf.avatarSize else {
                 return
             }
             strongSelf.editingContentNode.avatarNode.update(peer: peer, threadData: strongSelf.threadData, chatLocation: chatLocation, item: strongSelf.avatarListNode.item, updatingAvatar: state.updatingAvatar, uploadProgress: state.avatarUploadProgress, theme: presentationData.theme, avatarSize: avatarSize, isEditing: state.isEditing)
-
-            // A video representation can arrive after the first layout.
-            // Refresh once the avatar list updates.
-            strongSelf.requestUpdateLayout?(false)
         }
 
         self.avatarListNode.animateOverlaysFadeIn = { [weak self] in
@@ -576,11 +580,8 @@ final class PeerInfoHeaderNode: ASDisplayNode {
         }
     }
     
-    func updateJerkgramVisualState(settings: GhostBaseProfileBlurSettings?) {
-        self.ghostBaseProfileGlassSettings = settings
-    }
-
     func updateAvatarIsHidden(entry: AvatarGalleryEntry?) {
+        self.winterTrio?.gallery = entry != nil
         if let entry = entry {
             self.avatarListNode.avatarContainerNode.containerNode.isHidden = entry == self.avatarListNode.listContainerNode.galleryEntries.first
             self.editingContentNode.avatarNode.isHidden = entry == self.avatarListNode.listContainerNode.galleryEntries.first
@@ -605,7 +606,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
     private var currentStatusIcon: CredibilityIcon?
     
     private var currentPanelStatusData: PeerInfoStatusData?
-    func update(width: CGFloat, containerHeight: CGFloat, containerInset: CGFloat, sideInsets: PeerInfoSideInsets, statusBarHeight: CGFloat, navigationHeight: CGFloat, presentedInFormSheet: Bool, isMediaOnly: Bool, contentOffset: CGFloat, paneContainerY: CGFloat, presentationData: PresentationData, peer: EnginePeer?, cachedData: EngineCachedPeerData?, threadData: MessageHistoryThreadData?, peerNotificationSettings: TelegramPeerNotificationSettings?, threadNotificationSettings: TelegramPeerNotificationSettings?, globalNotificationSettings: EngineGlobalNotificationSettings?, statusData: PeerInfoStatusData?, panelStatusData: (PeerInfoStatusData?, PeerInfoStatusData?, CGFloat?), isSecretChat: Bool, isContact: Bool, isSettings: Bool, state: PeerInfoState, profileGiftsContext: ProfileGiftsContext?, screenData: PeerInfoScreenData?, isSearching: Bool, metrics: LayoutMetrics, deviceMetrics: DeviceMetrics, transition: ContainedViewLayoutTransition, additive: Bool, animateHeader: Bool) -> CGFloat {
+    func update(width: CGFloat, containerHeight: CGFloat, containerInset: CGFloat, sideInsets: PeerInfoSideInsets, statusBarHeight: CGFloat, navigationHeight: CGFloat, presentedInFormSheet: Bool, isMediaOnly: Bool, contentOffset: CGFloat, paneContainerY: CGFloat, presentationData: PresentationData, peer: EnginePeer?, cachedData: EngineCachedPeerData?, threadData: MessageHistoryThreadData?, peerNotificationSettings: TelegramPeerNotificationSettings?, threadNotificationSettings: TelegramPeerNotificationSettings?, globalNotificationSettings: EngineGlobalNotificationSettings?, statusData: PeerInfoStatusData?, panelStatusData: (PeerInfoStatusData?, PeerInfoStatusData?, CGFloat?), isSecretChat: Bool, isContact: Bool, isSettings: Bool, materialStyle: JerkgramGlassPreference.Style?, state: PeerInfoState, profileGiftsContext: ProfileGiftsContext?, screenData: PeerInfoScreenData?, isSearching: Bool, metrics: LayoutMetrics, deviceMetrics: DeviceMetrics, transition: ContainedViewLayoutTransition, additive: Bool, animateHeader: Bool) -> CGFloat {
         // iPhone Duo: keep the header out of the side strip; without one every expression below is today's.
         let stripLeft = sideInsets.stripLeft
         let stripRight = sideInsets.stripRight
@@ -708,8 +709,9 @@ final class PeerInfoHeaderNode: ASDisplayNode {
         }
         
         let currentSavedMusic = self.profileMusic(peer: peer, screenData: screenData)
+        let localGram = self.isMyProfile && peer?.id == self.context.account.peerId ? screenData?.localGramBalance(for: self.context) : nil
         let currentWalletBalance: Int64?
-        if !self.isSettings, let balance = (screenData?.cachedData as? CachedUserData)?.walletCard?.balance, balance >= 100_000_000 {
+        if !self.isSettings, let balance = localGram ?? (screenData?.cachedData as? CachedUserData)?.walletCard?.balance, balance >= 100_000_000 {
             currentWalletBalance = balance
         } else {
             currentWalletBalance = nil
@@ -825,48 +827,18 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             regularContentButtonBackgroundColor = presentationData.theme.list.itemBlocksBackgroundColor
             regularHeaderButtonBackgroundColor = .clear
         }
-        if self.ghostBaseProfileGlassSettings != nil {
-            //
-            // Geometry, icons, labels and hit targets stay native.
-            // Only the shared NavigationBackgroundNode material changes.
-            if presentationData.theme.overallDarkAppearance {
-                regularContentButtonBackgroundColor =
-                    UIColor(
-                        white: 0.0,
-                        alpha: 0.16
-                    )
-
-                regularHeaderButtonBackgroundColor =
-                    UIColor(
-                        white: 0.0,
-                        alpha: 0.12
-                    )
-            } else {
-                regularContentButtonBackgroundColor =
-                    UIColor(
-                        white: 1.0,
-                        alpha: 0.20
-                    )
-
-                regularHeaderButtonBackgroundColor =
-                    UIColor(
-                        white: 1.0,
-                        alpha: 0.16
-                    )
-            }
-
-            regularContentButtonForegroundColor =
-                .white
-
-            self.contentButtonBackgroundColor =
-                regularContentButtonBackgroundColor
+        let editingEdgeColor: UIColor
+        if materialStyle != nil {
+            let dark = presentationData.theme.overallDarkAppearance
+            let white: CGFloat = dark ? 0.0 : 1.0
+            regularContentButtonBackgroundColor = UIColor(white: white, alpha: dark ? 0.16 : 0.20)
+            regularHeaderButtonBackgroundColor = UIColor(white: white, alpha: dark ? 0.12 : 0.16)
+            regularContentButtonForegroundColor = .white
+            self.contentButtonBackgroundColor = regularContentButtonBackgroundColor
+            editingEdgeColor = UIColor(white: white, alpha: dark ? 0.26 : 0.18)
         } else {
-            self.contentButtonBackgroundColor =
-                regularNavigationContentsSecondaryColor
-                    .mixedWith(
-                        regularContentButtonBackgroundColor,
-                        alpha: 0.5
-                    )
+            self.contentButtonBackgroundColor = regularNavigationContentsSecondaryColor.mixedWith(regularContentButtonBackgroundColor, alpha: 0.5)
+            editingEdgeColor = presentationData.theme.list.blocksBackgroundColor
         }
         
         let collapsedHeaderNavigationContentsSecondaryColor = presentationData.theme.list.itemSecondaryTextColor
@@ -899,15 +871,6 @@ final class PeerInfoHeaderNode: ASDisplayNode {
         let editingEdgeEffectHeight: CGFloat = 40.0
         let editingEdgeEffectFrame = CGRect(origin: CGPoint(x: 0.0, y: 0.0), size: CGSize(width: width, height: navigationHeight + 10.0))
         transition.updateFrame(view: self.editingEdgeEffectView, frame: editingEdgeEffectFrame)
-        let editingEdgeColor: UIColor
-        if GhostBaseGlassStyle.isEnabled {
-            editingEdgeColor = UIColor(
-                white: presentationData.theme.overallDarkAppearance ? 0.0 : 1.0,
-                alpha: presentationData.theme.overallDarkAppearance ? 0.26 : 0.18
-            )
-        } else {
-            editingEdgeColor = presentationData.theme.list.blocksBackgroundColor
-        }
         self.editingEdgeEffectView.update(content: editingEdgeColor, blur: true, rect: editingEdgeEffectFrame, edge: .top, edgeSize: editingEdgeEffectHeight, transition: ComponentTransition(transition))
         let editingBackgroundAlpha: CGFloat
         if state.isEditing {
@@ -1367,7 +1330,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
                 title = "" //"\u{00A0}"
             }
             if title.isEmpty {
-                if case let .user(user) = peer, let phone = user.phone {
+                if case let .user(user) = peer, let phone = user.phone, !(user.id == self.context.account.peerId && JerkgramOwnPhonePreference.isHidden(self.context)) {
                     title = formatPhoneNumber(context: self.context, number: phone)
                 } else if let addressName = peer.addressName {
                     title = "@\(addressName)"
@@ -1381,13 +1344,13 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             smallTitleAttributes = MultiScaleTextState.Attributes(font: Font.medium(28.0), color: .white, shadowColor: titleShadowColor)
             
             if self.isSettings, case let .user(user) = peer {
-                let phonePreferenceTiming = self.ghostBasePerformanceProbe?.begin(.headerPhonePreference)
-                let hideOwnPhone = GhostBaseGlassStyle.profileHideOwnPhone
-
-                if let phonePreferenceTiming { self.ghostBasePerformanceProbe?.end(.headerPhonePreference, phonePreferenceTiming) }
-
-                let phone = hideOwnPhone || (user.phone ?? "").isEmpty ? "" : formatPhoneNumber(context: self.context, number: user.phone ?? "")
-                subtitleStringText = jerkgramSettingsSubtitle(phone: phone, username: user.addressName)
+                let hidden = user.id == self.context.account.peerId && JerkgramOwnPhonePreference.isHidden(self.context)
+                var subtitle = hidden ? "" : formatPhoneNumber(context: self.context, number: user.phone ?? "")
+                if let mainUsername = user.addressName, !mainUsername.isEmpty {
+                    if !subtitle.isEmpty { subtitle += " • " }
+                    subtitle += "@\(mainUsername)"
+                }
+                subtitleStringText = subtitle
                 subtitleAttributes = MultiScaleTextState.Attributes(font: Font.regular(17.0), color: .white)
                 smallSubtitleAttributes = MultiScaleTextState.Attributes(font: Font.regular(16.0), color: .white, shadowColor: titleShadowColor)
                 
@@ -2037,11 +2000,9 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             })
         }
         
-        let headerAvatarTiming = self.ghostBasePerformanceProbe?.begin(.headerAvatar)
         self.avatarListNode.update(size: CGSize(), avatarSize: avatarSize, isExpanded: self.isAvatarExpanded, peer: peer, isForum: isForum, threadId: self.forumTopicThreadId, threadInfo: threadData?.info, theme: presentationData.theme, transition: transition)
         self.editingContentNode.avatarNode.update(peer: peer, threadData: threadData, chatLocation: self.chatLocation, item: self.avatarListNode.item, updatingAvatar: state.updatingAvatar, uploadProgress: state.avatarUploadProgress, theme: presentationData.theme, avatarSize: avatarSize, isEditing: state.isEditing)
         self.avatarOverlayNode.update(peer: peer, threadData: threadData, chatLocation: self.chatLocation, item: self.avatarListNode.item, updatingAvatar: state.updatingAvatar, uploadProgress: state.avatarUploadProgress, theme: presentationData.theme, avatarSize: avatarSize, isEditing: state.isEditing)
-        if let headerAvatarTiming { self.ghostBasePerformanceProbe?.end(.headerAvatar, headerAvatarTiming) }
         if additive {
             transition.updateSublayerTransformScaleAdditive(node: self.avatarListNode.avatarContainerNode, scale: avatarScale)
             transition.updateSublayerTransformScaleAdditive(node: self.avatarOverlayNode, scale: avatarScale)
@@ -2099,6 +2060,12 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             avatarListContainerScale = avatarScale
         }
         transition.updateFrame(node: self.avatarListNode.listContainerNode, frame: avatarListContainerFrame)
+        if let trio = self.winterTrio {
+            trio.trackLegacy(self.avatarListNode.listContainerNode.layer, round: roundAvatarSize.width, full: expandedAvatarListSize.width, expanded: self.isAvatarExpanded, animated: transition.isAnimated)
+            trio.legacyLayout(center: roundAvatarFrame.center, diameter: avatarFrame.width * avatarScale,
+                visibility: 1.0, ring: roundAvatarSize.width < avatarFrame.width,
+                available: peer != nil && !state.isEditing && !isSearching && self.customNavigationContentNode == nil && !isMediaOnly)
+        }
         
         let avatarClipOffset: CGFloat = !self.isAvatarExpanded && deviceMetrics.hasDynamicIsland && statusBarHeight > 0.0 && self.avatarClippingNode.clipsToBounds && !isLandscape ? 47.0 : 0.0
         let clippingNodeTransition = ContainedViewLayoutTransition.immediate
@@ -2553,7 +2520,6 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             transition.updateFrame(view: self.backgroundBannerView, frame: bannerFrame)
         }
                         
-        let headerCoverTiming = self.ghostBasePerformanceProbe?.begin(.headerCover)
         let backgroundCoverSize = self.backgroundCover.update(
             transition: ComponentTransition(transition),
             component: AnyComponent(PeerInfoCoverComponent(
@@ -2567,55 +2533,13 @@ final class PeerInfoHeaderNode: ASDisplayNode {
                 defaultHeight: backgroundDefaultHeight,
                 gradientCenter: CGPoint(x: 0.5, y: buttonKeys.isEmpty ? 0.5 : 0.45),
                 avatarTransitionFraction: max(0.0, min(1.0, titleCollapseFraction)),
-                patternTransitionFraction: buttonsTransitionFraction * backgroundTransitionFraction
+                patternTransitionFraction: buttonsTransitionFraction * backgroundTransitionFraction,
+                background: materialStyle.map { .profileMaterial(avatar: $0.avatar) } ?? .standard
             )),
             environment: {},
             containerSize: CGSize(width: width + bannerInset * 2.0, height: apparentBackgroundHeight + bannerInset)
         )
-        if let headerCoverTiming { self.ghostBasePerformanceProbe?.end(.headerCover, headerCoverTiming) }
         if let backgroundCoverView = self.backgroundCover.view as? PeerInfoCoverComponent.View {
-            // Keep PeerInfoCoverComponent alive so Premium emoji/status, patterns,
-            // gifts decorations and badges remain above the fullscreen background.
-            let ghostBaseBlendCover =
-                GhostBaseProfileGlassRuntime
-                    .shouldBlendStockCover(
-                        settings:
-                            self.ghostBaseProfileGlassSettings,
-                        peer:
-                            peer,
-                        cachedData:
-                            cachedData,
-                        presentationData:
-                            presentationData,
-                        isSettings:
-                            isSettings
-                    )
-
-            backgroundCoverView.alpha = 1.0
-
-            backgroundCoverView
-                .setGhostBaseBackgroundFillAlpha(
-                    ghostBaseBlendCover
-                        ? 0.0
-                        : 1.0
-                )
-
-            let ghostBaseDecorationAlpha: CGFloat
-
-            if ghostBaseBlendCover {
-                ghostBaseDecorationAlpha =
-                    self.ghostBaseProfileGlassSettings?
-                        .avatarBlurInProfile == true
-                    ? 0.08
-                    : 0.16
-            } else {
-                ghostBaseDecorationAlpha = 1.0
-            }
-
-            backgroundCoverView
-                .setGhostBaseDecorationAlpha(
-                    ghostBaseDecorationAlpha
-                )
             if backgroundCoverView.superview == nil {
                 self.backgroundBannerView.addSubview(backgroundCoverView)
             }
@@ -2735,7 +2659,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
                 self.walletBalance = componentView
                 return componentView
             }()
-            let formattedBalance = formatTonAmountText(currentWalletBalance, dateTimeFormat: presentationData.dateTimeFormat, maxDecimalPositions: 2)
+            let formattedBalance = formatTonAmountText(currentWalletBalance, dateTimeFormat: presentationData.dateTimeFormat, maxDecimalPositions: localGram == nil ? 2 : nil)
             let decimalSeparator = presentationData.dateTimeFormat.decimalSeparator
             let isOverlay = self.isAvatarExpanded || hasBackground
             let primaryColor = isOverlay ? UIColor.white : presentationData.theme.list.itemPrimaryTextColor
@@ -2830,7 +2754,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
 
         if currentSavedMusic != nil {
             var musicTransition = transition
-            if hasBackground || self.isAvatarExpanded || self.ghostBaseProfileGlassSettings != nil {
+            if hasBackground || self.isAvatarExpanded {
                 if self.musicBackground == nil {
                     musicTransition = .immediate
                 }
@@ -2858,26 +2782,14 @@ final class PeerInfoHeaderNode: ASDisplayNode {
                 }
             }
 
-            let isOverlay = self.isAvatarExpanded || hasBackground || self.ghostBaseProfileGlassSettings != nil
+            let isOverlay = self.isAvatarExpanded || hasBackground
             let stripSecondaryColor = hasCoverColor ? navigationContentsSecondaryColor.mixedWith(.white, alpha: 0.45) : navigationContentsSecondaryColor
             let musicBandWidth = max(0.0, backgroundFrame.width - stripLeft - stripRight)
             if let currentSavedMusic {
-                var artist = presentationData.strings.MediaPlayer_UnknownArtist
-                var track: String?
-                for attribute in currentSavedMusic.attributes {
-                    if case let  .Audio(_, _, title, performer, _) = attribute {
-                        artist = performer ?? artist
-                        track = title
-                        break
-                    }
-                }
-                if track == nil {
-                    if let fileName = currentSavedMusic.fileName {
-                        track = fileName
-                    } else {
-                        track = presentationData.strings.MediaPlayer_UnknownTrack
-                    }
-                }
+                let label = self.musicLabel.metadata(for: currentSavedMusic)
+                let fields = self.musicDetails.fields(account: self.context.account, peerId: peer?.id, file: currentSavedMusic, fallback: label)
+                let artist = fields.artist ?? presentationData.strings.MediaPlayer_UnknownArtist
+                let track = fields.title ?? presentationData.strings.MediaPlayer_UnknownTrack
 
                 let music = self.music ?? {
                     let componentView = ComponentView<Empty>()
@@ -2887,7 +2799,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
 
                 let musicString = NSMutableAttributedString()
                 // Keep music inside the profile band, including when a side strip is visible.
-                musicString.append(NSAttributedString(string: track ?? "", font: Font.semibold(12.0), textColor: isOverlay ? .white : presentationData.theme.list.itemAccentColor))
+                musicString.append(NSAttributedString(string: track, font: Font.semibold(12.0), textColor: isOverlay ? .white : presentationData.theme.list.itemAccentColor))
                 let artistSeparatorIndex = musicString.length
                 musicString.append(NSAttributedString(string: " \(artist)", font: Font.regular(12.0), textColor: stripSecondaryColor))
                 musicString.addAttribute(.kern, value: CGFloat(2.0), range: NSRange(location: artistSeparatorIndex, length: 1))
@@ -2955,6 +2867,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             }
         }
         if currentSavedMusic == nil {
+            self.musicDetails.clear()
             if let music = self.music {
                 self.music = nil
                 music.view?.isUserInteractionEnabled = false
@@ -3124,6 +3037,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
     func updateIsAvatarExpanded(_ isAvatarExpanded: Bool, transition: ContainedViewLayoutTransition) {
         if self.isAvatarExpanded != isAvatarExpanded {
             self.isAvatarExpanded = isAvatarExpanded
+            self.materialPageChanged?()
             if isAvatarExpanded {
                 self.avatarListNode.listContainerNode.selectFirstItem()
             }

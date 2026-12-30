@@ -435,7 +435,7 @@ internal final class ListCheckboxHostView: UIView {
 @available(iOS 18.4, *)
 internal final class ListMarkerLabelView: UIView {
     private(set) var label: String = ""
-    private(set) var markerFont: UIFont = .systemFont(ofSize: 17.0)
+    private(set) var markerFont: UIFont = FontResolver.interfaceFont(ofSize: 17.0)
     private(set) var markerColor: UIColor = .label
     /// A checklist glyph is a control, not an ornament: it takes taps, with the same enlarged target
     /// the hosted checkbox gets.

@@ -93,7 +93,7 @@ final class InstantPageMediaPlaylistItem: SharedMediaPlaylistItem {
         return nil
     }
     
-    var displayData: SharedMediaPlaybackDisplayData? {
+    lazy var displayData: SharedMediaPlaybackDisplayData? = {
         if let file = extractFileMedia(self.item) {
             for attribute in file.attributes {
                 switch attribute {
@@ -101,20 +101,15 @@ final class InstantPageMediaPlaylistItem: SharedMediaPlaylistItem {
                         if isVoice {
                             return SharedMediaPlaybackDisplayData.voice(author: nil, peer: nil)
                         } else {
-                            var updatedTitle = title
-                            let updatedPerformer = performer
-                            if (title ?? "").isEmpty && (performer ?? "").isEmpty {
-                                updatedTitle = file.fileName ?? ""
-                            }
-                            
+                            let label = JerkgramMusicMetadata.clean(title: title, artist: performer, filename: file.fileName)
                             let albumArt: SharedMediaPlaybackAlbumArt?
                             if file.fileName?.lowercased().hasSuffix(".ogg") == true {
                                 albumArt = nil
                             } else {
-                                albumArt = SharedMediaPlaybackAlbumArt(thumbnailResource: ExternalMusicAlbumArtResource(file: .standalone(media: file), title: updatedTitle ?? "", performer: updatedPerformer ?? "", isThumbnail: true), fullSizeResource: ExternalMusicAlbumArtResource(file: .standalone(media: file), title: updatedTitle ?? "", performer: updatedPerformer ?? "", isThumbnail: false))
+                                albumArt = SharedMediaPlaybackAlbumArt(thumbnailResource: ExternalMusicAlbumArtResource(file: .standalone(media: file), title: label.documentTitle ?? "", performer: label.documentArtist ?? "", isThumbnail: true), fullSizeResource: ExternalMusicAlbumArtResource(file: .standalone(media: file), title: label.documentTitle ?? "", performer: label.documentArtist ?? "", isThumbnail: false))
                             }
                             
-                            return SharedMediaPlaybackDisplayData.music(title: updatedTitle, performer: updatedPerformer, albumArt: albumArt, long: CGFloat(duration) > 10.0 * 60.0, caption: nil)
+                            return SharedMediaPlaybackDisplayData.music(title: label.title, performer: label.artist, albumArt: albumArt, long: CGFloat(duration) > 10.0 * 60.0, caption: nil)
                         }
                     case let .Video(_, _, flags, _, _, _):
                         if flags.contains(.instantRoundVideo) {
@@ -127,10 +122,11 @@ final class InstantPageMediaPlaylistItem: SharedMediaPlaylistItem {
                 }
             }
             
-            return SharedMediaPlaybackDisplayData.music(title: file.fileName ?? "", performer: "", albumArt: nil, long: false, caption: nil)
+            let label = file.jerkgramMusicMetadata
+            return SharedMediaPlaybackDisplayData.music(title: label.title, performer: label.artist, albumArt: nil, long: false, caption: nil)
         }
         return nil
-    }
+    }()
 }
 
 public enum InstantPageMediaPlaylistId: Equatable, SharedMediaPlaylistId, InstantPagePlaylistIdProviding {

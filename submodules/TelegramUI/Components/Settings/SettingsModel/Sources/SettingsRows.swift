@@ -158,7 +158,7 @@ public struct SettingsFacts: Equatable {
     public var premiumDisabled: Bool = false
     /// `context.isPremium`: the payment rows' Premium test.
     public var contextIsPremium: Bool = false
-    /// The stars balance's whole stars (nil without a stars state) and whether the balance is above zero.
+    /// Displayed whole Stars (nil without an account state) and positivity including nanos.
     public var starsValue: Int64?
     public var starsIsPositive: Bool = false
     /// The TON balance's value (nil without a TON state).

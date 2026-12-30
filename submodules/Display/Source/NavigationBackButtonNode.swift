@@ -4,7 +4,7 @@ import AppBundle
 
 public class NavigationBackButtonNode: ASControlNode {
     private func fontForCurrentState() -> UIFont {
-        return UIFont.systemFont(ofSize: 17.0)
+        return Font.regular(17.0)
     }
     
     private func attributesForCurrentState() -> [NSAttributedString.Key : AnyObject] {

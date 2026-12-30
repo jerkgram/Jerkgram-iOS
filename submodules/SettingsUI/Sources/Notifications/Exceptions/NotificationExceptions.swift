@@ -21,6 +21,32 @@ public class NotificationExceptionsController: ViewController {
     }
     
     private var presentationData: PresentationData
+    private var settingsNode: JerkgramSettingsNodeSurface?
+
+    public override var jerkgramSettingsSurface: JerkgramSettingsSurface? {
+        if let settingsNode { return settingsNode }
+        let surface = JerkgramSettingsNodeSurface(container: { [weak self] in
+            guard let self, self.isNodeLoaded else { return nil }
+            return self.controllerNode.view
+        }, updateContent: { [weak self] in
+            guard let self, let settingsNode = self.settingsNode else { return }
+            self.presentationData = settingsNode.reproject(self.presentationData)
+            if self.isNodeLoaded { self.updateThemeAndStrings() }
+        })
+        self.settingsNode = surface
+        return surface
+    }
+
+    public override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        self.settingsNode?.willAppear()
+    }
+
+    public override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        self.settingsNode?.didDisappear()
+    }
+
     private var presentationDataDisposable: Disposable?
     
     private var removeAllItem: UIBarButtonItem!
@@ -62,14 +88,13 @@ public class NotificationExceptionsController: ViewController {
             }
         }
         
-        self.presentationDataDisposable = (combineLatest(context.sharedContext.presentationData, self.jerkgramSettingsStyleRevision.get())
-        |> map { value, _ in value }
+        self.presentationDataDisposable = (context.sharedContext.presentationData
         |> deliverOnMainQueue).start(next: { [weak self] presentationData in
             if let strongSelf = self {
-                let presentationData = presentationData.withUpdated(theme: presentationData.theme.jerkgramSettingsSurfaceTheme(enabled: strongSelf.jerkgramSettingsSurfaceActive))
                 let previousTheme = strongSelf.presentationData.theme
                 let previousStrings = strongSelf.presentationData.strings
                 
+                let presentationData = strongSelf.settingsNode?.received(presentationData) ?? presentationData
                 strongSelf.presentationData = presentationData
                 
                 if previousTheme !== presentationData.theme || previousStrings !== presentationData.strings {

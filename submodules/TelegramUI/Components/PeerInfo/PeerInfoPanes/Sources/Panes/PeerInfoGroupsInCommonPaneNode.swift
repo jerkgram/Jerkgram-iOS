@@ -118,8 +118,8 @@ public final class PeerInfoGroupsInCommonPaneNode: ASDisplayNode, PeerInfoPaneNo
     
     public weak var parentController: ViewController?
 
-    private var ghostBaseGlassEnabled: Bool
-    private var jerkgramVisualRevision: UInt64 = 0
+    private var jerkgramGlassEnabled: Bool
+    private var jerkgramAllowsBlur = false
     private let listBackgroundView: UIImageView
     /// v2's coloured profile: the island showing the profile's card colours (a portal), over `listBackgroundView`.
     private let islandView = PeerInfoIslandView(cornerRadius: 26.0)
@@ -178,8 +178,8 @@ public final class PeerInfoGroupsInCommonPaneNode: ASDisplayNode, PeerInfoPaneNo
         
     private var disposable: Disposable?
     
-    public init(context: AccountContext, peerId: EnginePeer.Id, chatControllerInteraction: ChatControllerInteraction, openPeerContextAction: @escaping (Bool, EnginePeer, ASDisplayNode, ContextGesture?) -> Void, groupsInCommonContext: GroupsInCommonContext, ghostBaseGlassEnabled: Bool = false) {
-        self.ghostBaseGlassEnabled = ghostBaseGlassEnabled
+    public init(context: AccountContext, peerId: EnginePeer.Id, chatControllerInteraction: ChatControllerInteraction, openPeerContextAction: @escaping (Bool, EnginePeer, ASDisplayNode, ContextGesture?) -> Void, groupsInCommonContext: GroupsInCommonContext, jerkgramGlassEnabled: Bool = false) {
+        self.jerkgramGlassEnabled = jerkgramGlassEnabled
         self.context = context
         self.peerId = peerId
         self.chatControllerInteraction = chatControllerInteraction
@@ -315,10 +315,10 @@ public final class PeerInfoGroupsInCommonPaneNode: ASDisplayNode, PeerInfoPaneNo
         return true
     }
     
-    public func updateJerkgramVisualState(glassEnabled: Bool, revision: UInt64) {
-        guard self.ghostBaseGlassEnabled != glassEnabled || self.jerkgramVisualRevision != revision else { return }
-        self.ghostBaseGlassEnabled = glassEnabled
-        self.jerkgramVisualRevision = revision
+    public func updateJerkgramVisualState(glassEnabled: Bool, allowsBlur: Bool) {
+        guard self.jerkgramGlassEnabled != glassEnabled || self.jerkgramAllowsBlur != allowsBlur else { return }
+        self.jerkgramGlassEnabled = glassEnabled
+        self.jerkgramAllowsBlur = allowsBlur
     }
 
     public func update(size: CGSize, topInset: CGFloat, sideInset: CGFloat, bottomInset: CGFloat, deviceMetrics: DeviceMetrics, visibleHeight: CGFloat, isScrollingLockedAtTop: Bool, expandProgress: CGFloat, navigationHeight: CGFloat, presentationData: PresentationData, synchronous: Bool, transition: ContainedViewLayoutTransition) {
@@ -349,9 +349,9 @@ public final class PeerInfoGroupsInCommonPaneNode: ASDisplayNode, PeerInfoPaneNo
             self.listMaskView.tintColor = maskColor
         }
 
-        self.islandView.isHidden = self.ghostBaseGlassEnabled
-        self.listMaskView.isHidden = self.ghostBaseGlassEnabled
-        self.listBackgroundView.alpha = self.ghostBaseGlassEnabled ? (presentationData.theme.overallDarkAppearance ? 0.44 : 0.58) : 1.0
+        self.islandView.isHidden = self.jerkgramGlassEnabled
+        self.listMaskView.isHidden = self.jerkgramGlassEnabled
+        self.listBackgroundView.alpha = self.jerkgramGlassEnabled ? (presentationData.theme.overallDarkAppearance ? 0.44 : 0.58) : 1.0
 
         if isFirstLayout || themeUpdated || sideInsetUpdated, let state = self.state {
             if themeUpdated, self.animatesThemeChanges, transition.isAnimated {

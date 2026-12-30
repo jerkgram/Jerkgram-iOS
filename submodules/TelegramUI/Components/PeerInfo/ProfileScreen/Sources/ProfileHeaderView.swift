@@ -1,6 +1,4 @@
 import Foundation
-import AVFoundation
-import SwiftSignalKit
 import UIKit
 import Display
 import ComponentFlow
@@ -18,11 +16,6 @@ import AppBundle
 import TelegramStringFormatting
 import ImageBlur
 import PeerInfoPaneNode
-
-private final class ProfileAvatarVideoView: UIView {
-    override class var layerClass: AnyClass { return AVSampleBufferDisplayLayer.self }
-    var videoLayer: AVSampleBufferDisplayLayer { return self.layer as! AVSampleBufferDisplayLayer }
-}
 
 final class ProfileHeaderView: UIView {
     struct Colors: Equatable {
@@ -55,37 +48,6 @@ final class ProfileHeaderView: UIView {
     /// The avatar as the chat's expansion lends it: framed to the circle on screen, the 120 pt avatar inside scaled to
     /// it (slice 2a's suction), so its bounds are always its on-screen size.
     let avatarContainer = ContextControllerSourceView()
-    private var avatarVideoView: ProfileAvatarVideoView?
-    private weak var avatarVideoSource: UniversalVideoNode?
-    private var avatarVideoOutput: Disposable?
-
-    deinit {
-        self.avatarVideoOutput?.dispose()
-    }
-
-    func updateAvatarVideoSource(_ source: UniversalVideoNode?) {
-        guard self.avatarVideoSource !== source
-            || (source != nil && self.avatarVideoView == nil)
-            || (source == nil && self.avatarVideoView != nil) else { return }
-        self.avatarVideoView?.removeFromSuperview()
-        self.avatarVideoView = nil
-        self.avatarVideoOutput?.dispose()
-        self.avatarVideoOutput = nil
-        self.avatarVideoSource = source
-        if let source, let avatarView = self.avatar.view {
-            // Renderer removal can finish after a different source starts attaching.
-            let videoView = ProfileAvatarVideoView(frame: avatarView.bounds)
-            videoView.videoLayer.videoGravity = .resizeAspectFill
-            videoView.isUserInteractionEnabled = false
-            videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            videoView.clipsToBounds = true
-            videoView.frame = avatarView.bounds
-            videoView.layer.cornerRadius = min(videoView.bounds.width, videoView.bounds.height) / 2.0
-            avatarView.addSubview(videoView)
-            self.avatarVideoView = videoView
-            self.avatarVideoOutput = source.registerSecondaryVideoLayer(videoView.videoLayer)
-        }
-    }
     /// The avatar's beat (slice 8c, `Club.swift:75-104`): a scale about its centre over everything inside it (the photo,
     /// the upload, the story ring), as a sublayer transform, which neither the layout nor the scroll writes.
     func setAvatarBeat(_ scale: CGFloat) {
@@ -167,8 +129,18 @@ final class ProfileHeaderView: UIView {
     var hidesAvatarForStories = false
     /// The peer's story ring (slice 2c): `AvatarStoryIndicatorComponent` inside the avatar's square, the photo shrunk
     /// inside it (`ProfileStoryRingMetrics`, `AvatarNode`'s geometry). It rides the avatar's per-tick transform.
+    // A sibling of the complete avatar subtree. Its ring may be recreated
+    // independently when read state, upload progress or story counts change.
+    weak var decorationOverlay: UIView? {
+        didSet {
+            if let overlay = decorationOverlay {
+                self.insertSubview(overlay, aboveSubview: self.avatarContainer)
+            }
+        }
+    }
+
     private var storyRingView: ComponentView<Empty>?
-    private var storyRingScale: CGFloat = 1.0
+    private(set) var storyRingScale: CGFloat = 1.0
     /// How much of the island's suction shows (`profileSuctionVisibility`): less while the photo closes over the avatar.
     var suctionVisibility: CGFloat = 1.0
     /// The circle the suction draws instead of the round avatar's, on screen: the photo's while it closes on a scrolled
@@ -1191,6 +1163,9 @@ final class ProfileHeaderView: UIView {
             if view.superview == nil {
                 // Above the avatar and its soft copy.
                 self.avatarContainer.addSubview(view)
+                if let overlay = self.decorationOverlay, overlay.superview === self {
+                    self.insertSubview(overlay, aboveSubview: self.avatarContainer)
+                }
             }
             view.bounds = CGRect(origin: CGPoint(), size: CGSize(width: side, height: side))
         }

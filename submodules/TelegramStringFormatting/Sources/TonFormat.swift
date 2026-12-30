@@ -124,6 +124,19 @@ public func formatStarsAmountText(_ amount: StarsAmount, dateTimeFormat: Present
     return balanceText
 }
 
+/// Scoped display overrides can use the full Int64 and nine decimal places.
+/// Preserve Telegram's existing labels for all native balances and prices.
+public func formatStarsAmountText(_ amount: StarsAmount, dateTimeFormat: PresentationDateTimeFormat, exact: Bool) -> String {
+    guard exact else { return formatStarsAmountText(amount, dateTimeFormat: dateTimeFormat) }
+    var whole = presentationStringsFormattedNumber(amount.value, dateTimeFormat.groupingSeparator)
+    if amount.value == 0 && amount.nanos < 0 { whole = "-" + whole }
+    guard amount.nanos != 0 else { return whole }
+    let digits = String(amount.nanos.magnitude)
+    var fraction = String(repeating: "0", count: max(0, 9 - digits.count)) + digits
+    while fraction.last == "0" { fraction.removeLast() }
+    return whole + dateTimeFormat.decimalSeparator + fraction
+}
+
 public func formatCurrencyAmountText(_ amount: CurrencyAmount, dateTimeFormat: PresentationDateTimeFormat, showPlus: Bool = false, maxDecimalPositions: Int? = 2) -> String {
     switch amount.currency {
     case .stars:

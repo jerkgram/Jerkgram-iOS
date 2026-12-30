@@ -19,48 +19,176 @@ import GlassControls
 import PhotoResources
 import InstantPageUI
 
-// The list uses its own PresentationData stream, independent of the player's
-// chrome. In particular, ListMessageFileItemNode draws a modal block fill for
-// reorderable rows even when displayBackground is false. Give only this list a
-// clear row palette; the one shared material behind it remains the surface owner.
+// Main-queue presentation shared by the current list and its order-change replacement.
+// Reorderable file rows have their own block fill, so projecting only the sheet is insufficient.
 private final class ProfilePlaylistPresentation {
-    private let enabled: ValuePromise<Bool>
-    private let lock = NSLock()
-    private weak var baseTheme: PresentationTheme?
-    private var projectedTheme: PresentationTheme?
+    private let rows = ValuePromise<PresentationData>()
+    private var current: PresentationData
+    private var lastInput: PresentationData?
 
-    init(enabled: Bool) {
-        self.enabled = ValuePromise(enabled, ignoreRepeated: true)
+    private final class ListSurface {
+        weak var node: ASDisplayNode?
+        let background: UIColor?
+        let opaque: Bool
+
+        init(_ node: ASDisplayNode) {
+            self.node = node
+            self.background = node.backgroundColor
+            self.opaque = node.isOpaque
+        }
+
+        func apply(_ enabled: Bool) {
+            self.node?.backgroundColor = enabled ? UIColor.clear : self.background
+            self.node?.isOpaque = enabled ? false : self.opaque
+        }
     }
 
-    func setEnabled(_ enabled: Bool) {
-        self.enabled.set(enabled)
+    private var surfaces: [ListSurface] = []
+
+    func register(_ node: ASDisplayNode) {
+        self.surfaces.removeAll { $0.node == nil }
+        let surface = ListSurface(node)
+        self.surfaces.append(surface)
+        if self.enabled { surface.apply(true) }
+    }
+    private(set) var enabled: Bool
+    private(set) var material: UIVisualEffectView?
+    private var materialIsDark: Bool?
+    var preferenceDisposable: Disposable?
+    private var transparencyObserver: NSObjectProtocol?
+    private var powerObserver: NSObjectProtocol?
+    private var foregroundDisposable: Disposable?
+    private var inForeground = false
+
+    // The projected rows are independent of blur. Do not republish a theme,
+    // rebind the playlist or relayout the sheet on a power transition.
+    func observeAppearance(context: AccountContext, enabled: Bool, refresh: @escaping () -> Void) {
+        if enabled, self.transparencyObserver == nil {
+            self.transparencyObserver = NotificationCenter.default.addObserver(forName: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil, queue: .main) { _ in
+                refresh()
+            }
+        } else if !enabled, let observer = self.transparencyObserver {
+            NotificationCenter.default.removeObserver(observer)
+            self.transparencyObserver = nil
+        }
+        let visible = enabled && !UIAccessibility.isReduceTransparencyEnabled
+        if visible, self.powerObserver == nil {
+            self.powerObserver = NotificationCenter.default.addObserver(forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+                self?.refreshEffect()
+            }
+            self.foregroundDisposable = (context.sharedContext.applicationBindings.applicationInForeground
+            |> distinctUntilChanged
+            |> deliverOnMainQueue).startStrict(next: { [weak self] foreground in
+                self?.inForeground = foreground
+                self?.refreshEffect()
+            })
+        } else if !visible {
+            self.stopEffects()
+        }
     }
 
-    private func project(_ data: PresentationData, enabled: Bool) -> PresentationData {
-        guard enabled else { return data }
-        self.lock.lock()
-        defer { self.lock.unlock() }
+    private func stopEffects() {
+        self.foregroundDisposable?.dispose()
+        self.foregroundDisposable = nil
+        self.inForeground = false
+        if let observer = self.powerObserver {
+            NotificationCenter.default.removeObserver(observer)
+            self.powerObserver = nil
+        }
+    }
+
+    init(data: PresentationData, enabled: Bool) {
+        self.current = data
+        self.enabled = enabled
+        self.update(data: data, enabled: enabled)
+    }
+
+    deinit {
+        self.stopEffects()
+        self.preferenceDisposable?.dispose()
+        if let transparencyObserver = self.transparencyObserver {
+            NotificationCenter.default.removeObserver(transparencyObserver)
+        }
+    }
+
+    var presentation: (initial: PresentationData, signal: Signal<PresentationData, NoError>) {
+        return (self.current, self.rows.get())
+    }
+
+    func update(data: PresentationData, enabled: Bool) {
+        let changedMode = self.enabled != enabled
+        // PresentationData.== omits both name orders. Keep those live too.
+        if !changedMode, let last = self.lastInput,
+           last === data || (last == data && last.nameDisplayOrder == data.nameDisplayOrder && last.nameSortOrder == data.nameSortOrder) {
+            return
+        }
         let theme = data.theme
-        if self.baseTheme === theme, let projectedTheme = self.projectedTheme {
-            return data.withUpdated(theme: projectedTheme)
+        if changedMode {
+            self.enabled = enabled
+            for surface in self.surfaces { surface.apply(enabled) }
         }
-        let list = theme.list.withUpdated(itemBlocksBackgroundColor: .clear, itemModalBlocksBackgroundColor: .clear)
-        let projected = PresentationTheme(name: theme.name, index: theme.index, referenceTheme: theme.referenceTheme, overallDarkAppearance: theme.overallDarkAppearance, intro: theme.intro, passcode: theme.passcode, rootController: theme.rootController, list: list, chatList: theme.chatList, chat: theme.chat, actionSheet: theme.actionSheet, contextMenu: theme.contextMenu, inAppNotification: theme.inAppNotification, chart: theme.chart, preview: theme.preview)
-        projected.forceSync = theme.forceSync
-        projected.starGift = theme.starGift
-        self.baseTheme = theme
-        self.projectedTheme = projected
-        return data.withUpdated(theme: projected)
+        if !enabled {
+            self.current = data
+        } else if !changedMode && self.lastInput?.theme === theme {
+            self.current = data.withUpdated(theme: self.current.theme)
+        } else {
+            let list = theme.list.withUpdated(itemBlocksBackgroundColor: .clear, itemModalBlocksBackgroundColor: .clear)
+            let projected = PresentationTheme(
+                name: theme.name, index: theme.index, referenceTheme: theme.referenceTheme,
+                overallDarkAppearance: theme.overallDarkAppearance, intro: theme.intro, passcode: theme.passcode,
+                rootController: theme.rootController, list: list, chatList: theme.chatList, chat: theme.chat,
+                actionSheet: theme.actionSheet, contextMenu: theme.contextMenu, inAppNotification: theme.inAppNotification,
+                chart: theme.chart, preview: theme.preview
+            )
+            projected.forceSync = theme.forceSync
+            projected.starGift = theme.starGift
+            self.current = data.withUpdated(theme: projected)
+        }
+        self.lastInput = data
+        self.rows.set(self.current)
     }
 
-    func data(context: AccountContext, enabled: Bool) -> (initial: PresentationData, signal: Signal<PresentationData, NoError>) {
-        let initial = self.project(context.sharedContext.currentPresentationData.with { $0 }, enabled: enabled)
-        let signal = combineLatest(context.sharedContext.presentationData, self.enabled.get())
-        |> map { [self] data, enabled in
-            return self.project(data, enabled: enabled)
+    func updateMaterial(in container: UIView, frame: CGRect) {
+        guard self.enabled else {
+            self.material?.removeFromSuperview()
+            self.material = nil
+            self.materialIsDark = nil
+            return
         }
-        return (initial, signal)
+
+        let view: UIVisualEffectView
+        if let material = self.material {
+            view = material
+        } else {
+            view = UIVisualEffectView(effect: nil)
+            view.isUserInteractionEnabled = false
+            view.clipsToBounds = true
+            view.layer.cornerRadius = 38.0
+            view.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+            view.layer.borderWidth = UIScreenPixel
+            view.frame = frame
+            container.insertSubview(view, at: 0)
+            self.material = view
+        }
+        self.refreshEffect()
+    }
+
+    private func refreshEffect() {
+        guard let view = self.material else { return }
+        guard let theme = self.lastInput?.theme else { return }
+        let dark = theme.overallDarkAppearance
+        if self.inForeground && !ProcessInfo.processInfo.isLowPowerModeEnabled {
+            if self.materialIsDark != dark {
+                self.materialIsDark = dark
+                view.effect = UIBlurEffect(style: dark ? .systemUltraThinMaterialDark : .systemUltraThinMaterialLight)
+            }
+            view.contentView.backgroundColor = theme.list.itemBlocksBackgroundColor.withAlphaComponent(dark ? 0.20 : 0.26)
+        } else {
+            self.materialIsDark = nil
+            view.effect = nil
+            view.contentView.backgroundColor = theme.list.itemModalBlocksBackgroundColor
+        }
+        view.layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.10 : 0.16).cgColor
     }
 }
 
@@ -78,10 +206,8 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
     private let requestSearchByArtist: (String) -> Void
     private let requestAdd: () -> Void
     private let playlistLocation: SharedMediaPlaylistLocation?
+    private let profilePlaylist: ProfilePlaylistPresentation?
     private let isGlobalSearch: Bool
-    private let presentsProfilePlaylist: Bool
-    private let profilePlaylistPresentation: ProfilePlaylistPresentation
-    private var playlistStyleObserver: NSObjectProtocol?
     
     private let controllerInteraction: ChatControllerInteraction
     
@@ -155,10 +281,11 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         self.requestSearchByArtist = requestSearchByArtist
         self.requestAdd = requestAdd
         self.playlistLocation = playlistLocation
-        self.presentsProfilePlaylist = presentsProfilePlaylist
-        let profileGlass = presentsProfilePlaylist && GhostBaseGlassStyle.isEnabled && GhostBaseGlassStyle.allowsTransparentSurfaces
-        let playlistPresentation = ProfilePlaylistPresentation(enabled: profileGlass)
-        self.profilePlaylistPresentation = playlistPresentation
+        if presentsProfilePlaylist {
+            self.profilePlaylist = ProfilePlaylistPresentation(data: self.presentationData, enabled: context.jerkgramGlass.current && !UIAccessibility.isReduceTransparencyEnabled)
+        } else {
+            self.profilePlaylist = nil
+        }
         self.getParentController = getParentController
         
         if let playlistLocation = playlistLocation as? PeerMessagesPlaylistLocation, case let .custom(messages, canReorder, at, loadMore, _) = playlistLocation.effectiveLocation(context: context) {
@@ -349,7 +476,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         }, automaticMediaDownloadSettings: MediaAutoDownloadSettings.defaultSettings, pollActionState: ChatInterfacePollActionState(), stickerSettings: ChatInterfaceStickerSettings(), presentationContext: ChatPresentationContext(context: context, backgroundNode: nil))
         
         self.dimNode = ASDisplayNode()
-        self.dimNode.backgroundColor = UIColor(white: 0.0, alpha: 0.18)
+        self.dimNode.backgroundColor = UIColor(white: 0.0, alpha: 0.5)
         
         self.containerContainingNode = ASDisplayNode()
         self.containerContainingNode.clipsToBounds = true
@@ -364,16 +491,16 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         
         self.historyBackgroundContentNode = ASDisplayNode()
         self.historyBackgroundContentNode.isLayerBacked = true
-        self.historyBackgroundContentNode.backgroundColor = self.presentationData.theme.list.itemModalBlocksBackgroundColor.withAlphaComponent(0.94)
+        self.historyBackgroundContentNode.backgroundColor = self.presentationData.theme.list.itemModalBlocksBackgroundColor
         
         self.historyBackgroundNode.addSubnode(self.historyBackgroundContentNode)
         
         self.historyFrameNode = SparseNode()
         self.historyFrameLeftOverlayNode = ASDisplayNode()
-        self.historyFrameLeftOverlayNode.backgroundColor = self.presentationData.theme.list.modalBlocksBackgroundColor.withAlphaComponent(0.94)
+        self.historyFrameLeftOverlayNode.backgroundColor = self.presentationData.theme.list.modalBlocksBackgroundColor
         
         self.historyFrameRightOverlayNode = ASDisplayNode()
-        self.historyFrameRightOverlayNode.backgroundColor = self.presentationData.theme.list.modalBlocksBackgroundColor.withAlphaComponent(0.94)
+        self.historyFrameRightOverlayNode.backgroundColor = self.presentationData.theme.list.modalBlocksBackgroundColor
         
         self.historyFrameTopOverlayClipNode = ASDisplayNode()
         self.historyFrameTopOverlayClipNode.clipsToBounds = true
@@ -381,7 +508,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         self.historyFrameTopOverlayNode = ASDisplayNode()
         self.historyFrameTopOverlayNode.cornerRadius = 38.0
         self.historyFrameTopOverlayNode.clipsToBounds = true
-        self.historyFrameTopOverlayNode.backgroundColor = self.presentationData.theme.list.modalBlocksBackgroundColor.withAlphaComponent(0.94)
+        self.historyFrameTopOverlayNode.backgroundColor = self.presentationData.theme.list.modalBlocksBackgroundColor
         self.historyFrameTopOverlayNode.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
         
         self.historyFrameTopMaskNode = ASImageNode()
@@ -402,7 +529,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         let chatLocationContextHolder = Atomic<ChatLocationContextHolder?>(value: nil)
         self.historyNode = ChatHistoryListNodeImpl(
             context: context,
-            updatedPresentationData: playlistPresentation.data(context: context, enabled: profileGlass),
+            updatedPresentationData: self.profilePlaylist?.presentation ?? (context.sharedContext.currentPresentationData.with({ $0 }), context.sharedContext.presentationData),
             systemStyle: .glass,
             chatLocation: chatLocation,
             chatLocationContextHolder: chatLocationContextHolder,
@@ -418,10 +545,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
             }
         )
         self.historyNode.clipsToBounds = true
-        if presentsProfilePlaylist {
-            self.historyNode.backgroundColor = .clear
-            self.historyNode.isOpaque = false
-        }
+        self.profilePlaylist?.register(self.historyNode)
         
         self.collapseNode = HighlightableButtonNode()
         self.collapseNode.displaysAsynchronously = false
@@ -601,11 +725,18 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
             self.openMessageContextMenu(message: message, node: node, frame: rect, gesture: gesture as? ContextGesture)
         }
         
-        self.presentationDataDisposable = context.sharedContext.presentationData.startStrict(next: { [weak self] presentationData in
-            if let strongSelf = self {
-                if strongSelf.presentationData.theme !== presentationData.theme || strongSelf.presentationData.strings !== presentationData.strings {
-                    strongSelf.updatePresentationData(presentationData)
-                }
+        self.presentationDataDisposable = (context.sharedContext.presentationData
+        |> deliverOnMainQueue).startStrict(next: { [weak self] presentationData in
+            guard let self else {
+                return
+            }
+            if let profilePlaylist = self.profilePlaylist {
+                profilePlaylist.update(data: presentationData, enabled: profilePlaylist.enabled)
+            }
+            if self.presentationData.theme !== presentationData.theme || self.presentationData.strings !== presentationData.strings {
+                self.updatePresentationData(presentationData)
+            } else {
+                self.presentationData = presentationData
             }
         })
         
@@ -677,9 +808,6 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
     }
     
     deinit {
-        if let playlistStyleObserver = self.playlistStyleObserver {
-            NotificationCenter.default.removeObserver(playlistStyleObserver)
-        }
         self.presentationDataDisposable?.dispose()
         self.replacementHistoryNodeReadyDisposable.dispose()
         self.dataDisposable?.dispose()
@@ -689,16 +817,12 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
     override func didLoad() {
         super.didLoad()
 
-        if self.presentsProfilePlaylist {
-            self.controlsNode.installGlassMaterial(in: self.contentNode.view)
-            self.playlistStyleObserver = NotificationCenter.default.addObserver(forName: GhostBaseGlassStyle.settingsStyleDidChange, object: nil, queue: .main) { [weak self] _ in
-                guard let self else { return }
-                self.updatePlaylistSurfaces()
-                if let layout = self.validLayout {
-                    self.containerLayoutUpdated(layout, transition: .immediate)
-                }
-            }
+        if let profilePlaylist = self.profilePlaylist {
             self.updatePlaylistSurfaces()
+            profilePlaylist.preferenceDisposable = (self.context.jerkgramGlass.changes
+            |> deliverOnMainQueue).startStrict(next: { [weak self] enabled in
+                self?.updateProfileMaterial(enabled: enabled)
+            })
         }
         
         self.dimNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.dimTapGesture(_:))))
@@ -813,9 +937,40 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
     }
 
     
+    private func updateProfileMaterial(enabled: Bool) {
+        guard let profilePlaylist = self.profilePlaylist else { return }
+        profilePlaylist.observeAppearance(context: self.context, enabled: enabled) { [weak self] in
+            guard let self else { return }
+            self.updateProfileMaterial(enabled: self.context.jerkgramGlass.current)
+        }
+        let visible = enabled && !UIAccessibility.isReduceTransparencyEnabled
+        guard profilePlaylist.enabled != visible else {
+            return
+        }
+        profilePlaylist.update(data: self.presentationData, enabled: visible)
+        self.updatePlaylistSurfaces()
+    }
+
+    private func updatePlaylistSurfaces() {
+        let glass = self.profilePlaylist?.enabled == true
+        if let profilePlaylist = self.profilePlaylist, self.isNodeLoaded {
+            let frame = self.historyFrameNode.frame
+            profilePlaylist.updateMaterial(in: self.contentNode.view, frame: CGRect(x: 0.0, y: frame.minY, width: frame.width, height: max(0.0, frame.height - frame.minY)))
+            self.controlsNode.setPlaylistMaterialVisible(glass)
+            self.dimNode.backgroundColor = glass ? .clear : UIColor(white: 0.0, alpha: 0.5)
+            self.historyFrameTopMaskNode.isHidden = glass || self.controlsNode.hasPlainBackground
+        }
+        let list = self.presentationData.theme.list
+        let hasMessages = self.hasAnyHistoryMessages == true
+        self.historyBackgroundContentNode.backgroundColor = glass ? .clear : (hasMessages ? list.itemModalBlocksBackgroundColor : list.modalPlainBackgroundColor)
+        let frameColor: UIColor = glass ? .clear : (hasMessages ? list.modalBlocksBackgroundColor : list.modalPlainBackgroundColor)
+        self.historyFrameLeftOverlayNode.backgroundColor = frameColor
+        self.historyFrameRightOverlayNode.backgroundColor = frameColor
+        self.historyFrameTopOverlayNode.backgroundColor = frameColor
+    }
+
     func updatePresentationData(_ presentationData: PresentationData) {
         self.presentationData = presentationData
-        
         self.updatePlaylistSurfaces()
         self.historyFrameTopMaskNode.image = generateCornersImage(theme: self.presentationData.theme)
         
@@ -825,24 +980,6 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         self.controlsNode.updatePresentationData(self.presentationData)
     }
     
-    private var usesProfilePlaylistGlass: Bool {
-        return self.presentsProfilePlaylist && GhostBaseGlassStyle.isEnabled && GhostBaseGlassStyle.allowsTransparentSurfaces
-    }
-
-    private func updatePlaylistSurfaces() {
-        let glass = self.usesProfilePlaylistGlass
-        self.profilePlaylistPresentation.setEnabled(glass)
-        self.controlsNode.ghostBaseGlassBackgroundEnabled = glass
-        self.dimNode.backgroundColor = glass ? .clear : UIColor(white: 0.0, alpha: 0.18)
-        let list = self.presentationData.theme.list
-        let hasMessages = self.hasAnyHistoryMessages == true
-        self.historyBackgroundContentNode.backgroundColor = glass ? .clear : (hasMessages ? list.itemModalBlocksBackgroundColor : list.modalPlainBackgroundColor).withAlphaComponent(0.94)
-        let frameColor: UIColor = glass ? .clear : (hasMessages ? list.modalBlocksBackgroundColor : list.modalPlainBackgroundColor).withAlphaComponent(0.94)
-        self.historyFrameLeftOverlayNode.backgroundColor = frameColor
-        self.historyFrameRightOverlayNode.backgroundColor = frameColor
-        self.historyFrameTopOverlayNode.backgroundColor = frameColor
-    }
-
     private func dismissAllTooltips() {
         guard let controller = self.getParentController() else {
             return
@@ -1382,15 +1519,9 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         if let image = self.historyFrameTopMaskNode.image {
             self.historyFrameTopMaskNode.frame = CGRect(origin: CGPoint(x: listSideMargins.left, y: topOverlayFrame.maxY - 1.0), size: CGSize(width: layout.size.width - listSideMargins.left - listSideMargins.right, height: image.size.height))
         }
-        if self.controlsNode.ghostBaseGlassBackgroundEnabled != self.usesProfilePlaylistGlass {
-            self.updatePlaylistSurfaces()
-        }
-        let profileGlass = self.controlsNode.ghostBaseGlassBackgroundEnabled
-        self.historyFrameTopMaskNode.isHidden = profileGlass || self.controlsNode.hasPlainBackground
-        if profileGlass {
-            let frame = CGRect(x: 0.0, y: backgroundOffset, width: layout.size.width,
-                               height: max(0.0, layout.size.height - backgroundOffset))
-            self.controlsNode.updateGlassMaterialFrame(frame, cornerRadius: 38.0, transition: transition)
+        self.historyFrameTopMaskNode.isHidden = self.profilePlaylist?.enabled == true || self.controlsNode.hasPlainBackground
+        if let material = self.profilePlaylist?.material {
+            transition.updateFrame(view: material, frame: CGRect(x: 0.0, y: backgroundOffset, width: layout.size.width, height: max(0.0, layout.size.height - backgroundOffset)))
         }
         
         let previousBackgroundFrame = self.historyBackgroundNode.frame
@@ -1404,7 +1535,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         }
         
         if self.hasAnyHistoryMessages != previousHasAnyHistoryMessages {
-            self.updatePresentationData(self.presentationData)
+            self.updatePlaylistSurfaces()
         }
     }
     
@@ -1422,7 +1553,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         let chatLocationContextHolder = Atomic<ChatLocationContextHolder?>(value: nil)
         let historyNode = ChatHistoryListNodeImpl(
             context: self.context,
-            updatedPresentationData: self.profilePlaylistPresentation.data(context: self.context, enabled: self.usesProfilePlaylistGlass),
+            updatedPresentationData: self.profilePlaylist?.presentation ?? (self.context.sharedContext.currentPresentationData.with({ $0 }), self.context.sharedContext.presentationData),
             systemStyle: .glass,
             chatLocation: self.chatLocation,
             chatLocationContextHolder: chatLocationContextHolder,
@@ -1438,10 +1569,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
             }
         )
         historyNode.clipsToBounds = true
-        if self.presentsProfilePlaylist {
-            historyNode.backgroundColor = .clear
-            historyNode.isOpaque = false
-        }
+        self.profilePlaylist?.register(historyNode)
         historyNode.preloadPages = true
         historyNode.stackFromBottom = true
         historyNode.areContentAnimationsEnabled = true
@@ -1655,11 +1783,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
                                             self.saveMediaDisposable = disposable
                                         }
                                         disposable.set(
-                                            saveMediaToFiles(context: context, fileReference: fileReference, present: { [weak self] c, a in
-                                                if let self, let controller = (self.getParentController() as? OverlayAudioPlayerControllerImpl) {
-                                                    controller.present(c, in: .window(.root), with: a)
-                                                }
-                                            })
+                                            saveMediaToFiles(context: context, fileReference: fileReference, from: self.getParentController() as? OverlayAudioPlayerControllerImpl)
                                         )
                                     }
                                 }))
@@ -1689,11 +1813,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
                             self.saveMediaDisposable = disposable
                         }
                         disposable.set(
-                            saveMediaToFiles(context: context, fileReference: fileReference, present: { [weak self] c, a in
-                                if let self, let controller = (self.getParentController() as? OverlayAudioPlayerControllerImpl) {
-                                    controller.present(c, in: .window(.root), with: a)
-                                }
-                            })
+                            saveMediaToFiles(context: context, fileReference: fileReference, from: self.getParentController() as? OverlayAudioPlayerControllerImpl)
                         )
                     }
                 })))
@@ -1860,7 +1980,7 @@ private func generateCollapseIcon(theme: PresentationTheme) -> UIImage? {
 private func generateCornersImage(theme: PresentationTheme) -> UIImage? {
     return generateImage(CGSize(width: 56.0, height: 56.0), rotatedContext: { (size, context) in
         let bounds = CGRect(origin: CGPoint(), size: size)
-        context.setFillColor(theme.list.modalBlocksBackgroundColor.withAlphaComponent(0.94).cgColor)
+        context.setFillColor(theme.list.modalBlocksBackgroundColor.cgColor)
         context.fill(bounds)
         
         context.setBlendMode(.clear)

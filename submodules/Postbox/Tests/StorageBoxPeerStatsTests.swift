@@ -65,6 +65,34 @@ final class StorageBoxPeerStatsTests: XCTestCase {
 
     // MARK: - Tests
 
+    func testFrozenIDsDoNotSweepLaterDownloadsOrUnrelatedPeer() {
+        let first = self.peer(1)
+        let second = self.peer(2)
+        self.download("A", by: first, message: 1, size: 20)
+        self.download("other", by: second, message: 1, size: 40)
+        XCTAssertEqual(self.peerSize(first), 20)
+        let frozen = [self.itemId("A"), self.itemId("A"), self.itemId("other")]
+        self.download("B", by: first, message: 2, size: 30)
+        let done = self.expectation(description: "frozen")
+        self.storageBox.remove(peerId: first, contentTypes: [], includeIds: frozen, excludeIds: []) { ids in
+            XCTAssertEqual(ids, [self.itemId("A")])
+            done.fulfill()
+        }
+        self.wait(for: [done], timeout: 5)
+        XCTAssertEqual(self.peerSize(first), 30)
+        XCTAssertEqual(self.peerSize(second), 40)
+        self.download("C", by: first, message: 3, size: 50)
+        self.storageBox.add(reference: self.reference(first, message: 4), to: self.itemId("C"), contentType: self.contentType)
+        let category = self.expectation(description: "explicit category")
+        self.storageBox.remove(peerId: first, contentTypes: [self.contentType], includeIds: [], excludeIds: [self.itemId("B")]) { ids in
+            XCTAssertEqual(ids, [self.itemId("C")])
+            category.fulfill()
+        }
+        self.wait(for: [category], timeout: 5)
+        XCTAssertEqual(self.peerSize(first), 30)
+        XCTAssertEqual(self.peerSize(second), 40)
+    }
+
     func testPeerReferencingAnAlreadyStoredItemIsCreditedWithItsSize() {
         let first = self.peer(1)
         let second = self.peer(2)

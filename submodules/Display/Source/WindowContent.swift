@@ -1008,7 +1008,7 @@ public class Window1 {
             let keyboardFrameEnd = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect) ?? CGRect()
             let screenBounds = (notification.object as? UIScreen)?.bounds ?? UIScreen.main.bounds
             let resetsBar = self.hardwareKeyboardBarInputHeight.keyboardWillHide(keyboardFrame: keyboardFrameEnd, screenBounds: screenBounds) && (self.updatingLayout?.layout ?? self.windowLayout).inputHeight != nil
-            keyboardFrameLog("\(notification.name.rawValue) frame=\(keyboardFrameLogDescription(keyboardFrameEnd)) resetsBar=\(resetsBar) responder=\(getFirstResponderAndAccessoryHeight(self.hostView.eventView).0.map { String(describing: type(of: $0)) } ?? "none") \(self.keyboardViewManager?.systemKeyboardStateForLogging() ?? "keyboardHost=none")")
+            keyboardFrameLog("\(notification.name.rawValue) frame=\(keyboardFrameLogDescription(keyboardFrameEnd)) resetsBar=\(resetsBar)")
             if resetsBar {
                 var duration: Double = (notification.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.0
                 if duration > Double.ulpOfOne {

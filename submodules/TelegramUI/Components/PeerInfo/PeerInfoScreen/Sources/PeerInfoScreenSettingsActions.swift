@@ -52,8 +52,6 @@ extension PeerInfoScreenNode {
             }
         }
         switch section {
-        case .ghostbase:
-            push(ghostBaseSettingsController(context: self.context))
         case .avatar:
             self.controller?.openAvatarForEditing()
         case .edit:
@@ -156,6 +154,11 @@ extension PeerInfoScreenNode {
             push(controller)
         case .dataAndStorage:
             push(dataAndStorageController(context: self.context))
+        case let .jerkgram(page):
+            guard let controller = self.controller else { return }
+            page.open(from: controller, context: self.context, configureList: { [weak self] list in
+                self?.configureSettingsBackground(list)
+            }, push: push)
         case .appearance:
             push(themeSettingsController(context: self.context))
         case .language:
@@ -225,57 +228,48 @@ extension PeerInfoScreenNode {
             }
             push(usernameSetupController(context: self.context))
         case .addAccount:
-            self.context.sharedContext.beginNewAuth(
-                testingEnvironment: self.context.account.testingEnvironment
-            )
-        case .logout:
-            if case let .user(user) = self.data?.peer {
-                if user.botInfo != nil {
-                    self.controller?.present(
-                        textAlertController(
-                            context: self.context,
-                            updatedPresentationData: self.controller?.updatedPresentationData,
-                            title: self.presentationData.strings.jerkgram.botLogoutTitle,
-                            text: self.presentationData.strings.jerkgram.botLogoutText,
-                            actions: [
-                                TextAlertAction(
-                                    type: .genericAction,
-                                    title: self.presentationData.strings.Common_Cancel,
-                                    action: {}
-                                ),
-                                TextAlertAction(
-                                    type: .defaultAction,
-                                    title: self.presentationData.strings.jerkgram.botLogoutAction,
-                                    action: { [weak self] in
-                                        guard let self else {
-                                            return
-                                        }
-                                        UserDefaults.standard.removeObject(
-                                            forKey: "jerkgram.BotAccount.\(user.id.toInt64())"
-                                        )
-                                        let _ = logoutFromAccount(
-                                            id: self.context.account.id,
-                                            accountManager: self.context.sharedContext.accountManager,
-                                            alreadyLoggedOutRemotely: true
-                                        ).startStandalone()
-                                    }
-                                )
-                            ]
-                        ),
-                        in: .window(.root)
-                    )
-                } else if let phoneNumber = user.phone {
-                    if let controller = self.controller,
-                       let navigationController = controller.navigationController as? NavigationController {
-                        self.controller?.push(
-                            logoutOptionsController(
-                                context: self.context,
-                                navigationController: navigationController,
-                                canAddAccounts: true,
-                                phoneNumber: phoneNumber
-                            )
-                        )
+            let _ = (activeAccountsAndPeers(context: context)
+            |> take(1)
+            |> deliverOnMainQueue
+            ).startStandalone(next: { [weak self] accountAndPeer, accountsAndPeers in
+                guard let strongSelf = self else {
+                    return
+                }
+                var maximumAvailableAccounts: Int = 3
+                if accountAndPeer?.1.isPremium == true && !strongSelf.context.account.testingEnvironment {
+                    maximumAvailableAccounts = 4
+                }
+                var count: Int = 1
+                for (accountContext, peer, _) in accountsAndPeers {
+                    if !accountContext.account.testingEnvironment {
+                        if peer.isPremium {
+                            maximumAvailableAccounts = 4
+                        }
+                        count += 1
                     }
+                }
+                
+                if count >= maximumAvailableAccounts {
+                    var replaceImpl: ((ViewController) -> Void)?
+                    let controller = PremiumLimitScreen(context: strongSelf.context, subject: .accounts, count: Int32(count), action: {
+                        let controller = PremiumIntroScreen(context: strongSelf.context, source: .accounts)
+                        replaceImpl?(controller)
+                        return true
+                    })
+                    replaceImpl = { [weak controller] c in
+                        controller?.replace(with: c)
+                    }
+                    if let navigationController = strongSelf.context.sharedContext.mainWindow?.viewController as? NavigationController {
+                        navigationController.pushViewController(controller)
+                    }
+                } else {
+                    strongSelf.context.sharedContext.beginNewAuth(testingEnvironment: strongSelf.context.account.testingEnvironment)
+                }
+            })
+        case .logout:
+            if case let .user(user) = self.data?.peer, let phoneNumber = user.phone {
+                if let controller = self.controller, let navigationController = controller.navigationController as? NavigationController {
+                    self.controller?.push(logoutOptionsController(context: self.context, navigationController: navigationController, canAddAccounts: true, phoneNumber: phoneNumber))
                 }
             }
         case .rememberPassword:

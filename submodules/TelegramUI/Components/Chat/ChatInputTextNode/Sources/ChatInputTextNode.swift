@@ -1219,6 +1219,13 @@ public final class ChatInputTextView: ChatInputTextViewImpl, UITextViewDelegate,
     
     public var toggleQuoteCollapse: ((NSRange) -> Void)?
     public var onUpdateLayout: (() -> Void)?
+
+    /// The keyboard can commit provisional text without changing either text or selection.
+    public var resumeTypefaceAfterComposition: (() -> Void)?
+    public override func unmarkText() {
+        super.unmarkText()
+        if self.markedTextRange == nil { self.resumeTypefaceAfterComposition?() }
+    }
         
     private let displayInternal: ChatInputTextInternal
     private let measureInternal: ChatInputTextInternal
@@ -1697,7 +1704,7 @@ public final class ChatInputTextView: ChatInputTextViewImpl, UITextViewDelegate,
             guard lineRect.minY <= proposedRect.midY && proposedRect.midY <= lineRect.maxY else {
                 continue
             }
-            let font = (textStorage.attribute(.font, at: characterIndex, effectiveRange: nil) as? UIFont) ?? (self.typingAttributes[.font] as? UIFont) ?? UIFont.systemFont(ofSize: 17.0)
+            let font = (textStorage.attribute(.font, at: characterIndex, effectiveRange: nil) as? UIFont) ?? (self.typingAttributes[.font] as? UIFont) ?? Font.jerkgram(ofSize: 17.0)
             let baseline = lineRect.minY + layoutManager.location(forGlyphAt: glyphIndex).y
             let lineBottom = min(baseline - font.descender, lineRect.maxY)
             let minY = (lineBottom - (font.ascender - font.descender)).rounded() - 1.0

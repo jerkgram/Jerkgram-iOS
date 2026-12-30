@@ -155,19 +155,17 @@ private func sessionIconBackgroundImage(color: UIColor) -> UIImage? {
     return image
 }
 
-// Captured on construction or the existing visibility/revision callback, never per layout.
+// ResizableSheetComponent already owns the boundary and dimming. Only the
+// sheet fill changes, and only for the three paths opened by Settings.
 private struct RecentSessionMaterialState: Equatable {
     let active: Bool
-    let revision: UInt64
 
-    init(optIn: Bool) {
-        self.active = JerkgramSettingsMaterialPolicy.active(
-            optIn: optIn,
-            master: GhostBaseGlassStyle.isEnabled,
-            enabled: GhostBaseGlassStyle.settingsTranslucencyEnabled,
-            reduceTransparency: !GhostBaseGlassStyle.allowsTransparentSurfaces
-        )
-        self.revision = GhostBaseGlassStyle.visualRevision
+    init(optIn: Bool, enabled: Bool, reduceTransparency: Bool) {
+        self.active = optIn && enabled && !reduceTransparency
+    }
+
+    func cardAlpha(isDark: Bool) -> CGFloat {
+        return isDark ? 0.60 : 0.70
     }
 }
 
@@ -412,7 +410,8 @@ private final class RecentSessionSheetContent: CombinedComponent {
         return { context in
             let environment = context.environment[ViewControllerComponentContainer.Environment.self].value
             let component = context.component
-            let theme = environment.theme.withModalBlocksBackground().jerkgramSettingsSurfaceTheme(enabled: component.materialState.active)
+            let modal = environment.theme.withModalBlocksBackground()
+            let theme = component.materialState.active ? modal.jerkgramSettingsSurfaceTheme() : modal
             let strings = environment.strings
             let presentationData = component.context.sharedContext.currentPresentationData.with { $0 }
             let state = context.state
@@ -1265,7 +1264,7 @@ private final class RecentSessionSheetComponent: CombinedComponent {
                         )
                     },
                     backgroundColor: .color(context.component.materialState.active
-                        ? (environment.theme.overallDarkAppearance ? UIColor.black : UIColor.white).withAlphaComponent(CGFloat(JerkgramSettingsMaterialPolicy.cardAlpha(isDark: environment.theme.overallDarkAppearance)))
+                        ? (environment.theme.overallDarkAppearance ? UIColor.black : UIColor.white).withAlphaComponent(context.component.materialState.cardAlpha(isDark: environment.theme.overallDarkAppearance))
                         : environment.theme.list.modalBlocksBackgroundColor),
                     centeredSize: environment.metrics.widthClass == .regular ? CGSize(width: 414.0, height: 640.0) : nil,
                     animateOut: animateOut
@@ -1302,9 +1301,8 @@ private final class RecentSessionSheetComponent: CombinedComponent {
 }
 
 public class RecentSessionScreen: ViewControllerComponentContainer {
-    // ResizableSheetComponent owns its sheet fill, rounded boundary and outer dim.
-    // A full-window settings backdrop would clear and cover that native boundary.
-    override public var jerkgramAcceptsSettingsSurface: Bool { return false }
+    // This presentation owns its background, including when opened from settings.
+    public override var jerkgramSettingsSurface: JerkgramSettingsSurface? { nil }
 
     public enum Subject {
         case session(RecentAccountSession)
@@ -1315,6 +1313,9 @@ public class RecentSessionScreen: ViewControllerComponentContainer {
     private let context: AccountContext
     private let subject: Subject
     private let settingsGlass: Bool
+    private var materialState: RecentSessionMaterialState
+    private var materialDisposable: Disposable?
+    private var accessibilityObserver: NSObjectProtocol?
     fileprivate let updateAcceptSecretChats: (Bool) -> Void
     fileprivate let updateAcceptIncomingCalls: (Bool) -> Void
     fileprivate let remove: (@escaping () -> Void) -> Void
@@ -1330,6 +1331,11 @@ public class RecentSessionScreen: ViewControllerComponentContainer {
         self.context = context
         self.subject = subject
         self.settingsGlass = settingsGlass
+        let material = RecentSessionMaterialState(
+            optIn: settingsGlass, enabled: settingsGlass && context.jerkgramGlass.settingsEnabled,
+            reduceTransparency: UIAccessibility.isReduceTransparencyEnabled
+        )
+        self.materialState = material
         self.updateAcceptSecretChats = updateAcceptSecretChats
         self.updateAcceptIncomingCalls = updateAcceptIncomingCalls
         self.remove = remove
@@ -1339,24 +1345,66 @@ public class RecentSessionScreen: ViewControllerComponentContainer {
             component: RecentSessionSheetComponent(
                 context: context,
                 subject: subject,
-                materialState: RecentSessionMaterialState(optIn: settingsGlass)
+                materialState: material
             ),
             navigationBarAppearance: .none,
             statusBarStyle: .ignore,
             theme: .default
         )
         
-        self.jerkgramTracksVisualSettings = settingsGlass
         self.navigationPresentation = .flatModal
     }
     
-    public override func jerkgramSettingsVisualStateUpdated() {
-        guard self.settingsGlass, self.isViewLoaded else { return }
+    public override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        guard self.settingsGlass, self.materialDisposable == nil else { return }
+        self.materialDisposable = (self.context.jerkgramGlass.settingsStyles
+        |> map { $0 != nil }
+        |> distinctUntilChanged
+        |> deliverOnMainQueue).start(next: { [weak self] _ in
+            self?.refreshMaterial()
+        })
+    }
+
+    private func refreshMaterial() {
+        let enabled = self.context.jerkgramGlass.settingsEnabled
+        if enabled, self.accessibilityObserver == nil {
+            self.accessibilityObserver = NotificationCenter.default.addObserver(
+                forName: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self, self.materialDisposable != nil else { return }
+                self.refreshMaterial()
+            }
+        } else if !enabled {
+            self.stopObservingTransparency()
+        }
+        let material = RecentSessionMaterialState(
+            optIn: self.settingsGlass, enabled: enabled, reduceTransparency: UIAccessibility.isReduceTransparencyEnabled
+        )
+        guard material != self.materialState else { return }
+        self.materialState = material
         self.updateComponent(component: AnyComponent(RecentSessionSheetComponent(
-            context: self.context,
-            subject: self.subject,
-            materialState: RecentSessionMaterialState(optIn: self.settingsGlass)
+            context: self.context, subject: self.subject, materialState: material
         )), transition: .immediate)
+    }
+
+    private func stopObservingTransparency() {
+        if let observer = self.accessibilityObserver {
+            NotificationCenter.default.removeObserver(observer)
+            self.accessibilityObserver = nil
+        }
+    }
+
+    public override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        self.materialDisposable?.dispose()
+        self.materialDisposable = nil
+        self.stopObservingTransparency()
+    }
+
+    deinit {
+        self.materialDisposable?.dispose()
+        self.stopObservingTransparency()
     }
 
     required public init(coder aDecoder: NSCoder) {

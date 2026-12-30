@@ -118,7 +118,7 @@ public final class CollapsedQuoteTextAttachment: NSTextAttachment {
         let measured = text.boundingRect(
             with: CGSize(width: textWidth(forLineWidth: lineWidth), height: .greatestFiniteMagnitude),
             options: RichTextFontLeading.drawingOptions, context: nil).height
-        let font = (attributes[.font] as? UIFont) ?? UIFont.systemFont(ofSize: 15)
+        let font = (attributes[.font] as? UIFont) ?? FontResolver.interfaceFont(ofSize: 15)
         let pitch = Self.pitch(of: attributes, font: font)
         // N lines measure `box + (N-1) * pitch`, NOT `N * pitch`: a text system adds no trailing
         // `lineSpacing` below the last line. Identical to `N * pitch` whenever nothing re-expressed

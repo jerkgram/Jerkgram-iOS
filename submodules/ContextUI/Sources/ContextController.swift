@@ -557,6 +557,7 @@ public struct ContextControllerItems {
     public var animationCache: AnimationCache?
     public var alwaysAllowPremiumReactions: Bool
     public var allPresetReactionsAreAvailable: Bool
+    public var localTagUpdates: Signal<[ReactionItem], NoError>?
     public var getEmojiContent: ((AnimationCache, MultiAnimationRenderer) -> Signal<EmojiPagerContentComponent, NoError>)?
     public var disablePositionLock: Bool
     public var previewReaction: TelegramMediaFile?
@@ -898,9 +899,10 @@ public struct ContextControllerReactionItems {
     public var animationCache: AnimationCache
     public var alwaysAllowPremiumReactions: Bool
     public var allPresetReactionsAreAvailable: Bool
+    public var localTagUpdates: Signal<[ReactionItem], NoError>?
     public var getEmojiContent: ((AnimationCache, MultiAnimationRenderer) -> Signal<EmojiPagerContentComponent, NoError>)?
     
-    public init(context: AccountContext, reactionItems: [ReactionContextItem], selectedReactionItems: Set<MessageReaction.Reaction>, reactionsTitle: String?, reactionsLocked: Bool, animationCache: AnimationCache, alwaysAllowPremiumReactions: Bool, allPresetReactionsAreAvailable: Bool, getEmojiContent: ((AnimationCache, MultiAnimationRenderer) -> Signal<EmojiPagerContentComponent, NoError>)?) {
+    public init(context: AccountContext, reactionItems: [ReactionContextItem], selectedReactionItems: Set<MessageReaction.Reaction>, reactionsTitle: String?, reactionsLocked: Bool, animationCache: AnimationCache, alwaysAllowPremiumReactions: Bool, allPresetReactionsAreAvailable: Bool, localTagUpdates: Signal<[ReactionItem], NoError>? = nil, getEmojiContent: ((AnimationCache, MultiAnimationRenderer) -> Signal<EmojiPagerContentComponent, NoError>)?) {
         self.context = context
         self.reactionItems = reactionItems
         self.selectedReactionItems = selectedReactionItems
@@ -909,6 +911,7 @@ public struct ContextControllerReactionItems {
         self.animationCache = animationCache
         self.alwaysAllowPremiumReactions = alwaysAllowPremiumReactions
         self.allPresetReactionsAreAvailable = allPresetReactionsAreAvailable
+        self.localTagUpdates = localTagUpdates
         self.getEmojiContent = getEmojiContent
     }
 }

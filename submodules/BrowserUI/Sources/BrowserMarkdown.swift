@@ -1026,7 +1026,9 @@ public enum MarkdownSourceLineBreaks {
 }
 
 public func inputRichTextAttributeFromText(context: AccountContext, text: String, lineBreaks: MarkdownSourceLineBreaks = .commonMark) -> RichTextMessageAttribute? {
-    guard #available(iOS 15.0, *) else {
+    // Both composer backends can turn plain pasted text into rich blocks
+    // before the send path sees it. Leave document previews independent.
+    guard #available(iOS 15.0, *), context.account.jerkgramOptions.parsesMarkdown else {
         return nil
     }
     guard let data = text.data(using: .utf8) else {

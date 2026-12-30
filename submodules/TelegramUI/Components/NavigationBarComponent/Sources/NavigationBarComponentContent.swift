@@ -154,6 +154,8 @@ extension NavigationBarComponent {
         public let accessibilityValue: String?
         /// VoiceOver label of an icon the bar does not know (a screen's own glyph); standard glyphs are named by the bar.
         public let accessibilityLabel: String?
+        public let accessibilityIdentifier: String?
+        public let accessibilityHint: String?
 
         /// A VoiceOver action offered beside the button's tap (a custom action, chosen by swiping up or down on it).
         public struct AccessibilityAction {
@@ -170,7 +172,7 @@ extension NavigationBarComponent {
         /// way to make (News's switch carries the tab bar item's long-press menu, Reload Feed and Mark All as Read).
         public let accessibilityActions: [AccessibilityAction]
 
-        public init(id: AnyHashable, content: Content, isEnabled: Bool = true, tint: Tint = .generic, overflow: OverflowInfo? = nil, requiresOwnSection: Bool = false, staysInRow: Bool = false, glassCornerRadius: CGFloat? = nil, action: @escaping (UIView) -> Void, contextAction: ((UIView, ContextGesture?) -> Void)? = nil, accessibilityValue: String? = nil, accessibilityLabel: String? = nil, accessibilityActions: [AccessibilityAction] = []) {
+        public init(id: AnyHashable, content: Content, isEnabled: Bool = true, tint: Tint = .generic, overflow: OverflowInfo? = nil, requiresOwnSection: Bool = false, staysInRow: Bool = false, glassCornerRadius: CGFloat? = nil, action: @escaping (UIView) -> Void, contextAction: ((UIView, ContextGesture?) -> Void)? = nil, accessibilityValue: String? = nil, accessibilityLabel: String? = nil, accessibilityIdentifier: String? = nil, accessibilityHint: String? = nil, accessibilityActions: [AccessibilityAction] = []) {
             self.id = id
             self.glassCornerRadius = glassCornerRadius
             self.content = content
@@ -183,11 +185,13 @@ extension NavigationBarComponent {
             self.contextAction = contextAction
             self.accessibilityValue = accessibilityValue
             self.accessibilityLabel = accessibilityLabel
+            self.accessibilityIdentifier = accessibilityIdentifier
+            self.accessibilityHint = accessibilityHint
             self.accessibilityActions = accessibilityActions
         }
 
         public func withOverflow(_ overflow: OverflowInfo?) -> Button {
-            return Button(id: self.id, content: self.content, isEnabled: self.isEnabled, tint: self.tint, overflow: overflow, requiresOwnSection: self.requiresOwnSection, staysInRow: self.staysInRow, glassCornerRadius: self.glassCornerRadius, action: self.action, contextAction: self.contextAction, accessibilityValue: self.accessibilityValue, accessibilityLabel: self.accessibilityLabel, accessibilityActions: self.accessibilityActions)
+            return Button(id: self.id, content: self.content, isEnabled: self.isEnabled, tint: self.tint, overflow: overflow, requiresOwnSection: self.requiresOwnSection, staysInRow: self.staysInRow, glassCornerRadius: self.glassCornerRadius, action: self.action, contextAction: self.contextAction, accessibilityValue: self.accessibilityValue, accessibilityLabel: self.accessibilityLabel, accessibilityIdentifier: self.accessibilityIdentifier, accessibilityHint: self.accessibilityHint, accessibilityActions: self.accessibilityActions)
         }
 
         /// Actions are not compared: they are recreated on every update. The VoiceOver actions are compared by name.
@@ -216,7 +220,7 @@ extension NavigationBarComponent {
             if lhs.glassCornerRadius != rhs.glassCornerRadius {
                 return false
             }
-            if lhs.accessibilityLabel != rhs.accessibilityLabel {
+            if lhs.accessibilityLabel != rhs.accessibilityLabel || lhs.accessibilityIdentifier != rhs.accessibilityIdentifier || lhs.accessibilityHint != rhs.accessibilityHint {
                 return false
             }
             if lhs.accessibilityValue != rhs.accessibilityValue {

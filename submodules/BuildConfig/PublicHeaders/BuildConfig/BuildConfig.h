@@ -22,28 +22,14 @@
 
 + (NSString * _Nullable)keychainAccessGroupForBaseAppBundleId:(NSString * _Nonnull)baseAppBundleId NS_SWIFT_NAME(keychainAccessGroup(baseAppBundleId:));
 
+/// Main app only. Unavailable or inconsistent storage must not mint a replacement key.
 + (DeviceSpecificEncryptionParameters * _Nullable)deviceSpecificEncryptionParameters:(NSString * _Nonnull)rootPath baseAppBundleId:(NSString * _Nonnull)baseAppBundleId;
+/// Extension readers never initialize or migrate account storage.
++ (DeviceSpecificEncryptionParameters * _Nullable)existingDeviceSpecificEncryptionParameters:(NSString * _Nonnull)rootPath NS_SWIFT_NAME(existingDeviceSpecificEncryptionParameters(_:));
 - (NSData * _Nullable)bundleDataWithAppToken:(NSData * _Nullable)appToken tokenType:(NSString * _Nullable)tokenType tokenEnvironment:(NSString * _Nullable)tokenEnvironment signatureDict:(NSDictionary * _Nullable)signatureDict;
 
 + (void)getHardwareEncryptionAvailableWithBaseAppBundleId:(NSString * _Nonnull)baseAppBundleId completion:(void (^ _Nonnull)(NSData * _Nullable))completion;
 + (void)encryptApplicationSecret:(NSData * _Nonnull)secret baseAppBundleId:(NSString * _Nonnull)baseAppBundleId completion:(void (^ _Nonnull)(NSData * _Nullable, NSData * _Nullable))completion;
 + (void)decryptApplicationSecret:(NSData * _Nonnull)secret publicKey:(NSData * _Nonnull)publicKey baseAppBundleId:(NSString * _Nonnull)baseAppBundleId completion:(void (^ _Nonnull)(NSData * _Nullable, bool))completion;
-
-@end
-
-@interface BuildConfig (JerkgramExtensionDiagnostics)
-+ (NSString * _Nonnull)jerkgramExtensionContainerClassificationForPath:(NSString * _Nullable)path
-    NS_SWIFT_NAME(jerkgramExtensionContainerClassification(path:));
-+ (NSString * _Nonnull)jerkgramExtensionBoundarySummaryWithProcess:(NSString * _Nonnull)process
-    stage:(NSString * _Nonnull)stage
-    path:(NSString * _Nullable)path
-    NS_SWIFT_NAME(jerkgramExtensionBoundarySummary(process:stage:path:));
-+ (void)jerkgramRecordExtensionDiagnosticWithProcess:(NSString * _Nonnull)process
-    stage:(NSString * _Nonnull)stage
-    appGroupIdentifier:(NSString * _Nonnull)appGroupIdentifier
-    sharedContainerPath:(NSString * _Nullable)sharedContainerPath
-    detail:(NSString * _Nonnull)detail
-    NS_SWIFT_NAME(jerkgramRecordExtensionDiagnostic(process:stage:appGroupIdentifier:sharedContainerPath:detail:));
-+ (NSString * _Nonnull)jerkgramExtensionDiagnosticsReport;
 
 @end

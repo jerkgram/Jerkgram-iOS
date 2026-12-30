@@ -63,15 +63,10 @@ public func runOn<T, E>(_ queue: Queue) -> (Signal<T, E>) -> Signal<T, E> {
                     subscriber.putCompletion()
                 })
             } else {
-                var cancelled = false
                 let disposable = MetaDisposable()
-                
-                disposable.set(ActionDisposable {
-                    cancelled = true
-                })
-                
+
                 queue.async {
-                    if cancelled {
+                    if disposable.isDisposed {
                         return
                     }
                     

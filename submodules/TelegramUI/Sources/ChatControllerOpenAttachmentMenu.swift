@@ -1462,17 +1462,27 @@ extension ChatControllerImpl {
             let (accountPeer, limits, premiumLimits) = result
             let isPremium = accountPeer?.isPremium ?? false
 
-            strongSelf.present(legacyICloudFilePicker(theme: strongSelf.presentationData.theme, hasMultiselection: !editingMessage, documentTypes: documentTypes, completion: { [weak self] urls in
+            // Native copy-in gives the queue an owned file even after provider dismissal.
+            let pickerMode: LegacyICloudFilePickerMode = .import
+            strongSelf.present(legacyICloudFilePicker(theme: strongSelf.presentationData.theme, mode: pickerMode, hasMultiselection: !editingMessage, documentTypes: documentTypes, completion: { [weak self] urls in
                 if let strongSelf = self, !urls.isEmpty {
-                    var signals: [Signal<ICloudFileDescription?, NoError>] = []
-                    for url in urls {
-                        signals.append(iCloudFileDescription(url))
-                    }
-                    strongSelf.enqueueMediaMessageDisposable.set((combineLatest(signals)
-                    |> deliverOnMainQueue).startStrict(next: { results in
+                    let replyMessageSubject = strongSelf.presentationInterfaceState.interfaceState.replyMessageSubject
+                    let maximumBytes = Int64(isPremium ? premiumLimits.maxUploadFileParts : limits.maxUploadFileParts) * 512 * 1024
+                    describePickedFiles(urls, maximumBytes: maximumBytes, owner: strongSelf.pickedFileSelections) { [weak self] results in
                         if let strongSelf = self {
-                            let replyMessageSubject = strongSelf.presentationInterfaceState.interfaceState.replyMessageSubject
-
+                            // A provider can return the same destination for two different documents.
+                            // Refuse the entire batch before enqueueing any file.
+                            let collision = Set(urls.map { $0.standardizedFileURL.path }).count != urls.count
+                            guard !collision, results.count == urls.count, !results.contains(where: { $0 == nil }) else {
+                                let strings = strongSelf.presentationData.strings
+                                let ru = strings.baseLanguageCode.hasPrefix("ru")
+                                strongSelf.present(textAlertController(context: strongSelf.context, title: nil,
+                                    text: collision
+                                        ? (ru ? "У нескольких файлов совпал путь. Отправьте их по отдельности." : "Several files share a path. Send them separately.")
+                                        : (ru ? "Не удалось прочитать все выбранные файлы." : "Could not read all selected files."),
+                                    actions: [TextAlertAction(type: .defaultAction, title: strings.Common_OK, action: {})]), in: .window(.root))
+                                return
+                            }
                             for item in results {
                                 if let item = item {
                                     if item.fileSize > Int64(premiumLimits.maxUploadFileParts) * 512 * 1024 {
@@ -1522,7 +1532,7 @@ extension ChatControllerImpl {
                                     let mimeType = guessMimeTypeByFileExtension((item.fileName as NSString).pathExtension)
                                     var previewRepresentations: [TelegramMediaImageRepresentation] = []
                                     if mimeType.hasPrefix("image/") || mimeType == "application/pdf" || item.audioMetadata?.hasAudioArtwork == true {
-                                        previewRepresentations.append(TelegramMediaImageRepresentation(dimensions: PixelDimensions(width: 320, height: 320), resource: ICloudFileResource(urlData: item.urlData, thumbnail: true), progressiveSizes: [], immediateThumbnailData: nil, hasVideo: false, isPersonal: false))
+                                        previewRepresentations.append(TelegramMediaImageRepresentation(dimensions: PixelDimensions(width: 320, height: 320), resource: ICloudFileResource(urlData: item.urlData, thumbnail: true, expectedSize: Int64(item.fileSize)), progressiveSizes: [], immediateThumbnailData: nil, hasVideo: false, isPersonal: false))
                                     }
                                     var attributes: [TelegramMediaFileAttribute] = []
                                     attributes.append(.FileName(fileName: item.fileName))
@@ -1530,7 +1540,7 @@ extension ChatControllerImpl {
                                         attributes.append(.Audio(isVoice: false, duration: audioMetadata.duration, title: audioMetadata.title, performer: audioMetadata.performer, waveform: nil))
                                     }
 
-                                    let file = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: fileId), partialReference: nil, resource: ICloudFileResource(urlData: item.urlData, thumbnail: false), previewRepresentations: previewRepresentations, videoThumbnails: [], immediateThumbnailData: nil, mimeType: mimeType, size: Int64(item.fileSize), attributes: attributes, alternativeRepresentations: [])
+                                    let file = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: fileId), partialReference: nil, resource: ICloudFileResource(urlData: item.urlData, thumbnail: false, expectedSize: Int64(item.fileSize)), previewRepresentations: previewRepresentations, videoThumbnails: [], immediateThumbnailData: nil, mimeType: mimeType, size: Int64(item.fileSize), attributes: attributes, alternativeRepresentations: [])
                                     let message: EnqueueMessage = .message(text: "", attributes: [], inlineStickers: [:], mediaReference: .standalone(media: file), threadId: strongSelf.chatLocation.threadId, replyToMessageId: replyMessageSubject?.subjectModel, replyToStoryId: nil, localGroupingKey: groupingKey, correlationId: nil, bubbleUpEmojiOrStickersets: [])
                                     messages.append(message)
                                 }
@@ -1561,7 +1571,7 @@ extension ChatControllerImpl {
                                 }
                             }
                         }
-                    }))
+                    }
                 }
             }), in: .window(.root))
         })
@@ -1630,6 +1640,21 @@ extension ChatControllerImpl {
         }
         controller.legacyCompletion = { fromGallery, signals, silently, scheduleTime, parameters, getAnimatedTransitionSource, sendCompletion in
             completion(fromGallery, signals, silently, scheduleTime, parameters, getAnimatedTransitionSource, sendCompletion)
+        }
+        controller.jgRoundVideoAllowed = self.canConvertRound && !isEditingMessage && bannedSendVideos == nil && mainButton == nil
+        if controller.jgRoundVideoAllowed, let roundPeer = self.presentationInterfaceState.renderedPeer?.peer {
+            let peerId = roundPeer.id
+            controller.jgCanSendRoundVideo = { [weak self] in
+                guard Thread.isMainThread, let self else { return false }
+                let state = self.presentationInterfaceState
+                guard let peer = state.renderedPeer?.peer, peer.id == peerId, self.canConvertRound else { return false }
+                if let channel = peer as? TelegramChannel {
+                    return channel.hasBannedPermission(.banSendVideos, ignoreDefault: canBypassRestrictions(chatPresentationInterfaceState: state)) == nil
+                } else if let group = peer as? TelegramGroup {
+                    return !group.hasBannedPermission(.banSendVideos)
+                }
+                return peer is TelegramUser
+            }
         }
         controller.preparedCompletion = preparedCompletion
         controller.editCover = { [weak self] dimensions, completion in
@@ -2639,4 +2664,20 @@ extension ChatControllerImpl {
         controller.navigationPresentation = .modal
         self.push(controller)
     }
+}
+
+// A second Files selection or the gallery must not cancel an accepted batch.
+// Register before subscribing: a local selection can finish synchronously.
+private func describePickedFiles(_ urls: [URL], maximumBytes: Int64, owner: DisposableSet, next: @escaping ([ICloudFileDescription?]) -> Void) {
+    guard !urls.isEmpty else { return }
+    let batch = MetaDisposable()
+    owner.add(batch)
+    // Combine by selection index. ICloudResources bounds all active readers
+    // across batches, including the audio picker, previews, polls and stories.
+    let descriptions = urls.map { iCloudFileDescription($0, maximumBytes: maximumBytes) }
+    batch.set((combineLatest(descriptions) |> deliverOnMainQueue).startStrict(next: next, completed: { [weak batch, weak owner] in
+        guard let batch else { return }
+        batch.dispose()
+        owner?.remove(batch)
+    }))
 }

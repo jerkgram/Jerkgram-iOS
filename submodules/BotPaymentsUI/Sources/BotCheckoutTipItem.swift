@@ -74,8 +74,8 @@ class BotCheckoutTipItem: ListViewItem, ItemListItem {
     let selectable: Bool = false
 }
 
-private let titleFont = Font.regular(17.0)
-private let finalFont = Font.semibold(17.0)
+private var titleFont: UIFont { Font.regular(17.0) }
+private var finalFont: UIFont { Font.semibold(17.0) }
 
 private func priceItemInsets(_ neighbors: ItemListNeighbors) -> UIEdgeInsets {
     var insets = UIEdgeInsets()

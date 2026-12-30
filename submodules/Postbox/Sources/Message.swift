@@ -613,6 +613,12 @@ public struct StoryId: Codable, Hashable {
 }
 
 public protocol MessageAttribute: AnyObject, PostboxCoding {
+    // Explicit, device-local history can outlive its cloud row. Ordinary
+    // attributes have no effect on message replacement or shared media.
+    var keepsLocalHistory: Bool { get }
+    var carriesLocalEditHistory: Bool { get }
+    func permitsEditHistoryRefresh(attributes: [MessageAttribute], media: [Media]) -> Bool
+    var localHistoryMedia: [Media]? { get }
     var associatedPeerIds: [PeerId] { get }
     var associatedMessageIds: [MessageId] { get }
     var associatedMediaIds: [MediaId] { get }
@@ -621,6 +627,11 @@ public protocol MessageAttribute: AnyObject, PostboxCoding {
 }
 
 public extension MessageAttribute {
+    var keepsLocalHistory: Bool { false }
+    var carriesLocalEditHistory: Bool { false }
+    func permitsEditHistoryRefresh(attributes: [MessageAttribute], media: [Media]) -> Bool { false }
+    var localHistoryMedia: [Media]? { nil }
+
     var associatedPeerIds: [PeerId] {
         return []
     }
@@ -734,7 +745,9 @@ public final class Message {
         self.author = author
         self.text = text
         self.attributes = attributes
-        self.media = media
+        // An update to a shared poll or webpage must not change the snapshot
+        // inside a retained row. Keep ordinary reference accounting intact.
+        self.media = attributes.first(where: { $0.keepsLocalHistory })?.localHistoryMedia ?? media
         self.peers = peers
         self.associatedMessages = associatedMessages
         self.associatedMessageIds = associatedMessageIds
@@ -1068,8 +1081,21 @@ final class InternalStoreMessage {
         self.media = media
     }
 
-    func withUpdatedAttributesAndMedia(attributes: [MessageAttribute], media: [Media]) -> InternalStoreMessage {
-        return InternalStoreMessage(id: self.id, customStableId: self.customStableId, timestamp: self.timestamp, globallyUniqueId: self.globallyUniqueId, groupingKey: self.groupingKey, threadId: self.threadId, flags: self.flags, tags: self.tags, globalTags: self.globalTags, localTags: self.localTags, customTags: self.customTags, forwardInfo: self.forwardInfo, authorId: self.authorId, text: self.text, attributes: attributes, media: media)
+    // A server refresh owns the live message, not its device-local edit
+    // history. Explicit local clears/expiry use updateMessage, not addMessages.
+    func mergingStoredHistory(_ stored: [MessageAttribute], stableId: UInt32) -> InternalStoreMessage? {
+        if stored.contains(where: { $0.keepsLocalHistory }) { return nil }
+        guard !self.flags.contains(.CopyProtected),
+              let edits = stored.first(where: { $0.carriesLocalEditHistory }),
+              edits.permitsEditHistoryRefresh(attributes: self.attributes, media: self.media) else { return self }
+        let merged = self.attributes.filter { !$0.carriesLocalEditHistory && !$0.keepsLocalHistory } + [edits]
+        // The owner index belongs to the old stable id. A changed timestamp
+        // uses remove + insert and would otherwise allocate a new identity.
+        return self.withUpdatedAttributesAndMedia(attributes: merged, media: self.media, keeping: stableId)
+    }
+
+    func withUpdatedAttributesAndMedia(attributes: [MessageAttribute], media: [Media], keeping stableId: UInt32? = nil) -> InternalStoreMessage {
+        return InternalStoreMessage(id: self.id, customStableId: stableId ?? self.customStableId, timestamp: self.timestamp, globallyUniqueId: self.globallyUniqueId, groupingKey: self.groupingKey, threadId: self.threadId, flags: self.flags, tags: self.tags, globalTags: self.globalTags, localTags: self.localTags, customTags: self.customTags, forwardInfo: self.forwardInfo, authorId: self.authorId, text: self.text, attributes: attributes, media: media)
     }
 }
 

@@ -11,6 +11,8 @@ swift_library(
     ],
     deps = [
         "//submodules/AccountContext",
+        "//submodules/JerkgramTide",
+        "//submodules/TelegramUI/Components/MediaPlaybackHeaderPanelComponent",
         "//submodules/AsyncDisplayKit",
         "//submodules/TelegramUI/Components/BatchVideoRendering",
         "//submodules/TelegramUI/Components/BottomButtonPanelComponent",

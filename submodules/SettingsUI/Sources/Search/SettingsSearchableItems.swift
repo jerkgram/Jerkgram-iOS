@@ -14,7 +14,6 @@ import ChatListUI
 import NotificationSoundSelectionUI
 import PresentationDataUtils
 import PhoneNumberFormat
-import AccountUtils
 import InstantPageCache
 import NotificationPeerExceptionController
 import QrCodeUI
@@ -130,10 +129,7 @@ private func synonyms(_ string: String?) -> [String] {
     }
 }
 
-private func profileSearchableItems(
-    context: AccountContext,
-    canAddAccount: Bool
-) -> [SettingsSearchableItem] {
+private func profileSearchableItems(context: AccountContext) -> [SettingsSearchableItem] {
     let icon: SettingsSearchableItemIcon = .profile
     let strings = context.sharedContext.currentPresentationData.with { $0 }.strings
     
@@ -366,21 +362,20 @@ private func profileSearchableItems(
         )
     )
     
-    if canAddAccount {
-        items.append(
-            SettingsSearchableItem(
-                id: "edit/add-account",
-                title: strings.Settings_AddAccount,
-                alternate: synonyms(strings.SettingsSearch_Synonyms_EditProfile_AddAccount),
-                icon: icon,
-                breadcrumbs: [strings.EditProfile_Title],
-                present: { context, _, present in
-                    let isTestingEnvironment = context.account.testingEnvironment
-                    context.sharedContext.beginNewAuth(testingEnvironment: isTestingEnvironment)
-                }
-            )
+    items.append(
+        SettingsSearchableItem(
+            id: "edit/add-account",
+            title: strings.Settings_AddAccount,
+            alternate: synonyms(strings.SettingsSearch_Synonyms_EditProfile_AddAccount),
+            icon: icon,
+            breadcrumbs: [strings.EditProfile_Title],
+            present: { context, _, present in
+                requestAddAccountFromSettings(context: context, presentLimit: { controller in
+                    present(.push, controller)
+                })
+            }
         )
-    }
+    )
     items.append(
         SettingsSearchableItem(
             id: "edit/log-out",
@@ -396,7 +391,7 @@ private func profileSearchableItems(
                         phoneNumber = user.phone
                     }
                     if let navigationController {
-                        present(.modal, logoutOptionsController(context: context, navigationController: navigationController, canAddAccounts: canAddAccount, phoneNumber: phoneNumber ?? ""))
+                        present(.modal, logoutOptionsController(context: context, navigationController: navigationController, canAddAccounts: true, phoneNumber: phoneNumber ?? ""))
                     }
                 })
             }
@@ -4222,12 +4217,6 @@ func settingsSearchableItems(
     activeSessionsContext: Signal<ActiveSessionsContext?, NoError> = .single(nil),
     webSessionsContext: Signal<WebSessionsContext?, NoError> = .single(nil)
 ) -> Signal<[SettingsSearchableItem], NoError> {
-    let canAddAccount = activeAccountsAndPeers(context: context)
-    |> take(1)
-    |> map { _ -> Bool in
-        return true
-    }
-    
     let notificationSettings = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.globalNotifications))
     |> take(1)
     |> map { view -> GlobalNotificationSettingsSet in
@@ -4306,7 +4295,6 @@ func settingsSearchableItems(
     }
     
     return combineLatest(
-        canAddAccount,
         localizations,
         notificationSettings,
         notificationExceptionsList,
@@ -4320,7 +4308,6 @@ func settingsSearchableItems(
     )
     |> deliverOnMainQueue
     |> map {
-        canAddAccount,
         localizations,
         notificationSettings,
         notificationExceptionsList,
@@ -4335,6 +4322,7 @@ func settingsSearchableItems(
         
         var allItems: [SettingsSearchableItem] = []
 
+        #if DEBUG
         allItems.append(SettingsSearchableItem(
             id: "debug/crash_reports",
             title: "Crash Logs",
@@ -4344,8 +4332,9 @@ func settingsSearchableItems(
                 present(.push, crashReportsController(sharedContext: context.sharedContext, context: context))
             }
         ))
-        
-        let profileItems = profileSearchableItems(context: context, canAddAccount: canAddAccount)
+        #endif
+
+        let profileItems = profileSearchableItems(context: context)
         allItems.append(contentsOf: profileItems)
         
         let savedMessages = SettingsSearchableItem(

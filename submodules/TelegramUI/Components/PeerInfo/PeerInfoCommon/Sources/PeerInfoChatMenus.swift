@@ -10,9 +10,55 @@ import ContextUI
 import AvatarNode
 import ChatListUI
 
+/// Lend a live image to the decoration editor only. Other sheets pushed
+/// from this profile must not enter the settings presentation chain.
+public protocol ProfileDecorationSource: AnyObject {
+    func configureDecorationBackground(_ list: JerkgramSettingsSurface)
+}
+
+public protocol ConversationExportSource: AnyObject {
+    func canExportConversation(context: AccountContext, peerId: EnginePeer.Id) -> Bool
+    func exportConversation(from profile: ViewController)
+}
+
 /// The chat's own menus that lived on PeerInfoScreenImpl: the back button's navigation-stack menu and Saved Messages'
 /// view-as menu.
 public enum PeerInfoChatMenus {
+    public static func decorationIcon(_ theme: PresentationTheme) -> UIImage? {
+        return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Customize"), color: theme.contextMenu.primaryColor)
+    }
+
+    public static func prepareDecoration(_ screen: ViewController, from profile: ViewController) {
+        screen.jerkgramSettingsSurface?.preparesInitialSettingsTheme = true
+        guard let source = profile as? ProfileDecorationSource,
+              let surface = screen.jerkgramSettingsSurface else { return }
+        source.configureDecorationBackground(surface)
+        screen.jerkgramSettingsList = { [weak source] child in
+            guard let source, let list = child.jerkgramSettingsSurface else { return false }
+            source.configureDecorationBackground(list)
+            return true
+        }
+    }
+
+    public static func exportItem(profile: ViewController, context: AccountContext, peerId: EnginePeer.Id) -> ContextMenuItem? {
+        guard peerId != context.account.peerId,
+              let stack = profile.navigationController?.viewControllers,
+              stack.last === profile,
+              let source = stack.dropLast().last as? ConversationExportSource,
+              source.canExportConversation(context: context, peerId: peerId) else { return nil }
+        let ru = context.sharedContext.currentPresentationData.with { $0.strings.baseLanguageCode.hasPrefix("ru") }
+        return .action(ContextMenuActionItem(text: ru ? "Экспорт чата" : "Export chat", icon: { theme in
+            generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Download"), color: theme.contextMenu.primaryColor)
+        }, action: { [weak profile, weak source] menu, _ in
+            menu?.dismiss(completion: {
+                guard let profile, let source, let stack = profile.navigationController?.viewControllers,
+                      stack.last === profile, stack.dropLast().last === source,
+                      source.canExportConversation(context: context, peerId: peerId) else { return }
+                source.exportConversation(from: profile)
+            })
+        }))
+    }
+
     public static func displayChatNavigationMenu(context: AccountContext, chatNavigationStack: [ChatNavigationStackItem], nextFolderId: Int32?, parentController: ViewController, backButtonView: UIView, navigationController: NavigationController, gesture: ContextGesture) {
         let peerMap = EngineDataMap(
             Set(chatNavigationStack.map(\.peerId)).map(TelegramEngine.EngineData.Item.Peer.Peer.init)

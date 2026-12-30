@@ -14,6 +14,7 @@ final class SettingsInfoRowContent: ProfileInfoRowCustomContent {
         var title: String
         var text: InfoListItemText
         var isWarning: Bool
+        var containerOwnsBackground: Bool = false
         var linkAction: ((InfoListItemLinkAction) -> Void)?
         /// Over a coloured look: the card's colours, the item's own background clear (as every v2 card row).
         var coloredText: (value: UIColor, label: UIColor, accent: UIColor)? = nil
@@ -82,6 +83,8 @@ final class SettingsInfoRowContent: ProfileInfoRowCustomContent {
         guard let itemNode = self.itemNode else {
             return 0.0
         }
+        // The enclosing card draws the material (including its opaque accessibility fallback).
+        (itemNode as? InfoItemNode)?.setBackgroundOwnedByContainer(state.containerOwnsBackground)
         let height = itemNode.contentSize.height
         itemNode.frame = CGRect(x: 0.0, y: 0.0, width: width, height: height)
         return height

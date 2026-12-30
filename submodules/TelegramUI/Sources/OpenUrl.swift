@@ -505,13 +505,9 @@ private func openCheckedExternalUrl(context: AccountContext, urlContext: OpenURL
                         handleResolvedUrl(.share(url: nil, text: shareText, to: sharePhoneNumber))
                         return
                     }
-                // Android-oriented tg://openmessage?user_id=N is
-                // normalized into the exact Official Telegram iOS
-                // contact-reference path. The downstream @id resolver
-                // intentionally keeps its stock local-peer semantics.
                 case "openmessage":
-                    if let idValue = params["user_id"].flatMap(Int64.init), idValue > 0 {
-                        convertedUrl = makeTelegramUrl("/@id\(idValue)")
+                    if let path = JerkgramContactReference.openMessagePath(userId: params["user_id"]) {
+                        convertedUrl = makeTelegramUrl(path)
                     }
                 case "msg_url":
                     if let shareUrl = params["url"] {

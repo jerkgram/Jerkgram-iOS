@@ -36,6 +36,24 @@ import TextFormat
 import TelegramStringFormatting
 import GiftViewScreen
 
+// Shared by the profile appearance editor and Winter. The navigation bar
+// owns the segmented control and never takes part in the content transform.
+public func animateAppearanceSectionChange(container: UIView, snapshot: UIView, height: CGFloat) {
+    guard !UIAccessibility.isReduceMotionEnabled, let parent = container.superview, height > 3 else { return }
+    let scale = (height - 3.0) / height
+    snapshot.frame = container.frame
+    snapshot.isUserInteractionEnabled = false
+    parent.insertSubview(snapshot, belowSubview: container)
+    snapshot.layer.animateScale(from: 1.0, to: scale, duration: 0.12, timingFunction: kCAMediaTimingFunctionSpring, removeOnCompletion: false, completion: { _ in
+        snapshot.removeFromSuperview()
+    })
+    container.layer.animateScale(from: scale, to: 1.0, duration: 0.15, delay: 0.1, timingFunction: kCAMediaTimingFunctionSpring)
+    container.layer.allowsGroupOpacity = true
+    container.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.1, completion: { [weak container] _ in
+        container?.layer.allowsGroupOpacity = false
+    })
+}
+
 private let giftListTag = GenericComponentViewTag()
 private let addIconsTag = GenericComponentViewTag()
 private let useGiftTag = GenericComponentViewTag()
@@ -370,7 +388,8 @@ final class UserAppearanceScreenComponent: Component {
             }
             self.prepareForSectionSwitch(to: updatedSection)
             self.currentSection = updatedSection
-            self.state?.updated(transition: transition.withUserData(TransitionHint(animateTabChange: true)))
+            let sectionTransition: ComponentTransition = UIAccessibility.isReduceMotionEnabled ? .immediate : transition
+            self.state?.updated(transition: sectionTransition.withUserData(TransitionHint(animateTabChange: true)))
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -752,7 +771,9 @@ final class UserAppearanceScreenComponent: Component {
                     self.selectedProfileGift == nil, self.selectedNameGift == nil else { return }
                 let nameColor: Int32?
                 if case let .preset(color) = resolvedState.nameColor { nameColor = color.rawValue } else { nameColor = nil }
-                let saved = store.update(expectedGeneration: component.localAppearanceGeneration) { settings in
+                store.update(expectedGeneration: component.localAppearanceGeneration, completion: { [weak self] saved in
+                    if saved { self?.environment?.controller()?.dismiss() }
+                }) { settings in
                     settings.nameColor = nameColor
                     settings.profileColor = resolvedState.profileColor?.rawValue
                     settings.replyEmoji = resolvedState.replyFileId
@@ -766,7 +787,6 @@ final class UserAppearanceScreenComponent: Component {
                         }
                     }
                 }
-                if saved { self.environment?.controller()?.dismiss() }
                 return
             }
             if resolvedState.changes.isEmpty {
@@ -1227,20 +1247,12 @@ final class UserAppearanceScreenComponent: Component {
             }
             
             var previewTransition = transition
-            let transitionScale = (availableSize.height - 3.0) / availableSize.height
-            if animateTabChange, let snapshotView = self.containerView.snapshotView(afterScreenUpdates: false) {
-                self.insertSubview(snapshotView, belowSubview: self.containerView)
-                snapshotView.layer.animateScale(from: 1.0, to: transitionScale, duration: 0.12, timingFunction: kCAMediaTimingFunctionSpring, removeOnCompletion: false, completion: { completed in
-                    snapshotView.removeFromSuperview()
-                })
-                
-                self.scrollView.contentOffset = CGPoint(x: 0.0, y: 0.0)
-                
-                self.containerView.layer.animateScale(from: transitionScale, to: 1.0, duration: 0.15, delay: 0.1, timingFunction: kCAMediaTimingFunctionSpring)
-                self.containerView.layer.allowsGroupOpacity = true
-                self.containerView.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.1, completion: { completed in
-                    self.containerView.layer.allowsGroupOpacity = false
-                })
+            if animateTabChange {
+                let snapshot = UIAccessibility.isReduceMotionEnabled ? nil : self.containerView.snapshotView(afterScreenUpdates: false)
+                self.scrollView.contentOffset = .zero
+                if let snapshot {
+                    animateAppearanceSectionChange(container: self.containerView, snapshot: snapshot, height: availableSize.height)
+                }
                 previewTransition = .immediate
             }
             
@@ -2132,7 +2144,7 @@ public class UserAppearanceScreen: ViewControllerComponentContainer {
         if let componentView = self.node.hostView.componentView as? UserAppearanceScreenComponent.View {
             componentView.switchToSection(section)
         } else {
-            self.requestLayout(forceUpdate: true, transition: .easeInOut(duration: 0.3))
+            self.requestLayout(forceUpdate: true, transition: UIAccessibility.isReduceMotionEnabled ? .immediate : .easeInOut(duration: 0.3))
         }
     }
     

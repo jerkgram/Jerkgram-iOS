@@ -3,6 +3,7 @@ import UIKit
 import SwiftSignalKit
 import Postbox
 import CoreMedia
+import AVFoundation
 import TelegramCore
 import TelegramAudio
 import AudioFeatureExtraction
@@ -42,6 +43,13 @@ private enum MediaPlayerState {
     case seeking(frameSource: MediaFrameSource, timestamp: Double, seekState: MediaPlayerSeekState?, disposable: Disposable, action: MediaPlayerPlaybackAction, enableSound: Bool)
     case paused(MediaPlayerLoadedState)
     case playing(MediaPlayerLoadedState)
+
+    // Replacements while buffering share the public seekId. The disposable
+    // belongs to exactly one frame source, including repeated timestamps.
+    func action(for request: Disposable) -> MediaPlayerPlaybackAction? {
+        guard case let .seeking(_, _, _, current, action, _) = self, current === request else { return nil }
+        return action
+    }
 }
 
 public enum MediaPlayerActionAtEnd {
@@ -135,6 +143,7 @@ private final class MediaPlayerContext {
     private let isAudioVideoMessage: Bool
     
     private var seekId: Int = 0
+    private var failedAudioSeek: MediaPlayerStatus?
     
     private var state: MediaPlayerState = .empty
     private var audioRenderer: MediaPlayerAudioRendererContext?
@@ -276,20 +285,23 @@ private final class MediaPlayerContext {
         self.seek(timestamp: timestamp, action: action)
     }
     
-    fileprivate func seek(timestamp: Double, action: MediaPlayerPlaybackAction) {
+    fileprivate func seek(timestamp: Double, action: MediaPlayerPlaybackAction, retryOnError: Bool = true) {
         assert(self.queue.isCurrent())
         
         var loadedState: MediaPlayerLoadedState?
         var seekState: MediaPlayerSeekState?
         switch self.state {
             case .empty:
-                break
+                if let failed = self.failedAudioSeek {
+                    seekState = MediaPlayerSeekState(duration: failed.duration)
+                    self.failedAudioSeek = nil
+                }
             case let .playing(currentLoadedState):
                 loadedState = currentLoadedState
             case let .paused(currentLoadedState):
                 loadedState = currentLoadedState
             case let .seeking(previousFrameSource, previousTimestamp, seekStateValue, previousDisposable, _, previousEnableSound):
-                if previousTimestamp.isEqual(to: timestamp) && self.enableSound == previousEnableSound {
+                if retryOnError && previousTimestamp.isEqual(to: timestamp) && self.enableSound == previousEnableSound {
                     self.state = .seeking(frameSource: previousFrameSource, timestamp: previousTimestamp, seekState: seekStateValue, disposable: previousDisposable, action: action, enableSound: self.enableSound)
                     return
                 } else {
@@ -360,34 +372,54 @@ private final class MediaPlayerContext {
         let seekResult = frameSource.seek(timestamp: timestamp)
         |> deliverOn(self.queue)
         
-        disposable.set(seekResult.start(next: { [weak self] seekResult in
-            if let strongSelf = self {
+        disposable.set(seekResult.start(next: { [weak self, weak disposable] seekResult in
+            if let strongSelf = self, let disposable, strongSelf.state.action(for: disposable) != nil {
                 var result: MediaFrameSourceSeekResult?
                 seekResult.with { object in
                     assert(strongSelf.queue.isCurrent())
                     result = object
                 }
                 if let result = result {
-                    strongSelf.seekingCompleted(seekResult: result)
+                    strongSelf.seekingCompleted(seekResult: result, request: disposable)
                 } else {
                     assertionFailure()
                 }
             }
-        }, error: { _ in
+        }, error: { [weak self, weak disposable] _ in
+            guard let self, let disposable else { return }
+            self.audioSeekFailed(request: disposable, retryOnError: retryOnError)
         }))
     }
+
+    private func audioSeekFailed(request: Disposable, retryOnError: Bool) {
+        guard !self.video, !self.isAudioVideoMessage, self.enableSound,
+              let action = self.state.action(for: request),
+              let status = self.playerStatusValue.with({ $0 }), status.duration > 0 else { return }
+        // A failed source will never complete the buffered seek. Reopen it
+        // once, then let Play retry the same position instead of hanging.
+        if retryOnError {
+            self.seek(timestamp: status.timestamp, action: action, retryOnError: false)
+            return
+        }
+        self.state = .empty
+        self.audioRenderer?.renderer.stop()
+        self.audioRenderer = nil
+        self.failedAudioSeek = status
+        let paused = MediaPlayerStatus(generationTimestamp: CACurrentMediaTime(), duration: status.duration,
+            dimensions: status.dimensions, timestamp: status.timestamp, baseRate: self.baseRate, seekId: self.seekId,
+            status: .paused, soundEnabled: self.enableSound)
+        self.playerStatus.set(.single(paused))
+        let _ = self.playerStatusValue.swap(paused)
+    }
     
-    fileprivate func seekingCompleted(seekResult: MediaFrameSourceSeekResult) {
+    fileprivate func seekingCompleted(seekResult: MediaFrameSourceSeekResult, request: Disposable) {
         if traceEvents {
             print("seekingCompleted at \(CMTimeGetSeconds(seekResult.timestamp))")
         }
         
         assert(self.queue.isCurrent())
         
-        guard case let .seeking(frameSource, _, _, _, action, _) = self.state else {
-            assertionFailure()
-            return
-        }
+        guard case let .seeking(frameSource, _, _, _, action, _) = self.state else { return }
         
         var buffers = seekResult.buffers
         if !self.enableSound {
@@ -458,7 +490,10 @@ private final class MediaPlayerContext {
             let queue = self.queue
             audioRenderer.flushBuffers(at: seekResult.timestamp, completion: { [weak self] in
                 queue.async { [weak self] in
-                    if let strongSelf = self {
+                    // Flushing finishes on the audio queue, after the frame
+                    // signal may already have been replaced. Re-read play/pause
+                    // as well, since the user can change it during the flush.
+                    if let strongSelf = self, let action = strongSelf.state.action(for: request) {
                         switch action {
                             case .play:
                                 strongSelf.state = .playing(loadedState)
@@ -518,7 +553,7 @@ private final class MediaPlayerContext {
                     self.audioRenderer = MediaPlayerAudioRendererContext(renderer: renderer)
                     renderer.start()
                 }
-                self.seek(timestamp: 0.0, action: .play)
+                self.seek(timestamp: self.failedAudioSeek?.timestamp ?? 0.0, action: .play)
             case let .seeking(frameSource, timestamp, seekState, disposable, _, enableSound):
                 self.stoppedAtEnd = false
                 self.state = .seeking(frameSource: frameSource, timestamp: timestamp, seekState: seekState, disposable: disposable, action: .play, enableSound: enableSound)
@@ -1112,6 +1147,15 @@ public struct MediaPlayerStatus: Equatable {
 }
 
 public final class MediaPlayer {
+    private let avatarOwner: PeerReference?
+    private weak var avatarNode: MediaPlayerNode?
+
+    public func attachAvatarOutput(_ layer: AVSampleBufferDisplayLayer, peer: PeerReference) -> Disposable? {
+        precondition(Thread.isMainThread)
+        guard self.avatarOwner == peer else { return nil }
+        return self.avatarNode?.attachAvatarOutput(layer)
+    }
+
     private let queue = Queue()
     private var contextRef: Unmanaged<MediaPlayerContext>?
     
@@ -1145,6 +1189,11 @@ public final class MediaPlayer {
     }
     
     public init(audioSessionManager: ManagedAudioSession, postbox: Postbox, userLocation: MediaResourceUserLocation, userContentType: MediaResourceUserContentType, resourceReference: MediaResourceReference, tempFilePath: String? = nil, limitedFileRange: Range<Int64>? = nil, streamable: MediaPlayerStreaming, video: Bool, preferSoftwareDecoding: Bool, playAutomatically: Bool = false, enableSound: Bool, baseRate: Double = 1.0, fetchAutomatically: Bool, playAndRecord: Bool = false, soundMuted: Bool = false, ambient: Bool = false, mixWithOthers: Bool = false, keepAudioSessionWhilePaused: Bool = false, continuePlayingWithoutSoundOnLostAudioSession: Bool = false, storeAfterDownload: (() -> Void)? = nil, isAudioVideoMessage: Bool = false) {
+        if case let .media(.avatarList(peer, _), _) = resourceReference, !enableSound, video {
+            self.avatarOwner = peer
+        } else {
+            self.avatarOwner = nil
+        }
         let audioLevelPipe = self.audioLevelPipe
         let audioFeatureTap = self.audioFeatureTap
         self.queue.async {
@@ -1261,6 +1310,10 @@ public final class MediaPlayer {
     }
     
     public func attachPlayerNode(_ node: MediaPlayerNode) {
+        if self.avatarOwner != nil, Thread.isMainThread {
+            if self.avatarNode !== node { self.avatarNode?.detachAvatarOutput() }
+            self.avatarNode = node
+        }
         let nodeRef: Unmanaged<MediaPlayerNode> = Unmanaged.passRetained(node)
         self.queue.async {
             if let context = self.contextRef?.takeUnretainedValue() {

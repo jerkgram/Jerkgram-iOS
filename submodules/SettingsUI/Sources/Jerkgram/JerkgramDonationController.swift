@@ -15,8 +15,8 @@ import GlassBarButtonComponent
 import SegmentedControlNode
 import QrCode
 
-// TON, current Tonkeeper documentation and Tether issuer registry checked 2026-11-29.
-// GRAM is native TON currency; USDT is a jetton. Never add an amount here.
+// Build 203 public support details. Only an external wallet chooses the amount
+// and confirms the transfer. No payment or account state is held by this sheet.
 enum JerkgramDonationCurrency: Int {
     case gram, usdt
     static let recipient = "UQArdzNSTkjUDwvAVR9xBqRRZeFL_jsWH866XDBSFCgU2zVo"
@@ -51,10 +51,6 @@ enum JerkgramDonationCurrency: Int {
     }
 }
 
-public func jerkgramDonationController(context: AccountContext) -> ViewController {
-    return JerkgramDonationController(context: context)
-}
-
 private final class JerkgramDonationContentComponent: Component {
     typealias EnvironmentType = ViewControllerComponentContainer.Environment
     let context: AccountContext
@@ -79,10 +75,9 @@ private final class JerkgramDonationContentComponent: Component {
         private var qr = TransformImageNode()
         private let qrPlate = UIView()
         private let copyHaptic = HapticFeedback()
-        private var isUpdating = false
-        private var openingWallet = false
+        private var walletRequest: UUID?
         private var qrModuleCount: Int?
-        private var renderedPayload: String?
+        private var renderedCurrency: JerkgramDonationCurrency?
         private var currency = JerkgramDonationCurrency.gram
         private var copied = false
         private var missingWallet = false
@@ -91,7 +86,8 @@ private final class JerkgramDonationContentComponent: Component {
         override init(frame: CGRect) {
             super.init(frame: frame)
             self.qrPlate.backgroundColor = .white
-            self.qrPlate.isAccessibilityElement = false
+            self.qrPlate.isAccessibilityElement = true
+            self.qrPlate.accessibilityTraits = .image
             self.qr.isUserInteractionEnabled = false
             self.addSubview(self.qrPlate)
             self.qrPlate.addSubview(self.qr.view)
@@ -99,20 +95,24 @@ private final class JerkgramDonationContentComponent: Component {
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
         func update(component: JerkgramDonationContentComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<EnvironmentType>, transition: ComponentTransition) -> CGSize {
-            self.isUpdating = true
-            defer { self.isUpdating = false }
             self.state = state
             let environment = environment[EnvironmentType.self].value
             let theme = environment.theme
-            let ru = environment.strings.baseLanguageCode.lowercased().hasPrefix("ru")
+            let ru = JerkgramSettingsStrings(language: environment.strings.baseLanguageCode).russian
             let inset: CGFloat = 16.0
             let width = max(1.0, availableSize.width - inset * 2.0)
             let buttonInsets = ContainerViewLayout.concentricInsets(bottomInset: environment.safeInsets.bottom, innerDiameter: 52.0, sideInset: 30.0)
             func place(_ child: ComponentView<Empty>, _ content: AnyComponent<Empty>, y: CGFloat, width: CGFloat, height: CGFloat = 1000.0) -> CGFloat {
                 let size = child.update(transition: transition, component: content, environment: {}, containerSize: CGSize(width: width, height: height))
                 if let view = child.view {
-                    if view.superview == nil { self.addSubview(view) }
-                    transition.setFrame(view: view, frame: CGRect(x: floor((availableSize.width - size.width) / 2.0), y: y, width: size.width, height: size.height))
+                    let position = CGPoint(x: floor((availableSize.width - size.width) / 2.0) + size.width * 0.5, y: y + size.height * 0.5)
+                    view.bounds = CGRect(origin: .zero, size: size)
+                    if view.superview == nil {
+                        self.addSubview(view)
+                        view.center = position
+                    } else {
+                        transition.setPosition(view: view, position: position)
+                    }
                 }
                 return size.height
             }
@@ -120,7 +120,18 @@ private final class JerkgramDonationContentComponent: Component {
                 let base: UIFont = monospaced ? UIFont.monospacedSystemFont(ofSize: size, weight: .regular) : (bold ? Font.semibold(size) : Font.regular(size))
                 return AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: string, font: UIFontMetrics(forTextStyle: .body).scaledFont(for: base), textColor: color)), horizontalAlignment: .center, maximumNumberOfLines: 0))
             }
-            let closeSize = self.close.update(transition: transition, component: AnyComponent(GlassBarButtonComponent(size: CGSize(width: 44.0, height: 44.0), backgroundColor: nil, isDark: theme.overallDarkAppearance, state: .glass, component: AnyComponentWithIdentity(id: "close", component: AnyComponent(BundleIconComponent(name: "Navigation/Close", tintColor: theme.chat.inputPanel.panelControlColor))), action: { _ in component.dismiss() })), environment: {}, containerSize: CGSize(width: 44.0, height: 44.0))
+            let closeBounds = CGSize(width: 44.0, height: 44.0)
+            let closeButton = GlassBarButtonComponent(
+                size: closeBounds,
+                backgroundColor: nil,
+                isDark: theme.overallDarkAppearance,
+                state: .glass,
+                component: AnyComponentWithIdentity(id: "close", component: AnyComponent(BundleIconComponent(
+                    name: "Navigation/Close", tintColor: theme.chat.inputPanel.panelControlColor
+                ))),
+                action: { _ in component.dismiss() }
+            )
+            let closeSize = self.close.update(transition: transition, component: AnyComponent(closeButton), environment: {}, containerSize: closeBounds)
             if let view = self.close.view {
                 if view.superview == nil { self.addSubview(view) }
                 transition.setFrame(view: view, frame: CGRect(origin: CGPoint(x: inset, y: 16.0), size: closeSize))
@@ -138,6 +149,8 @@ private final class JerkgramDonationContentComponent: Component {
                 self.addSubview(segment.view)
                 segment.selectedIndexChanged = { [weak self] index in
                     guard let self, let currency = JerkgramDonationCurrency(rawValue: index) else { return }
+                    guard currency != self.currency else { return }
+                    self.walletRequest = nil
                     self.currency = currency
                     self.copied = false
                     self.missingWallet = false
@@ -151,29 +164,31 @@ private final class JerkgramDonationContentComponent: Component {
             y += place(self.currencyIcon, AnyComponent(BundleIconComponent(name: self.currency == .gram ? "Wallet/TransactionGram" : "Wallet/TransactionUsdt", tintColor: theme.list.itemAccentColor)), y: y, width: 28.0, height: 28.0)
             y += 8.0
             // The QR stays interoperable; the button uses explicit external-wallet aliases.
-            let payload = self.currency.transferURL.absoluteString
-            if self.renderedPayload != payload {
-                self.renderedPayload = payload
+            if self.renderedCurrency != self.currency {
+                let currency = self.currency
+                let payload = currency.transferURL.absoluteString
+                self.renderedCurrency = currency
                 self.qrModuleCount = nil
                 self.qr.view.removeFromSuperview()
                 self.qr = TransformImageNode()
                 self.qr.isUserInteractionEnabled = false
                 self.qrPlate.addSubview(self.qr.view)
                 self.qr.setSignal(qrCode(string: payload, color: .black, backgroundColor: .white, icon: .none, ecl: "Q")
+                |> runOn(Queue.concurrentDefaultQueue())
                 |> deliverOnMainQueue
                 |> beforeNext { [weak self] moduleCount, _ in
-                    guard let self, self.renderedPayload == payload else { return }
+                    guard let self, self.renderedCurrency == currency else { return }
                     self.qrModuleCount = moduleCount
-                    if !self.isUpdating {
-                        self.state?.updated(transition: .immediate)
-                    }
+                    self.state?.updated(transition: .immediate)
                 }
                 |> map { $0.1 })
             }
+            self.qrPlate.accessibilityLabel = ru ? "QR-код для поддержки проекта" : "Project support QR code"
+            self.qrPlate.accessibilityValue = self.currency == .gram ? "GRAM" : "USDT"
             // WalletReceiveSheetContent's compact readable card width is 216pt.
             // Its QR uses a 6pt inset; keep at least four real QR modules clear.
             let side = min(216.0, max(1.0, availableSize.width - 104.0))
-            let quietZone = max(6.0, side * 4.0 / CGFloat((self.qrModuleCount ?? 21) + 8))
+            let quietZone = min(side * 0.4, max(6.0, side * 4.0 / CGFloat((self.qrModuleCount ?? 21) + 8)))
             // QrCodeScreen.QrCodeComponent's native card corner treatment.
             self.qrPlate.layer.cornerRadius = 24.0
             self.qrPlate.clipsToBounds = true
@@ -185,7 +200,16 @@ private final class JerkgramDonationContentComponent: Component {
             y += place(self.address, text(JerkgramDonationCurrency.recipient, size: 14.0, color: theme.list.itemPrimaryTextColor, monospaced: true), y: y, width: width)
             y += 12.0
             func button(_ child: ComponentView<Empty>, title: String, primary: Bool, action: @escaping () -> Void) -> CGFloat {
-                return place(child, AnyComponent(ButtonComponent(background: ButtonComponent.Background(style: .glass, color: primary ? theme.list.itemCheckColors.fillColor : theme.list.blocksBackgroundColor, foreground: primary ? theme.list.itemCheckColors.foregroundColor : theme.list.itemAccentColor, pressedColor: theme.list.itemAccentColor.withMultipliedAlpha(0.2)), content: AnyComponentWithIdentity(id: title, component: text(title, size: 17.0, color: primary ? theme.list.itemCheckColors.foregroundColor : theme.list.itemAccentColor, bold: true)), action: action)), y: y, width: availableSize.width - buttonInsets.left - buttonInsets.right, height: 52.0)
+                let foreground = primary ? theme.list.itemCheckColors.foregroundColor : theme.list.itemAccentColor
+                let background = ButtonComponent.Background(
+                    style: .glass,
+                    color: primary ? theme.list.itemCheckColors.fillColor : theme.list.blocksBackgroundColor,
+                    foreground: foreground,
+                    pressedColor: theme.list.itemAccentColor.withMultipliedAlpha(0.2)
+                )
+                let content = AnyComponentWithIdentity(id: title, component: text(title, size: 17.0, color: foreground, bold: true))
+                let button = ButtonComponent(background: background, content: content, action: action)
+                return place(child, AnyComponent(button), y: y, width: max(1.0, availableSize.width - buttonInsets.left - buttonInsets.right), height: 52.0)
             }
             y += button(self.copy, title: self.copied ? (ru ? "Адрес скопирован" : "Address copied") : (ru ? "Скопировать адрес" : "Copy address"), primary: false, action: { [weak self] in
                 UIPasteboard.general.string = JerkgramDonationCurrency.recipient
@@ -196,10 +220,12 @@ private final class JerkgramDonationContentComponent: Component {
             })
             y += 8.0
             y += button(self.open, title: ru ? "Открыть в кошельке" : "Open in wallet", primary: true, action: { [weak self] in
-                guard let self, !self.openingWallet else { return }
-                self.openingWallet = true
+                guard let self, self.walletRequest == nil else { return }
+                let request = UUID()
+                self.walletRequest = request
                 self.missingWallet = false
-                self.openExternalWallet(self.currency.externalWalletURLs, index: 0)
+                self.state?.updated(transition: .immediate)
+                self.openExternalWallet(self.currency.externalWalletURLs, index: 0, request: request)
             })
             if self.missingWallet {
                 y += 12.0
@@ -208,9 +234,14 @@ private final class JerkgramDonationContentComponent: Component {
             y += buttonInsets.bottom
             return CGSize(width: availableSize.width, height: y)
         }
-        private func openExternalWallet(_ targets: [(url: URL, universalOnly: Bool)], index: Int) {
+        private func openExternalWallet(_ targets: [(url: URL, universalOnly: Bool)], index: Int, request: UUID) {
+            guard self.walletRequest == request else { return }
+            guard self.window != nil, UIApplication.shared.applicationState == .active else {
+                self.walletRequest = nil
+                return
+            }
             guard index < targets.count else {
-                self.openingWallet = false
+                self.walletRequest = nil
                 self.missingWallet = true
                 self.state?.updated(transition: .immediate)
                 return
@@ -220,13 +251,13 @@ private final class JerkgramDonationContentComponent: Component {
                 ? [.universalLinksOnly: true] : [:]
             UIApplication.shared.open(target.url, options: options, completionHandler: { [weak self] success in
                 DispatchQueue.main.async {
-                    guard let self else { return }
+                    guard let self, self.walletRequest == request else { return }
                     if success {
-                        self.openingWallet = false
+                        self.walletRequest = nil
                         self.missingWallet = false
                         self.state?.updated(transition: .immediate)
                     } else {
-                        self.openExternalWallet(targets, index: index + 1)
+                        self.openExternalWallet(targets, index: index + 1, request: request)
                     }
                 }
             })
@@ -240,43 +271,83 @@ private final class JerkgramDonationContentComponent: Component {
 
 private final class JerkgramDonationSheetComponent: Component {
     typealias EnvironmentType = ViewControllerComponentContainer.Environment
-    
+
     let context: AccountContext
-    
+
     init(
         context: AccountContext
     ) {
         self.context = context
     }
-    
+
     static func ==(lhs: JerkgramDonationSheetComponent, rhs: JerkgramDonationSheetComponent) -> Bool {
         if lhs.context !== rhs.context {
             return false
         }
         return true
     }
-    
+
     final class View: UIView {
         private let sheet = ComponentView<(ViewControllerComponentContainer.Environment, SheetComponentEnvironment)>()
         private let sheetAnimateOut = ActionSlot<Action<Void>>()
-        
+
+        private var preference: Disposable?
+        private var observers: [NSObjectProtocol] = []
+        private weak var state: EmptyComponentState?
+        private var permitsBlur = false
+
+        deinit {
+            self.preference?.dispose()
+            for observer in self.observers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+
+        private func observeMaterial(context: AccountContext) {
+            self.preference?.dispose()
+            self.preference = (context.jerkgramGlass.settingsStyles
+            |> deliverOnMainQueue).startStrict(next: { [weak self] style in
+                guard let self else { return }
+                let allowed = style != nil && style?.reduced == false
+                guard self.permitsBlur != allowed else { return }
+                self.permitsBlur = allowed
+                for observer in self.observers {
+                    NotificationCenter.default.removeObserver(observer)
+                }
+                self.observers.removeAll()
+                if allowed {
+                    for name in [UIAccessibility.reduceTransparencyStatusDidChangeNotification, Notification.Name.NSProcessInfoPowerStateDidChange] {
+                        self.observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                            self?.state?.updated(transition: .immediate)
+                        })
+                    }
+                }
+                self.state?.updated(transition: .immediate)
+            })
+        }
+
         private var component: JerkgramDonationSheetComponent?
         private var environment: EnvironmentType?
-        
+
         override init(frame: CGRect) {
             super.init(frame: frame)
         }
-        
+
         required init?(coder: NSCoder) {
             fatalError("init(coder:) has not been implemented")
         }
-        
+
         func update(component: JerkgramDonationSheetComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<ViewControllerComponentContainer.Environment>, transition: ComponentTransition) -> CGSize {
+            if self.component?.context !== component.context {
+                self.state = nil
+                self.observeMaterial(context: component.context)
+            }
+            self.state = state
             self.component = component
-            
+
             let environment = environment[ViewControllerComponentContainer.Environment.self].value
             self.environment = environment
-            
+
             let sheetEnvironment = SheetComponentEnvironment(
                 metrics: environment.metrics,
                 deviceMetrics: environment.deviceMetrics,
@@ -309,8 +380,8 @@ private final class JerkgramDonationSheetComponent: Component {
                         }
                     )),
                     style: .glass,
-                    backgroundColor: GhostBaseGlassStyle.isEnabled && GhostBaseGlassStyle.settingsTranslucencyEnabled && GhostBaseGlassStyle.allowsTransparentSurfaces
-                        ? .blur(environment.theme.overallDarkAppearance ? .thinDark : .thinLight)
+                    backgroundColor: self.permitsBlur && !UIAccessibility.isReduceTransparencyEnabled && !ProcessInfo.processInfo.isLowPowerModeEnabled
+                        ? .blur(environment.theme.overallDarkAppearance ? .dark : .light)
                         : .color(environment.theme.list.modalPlainBackgroundColor),
                     animateOut: self.sheetAnimateOut
                 )),
@@ -326,57 +397,37 @@ private final class JerkgramDonationSheetComponent: Component {
                 }
                 transition.setFrame(view: sheetView, frame: CGRect(origin: CGPoint(), size: availableSize))
             }
-            
+
             return availableSize
         }
     }
-    
+
     func makeView() -> View {
         return View(frame: CGRect())
     }
-    
+
     func update(view: View, availableSize: CGSize, state: EmptyComponentState, environment: Environment<ViewControllerComponentContainer.Environment>, transition: ComponentTransition) -> CGSize {
         return view.update(component: self, availableSize: availableSize, state: state, environment: environment, transition: transition)
     }
 }
 
-private final class JerkgramDonationController: ViewControllerComponentContainer {
-    // The sheet and its controls own a native modal material and fill.
-    override var jerkgramAcceptsSettingsSurface: Bool { return false }
+final class JerkgramDonationController: ViewControllerComponentContainer {
+    // This presentation owns its background, including when opened from settings.
+    override var jerkgramSettingsSurface: JerkgramSettingsSurface? { nil }
 
-    public init(
-        context: AccountContext
-    ) {
-        super.init(context: context, component: JerkgramDonationSheetComponent(
-            context: context
-        ), navigationBarAppearance: .none, theme: .default)
-        
+    init(context: AccountContext) {
+        super.init(context: context, component: JerkgramDonationSheetComponent(context: context), navigationBarAppearance: .none, theme: .default)
         self.statusBar.statusBarStyle = .Ignore
         self.navigationPresentation = .flatModal
         self.blocksBackgroundWhenInOverlay = true
     }
-    
-    required public init(coder aDecoder: NSCoder) {
+
+    required init(coder aDecoder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
-    
-    deinit {
-    }
-    
-    override public func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
-        super.containerLayoutUpdated(layout, transition: transition)
-    }
-    
-    override public func viewDidAppear(_ animated: Bool) {
+
+    override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        
         self.view.disablesInteractiveModalDismiss = true
-    }
-    
-    override public func dismiss(completion: (() -> Void)? = nil) {
-        super.dismiss(completion: {
-            completion?()
-        })
-        self.wasDismissed?()
     }
 }

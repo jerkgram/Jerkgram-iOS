@@ -9,9 +9,6 @@
 #ifndef _SSZIPARCHIVE_H
 #define _SSZIPARCHIVE_H
 
-#include <ZipArchive/JerkgramBoundedZip.h>
-#include <ZipArchive/JerkgramProtectedZip.h>
-
 #import <Foundation/Foundation.h>
 
 #if COCOAPODS
@@ -109,6 +106,8 @@ typedef NS_ENUM(NSInteger, SSZipArchiveErrorCode) {
 
 // without password
 + (BOOL)createZipFileAtPath:(NSString *)path withFilesAtPaths:(NSArray<NSString *> *)paths;
+// Chat export only. Store media/ entries verbatim and use fast deflate for the report and messages.
++ (BOOL)jgChatArchive:(NSString *)path directory:(NSString *)directory NS_SWIFT_NAME(jgChatArchive(_:directory:));
 + (BOOL)createZipFileAtPath:(NSString *)path withContentsOfDirectory:(NSString *)directoryPath;
 
 + (BOOL)createZipFileAtPath:(NSString *)path withContentsOfDirectory:(NSString *)directoryPath keepParentDirectory:(BOOL)keepParentDirectory;

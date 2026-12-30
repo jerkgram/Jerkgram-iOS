@@ -123,6 +123,7 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
     TGPhotoCaptionInputMixin *_captionMixin;
     
     TGModernButton *_muteButton;
+    TGModernButton *_roundButton;
     TGCheckButtonView *_checkButton;
     bool _ignoreSetSelected;
     TGMediaPickerPhotoCounterButton *_photoCounterButton;
@@ -159,10 +160,12 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
     id<LegacyComponentsContext> _context;
     
     bool _ignoreSelectionUpdates;
+    bool _jgSendPending;
 }
 
 @property (nonatomic, strong) ASHandle *actionHandle;
 @property (nonatomic, copy) UIViewController *(^controller)();
+- (void)jgFinishSend;
 
 @end
 
@@ -208,27 +211,39 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
         void(^toolbarDonePressed)(void) = ^
         {
             __strong TGMediaPickerGalleryInterfaceView *strongSelf = weakSelf;
-            if (strongSelf == nil)
+            if (strongSelf == nil || strongSelf->_jgSendPending)
                 return;
             
-            strongSelf->_ignoreSelectionUpdates = true;
-            [strongSelf->_selectionChangedDisposable dispose];
-            [strongSelf->_itemSelectedDisposable dispose];
+            if ([strongSelf->_currentItemView isKindOfClass:[TGMediaPickerGalleryVideoItemView class]])
+                [(TGMediaPickerGalleryVideoItemView *)strongSelf->_currentItemView jgCommitRoundCrop];
+            // A picker can still reject the selection or fail while loading
+            // assets. Keep both subscriptions live until it really leaves.
+            if (strongSelf.jgDefersSendDismissal) {
+                strongSelf->_jgSendPending = true;
+            } else {
+                [strongSelf jgFinishSend];
+            }
             
             [strongSelf.window endEditing:true];
             strongSelf->_portraitToolbarView.doneButton.userInteractionEnabled = false;
             strongSelf->_landscapeToolbarView.doneButton.userInteractionEnabled = false;
             
+            id<TGModernGalleryItem> confirmedItem = strongSelf->_currentItem;
             if (strongSelf->_captionMixin.editing) {
                 [strongSelf->_captionMixin finishEditing];
                 TGDispatchAfter(0.1, dispatch_get_main_queue(), ^{
+                    if (strongSelf.jgDefersSendDismissal && (strongSelf->_currentItem != confirmedItem || strongSelf->_ignoreSelectionUpdates)) {
+                        [strongSelf jgAllowSendRetry];
+                        return;
+                    }
                     strongSelf->_donePressed(strongSelf->_currentItem);
                 });
             } else {
                 strongSelf->_donePressed(strongSelf->_currentItem);
             }
             
-            [strongSelf->_captionMixin onAnimateOut];
+            if (!strongSelf.jgDefersSendDismissal)
+                [strongSelf->_captionMixin onAnimateOut];
         };
         void(^toolbarDoneLongPressed)(id) = ^(id sender)
         {
@@ -236,6 +251,8 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
             if (strongSelf == nil)
                 return;
             
+            if ([strongSelf->_currentItemView isKindOfClass:[TGMediaPickerGalleryVideoItemView class]])
+                [(TGMediaPickerGalleryVideoItemView *)strongSelf->_currentItemView jgCommitRoundCrop];
             [strongSelf.window endEditing:true];
             if (strongSelf->_doneLongPressed != nil) {
                 UIView *sourceView = [sender isKindOfClass:[UIView class]] ? (UIView *)sender : nil;
@@ -257,6 +274,17 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
         [_muteButton setImage:[TGPhotoEditorInterfaceAssets muteActiveIcon]  forState:UIControlStateSelected | UIControlStateHighlighted];
         [_muteButton addTarget:self action:@selector(toggleSendAsGif) forControlEvents:UIControlEventTouchUpInside];
         [_wrapperView addSubview:_muteButton];
+        if (_editingContext.jgRoundVideoAllowed) {
+            _roundButton = [[TGModernButton alloc] initWithFrame:_muteButton.bounds];
+            _roundButton.hidden = true;
+            _roundButton.accessibilityLabel = _editingContext.jgRoundVideoLabel ?: @"Video message, up to 60 seconds";
+            [_roundButton setBackgroundImage:[TGPhotoEditorInterfaceAssets gifBackgroundImage] forState:UIControlStateNormal];
+            UIImage *icon = [UIImage systemImageNamed:@"video.circle"];
+            [_roundButton setImage:[icon imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal] forState:UIControlStateNormal];
+            [_roundButton setImage:[icon imageWithTintColor:UIColor.systemYellowColor renderingMode:UIImageRenderingModeAlwaysOriginal] forState:UIControlStateSelected];
+            [_roundButton addTarget:self action:@selector(jgToggleRound) forControlEvents:UIControlEventTouchUpInside];
+            [_wrapperView addSubview:_roundButton];
+        }
         
         if (recipientName.length > 0)
         {
@@ -645,6 +673,8 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
         if (strongSelf == nil)
             return;
         
+        if ([strongSelf->_currentItemView isKindOfClass:[TGMediaPickerGalleryVideoItemView class]])
+            [(TGMediaPickerGalleryVideoItemView *)strongSelf->_currentItemView jgCommitRoundCrop];
         [strongSelf tooltipTimerTick];
         editorTabPressed(tab);
     };
@@ -772,6 +802,7 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
                 }
             }
             strongSelf->_muteButton.hidden = !sendableAsGif;
+            strongSelf->_roundButton.hidden = !sendableAsGif || !available || [(TGMediaPickerGalleryVideoItemView *)strongItemView itemIsLivePhoto];
             
             bool canHaveCover = false;
             if ([strongItemView isKindOfClass:[TGMediaPickerGalleryVideoItemView class]]) {
@@ -1213,6 +1244,9 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
     TGPhotoEditorTab disabledButtons = TGPhotoEditorNoneTab;
     
     _muteButton.selected = adjustments.sendAsGif;
+    _roundButton.selected = [adjustments isKindOfClass:[TGVideoEditAdjustments class]] && ((TGVideoEditAdjustments *)adjustments).preset == TGMediaVideoConversionPresetVideoMessage;
+    _roundButton.enabled = _editingContext.jgRoundVideoAllowed && !_editingContext.jgRoundVideoDraft && !adjustments.sendAsGif;
+    _muteButton.enabled = !_roundButton.selected;
     
     UIView *qualityButton = [_portraitToolbarView viewForTab:TGPhotoEditorQualityTab];
     if (qualityButton != nil)
@@ -1423,6 +1457,7 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
         {
             _checkButton.alpha = alpha;
             _muteButton.alpha = alpha;
+            _roundButton.alpha = alpha;
             _coverButton.alpha = alpha;
             _arrowView.alpha = alpha * 0.6f;
             _recipientLabel.alpha = alpha * 0.6;
@@ -1433,6 +1468,7 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
             {
                 _checkButton.userInteractionEnabled = !hidden;
                 _muteButton.userInteractionEnabled = !hidden;
+                _roundButton.userInteractionEnabled = !hidden;
                 _coverButton.userInteractionEnabled = !hidden;
                 _captionMixin.livePhotoButtonView.userInteractionEnabled = !hidden;
             }
@@ -1456,7 +1492,9 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
         _checkButton.userInteractionEnabled = !hidden;
         
         _muteButton.alpha = alpha;
+        _roundButton.alpha = alpha;
         _muteButton.userInteractionEnabled = !hidden;
+        _roundButton.userInteractionEnabled = !hidden;
         
         _coverButton.alpha = alpha;
         _coverButton.userInteractionEnabled = !hidden;
@@ -1493,6 +1531,7 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
         {
             _checkButton.alpha = alpha;
             _muteButton.alpha = alpha;
+            _roundButton.alpha = alpha;
             _coverButton.alpha = alpha;
             _arrowView.alpha = alpha * 0.6;
             _recipientLabel.alpha = alpha * 0.6;
@@ -1506,6 +1545,7 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
             {
                 _checkButton.userInteractionEnabled = !hidden;
                 _muteButton.userInteractionEnabled = !hidden;
+                _roundButton.userInteractionEnabled = !hidden;
                 _coverButton.userInteractionEnabled = !hidden;
                 _portraitToolbarView.userInteractionEnabled = !hidden;
                 _landscapeToolbarView.userInteractionEnabled = !hidden;
@@ -1532,7 +1572,9 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
         _checkButton.userInteractionEnabled = !hidden;
         
         _muteButton.alpha = alpha;
+        _roundButton.alpha = alpha;
         _muteButton.userInteractionEnabled = !hidden;
+        _roundButton.userInteractionEnabled = !hidden;
         
         _coverButton.alpha = alpha;
         _coverButton.userInteractionEnabled = !hidden;
@@ -1614,6 +1656,13 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
         [(TGMediaPickerGalleryVideoItemView *)currentItemView toggleSendAsGif:false];
     
     [_muteButton removeFromSuperview];
+    [_roundButton removeFromSuperview];
+}
+
+- (void)jgToggleRound
+{
+    if ([_currentItemView isKindOfClass:[TGMediaPickerGalleryVideoItemView class]])
+        [(TGMediaPickerGalleryVideoItemView *)_currentItemView jgToggleRound];
 }
 
 - (void)toggleSendAsGif
@@ -1701,8 +1750,27 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
     
 }
 
+- (void)jgFinishSend
+{
+    _ignoreSelectionUpdates = true;
+    _jgSendPending = false;
+    [_selectionChangedDisposable dispose];
+    [_itemSelectedDisposable dispose];
+}
+
+- (void)jgAllowSendRetry
+{
+    if (!_jgSendPending || _ignoreSelectionUpdates)
+        return;
+    _jgSendPending = false;
+    _portraitToolbarView.doneButton.userInteractionEnabled = true;
+    _landscapeToolbarView.doneButton.userInteractionEnabled = true;
+}
+
 - (void)animateTransitionOutWithDuration:(NSTimeInterval)__unused duration
 {
+    if (_jgSendPending)
+        [self jgFinishSend];
     [_captionMixin onAnimateOut];
 }
 
@@ -1804,7 +1872,7 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
     if (!editingCover) {
         if (view == _photoCounterButton
             || view == _checkButton
-            || view == _muteButton
+            || view == _muteButton || view == _roundButton
             || view == _groupButton
             || view == _cameraButton
             || view == _coverButton
@@ -2202,6 +2270,7 @@ static TGMediaLivePhotoMode TGMediaPickerGalleryResolvedLivePhotoMode(NSNumber *
     }
     
     _muteButton.frame = [self _muteButtonFrameForOrientation:orientation screenEdges:screenEdges hasHeaderView:true];
+    _roundButton.frame = CGRectOffset(_muteButton.frame, CGRectGetMidX(_muteButton.frame) > CGRectGetMidX(_wrapperView.bounds) ? -46 : 46, 0);
     _checkButton.frame = [self _checkButtonFrameForOrientation:orientation screenEdges:screenEdges hasHeaderView:hasHeaderView];
     _groupButton.frame = [self _groupButtonFrameForOrientation:orientation screenEdges:screenEdges hasHeaderView:hasHeaderView];
     _coverButton.frame = [self _coverButtonFrameForOrientation:orientation screenEdges:screenEdges hasHeaderView:hasHeaderView];

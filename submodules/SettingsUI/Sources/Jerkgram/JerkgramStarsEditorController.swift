@@ -6,8 +6,8 @@ import TelegramPresentationData
 import ItemListUI
 import AccountContext
 
-private let jerkgramStarsEnabledKey = "jerkgram.Stars.LocalBalance.Enabled"
-private let jerkgramStarsAmountKey = "jerkgram.Stars.LocalBalance.Amount"
+private let jerkgramStarsEnabledKey = JerkgramLocalStarsBalance.enabledKey
+private let jerkgramStarsAmountKey = JerkgramLocalStarsBalance.amountKey
 
 private struct JerkgramStarsDraftState: Equatable {
     var enabled: Bool
@@ -91,28 +91,15 @@ private enum JerkgramStarsEditorEntry: ItemListNodeEntry {
 }
 
 private func jerkgramIsValidStarsDraft(_ text: String) -> Bool {
-    let value = text.replacingOccurrences(of: ",", with: ".")
-    guard value.count <= 20, value.filter({ $0 == "." }).count <= 1 else { return false }
-    return value.allSatisfy { ("0"..."9").contains(String($0)) || $0 == "." || $0 == " " || $0 == "\u{00a0}" }
+    return JerkgramEditorAmount.accepts(text, gram: false)
 }
 
 private func jerkgramSanitizeStarsDraft(_ text: String) -> String {
-    return text.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\u{00a0}", with: "").replacingOccurrences(of: ",", with: ".")
-}
-
-private func jerkgramSavedStarsAmount(_ text: String) -> String? {
-    let value = text.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\u{00a0}", with: "").replacingOccurrences(of: ",", with: ".")
-    guard !value.isEmpty, value.count <= 20, !value.hasSuffix("."),
-        value.allSatisfy({ ("0"..."9").contains(String($0)) || $0 == "." }) else { return nil }
-    let parts = value.split(separator: ".", omittingEmptySubsequences: false)
-    guard parts.count <= 2, let whole = Int64(parts[0].isEmpty ? "0" : String(parts[0])), whole >= 0 else { return nil }
-    return String(whole) + (parts.count == 2 ? "." + String(parts[1].prefix(9)) : "")
+    return JerkgramLocalGramBalance.sanitize(text)
 }
 
 private func jerkgramStarsPreset(_ current: String, delta: Int64) -> String {
-    let whole = current.split(separator: ".", maxSplits: 1).first.flatMap { Int64($0) } ?? 0
-    let (next, overflow) = whole.addingReportingOverflow(delta)
-    return String(overflow ? (delta >= 0 ? Int64.max : 0) : max(0, next))
+    return JerkgramEditorAmount.adding(delta, to: current, gram: false)
 }
 
 private final class JerkgramStarsAutosave {
@@ -135,7 +122,7 @@ private final class JerkgramStarsAutosave {
     }
 
     func update(_ draft: JerkgramStarsDraftState) {
-        let next = JerkgramStarsDraftState(enabled: draft.enabled, amount: jerkgramSavedStarsAmount(draft.amount) ?? self.latest.amount)
+        let next = JerkgramStarsDraftState(enabled: draft.enabled, amount: JerkgramLocalStarsBalance.savedAmount(draft.amount) ?? self.latest.amount)
         guard next != self.latest else { return }
         self.latest = next
         self.generation &+= 1
@@ -166,20 +153,19 @@ private final class JerkgramStarsAutosave {
 private func jerkgramCommitStarsDraft(accountPeerId: Int64, state: JerkgramStarsDraftState) {
     let defaults = UserDefaults.standard
     let amount = jerkgramSanitizeStarsDraft(state.amount)
-    defaults.set(state.enabled, forKey: jerkgramStarsEnabledKey)
-    defaults.set(amount, forKey: jerkgramStarsAmountKey)
     defaults.set(state.enabled, forKey: "jerkgram.account.\(accountPeerId).setting.\(jerkgramStarsEnabledKey)")
     defaults.set(amount, forKey: "jerkgram.account.\(accountPeerId).setting.\(jerkgramStarsAmountKey)")
+    NotificationCenter.default.post(name: JerkgramLocalStarsBalance.changed, object: nil, userInfo: ["accountPeerId": NSNumber(value: accountPeerId)])
 }
 
 public func jerkgramStarsEditorController(context: AccountContext) -> ViewController {
-    let accountPeerId = context.account.peerId.toInt64()
+    let accountPeerId = context.account.jerkgramPreferenceId
     let scopedEnabled = "jerkgram.account.\(accountPeerId).setting.\(jerkgramStarsEnabledKey)"
     let scopedAmount = "jerkgram.account.\(accountPeerId).setting.\(jerkgramStarsAmountKey)"
     let defaults = UserDefaults.standard
     let initial = JerkgramStarsDraftState(
-        enabled: (defaults.object(forKey: scopedEnabled) as? Bool) ?? defaults.bool(forKey: jerkgramStarsEnabledKey),
-        amount: (defaults.string(forKey: scopedAmount) ?? defaults.string(forKey: jerkgramStarsAmountKey)).flatMap(jerkgramSavedStarsAmount) ?? "0"
+        enabled: (defaults.object(forKey: scopedEnabled) as? Bool) ?? false,
+        amount: (defaults.string(forKey: scopedAmount)).flatMap(JerkgramLocalStarsBalance.savedAmount) ?? "0"
     )
     let autosave = JerkgramStarsAutosave(initial: initial, commit: { value in
         jerkgramCommitStarsDraft(accountPeerId: accountPeerId, state: value)
@@ -234,7 +220,7 @@ public func jerkgramStarsEditorController(context: AccountContext) -> ViewContro
         )
     }
     controller = ItemListController(context: context, state: signal)
-    controller?.jerkgramPreparesInheritedSettingsSurface = true
+    controller?.preparesInitialSettingsTheme = true
     controller?.willDisappear = { _ in autosave.flush() }
     return controller!
 }

@@ -1,4 +1,6 @@
 import Foundation
+import SwiftSignalKit
+import TelegramUIPreferences
 import UIKit
 import Postbox
 import TelegramCore
@@ -12,6 +14,155 @@ import TextFormat
 import Markdown
 import Display
 import TelegramStringFormatting
+
+/// The status set belongs to this input. An unresolved cached-data view
+/// never represents an empty block list. No request goes to the network.
+struct GroupHistoryVisibility {
+    typealias Input = (ChatHistoryViewUpdate, Int, ChatHistoryLocationInput?, ClosedRange<Int32>?, Set<MessageId>)
+
+    let accountId: PeerId
+    let selection: JerkgramGroupVisibility.Selection
+    let blocked: Set<PeerId>
+    let hidden: Set<PeerId>
+
+    func hides(_ message: Message) -> Bool {
+        guard let id = JerkgramAuthorSelection.sender(of: message, accountPeerId: self.accountId) else { return false }
+        return hidden.contains(id) || (selection.messages && message.flags.contains(.Incoming) && blocked.contains(id))
+    }
+
+    static func updates(_ source: Signal<Input, NoError>, context: AccountContext, peerId: PeerId?) -> Signal<(Input, GroupHistoryVisibility?), NoError> {
+        guard let peerId, JerkgramAuthorRules.supports(peerId) else { return source |> map { ($0, nil) } }
+        let accountId = context.account.peerId
+        let hidden = JerkgramAuthorRules.hidden(account: context.account, chatId: peerId)
+        let groups = peerId.namespace != Namespaces.Peer.CloudUser
+            ? (context as? JerkgramGroupVisibilityProviding)?.jerkgramGroupVisibility : nil
+        guard let settings = groups else {
+            return combineLatest(source, hidden) |> map { input, ids in
+                (input, ids.isEmpty ? nil : GroupHistoryVisibility(accountId: accountId, selection: .none, blocked: [], hidden: ids))
+            }
+        }
+        let engine = context.engine
+        return Signal { subscriber in
+            let window = Window(peerId: peerId, accountId: accountId, subscriber: subscriber)
+            let inputs = combineLatest(queue: .mainQueue(), source, settings.changes, hidden).start(next: { input, selection, hidden in
+                window.hidden = hidden
+                window.update(input: input, selection: selection, engine: engine)
+            })
+            return ActionDisposable {
+                inputs.dispose()
+                window.observation.dispose()
+            }
+        }
+    }
+
+    /// The main queue owns the latest window and its one cached-peer view.
+    /// The rest of the history pipeline retains the last complete pair while
+    /// a different set of authors is being resolved.
+    private final class Window {
+        let peerId: PeerId
+        let accountId: PeerId
+        let subscriber: Subscriber<(Input, GroupHistoryVisibility?), NoError>
+        let observation = MetaDisposable()
+        var hidden = Set<PeerId>()
+        private var authors = Set<PeerId>()
+        private var blocked: Set<PeerId>?
+        private var current: (Input, JerkgramGroupVisibility.Selection)?
+        private var generation = 0
+
+        init(peerId: PeerId, accountId: PeerId, subscriber: Subscriber<(Input, GroupHistoryVisibility?), NoError>) {
+            self.peerId = peerId
+            self.accountId = accountId
+            self.subscriber = subscriber
+        }
+
+        private func candidates(_ input: Input, selection: JerkgramGroupVisibility.Selection) -> Set<PeerId> {
+            guard selection.messages || selection.reactions,
+                  case let .HistoryView(view, type, _, _, _, _, _) = input.0 else { return [] }
+            if case .Generic(.FillHole) = type { return [] }
+            if self.peerId.namespace == Namespaces.Peer.CloudChannel {
+                var channel: TelegramChannel?
+                for case let .peer(id, peer) in view.additionalData where id == self.peerId {
+                    if let peer = peer as? TelegramChannel, peer.id == id {
+                        channel = peer
+                        break
+                    }
+                }
+                // A custom history can carry the peer only on its messages.
+                // A broadcast declared by the view always takes precedence.
+                if channel == nil {
+                    for entry in view.entries where entry.message.id.peerId == self.peerId {
+                        if let peer = entry.message.peers[self.peerId] as? TelegramChannel, peer.id == self.peerId {
+                            channel = peer
+                            break
+                        }
+                    }
+                }
+                guard let channel, case .group = channel.info else { return [] }
+            }
+            var ids = Set<PeerId>()
+            func collect(_ id: PeerId) {
+                if id.namespace == Namespaces.Peer.CloudUser, id != self.accountId { ids.insert(id) }
+            }
+            // Ephemeral replacements preserve the sender and reaction attribute.
+            for entry in view.entries {
+                let message = entry.message
+                guard message.id.peerId == self.peerId else { continue }
+                if selection.messages, message.flags.contains(.Incoming), let id = message.author?.id { collect(id) }
+                if selection.reactions, let reactions = message.attributes.first(where: { $0 is ReactionsMessageAttribute }) as? ReactionsMessageAttribute, !reactions.isTags {
+                    for peer in reactions.recentPeers where !peer.isMy { collect(peer.peerId) }
+                    for peer in reactions.topPeers where !peer.isAnonymous && !peer.isMy {
+                        if let id = peer.peerId { collect(id) }
+                    }
+                }
+            }
+            return ids
+        }
+
+        func update(input: Input, selection: JerkgramGroupVisibility.Selection, engine: TelegramEngine) {
+            var latest = input
+            // A newer ordinary revision can overtake a pending initial scroll.
+            if self.blocked == nil, let pending = self.current?.0, pending.2 == input.2,
+               case let .HistoryView(_, type, scroll?, flash, original, _, previousId) = pending.0,
+               case let .HistoryView(view, .Generic(.Generic), nil, _, _, data, id) = input.0, previousId == id {
+                latest.0 = .HistoryView(view: view, type: type, scrollPosition: scroll, flashIndicators: flash, originalScrollPosition: original, initialData: data, id: id)
+            }
+            let ids = self.candidates(latest, selection: selection)
+            if ids.isEmpty {
+                if !self.authors.isEmpty {
+                    self.generation &+= 1
+                    self.observation.set(nil)
+                    self.authors = []
+                    self.current = nil
+                    self.blocked = nil
+                }
+                self.subscriber.putNext((latest, self.hidden.isEmpty ? nil : GroupHistoryVisibility(accountId: self.accountId, selection: selection, blocked: [], hidden: self.hidden)))
+                return
+            }
+            self.current = (latest, selection)
+            if self.authors == ids {
+                if let blocked = self.blocked { self.publish(blocked) }
+                return
+            }
+            self.authors = ids
+            self.blocked = nil
+            self.generation &+= 1
+            let generation = self.generation
+            let watch = MetaDisposable()
+            self.observation.set(watch)
+            watch.set((engine.blockedGroupActors(ids)
+            |> deliverOnMainQueue).start(next: { [weak self] blocked in
+                guard let self, self.generation == generation else { return }
+                self.blocked = blocked
+                self.publish(blocked)
+            }))
+        }
+
+        private func publish(_ blocked: Set<PeerId>) {
+            guard let (input, selection) = self.current else { return }
+            self.subscriber.putNext((input, GroupHistoryVisibility(accountId: self.accountId, selection: selection, blocked: blocked, hidden: self.hidden)))
+        }
+    }
+}
 
 struct ChatHistoryEntriesForViewState {
     private var messageStableIdToLocalId: [UInt32: Int64] = [:]
@@ -63,6 +214,7 @@ func isUndisplayedForumTopicRoot(_ message: Message, location: ChatLocation, add
 
 func chatHistoryEntriesForView(
     currentState: ChatHistoryEntriesForViewState,
+    groupPresentation: GroupHistoryVisibility? = nil,
     context: AccountContext,
     location: ChatLocation,
     subject: ChatControllerSubject?,
@@ -168,17 +320,12 @@ func chatHistoryEntriesForView(
         }
     }
     
-    // One preference snapshot per mapping, rather than one locked lookup per entry.
-    let ghostBaseShowDeleted = ((JerkgramHotSettings.object(forKey: "jerkgram.Messages.ShowDeleted") as? Bool) ?? true)
-
-    let blockedMessageFilter = JerkgramBlockedReactionPolicy.messageFilterSnapshot(
-        accountPeerId: context.account.peerId,
-        chatPeer: chatPeer
-    )
-
+    let showRetained = context.account.jerkgramOptions.current.contains(.showDeleted)
     var count = 0
     loop: for entry in view.entries {
+        guard entry.message.isVisibleInJerkgramHistory(showDeleted: showRetained) else { continue loop }
         var message = entry.message.withAppliedEphemeralReplacementMessage()
+        if message !== entry.message, !message.isVisibleInJerkgramHistory(showDeleted: showRetained) { continue loop }
         var isRead = entry.isRead
         
         var pinToTop = false
@@ -190,12 +337,34 @@ func chatHistoryEntriesForView(
             continue
         }
         
-        // Presentation-only filtering: Postbox contents stay untouched, so
-        // switching the option off restores the messages immediately.
-        if blockedMessageFilter?.isHidden(authorId: message.author?.id) ?? false {
-            continue loop
+        // A display-only Message shared by Telegram's native date, footer,
+        // sticker and grouped-media renderers. Never write these attributes to
+        // Postbox or pass the selection to the cloud reaction mutation.
+        if message.id.peerId == context.account.peerId, let local = associatedData.savedMessageTags?.localWindow {
+            var attributes = message.attributes.filter { !($0 is ReactionsMessageAttribute || $0 is PendingReactionsMessageAttribute) }
+            if let values = local[message.id], !values.isEmpty {
+                attributes.append(ReactionsMessageAttribute(canViewList: false, isTags: true,
+                    reactions: values.enumerated().map { MessageReaction(value: $0.element, count: 1, chosenOrder: $0.offset) },
+                    recentPeers: [], topPeers: []))
+            }
+            if attributes.count != message.attributes.count || local[message.id] != nil {
+                message = message.withUpdatedAttributes(attributes)
+            }
         }
-        
+
+        var presentedReactions: ReactionsMessageAttribute?
+        if let visibility = groupPresentation, message.id.peerId == location.peerId {
+            let account = context.account.peerId
+            if visibility.hides(message) { continue loop }
+            if visibility.selection.reactions, !visibility.blocked.isEmpty {
+                var attributes = message.attributes
+                if let updated = ReactionsMessageAttribute.groupPresentation(in: &attributes, excluding: visibility.blocked, account: account) {
+                    message = message.withUpdatedAttributes(attributes)
+                    presentedReactions = updated
+                }
+            }
+        }
+
         if case let .replyThread(replyThreadMessage) = location, replyThreadMessage.isForumPost {
             if isUndisplayedForumTopicRoot(message, location: location, additionalData: view.additionalData) {
                 continue loop
@@ -243,14 +412,6 @@ func chatHistoryEntriesForView(
             continue loop
         }
         
-        if !ghostBaseShowDeleted {
-            let ghostBaseIsDeleted = ((message.attributes.first(where: { $0 is GhostBaseMessageAttribute }) as? GhostBaseMessageAttribute)?.isDeleted) ?? false
-
-            if ghostBaseIsDeleted {
-                continue loop
-            }
-        }
-        
         var contentTypeHint: ChatMessageEntryContentType = .generic
         
         for media in message.media {
@@ -296,7 +457,7 @@ func chatHistoryEntriesForView(
                     isCentered = link.isCentered
                 }
                 
-                let attributes = ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop)
+                let attributes = ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop, presentedReactions: presentedReactions)
                 
                 let groupStableId = currentState.messageGroupStableId(messageStableId: message.stableId, groupId: messageGroupingKey, isLocal: Namespaces.Message.allLocal.contains(message.id.namespace))
                 var found = false
@@ -350,7 +511,7 @@ func chatHistoryEntriesForView(
                     isCentered = link.isCentered
                 }
                 
-                entries.append(.MessageEntry(message, presentationData, isRead, entry.location, selection, ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop)))
+                entries.append(.MessageEntry(message, presentationData, isRead, entry.location, selection, ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop, presentedReactions: presentedReactions)))
             }
         } else {
             let selection: ChatHistoryMessageSelection
@@ -360,7 +521,7 @@ func chatHistoryEntriesForView(
                 selection = .none
             }
             
-            entries.append(.MessageEntry(message, presentationData, isRead, entry.location, selection, ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: false, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop)))
+            entries.append(.MessageEntry(message, presentationData, isRead, entry.location, selection, ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: false, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop, presentedReactions: presentedReactions)))
         }
     }
     
@@ -503,7 +664,11 @@ func chatHistoryEntriesForView(
     if case let .replyThread(replyThreadMessage) = location, !replyThreadMessage.isForumPost, view.earlierId == nil, !view.holeEarlier, !view.isLoading, !isMusicPlaylist {
         loop: for entry in view.additionalData {
             switch entry {
-            case let .message(id, messages) where id == replyThreadMessage.effectiveTopId:
+            case let .message(id, originals) where id == replyThreadMessage.effectiveTopId:
+                let messages = originals.filter {
+                    $0.isVisibleInJerkgramHistory(showDeleted: showRetained)
+                        && ($0.id.peerId != location.peerId || groupPresentation?.hides($0) != true)
+                }
                 if !messages.isEmpty {
                     let selection: ChatHistoryMessageSelection = .none
                     

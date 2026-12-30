@@ -84,8 +84,9 @@ public final class NotificationViewControllerImpl {
     public func viewDidLoad(view: UIView) {
         view.addSubnode(self.imageNode)
         
-        let rootPath = rootPathForBasePath(self.initializationData.appGroupPath)
-        performAppGroupUpgrades(appGroupPath: self.initializationData.appGroupPath, rootPath: rootPath)
+        guard case let .success(rootPath) = preparedAppGroupRoot(self.initializationData.appGroupPath) else {
+            return
+        }
         
         EngineTempBox.initializeShared(basePath: rootPath, processType: "notification-content", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
         
@@ -98,7 +99,7 @@ public final class NotificationViewControllerImpl {
         
         if sharedAccountContext == nil {
             initializeAccountManagement()
-            let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: true, isReadOnly: false, useCaches: false, removeDatabaseOnError: false)
+            guard let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManagerPreservingData(basePath: rootPath + "/accounts-metadata", useCaches: false) else { return }
             
             var initialPresentationDataAndSettings: InitialPresentationDataAndSettings?
             let semaphore = DispatchSemaphore(value: 0)

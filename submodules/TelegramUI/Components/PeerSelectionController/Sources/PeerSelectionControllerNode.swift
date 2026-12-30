@@ -428,7 +428,7 @@ final class PeerSelectionControllerNode: ASDisplayNode {
         }, blockMessageAuthor: { _, _ in
         }, deleteMessages: { _, _, f in
             f(.default)
-        }, forwardSelectedMessages: {
+        }, forwardSelectedMessages: { _ in
         }, forwardCurrentForwardMessages: {
         }, forwardMessages: { _ in
         }, updateForwardOptionsState: { [weak self] f in
@@ -1706,6 +1706,7 @@ final class PeerSelectionControllerNode: ASDisplayNode {
         let contactListActive = index == 1
         if contactListActive != self.contactListActive {
             self.contactListActive = contactListActive
+            if self.controller?.jerkgramSettingsList != nil { JerkgramAmbientPlane.invalidate() }
             self.reportPinnedHeaderDisplayFraction(transition: .immediate)
             if contactListActive {
                 if let contactListNode = self.contactListNode {
@@ -1770,8 +1771,14 @@ final class PeerSelectionControllerNode: ASDisplayNode {
                     if let (layout, navigationHeight, actualNavigationHeight) = self.containerLayout {
                         self.containerLayoutUpdated(layout, navigationBarHeight: navigationHeight, actualNavigationBarHeight: actualNavigationHeight, transition: .immediate)
 
-                        let _ = (contactListNode.ready |> deliverOnMainQueue).start(next: { [weak self] _ in
+                        let _ = (contactListNode.ready |> deliverOnMainQueue).start(next: { [weak self, weak contactListNode] _ in
                             if let strongSelf = self {
+                                if strongSelf.controller?.jerkgramSettingsList != nil {
+                                    guard strongSelf.contactListActive, let contactListNode,
+                                          strongSelf.contactListNode === contactListNode else { return }
+                                    // The first contacts tab swap is asynchronous.
+                                    JerkgramAmbientPlane.invalidate()
+                                }
                                 strongSelf.navigationBar?.setSecondaryContentNode(nil, animated: false)
                                 if let contactListNode = strongSelf.contactListNode {
                                     if let chatListNode = strongSelf.chatListNode, chatListNode.supernode != nil {
@@ -1812,6 +1819,11 @@ final class PeerSelectionControllerNode: ASDisplayNode {
                     self.navigationBar?.setSecondaryContentNode(self.controller?.tabContainerNode, animated: false)
                 }
                 contactListNode.enableUpdates = false
+                // A fast return may precede the first ready event. The chat
+                // list is still mounted and there is no sibling to insert above.
+                if self.controller?.jerkgramSettingsList != nil, contactListNode.supernode !== self {
+                    return
+                }
 
                 if let mainContainerNode = self.mainContainerNode {
                     self.insertSubnode(mainContainerNode, aboveSubnode: contactListNode)
@@ -2144,5 +2156,22 @@ private final class PeersCountPanelNode: ASDisplayNode {
         transition.updateFrame(node: self.separatorNode, frame: CGRect(origin: CGPoint(x: 0.0, y: 0.0), size: CGSize(width: width, height: UIScreenPixel)))
 
         return topInset + buttonHeight + bottomInset
+    }
+}
+
+// Only requested for an inherited Settings scope. Do not mount over cells
+// or search controls, and do not claim a detached list during a tab switch.
+extension PeerSelectionControllerNode: JerkgramAmbientProviding {
+    var jerkgramAmbientPlane: JerkgramAmbientPlane? {
+        if let contacts = contactListNode, contacts.supernode != nil {
+            return .canvas(contacts.listNode.view)
+        }
+        if let chats = chatListNode, chats.supernode != nil {
+            return .canvas(chats.view)
+        }
+        if let container = mainContainerNode, container.supernode != nil {
+            return container.ambientList.map { .canvas($0) }
+        }
+        return nil
     }
 }

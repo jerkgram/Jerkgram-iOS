@@ -17,7 +17,7 @@ import TelegramStringFormatting
 import WallpaperResources
 import UrlEscaping
 
-private let iconFont = Font.with(size: 28.0, design: .round, weight: .bold)
+private var iconFont: UIFont { Font.with(size: 28.0, design: .round, weight: .bold) }
 
 private let iconTextBackgroundImage = generateStretchableFilledCircleImage(radius: 6.0, color: UIColor(rgb: 0xFF9500))
 private let iconTextGlassBackgroundImage = generateImage(CGSize(width: 40.0, height: 40.0), contextGenerator: { size, context in
@@ -465,7 +465,7 @@ public final class ListMessageSnippetItemNode: ListMessageNode {
                                         
                                         if messageTextUrl != rawUrlString, !item.isGlobalSearchResult {
                                             var messageText = message.text
-                                            if !messageText.isEmpty, let translation = message.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute, !translation.text.isEmpty, item.translateToLanguage == translation.toLang, translation.isValidForMessage(message, accountPeerId: item.context.account.peerId.toInt64()) {
+                                            if !messageText.isEmpty, let translation = message.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute, !translation.text.isEmpty, item.translateToLanguage == translation.toLang, translation.isValidForMessage(message, options: item.context.account.jerkgramOptions) {
                                                 messageText = translation.text
                                             }
                                             
@@ -501,7 +501,7 @@ public final class ListMessageSnippetItemNode: ListMessageNode {
                                 case let .TextUrl(url):
                                     var messageText = message.text
                                     var entity = entity
-                                    if let translation = message.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute, !translation.text.isEmpty, item.translateToLanguage == translation.toLang, translation.isValidForMessage(message, accountPeerId: item.context.account.peerId.toInt64()) {
+                                    if let translation = message.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute, !translation.text.isEmpty, item.translateToLanguage == translation.toLang, translation.isValidForMessage(message, options: item.context.account.jerkgramOptions) {
                                         messageText = translation.text
                                         if entities.count == translation.entities.count, let index = entities.firstIndex(of: entity), index < translation.entities.count {
                                             entity = translation.entities[index]

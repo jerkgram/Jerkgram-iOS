@@ -12,7 +12,7 @@ private let mediaEditorBottomControlsFadeDuration: Double = mediaEditorBottomCon
 private let mediaEditorBottomControlsBlurRadius: CGFloat = mediaEditorBottomControlsHandoffBlurRadius
 private let mediaEditorBottomControlsDisabledAlpha: CGFloat = 0.2
 private let mediaEditorBottomControlsCollapsedSide: CGFloat = 8.0
-private let mediaEditorBottomControlsLabelFont = Font.with(size: 16.0, design: .round, weight: .semibold)
+private var mediaEditorBottomControlsLabelFont: UIFont { Font.with(size: 16.0, design: .round, weight: .semibold) }
 
 public final class MediaEditorBottomControlsComponent: Component {
     public let spec: MediaEditorBottomControlsLayoutSpec

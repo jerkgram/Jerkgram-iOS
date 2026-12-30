@@ -28,9 +28,9 @@ import ChatMessageActionButtonsNode
 import ChatSwipeToReplyRecognizer
 import ChatMessageReactionsFooterContentNode
 
-private let nameFont = Font.medium(14.0)
+private var nameFont: UIFont { Font.medium(14.0) }
 
-private let inlineBotPrefixFont = Font.regular(14.0)
+private var inlineBotPrefixFont: UIFont { Font.regular(14.0) }
 private let inlineBotNameFont = nameFont
 
 public class ChatMessageInstantVideoItemNode: ChatMessageItemView, ASGestureRecognizerDelegate {
@@ -387,7 +387,7 @@ public class ChatMessageInstantVideoItemNode: ChatMessageItemView, ASGestureReco
                 }
                 
                 if (item.associatedData.isCopyProtectionEnabled || item.message.isCopyProtected() || item.message.containsSecretMedia)
-                    && !JerkgramProtectedContentPolicy.allows(.chatForward, for: item.message) {
+                    && !JerkgramProtectedContentPolicy.allows(.chatForward, for: item.message, options: item.context.account.jerkgramOptions) {
                     needsShareButton = false
                 }
             }

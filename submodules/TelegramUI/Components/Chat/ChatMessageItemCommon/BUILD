@@ -32,6 +32,8 @@ swift_library(
         "//submodules/Display",
         "//submodules/TelegramCore",
         "//submodules/Postbox",
+        "//submodules/SSignalKit/SwiftSignalKit",
+        "//submodules/TelegramUI/Components/Chat/ChatInputDictationEngine",
     ],
 )
 

@@ -1,18 +1,9 @@
 import Foundation
 import TelegramCore
 
-/// That a voice or video message's transcription was made on the device, kept on the message beside its text (derived
-/// data "tinyasr.local", `LocalMessageTranscription`): the on-device path leaves it at its first store or failure, and
-/// the server path clears it (with the device's failure reason and word times) when it is asked. The guide of
-/// 2026-11-24, §8.3: switching the setting makes a transcription of the other way anew when it is opened, and the
-/// device's reason and word times never show on a server's transcription.
-public struct LocalTranscriptionMark: Codable, Equatable {
-    public var onDevice: Bool
-
-    public init(onDevice: Bool = true) {
-        self.onDevice = onDevice
-    }
-}
+/// The same device mark for tinyasr and Apple Speech, cleared only when
+/// a replacement is committed or on explicit local removal.
+public typealias LocalTranscriptionMark = LocalAudioTranscriptionMetadata.LocalTranscriptionMark
 
 /// How a transcription made one way meets the switch saying another (the guide of 2026-11-24, §8.3).
 public enum LocalTranscriptionWay {

@@ -13,61 +13,8 @@ import TelegramStringFormatting
 import TelegramCore
 import PremiumDiamondComponent
 
-private func ghostBaseLocalStarsAmountForDisplay() -> StarsAmount? {
-    guard ((UserDefaults.standard.object(forKey: "jerkgram.Stars.LocalBalance.Enabled") as? Bool) ?? false) else {
-        return nil
-    }
-    guard let rawValue = UserDefaults.standard.object(forKey: "jerkgram.Stars.LocalBalance.Amount") as? String else {
-        return nil
-    }
-
-    var value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    value = value.replacingOccurrences(of: " ", with: "")
-    value = value.replacingOccurrences(of: "\u{00a0}", with: "")
-    value = value.replacingOccurrences(of: ",", with: ".")
-
-    var sign: Int64 = 1
-    if value.hasPrefix("-") {
-        sign = -1
-        value.removeFirst()
-    } else if value.hasPrefix("+") {
-        value.removeFirst()
-    }
-
-    guard !value.isEmpty else {
-        return nil
-    }
-
-    let parts = value.split(separator: ".", omittingEmptySubsequences: false)
-    guard parts.count <= 2 else {
-        return nil
-    }
-
-    let wholeString = parts.first.map(String.init) ?? "0"
-    guard let whole = Int64(wholeString.isEmpty ? "0" : wholeString) else {
-        return nil
-    }
-
-    var nanos: Int32 = 0
-    if parts.count == 2 {
-        var fraction = String(parts[1])
-        if fraction.count > 9 {
-            fraction = String(fraction.prefix(9))
-        }
-        while fraction.count < 9 {
-            fraction.append("0")
-        }
-        guard let fractionValue = Int32(fraction.isEmpty ? "0" : fraction) else {
-            return nil
-        }
-        nanos = fractionValue
-    }
-
-    return StarsAmount(value: whole * sign, nanos: nanos * Int32(sign))
-}
-
 final class StarsBalanceComponent: Component {
-    let localPresentation: (amount: String, title: String)?
+    let localPresentation: (amount: String, title: String?)?
     let theme: PresentationTheme
     let strings: PresentationStrings
     let dateTimeFormat: PresentationDateTimeFormat
@@ -104,7 +51,7 @@ final class StarsBalanceComponent: Component {
         secondaryActionCooldownUntilTimestamp: Int32? = nil,
         secondaryAction: (() -> Void)? = nil,
         additionalAction: AnyComponent<Empty>? = nil,
-        localPresentation: (amount: String, title: String)? = nil
+        localPresentation: (amount: String, title: String?)? = nil
     ) {
         self.localPresentation = localPresentation
         self.theme = theme
@@ -238,25 +185,27 @@ final class StarsBalanceComponent: Component {
             let sideInset: CGFloat = 16.0
             var contentHeight: CGFloat = sideInset
             
-            let isLocalPresentation = component.localPresentation.map { _ in true } ?? false
+            let isLocalPresentation = component.localPresentation != nil
             let formattedLabel: String
             if let local = component.localPresentation {
                 formattedLabel = local.amount
             } else {
-            switch component.currency {
-            case .ton:
-                formattedLabel = formatTonAmountText(component.count.value, dateTimeFormat: component.dateTimeFormat, maxDecimalPositions: 3)
-            case .stars:
-                let ghostBaseStarsCount = ghostBaseLocalStarsAmountForDisplay() ?? component.count
-                formattedLabel = formatStarsAmountText(ghostBaseStarsCount, dateTimeFormat: component.dateTimeFormat)
+                switch component.currency {
+                case .ton:
+                    formattedLabel = formatTonAmountText(component.count.value, dateTimeFormat: component.dateTimeFormat, maxDecimalPositions: 3)
+                case .stars:
+                    formattedLabel = formatStarsAmountText(component.count, dateTimeFormat: component.dateTimeFormat)
+                }
             }
-            }
-            let labelFont: UIFont
-            if formattedLabel.contains(component.dateTimeFormat.decimalSeparator) {
-                labelFont = Font.with(size: 48.0, design: .round, weight: .semibold)
+            let reservedWidth: CGFloat
+            if !isLocalPresentation {
+                reservedWidth = 0.0
+            } else if case .ton = component.currency {
+                reservedWidth = 46.0 + 8.0
             } else {
-                labelFont = Font.with(size: 48.0, design: .round, weight: .semibold)
+                reservedWidth = (self.icon.image?.size.width ?? 0.0) + 4.0
             }
+            let labelFont = Font.with(size: 48.0, design: .round, weight: .semibold)
             let smallLabelFont = Font.with(size: 32.0, design: .round, weight: .regular)
             let balanceString = tonAmountAttributedString(formattedLabel, integralFont: labelFont, fractionalFont: smallLabelFont, color: component.theme.list.itemPrimaryTextColor, decimalSeparator: component.dateTimeFormat.decimalSeparator)
             let titleSize = self.title.update(
@@ -264,11 +213,12 @@ final class StarsBalanceComponent: Component {
                 component: AnyComponent(
                     MultilineTextComponent(
                         text: .plain(balanceString),
-                        maximumNumberOfLines: !isLocalPresentation ? 1 : 0
+                        horizontalAlignment: .center,
+                        maximumNumberOfLines: isLocalPresentation ? 0 : 1
                     )
                 ),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0 - (!isLocalPresentation ? 0.0 : (self.icon.image?.size.width ?? 0.0) + 4.0), height: !isLocalPresentation ? 50.0 : .greatestFiniteMagnitude)
+                containerSize: CGSize(width: max(1.0, availableSize.width - sideInset * 2.0 - reservedWidth), height: isLocalPresentation ? .greatestFiniteMagnitude : 50.0)
             )
             if let titleView = self.title.view {
                 if titleView.superview == nil {
@@ -338,8 +288,8 @@ final class StarsBalanceComponent: Component {
                     subtitleText = component.strings.Stars_Intro_YourBalance
                 }
             }
-            if let local = component.localPresentation {
-                subtitleText = local.title
+            if let title = component.localPresentation?.title {
+                subtitleText = title
             }
             
             if let subtitleText {

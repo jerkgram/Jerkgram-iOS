@@ -60,8 +60,8 @@ public final class StarsBalanceOverlayComponent: Component {
         private var component: StarsBalanceOverlayComponent?
         private var state: EmptyComponentState?
         
-        private var starsBalance: Int64 = 0
-        private var tonBalance: Int64 = 0
+        private var starsBalance = JerkgramLocalStarsBalance.Presentation(native: .zero)
+        private var tonBalance = JerkgramLocalGramBalance.Presentation(native: 0)
         private var balanceDisposable: Disposable?
         /// Whether `balanceDisposable` observes the component's own `tonBalance` rather than the account's TON balance.
         private var subscribedToCustomTonBalance = false
@@ -105,8 +105,8 @@ public final class StarsBalanceOverlayComponent: Component {
                 self.balanceDisposable?.dispose()
                 self.balanceDisposable = nil
                 self.starsRevenueStatsContext = nil
-                self.starsBalance = 0
-                self.tonBalance = 0
+                self.starsBalance = .init(native: .zero)
+                self.tonBalance = .init(native: 0)
             }
             self.component = component
             self.state = state
@@ -123,13 +123,13 @@ public final class StarsBalanceOverlayComponent: Component {
                         self.subscribedToCustomTonBalance = component.tonBalance != nil
                         let tonBalance: Signal<Int64, NoError> = component.tonBalance ?? (tonContext.state |> map { $0?.balance.value ?? 0 })
                         self.balanceDisposable = combineLatest(queue: Queue.mainQueue(),
-                            starsContext.state,
-                            JerkgramLocalGramBalance.displayedBalance(accountPeerId: component.context.account.peerId.toInt64(), native: tonBalance)
+                            JerkgramLocalStarsBalance.amounts(accountPeerId: component.context.account.jerkgramPreferenceId, native: starsContext.state |> map { $0?.balance ?? .zero }),
+                            JerkgramLocalGramBalance.presentation(accountPeerId: component.context.account.jerkgramPreferenceId, native: tonBalance)
                         ).start(next: { [weak self] starsState, tonBalance in
                             guard let self else {
                                 return
                             }
-                            self.starsBalance = starsState?.balance.value ?? 0
+                            self.starsBalance = starsState
                             self.tonBalance = tonBalance
                             if !self.isUpdating {
                                 self.state?.updated()
@@ -149,7 +149,7 @@ public final class StarsBalanceOverlayComponent: Component {
                         guard let self else {
                             return
                         }
-                        self.starsBalance = balance
+                        self.starsBalance = .init(native: StarsAmount(value: balance, nanos: 0))
                         if !self.isUpdating {
                             self.state?.updated()
                         }
@@ -158,7 +158,9 @@ public final class StarsBalanceOverlayComponent: Component {
             }
             
             let presentationData = component.context.sharedContext.currentPresentationData.with { $0 }
-            let balance = presentationStringsFormattedNumber(Int32(self.starsBalance), presentationData.dateTimeFormat.groupingSeparator)
+            let balance = self.starsBalance.local.map {
+                formatStarsAmountText($0, dateTimeFormat: presentationData.dateTimeFormat, exact: true)
+            } ?? presentationStringsFormattedNumber(self.starsBalance.native.value, presentationData.dateTimeFormat.groupingSeparator)
             
             let rawString: String
             if component.peerId == component.context.account.peerId {
@@ -167,7 +169,7 @@ public final class StarsBalanceOverlayComponent: Component {
                 case .stars:
                     balanceString = "**⭐️\(balance)**"
                 case .ton:
-                    balanceString = "**💎\(formatTonAmountText(self.tonBalance, dateTimeFormat: presentationData.dateTimeFormat))**"
+                    balanceString = "**💎\(formatTonAmountText(self.tonBalance.displayed, dateTimeFormat: presentationData.dateTimeFormat, maxDecimalPositions: self.tonBalance.local == nil ? 2 : nil))**"
                 }
                 rawString = presentationData.strings.StarsBalance_YourBalance(balanceString).string
             } else {
@@ -307,4 +309,3 @@ public final class StarsBalanceOverlayComponent: Component {
         return view.update(component: self, availableSize: availableSize, state: state, environment: environment, transition: transition)
     }
 }
-

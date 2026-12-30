@@ -282,8 +282,7 @@ private func validatePeerReadState(network: Network, postbox: Postbox, stateMana
 }
 
 private func pushPeerReadState(network: Network, postbox: Postbox, stateManager: AccountStateManager, peerId: PeerId, readState: PeerReadState) -> Signal<PeerReadState, PeerReadStateValidationError> {
-    let ghostBaseReadGhost = JerkgramGhostModePolicy.shared.shouldSuppress(accountPeerId: stateManager.accountPeerId.toInt64(), peerId: peerId.toInt64(), flag: .readMessages)
-    if ghostBaseReadGhost && peerId.namespace != Namespaces.Peer.SecretChat {
+    if network.suppressesReceipt(accountPeerId: stateManager.accountPeerId, peerId: peerId) {
         return .single(readState)
     }
 

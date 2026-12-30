@@ -1,10 +1,5 @@
 import Foundation
 
-// Legacy unscoped edit history was written to process-wide UserDefaults
-// using only the message ID. Do not write more data to that owner. Native
-// GhostBaseMessageAttribute history is in the account Postbox. Historical
-// unscoped preferences remain intact pending explicit attribution/recovery.
-
 struct IntermediateMessageHistoryEntry {
     let message: IntermediateMessage
 }
@@ -398,14 +393,20 @@ final class MessageHistoryTable: Table {
                     if self.seedConfiguration.chatMessagesNamespaces.contains(message.id.namespace) && !message.flags.intersection(.IsIncomingMask).isEmpty {
                         accumulatedAddedIncomingMessageIndices.insert(message.index)
                     }
-                case let .InsertExistingMessage(storeMessage):
+                case let .InsertExistingMessage(incoming):
                     commitAccumulatedAddedIndices()
                     processIndexOperationsCommitAccumulatedRemoveIndices(peerId: peerId, accumulatedRemoveIndices: &accumulatedRemoveIndices, updatedCombinedState: &updatedCombinedState, invalidateReadState: &invalidateReadState, unsentMessageOperations: &unsentMessageOperations, outputOperations: &outputOperations, globalTagsOperations: &globalTagsOperations, pendingActionsOperations: &pendingActionsOperations, updatedMessageActionsSummaries: &updatedMessageActionsSummaries, updatedMessageTagSummaries: &updatedMessageTagSummaries, invalidateMessageTagSummaries: &invalidateMessageTagSummaries, localTagsOperations: &localTagsOperations, timestampBasedMessageAttributesOperations: &timestampBasedMessageAttributesOperations)
                     
+                    // Reuse the read and decode needed by justUpdate. Skip a
+                    // retained row before touching counters, indexes or media.
+                    guard let stored = self.getMessage(incoming.index) else { continue }
+                    let attributes = MessageHistoryTable.renderMessageAttributes(stored)
+                    guard let storeMessage = incoming.mergingStoredHistory(attributes, stableId: stored.stableId) else { continue }
                     var updatedGroupInfos: [MessageId: MessageGroupInfo] = [:]
                     let counterKinds = counterKeys.isEmpty ? [] : self.storedVersionCounterKinds(storeMessage.id, attributes: storeMessage.attributes, media: storeMessage.media, threadId: storeMessage.threadId, keys: counterKeys)
-                    let previousCounterKinds = counterKinds.isEmpty ? [] : (self.getMessage(storeMessage.index).map(self.storedCounterKinds) ?? [])
-                    if let (message, previousTags, previousThreadId) = self.justUpdate(storeMessage.index, message: self.keptOutVersion(storeMessage), keepLocalTags: true, sharedKey: sharedKey, sharedBuffer: sharedBuffer, sharedEncoder: sharedEncoder, unsentMessageOperations: &unsentMessageOperations, updatedMessageTagSummaries: &updatedMessageTagSummaries, invalidateMessageTagSummaries: &invalidateMessageTagSummaries, updatedGroupInfos: &updatedGroupInfos, localTagsOperations: &localTagsOperations, timestampBasedMessageAttributesOperations: &timestampBasedMessageAttributesOperations, updatedMedia: &updatedMedia, globalTagsOperations: &globalTagsOperations) {
+                    let previousCounterKinds = counterKinds.isEmpty ? [] : self.counterKinds(stored.id, attributes: attributes,
+                        media: self.renderMessageMedia(referencedMedia: stored.referencedMedia, embeddedMediaData: stored.embeddedMediaData))
+                    if let (message, previousTags, previousThreadId) = self.justUpdate(storeMessage.index, previous: (stored, attributes), message: self.keptOutVersion(storeMessage), keepLocalTags: true, sharedKey: sharedKey, sharedBuffer: sharedBuffer, sharedEncoder: sharedEncoder, unsentMessageOperations: &unsentMessageOperations, updatedMessageTagSummaries: &updatedMessageTagSummaries, invalidateMessageTagSummaries: &invalidateMessageTagSummaries, updatedGroupInfos: &updatedGroupInfos, localTagsOperations: &localTagsOperations, timestampBasedMessageAttributesOperations: &timestampBasedMessageAttributesOperations, updatedMedia: &updatedMedia, globalTagsOperations: &globalTagsOperations) {
                         if !counterKeys.isEmpty {
                             self.counterUpdate(storeMessage.id, kinds: counterKinds, previousKinds: previousCounterKinds, previousThreadId: previousThreadId, threadId: storeMessage.threadId, keys: counterKeys)
                         }
@@ -534,7 +535,12 @@ final class MessageHistoryTable: Table {
                     }
                 }
             }
-            self.messageHistoryIndexTable.addMessages(internalPeerMessages, operations: &operations)
+            self.messageHistoryIndexTable.addMessages(internalPeerMessages, operations: &operations, replacing: { index, incoming in
+                // Channels do not have global ids. Check their local rows
+                // too, before a changed timestamp removes the old index.
+                guard let current = self.getMessage(index) else { return nil }
+                return incoming.mergingStoredHistory(MessageHistoryTable.renderMessageAttributes(current), stableId: current.stableId)
+            })
             
             self.processIndexOperations(peerId, operations: operations, processedOperationsByPeerId: &operationsByPeerId, updatedMedia: &updatedMedia, unsentMessageOperations: &unsentMessageOperations, updatedPeerReadStateOperations: &updatedPeerReadStateOperations, globalTagsOperations: &globalTagsOperations, pendingActionsOperations: &pendingActionsOperations, updatedMessageActionsSummaries: &updatedMessageActionsSummaries, updatedMessageTagSummaries: &updatedMessageTagSummaries, invalidateMessageTagSummaries: &invalidateMessageTagSummaries, localTagsOperations: &localTagsOperations, timestampBasedMessageAttributesOperations: &timestampBasedMessageAttributesOperations)
         }
@@ -1526,7 +1532,7 @@ final class MessageHistoryTable: Table {
                     embeddedMedia.append(media)
                 case .Reference:
                     referencedMedia.append(mediaId)
-                    if media.isLikelyToBeUpdated() {
+                    if media.isLikelyToBeUpdated(), !message.attributes.contains(where: { $0.keepsLocalHistory }) {
                         updateExistingMedia[mediaId] = media
                     }
                 }
@@ -1813,8 +1819,8 @@ final class MessageHistoryTable: Table {
         })
     }
     
-    private func justUpdate(_ index: MessageIndex, message: InternalStoreMessage, keepLocalTags: Bool, sharedKey: ValueBoxKey, sharedBuffer: WriteBuffer, sharedEncoder: PostboxEncoder, unsentMessageOperations: inout [IntermediateMessageHistoryUnsentOperation], updatedMessageTagSummaries: inout [MessageHistoryTagsSummaryKey: MessageHistoryTagNamespaceSummary], invalidateMessageTagSummaries: inout [InvalidatedMessageHistoryTagsSummaryEntryOperation], updatedGroupInfos: inout [MessageId: MessageGroupInfo], localTagsOperations: inout [IntermediateMessageHistoryLocalTagsOperation], timestampBasedMessageAttributesOperations: inout [TimestampBasedMessageAttributesOperation], updatedMedia: inout [MediaId: Media?], globalTagsOperations: inout [GlobalMessageHistoryTagsOperation]) -> (IntermediateMessage, MessageTags, Int64?)? {
-        if let previousMessage = self.getMessage(index) {
+    private func justUpdate(_ index: MessageIndex, previous: (IntermediateMessage, [MessageAttribute])? = nil, message: InternalStoreMessage, keepLocalTags: Bool, sharedKey: ValueBoxKey, sharedBuffer: WriteBuffer, sharedEncoder: PostboxEncoder, unsentMessageOperations: inout [IntermediateMessageHistoryUnsentOperation], updatedMessageTagSummaries: inout [MessageHistoryTagsSummaryKey: MessageHistoryTagNamespaceSummary], invalidateMessageTagSummaries: inout [InvalidatedMessageHistoryTagsSummaryEntryOperation], updatedGroupInfos: inout [MessageId: MessageGroupInfo], localTagsOperations: inout [IntermediateMessageHistoryLocalTagsOperation], timestampBasedMessageAttributesOperations: inout [TimestampBasedMessageAttributesOperation], updatedMedia: inout [MediaId: Media?], globalTagsOperations: inout [GlobalMessageHistoryTagsOperation]) -> (IntermediateMessage, MessageTags, Int64?)? {
+        if let previousMessage = previous?.0 ?? self.getMessage(index) {
             var mediaToUpdate: [Media] = []
             
             var previousEmbeddedMediaWithIds: [(MediaId, Media)] = []
@@ -1866,24 +1872,12 @@ final class MessageHistoryTable: Table {
                 }
             }
             
-            var previousAttributes: [MessageAttribute] = []
-            let attributesData = previousMessage.attributesData.sharedBufferNoCopy()
-            if attributesData.length > 4 {
-                var attributeCount: Int32 = 0
-                attributesData.read(&attributeCount, offset: 0, length: 4)
-                for _ in 0 ..< attributeCount {
-                    var attributeLength: Int32 = 0
-                    attributesData.read(&attributeLength, offset: 0, length: 4)
-                    if let attribute = PostboxDecoder(buffer: MemoryBuffer(memory: attributesData.memory + attributesData.offset, capacity: Int(attributeLength), length: Int(attributeLength), freeWhenDone: false)).decodeRootObject() as? MessageAttribute {
-                        previousAttributes.append(attribute)
-                    }
-                    attributesData.skip(Int(attributeLength))
-                }
-            }
-            
+            let previousAttributes = previous?.1 ?? MessageHistoryTable.renderMessageAttributes(previousMessage)
             var updatedAttributes = message.attributes
             self.seedConfiguration.mergeMessageAttributes(previousAttributes, &updatedAttributes)
-
+            if keepsExistingMediaReferences, message.media.count == 1, !updatedMediaIds.isEmpty {
+                self.seedConfiguration.mergeUnchangedMediaAttributes?(previousAttributes, &updatedAttributes)
+            }
             
             self.valueBox.remove(self.table, key: self.key(index), secure: true)
             
@@ -2281,7 +2275,9 @@ final class MessageHistoryTable: Table {
                     }
                     if let keptSharedMedia = keptSharedMedia {
                         referencedMedia.append(mediaId)
-                        if !keptSharedMedia.isEqual(to: media) {
+                        // A retained projection is private to this message. Updating
+                        // its tags/reactions must not rewind the shared record.
+                        if !keptSharedMedia.isEqual(to: media), !updatedAttributes.contains(where: { $0.keepsLocalHistory }) {
                             mediaToUpdate.append(media)
                         }
                     } else {
@@ -2290,7 +2286,8 @@ final class MessageHistoryTable: Table {
                                 embeddedMedia.append(media)
                             case .Reference:
                                 referencedMedia.append(mediaId)
-                                if let currentMedia = self.messageMediaTable.get(mediaId, embedded: { _, _ in nil })?.1, !currentMedia.isEqual(to: media) {
+                                if !updatedAttributes.contains(where: { $0.keepsLocalHistory }),
+                                   let currentMedia = self.messageMediaTable.get(mediaId, embedded: { _, _ in nil })?.1, !currentMedia.isEqual(to: media) {
                                     mediaToUpdate.append(media)
                                 }
                         }
@@ -3505,26 +3502,6 @@ final class MessageHistoryTable: Table {
         return (result, mediaRefs, count == 0 ? nil : lastIndex)
     }
     
-    /// Ascending, bounded scan across all native message rows, including
-    /// peers outside the current chat list. Decode attributes, not history
-    /// views or external/global caches. Continuation is exclusive.
-    func scanMessageAttributesPage(after: MessageIndex?, limit: Int,
-                                   matches: (MessageId, [MessageAttribute]) -> Bool) -> (ids: [MessageId], next: MessageIndex?) {
-        let boundedLimit = max(1, min(limit, 128))
-        var count = 0
-        var lastIndex: MessageIndex?
-        var ids: [MessageId] = []
-        self.valueBox.range(self.table, start: self.key(after ?? MessageIndex.absoluteLowerBound()),
-            end: self.key(MessageIndex.absoluteUpperBound()), values: { key, value in
-                count += 1
-                let message = self.readIntermediateEntry(key, value: value).message
-                lastIndex = message.index
-                if matches(message.id, Self.renderMessageAttributes(message)) { ids.append(message.id) }
-                return true
-            }, limit: boundedLimit)
-        return (ids, count == boundedLimit ? lastIndex : nil)
-    }
-
     func enumerateMediaMessages(lowerBound: MessageIndex?, upperBound: MessageIndex?, limit: Int) -> (messagesByMediaId: [MediaId: [MessageId]], mediaMap: [MediaId: Media], nextLowerBound: MessageIndex?) {
         var messagesByMediaId: [MediaId: [MessageId]] = [:]
         var mediaRefs: [MediaId: Media] = [:]

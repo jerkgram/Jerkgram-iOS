@@ -1,6 +1,9 @@
 #if canImport(UIKit)
 import UIKit
 import RichTextEditorCore
+#if canImport(Display)
+import Display
+#endif
 
 /// Which input backend this editor should be built for. Deliberately a KIND, not a backend
 /// type: no backend type is part of this view's public API (spec: "No backend type becomes part
@@ -52,6 +55,28 @@ public final class RichTextEditorView: UIView, UIScrollViewDelegate {
         set { canvas.isSpellCheckingEnabled = newValue }
     }
 
+    #if canImport(Display)
+    private var jerkgramFontRevision = Display.Font.jerkgramRevision
+    private var pendingTypeface = false
+    private func refreshTypeface(width: CGFloat) {
+        guard pendingTypeface, width > 0 else { return }
+        if canvas.markedRange != nil {
+            canvas.resumeTypefaceAfterComposition = { [weak self] in
+                // Leave the keyboard transaction (including any undo registration) first.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.pendingTypeface else { return }
+                    self.refreshTypeface(width: self.bounds.width)
+                    self.setNeedsLayout()
+                }
+            }
+            return
+        }
+        canvas.resumeTypefaceAfterComposition = nil
+        pendingTypeface = false
+        canvas.redisplayTypeface(width: width)
+    }
+    #endif
+
     /// Host-settable colors. Defaults to `.default` (today's look). Assigning re-applies colors to the live
     /// editor: the mapper (text/link), the caret/selection/blockquote accent, and a reload so boxes rebuild
     /// with the themed mapper. A reload resets the live selection — theme changes are host-driven (e.g. an
@@ -59,6 +84,15 @@ public final class RichTextEditorView: UIView, UIScrollViewDelegate {
     public var theme: RichTextEditorTheme = .default {
         didSet {
             canvas.applyTheme(theme)
+            #if canImport(Display)
+            let revision = Display.Font.jerkgramRevision
+            if revision != jerkgramFontRevision || pendingTypeface {
+                jerkgramFontRevision = revision
+                pendingTypeface = true
+                refreshTypeface(width: bounds.width)
+                return
+            }
+            #endif
             if bounds.width > 0.0 {
                 canvas.reload(self.document.blocks, width: bounds.width)
             }
@@ -444,6 +478,9 @@ public final class RichTextEditorView: UIView, UIScrollViewDelegate {
         // text out and would only build the media/overlay views at a 0×0 rect, redone the instant the real
         // frame arrives. The host's framed `update(...)` drives the real layout. Matches the `document` setter.
         if bounds.width > 0.0 {
+            #if canImport(Display)
+            refreshTypeface(width: bounds.width)
+            #endif
             performLayout(size: bounds.size)
         }
     }
@@ -481,6 +518,9 @@ public final class RichTextEditorView: UIView, UIScrollViewDelegate {
     public func update(size: CGSize, insets: UIEdgeInsets, contentMargins: UIEdgeInsets,
                        scrollIndicatorInsets: UIEdgeInsets?,
                        caretReveal: RichTextEditorCaretReveal) -> CGFloat {
+        #if canImport(Display)
+        refreshTypeface(width: size.width)
+        #endif
         // THIS pass is where the caret is revealed, against the geometry it applies. The editor's
         // own follow from `canvas.onSelectionChange` is still in place until the task that removes
         // it, so for now a reveal can happen twice — the second is a no-op, because the first left

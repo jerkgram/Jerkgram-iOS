@@ -1,5 +1,4 @@
 import Foundation
-import JerkgramCore
 import Postbox
 import SwiftSignalKit
 internal import TelegramApi
@@ -145,7 +144,8 @@ func replayFinalState(
     policy: ReplayPolicy,
     storyReactionContext: StoryReactionContext? = nil,
     storyRefreshContext: StoryRefreshContext? = nil,
-    storyViewRefreshContext: StoryViewRefreshContext? = nil
+    storyViewRefreshContext: StoryViewRefreshContext? = nil,
+    historyOptions: JerkgramOptions? = nil
 ) -> AccountReplayedFinalState? {
     if policy.verifiesTransaction, ReplayRejection.verify(transaction, finalState: finalState.state) != nil {
         Logger.shared.log("State", "failed to verify final state")
@@ -154,10 +154,18 @@ func replayFinalState(
 
     let prepass = ReplayPrepass.prepare(transaction: transaction, finalState: finalState)
     let context = ReplayContext(accountManager: accountManager, postbox: postbox, accountPeerId: accountPeerId, mediaBox: mediaBox, encryptionProvider: encryptionProvider, transaction: transaction, finalState: finalState, removePossiblyDeliveredMessagesUniqueIds: removePossiblyDeliveredMessagesUniqueIds, policy: policy, prepass: prepass, storyReactionContext: storyReactionContext, storyRefreshContext: storyRefreshContext, storyViewRefreshContext: storyViewRefreshContext)
+    context.historyOptions = historyOptions
     let operations = batchContentAndDeferStateOperations(finalState.state.operations)
     context.applyContentOperations(operations.content)
     context.applyStateAdvance(operations.stateAdvance)
     context.finalize()
+    // Operations are not coalesced by deletion type. Subtract the originals
+    // of every admitted capture only after the entire replay is complete.
+    if !context.jerkgramCloudRemovalCandidates.isEmpty {
+        let unused = context.jerkgramCloudRemovalCandidates.subtracting(context.jerkgramPreservedResources)
+        jerkgramRemoveSynchronizedMediaAfterCommit(transaction: transaction, mediaBox: mediaBox,
+                                                  resources: unused, force: true)
+    }
     return context.buildResult()
 }
 
@@ -177,11 +185,9 @@ final class ReplayContext {
     let accountManager: AccountManager<TelegramAccountManagerTypes>
     /// Input. The language-pack fallback transaction and the possibly-delivered deletions use it.
     let postbox: Postbox
+    lazy var isBotAccount = (self.transaction.getPeer(self.accountPeerId) as? TelegramUser)?.botInfo != nil
     /// Input. The account's own peer, which several operations and steps treat apart.
     let accountPeerId: PeerId
-    // Capture the exact active Postbox owner and clear epochs at replay entry.
-    let jerkgramArchiveCaptureTicket: JerkgramArchiveCaptureTicket?
-    let jerkgramProfileHistoryAdmission: JerkgramProfileHistoryAdmission
     /// Input. Deletions remove cached resources from it; secret chats store media in it.
     let mediaBox: MediaBox
     /// Input. Secret chats only: updating one and decrypting its added messages.
@@ -198,6 +204,12 @@ final class ReplayContext {
     let storyReactionContext: StoryReactionContext?
     let storyRefreshContext: StoryRefreshContext?
     let storyViewRefreshContext: StoryViewRefreshContext?
+    var jerkgramCloudRemovalCandidates = Set<MediaResourceId>()
+    var jerkgramPreservedResources = Set<MediaResourceId>()
+    var historyOptions: JerkgramOptions?
+    var messageHistory: JerkgramMessageHistory {
+        JerkgramMessageHistory(transaction: self.transaction, historyOptions: self.historyOptions, mediaBox: self.mediaBox)
+    }
 
     // MARK: - From the prepass
     /// Prepass, then `.ReadOutbox`. Persisted by `finalize` as the peers' last activity.
@@ -359,8 +371,6 @@ final class ReplayContext {
         self.accountManager = accountManager
         self.postbox = postbox
         self.accountPeerId = accountPeerId
-        self.jerkgramArchiveCaptureTicket = JerkgramCaptureRecorder.captureTicket(storageOwner: postbox, accountPeerId: accountPeerId.toInt64())
-        self.jerkgramProfileHistoryAdmission = .admitted(jerkgramLegacyProfileHistoryToken(postbox: postbox, accountPeerId: accountPeerId))
         self.mediaBox = mediaBox
         self.encryptionProvider = encryptionProvider
         self.transaction = transaction
@@ -480,9 +490,8 @@ final class ReplayContext {
                     self.applyMergeApiChats(chats)
                 case let .MergeApiUsers(users):
                     self.applyMergeApiUsers(users)
-                // MARK: Jerkgram PROFILE_OBSERVER_PUBLIC_NAME_DISPATCH_V1
-                case let .UpdatePeer(id, f, publicName):
-                    self.applyUpdatePeer(id, f, jerkgramObserverPublicName: publicName)
+                case let .UpdatePeer(id, f):
+                    self.applyUpdatePeer(id, f)
                 case let .UpdateCachedPeerData(id, f):
                     self.applyUpdateCachedPeerData(id, f)
                 case let .UpdateMessagesPinned(messageIds, pinned):

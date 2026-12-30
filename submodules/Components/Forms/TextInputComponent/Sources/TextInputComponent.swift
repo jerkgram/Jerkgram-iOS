@@ -59,7 +59,7 @@ public final class TextInputComponent: Component {
         }
         
         func update(component: TextInputComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
-            self.font = UIFont.systemFont(ofSize: 17.0)
+            self.font = Font.jerkgram(ofSize: 17.0)
             self.textColor = component.textColor
             
             if self.text != component.text {

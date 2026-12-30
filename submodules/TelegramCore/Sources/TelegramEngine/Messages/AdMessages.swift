@@ -11,7 +11,7 @@ private class AdMessagesHistoryContextImpl {
     private let peerId: EnginePeer.Id
     private let messageId: EngineMessage.Id?
     private var removeSponsored: Bool
-    private var premiumObserver: NSObjectProtocol?
+    private var premiumObserver: Disposable?
     private var policyGeneration: UInt64 = 0
 
     private let maskAsSeenDisposables = DisposableDict<Data>()
@@ -145,23 +145,24 @@ private class AdMessagesHistoryContextImpl {
         self.account = account
         self.peerId = peerId
         self.messageId = messageId
-        let removeSponsored = JerkgramSponsoredContentPolicy.removeSponsored(accountPeerId: account.peerId.toInt64())
+        let removeSponsored = account.jerkgramOptions.hidesSponsoredMessages
         self.removeSponsored = removeSponsored
 
         self.stateValue = State(interPostInterval: nil, messages: [])
-        self.premiumObserver = NotificationCenter.default.addObserver(forName: JerkgramLocalPremiumPolicy.changed, object: nil, queue: nil) { [weak self] _ in
-            guard let self else { return }
-            self.queue.async { [weak self] in
-                guard let self else { return }
-                let enabled = JerkgramSponsoredContentPolicy.removeSponsored(accountPeerId: self.account.peerId.toInt64())
-                guard enabled != self.removeSponsored else { return }
-                self.removeSponsored = enabled
-                self.policyGeneration &+= 1
-                self.disposable.set(nil)
-                self.stateValue = State(interPostInterval: nil, messages: [])
-                if self.isActivated { self.isActivated = false; self.activate() }
+        self.premiumObserver = (account.jerkgramOptions.changes
+        |> map { $0.contains(.localPremium) && $0.contains(.removeSponsored) }
+        |> distinctUntilChanged
+        |> deliverOn(self.queue)).start(next: { [weak self] enabled in
+            guard let self, enabled != self.removeSponsored else { return }
+            self.removeSponsored = enabled
+            self.policyGeneration &+= 1
+            self.disposable.set(nil)
+            self.stateValue = State(interPostInterval: nil, messages: [])
+            if self.isActivated {
+                self.isActivated = false
+                self.activate()
             }
-        }
+        })
 
         if messageId == nil {
             self.state.set(CachedState.getCached(postbox: account.postbox, peerId: peerId)
@@ -169,7 +170,7 @@ private class AdMessagesHistoryContextImpl {
                 if let cachedState = cachedState, cachedState.timestamp >= Int32(Date().timeIntervalSince1970) - 5 * 60 {
                     return account.postbox.transaction { transaction -> State in
                         return State(interPostInterval: cachedState.interPostInterval, messages: cachedState.messages.compactMap { message -> Message? in
-                            guard JerkgramSponsoredContentPolicy.shouldDisplay(isSponsored: message.messageType == .sponsored, removeSponsored: JerkgramSponsoredContentPolicy.removeSponsored(accountPeerId: account.peerId.toInt64())) else { return nil }
+                            guard message.messageType != .sponsored || !account.jerkgramOptions.hidesSponsoredMessages else { return nil }
                             return message.toMessage(peerId: peerId, transaction: transaction)
                         })
                     }
@@ -185,7 +186,7 @@ private class AdMessagesHistoryContextImpl {
     }
     
     deinit {
-        if let premiumObserver { NotificationCenter.default.removeObserver(premiumObserver) }
+        self.premiumObserver?.dispose()
         self.disposable.dispose()
         self.maskAsSeenDisposables.dispose()
     }
@@ -237,7 +238,7 @@ private class AdMessagesHistoryContextImpl {
                         }
                         
                         return (postsBetween, startDelay, betweenDelay, parsedMessages.compactMap { message -> Message? in
-                            guard JerkgramSponsoredContentPolicy.shouldDisplay(isSponsored: message.messageType == .sponsored, removeSponsored: JerkgramSponsoredContentPolicy.removeSponsored(accountPeerId: account.peerId.toInt64())) else { return nil }
+                            guard message.messageType != .sponsored || !account.jerkgramOptions.hidesSponsoredMessages else { return nil }
                             return message.toMessage(peerId: peerId, transaction: transaction)
                         })
                     case .sponsoredMessagesEmpty:

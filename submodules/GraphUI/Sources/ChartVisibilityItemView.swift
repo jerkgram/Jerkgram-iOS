@@ -1,3 +1,4 @@
+import Display
 //
 //  ChartVisibilityItemCell.swift
 //  GraphTest
@@ -10,7 +11,7 @@ import UIKit
 import GraphCore
 
 class ChartVisibilityItemView: UIView {
-    static let textFont = UIFont.systemFont(ofSize: 14, weight: .medium)
+    static var textFont: UIFont { Font.jerkgram(ofSize: 14, weight: .medium) }
 
     let checkButton: UIButton = UIButton(type: .system)
     

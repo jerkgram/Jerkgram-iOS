@@ -273,6 +273,177 @@ func readAudioSessionOutputs(hasLoudspeaker: Bool) -> (available: [AudioSessionO
     return audioSessionOutputs(route: AudioSessionRoute(AVAudioSession.sharedInstance()), hasLoudspeaker: hasLoudspeaker)
 }
 
+/// Owned by one session and used only on its queue. A recording admitted
+/// alongside a call never becomes the route owner. Only release a selection
+/// this instance actually made and never replace another preferred input.
+final class AudioSessionMicrophonePreference {
+    private var owner: Int32?
+    private var selectedUID: String?
+    private var selectedOutputUID: String?
+    private var automaticMicOutputUID: String?
+    private var active = false
+    private var selecting = false
+    private var waitingForInput = false
+    private var yielded = false
+    private(set) var preserveStereo = false
+
+    var requested: Bool { self.owner != nil }
+
+    func prepare(id: Int32, enabled: Bool, type: ManagedAudioSessionType, outputMode: AudioSessionOutputMode) {
+        guard enabled, !type.isPlay, !(type.isRecord && ManagedAudioSessionImpl.respectsSystemRecordingInput) else {
+            self.end()
+            return
+        }
+        switch outputMode {
+        case .custom(.headphones), .custom(.port):
+            // These buttons choose a specific headset or external input.
+            self.end()
+            return
+        default:
+            break
+        }
+        guard self.owner != id else { return }
+        self.end()
+        self.owner = id
+        // HFP couples the mic to the output, and wins over A2DP when
+        // both are enabled. Preserve an *existing* stereo output for
+        // recordings. Calls must keep WebRTC's exact configuration.
+        if type.isRecord, outputMode == .system {
+            let session = AVAudioSession.sharedInstance()
+            self.preserveStereo = session.preferredInput == nil &&
+                session.currentRoute.outputs.contains(where: { $0.portType == .bluetoothA2DP })
+        }
+    }
+
+    func configuration(_ base: AudioSessionConfiguration) -> AudioSessionConfiguration {
+        guard self.preserveStereo, !base.isCall, base.category == .playAndRecord else { return base }
+        var result = base
+        result.options.remove(.allowBluetoothHFP)
+        result.options.insert(.allowBluetoothA2DP)
+        return result
+    }
+
+    func activate() {
+        guard self.requested else { return }
+        if !self.active, self.selectedUID != nil, AVAudioSession.sharedInstance().preferredInput == nil {
+            // Media services and interruptions may discard the old port.
+            self.selectedUID = nil
+            self.selectedOutputUID = nil
+        }
+        self.active = true
+        self.select()
+    }
+
+    func suspend() {
+        self.active = false
+    }
+
+    func routeChanged(_ reason: AVAudioSession.RouteChangeReason?) {
+        guard self.active, !self.selecting, !self.yielded else { return }
+        switch reason {
+        case .newDeviceAvailable, .oldDeviceUnavailable, .wakeFromSleep:
+            self.select()
+        case .categoryChange where self.waitingForInput, .routeConfigurationChange where self.waitingForInput:
+            // The input list can first become available after activation
+            // without a category change. Retry only the pending selection.
+            self.select()
+        default:
+            // setPreferredInput itself can emit an override. Do not retry
+            // on it or fight a later selection from Control Center.
+            let session = AVAudioSession.sharedInstance()
+            if let uid = self.selectedUID {
+                let route = session.currentRoute
+                guard session.preferredInput?.uid != uid ||
+                      (!route.outputs.isEmpty && route.outputs.first?.uid != self.selectedOutputUID) ||
+                      (!route.inputs.isEmpty && !route.inputs.contains(where: { $0.uid == uid })) else { return }
+                self.yielded = true
+                self.releaseSelection()
+            } else if reason == .override, let output = self.automaticMicOutputUID {
+                // The system can initially supply the built-in mic without
+                // setting preferredInput. Respect a later manual input change
+                // even if the output and preferredInput stay unchanged.
+                let route = session.currentRoute
+                if route.outputs.first?.uid == output && !route.inputs.isEmpty &&
+                   !route.inputs.contains(where: { $0.portType == .builtInMic }) {
+                    self.yielded = true
+                }
+            }
+        }
+    }
+
+    private func select() {
+        guard !self.yielded, !self.selecting else { return }
+        self.selecting = true
+        defer { self.selecting = false }
+        self.waitingForInput = false
+        self.automaticMicOutputUID = nil
+        let session = AVAudioSession.sharedInstance()
+        guard session.category == .playAndRecord else { self.waitingForInput = true; return }
+        let route = session.currentRoute
+        if route.outputs.isEmpty {
+            // Some devices provide no route at activation or unplug time.
+            // Wait for the next category/route notification, without polling.
+            self.releaseSelection()
+            self.waitingForInput = session.preferredInput == nil
+            return
+        }
+        if let uid = self.selectedUID, session.preferredInput?.uid != uid {
+            self.selectedUID = nil
+            self.selectedOutputUID = nil
+            self.yielded = true
+            return
+        }
+        // Leave hands-free, car, hearing-aid, external display and unknown
+        // routes alone. An input switch there can redirect the conversation.
+        guard route.outputs.count == 1, let output = route.outputs.first,
+              [.builtInReceiver, .builtInSpeaker, .headphones, .usbAudio, .bluetoothA2DP].contains(output.portType) else {
+            self.releaseSelection()
+            return
+        }
+        if self.selectedUID != nil { self.selectedOutputUID = output.uid }
+        guard session.preferredInput == nil else { return }
+        if route.inputs.contains(where: { $0.portType == .builtInMic }) {
+            self.automaticMicOutputUID = output.uid
+            return
+        }
+        guard let mic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else {
+            self.waitingForInput = true
+            return
+        }
+        do {
+            try session.setPreferredInput(mic)
+            self.selectedUID = mic.uid
+            self.selectedOutputUID = output.uid
+            let result = session.currentRoute
+            if result.outputs.count != 1 || result.outputs.first?.uid != output.uid {
+                self.releaseSelection()
+                self.yielded = true
+            }
+        } catch {
+            managedAudioSessionLog("Built-in microphone unavailable, keeping the system route")
+        }
+    }
+
+    private func releaseSelection() {
+        guard let uid = self.selectedUID else { return }
+        self.selectedUID = nil
+        self.selectedOutputUID = nil
+        let session = AVAudioSession.sharedInstance()
+        if session.preferredInput?.uid == uid { try? session.setPreferredInput(nil) }
+    }
+
+    func end(id: Int32? = nil) {
+        guard let owner = self.owner, id == nil || id == owner else { return }
+        self.active = false
+        self.waitingForInput = false
+        self.automaticMicOutputUID = nil
+        self.owner = nil
+        self.preserveStereo = false
+        self.yielded = false
+        self.releaseSelection()
+    }
+}
+
 /// "Headphones" includes a wired headset's microphone (see `audioSessionOutputs`), so choosing it
 /// clears a loudspeaker override and pins that microphone, which also moves the output to the headset.
 /// Without a headset microphone only the override is cleared, which leaves the sound in connected headphones.
@@ -353,7 +524,7 @@ func applyVoiceChatOutputModeToAudioSession(outputMode: AudioSessionOutputMode) 
 
 /// Points the active session's output (and, for recording and calls, input) where `outputMode`
 /// asks for `type`.
-func applyAudioSessionOutputMode(_ outputMode: AudioSessionOutputMode, type: ManagedAudioSessionType, isHeadsetPluggedIn: Bool) throws {
+func applyAudioSessionOutputMode(_ outputMode: AudioSessionOutputMode, type: ManagedAudioSessionType, isHeadsetPluggedIn: Bool, prefersBuiltInMicrophone: Bool = false) throws {
     managedAudioSessionLog("ManagedAudioSession setup \(outputMode) for \(type)")
     managedAudioSessionLog("ManagedAudioSession input before setupOutputMode: \(audioInputStateDescription()) headset=\(isHeadsetPluggedIn) options=\(AVAudioSession.sharedInstance().categoryOptions.rawValue)")
     defer {
@@ -397,7 +568,7 @@ func applyAudioSessionOutputMode(_ outputMode: AudioSessionOutputMode, type: Man
         try AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
     }
 
-    if case let .record(_, video, _) = type, video, let input = AVAudioSession.sharedInstance().availableInputs?.first {
+    if !prefersBuiltInMicrophone, case let .record(_, video, _) = type, video, let input = AVAudioSession.sharedInstance().availableInputs?.first {
         managedAudioSessionLog("ManagedAudioSession picking a data source on the first available input \(describeAudioPort(input))")
         if let dataSources = input.dataSources {
             for source in dataSources {
@@ -410,6 +581,13 @@ func applyAudioSessionOutputMode(_ outputMode: AudioSessionOutputMode, type: Man
     }
 
     if resetToBuiltin {
+        if prefersBuiltInMicrophone, type.isRecord, outputMode == .system {
+            // The cached headset bit predates activation and misses USB.
+            // Never turn this input preference into a speaker override.
+            let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+            guard outputs.count == 1, let port = outputs.first?.portType,
+                  port == .builtInSpeaker || port == .builtInReceiver else { return }
+        }
         var updatedType = type
         if case .record(false, let video, let withOthers) = updatedType, isHeadsetPluggedIn {
             updatedType = .record(speaker: true, video: video, withOthers: withOthers)
@@ -419,6 +597,7 @@ func applyAudioSessionOutputMode(_ outputMode: AudioSessionOutputMode, type: Man
                 try AVAudioSession.sharedInstance().overrideOutputAudioPort(.speaker)
             case .voiceCall, .playWithPossiblePortOverride, .record(true, _, _):
                 try AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
+                if prefersBuiltInMicrophone { break }
                 if ManagedAudioSessionImpl.respectsSystemRecordingInput, updatedType.isRecord {
                     // Recording follows the system-wide microphone selection. Pinning a preferred
                     // input here would override the user's choice (Settings ▸ Sounds & Haptics ▸
@@ -466,6 +645,7 @@ func applyAudioSessionOutputMode(_ outputMode: AudioSessionOutputMode, type: Man
 /// The `AVAudioSession` operations `ConcurrentManagedAudioSession` performs, so its tests can
 /// record the exact sequence instead of reconfiguring the test process's session.
 protocol AudioSessionBackend: AnyObject {
+    var microphonePreference: AudioSessionMicrophonePreference? { get }
     /// Sets the category with its full option set (options are not sticky across category changes)
     /// and the mode. For a call, re-applies the category when the options did not stick.
     func setConfiguration(_ configuration: AudioSessionConfiguration) throws
@@ -480,7 +660,13 @@ protocol AudioSessionBackend: AnyObject {
     var isOtherAudioPlaying: Bool { get }
 }
 
+extension AudioSessionBackend {
+    var microphonePreference: AudioSessionMicrophonePreference? { nil }
+}
+
 final class SystemAudioSessionBackend: AudioSessionBackend {
+    let microphonePreference: AudioSessionMicrophonePreference? = AudioSessionMicrophonePreference()
+
     func setConfiguration(_ configuration: AudioSessionConfiguration) throws {
         let session = AVAudioSession.sharedInstance()
         let category = nativeAudioSessionCategory(configuration.category)
@@ -498,7 +684,8 @@ final class SystemAudioSessionBackend: AudioSessionBackend {
     }
 
     func applyOutputMode(_ outputMode: AudioSessionOutputMode, type: ManagedAudioSessionType, isHeadsetPluggedIn: Bool) throws {
-        try applyAudioSessionOutputMode(outputMode, type: type, isHeadsetPluggedIn: isHeadsetPluggedIn)
+        try applyAudioSessionOutputMode(outputMode, type: type, isHeadsetPluggedIn: isHeadsetPluggedIn,
+            prefersBuiltInMicrophone: self.microphonePreference?.requested == true)
     }
 
     func clearRouteSelection() throws {

@@ -71,51 +71,7 @@ import RichTextEditorCore
 /// module importing both) to keep `EmojiTextAttachmentView` free of a rich-text-editor dependency.
 extension EmojiTextAttachmentView: @retroactive RichTextEmojiView {}
 
-// BEGIN JerkgramSynchronousInputEchoPolicy
-/// A one-use observation of the same editor, valid only inside the emitting synchronous call.
-/// Identity alone is insufficient: reentrant changes must also match the live semantic value.
-private struct JerkgramSynchronousInputEcho<Content: Equatable, Configuration: Equatable> {
-    private let node: ObjectIdentifier
-    private let content: Content
-    private let selection: NSRange
-    private let configuration: Configuration
-    let literalText: String
-    private let displayText: NSAttributedString
-    private var available = true
-
-    init(node: AnyObject, content: Content, selection: NSRange, configuration: Configuration, literalText: String, displayText: NSAttributedString) {
-        self.node = ObjectIdentifier(node)
-        self.content = content
-        self.selection = selection
-        self.configuration = configuration
-        self.literalText = literalText
-        self.displayText = NSAttributedString(attributedString: displayText)
-    }
-
-    mutating func consume(node: AnyObject, content: Content, selection: NSRange, configuration: Configuration, literalText: () -> String, currentDisplayText: () -> NSAttributedString, currentContent: () -> Content) -> Bool {
-        let wasAvailable = self.available
-        self.available = false
-        guard wasAvailable, self.node == ObjectIdentifier(node), self.content == content,
-            self.selection == selection, self.configuration == configuration else {
-            return false
-        }
-        // Swift String equality accepts canonical equivalence; an echo may still need to apply
-        // a literal normalization. Compare UTF-16 through NSString before bypassing that set.
-        return (self.literalText as NSString).isEqual(to: literalText())
-            && self.displayText.isEqual(to: currentDisplayText()) && currentContent() == content
-    }
-}
-// END JerkgramSynchronousInputEchoPolicy
-
-private struct JerkgramInputEchoConfiguration: Equatable {
-    let theme: ObjectIdentifier
-    let baseFontSize: CGFloat
-    let spoilersRevealed: Bool
-    let fullTranslucency: Bool
-    let availableEmojis: Set<String>
-}
-
-private let counterFont = Font.with(size: 14.0, design: .regular, traits: [.monospacedNumbers])
+private var counterFont: UIFont { Font.with(size: 14.0, design: .regular, traits: [.monospacedNumbers]) }
 
 public let chatTextInputMinFontSize: CGFloat = 5.0
 
@@ -260,7 +216,6 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     public let textInputNodeClippingContainer: UIView
     public let textInputSeparator: GlassBackgroundView.ContentColorView
     public private(set) var richTextInputNode: ChatRichTextInputNode?
-    private var jerkgramSynchronousInputEcho: JerkgramSynchronousInputEcho<ChatInputContent, JerkgramInputEchoConfiguration>?
     private var textInputNodeLayout: (frame: CGRect, insets: UIEdgeInsets)?
     
     public let textInputBackgroundNode: ASImageNode
@@ -274,7 +229,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     // The AI (compose) button now lives inside the attachment button's glass background (top slot of the
     // capsule), not in the text field. See the 3-line capsule geometry in updateLayout.
     private var attachmentAIButton: (button: HighlightTrackingButton, icon: UIImageView)?
-    private struct ThreeLineHeightCacheEntry { let width: CGFloat; let baseFontSize: CGFloat; let value: CGFloat }
+    private struct ThreeLineHeightCacheEntry { let revision: Int; let width: CGFloat; let baseFontSize: CGFloat; let value: CGFloat }
     private var threeLineHeightCache: ThreeLineHeightCacheEntry?
 
     private var expandButton: (button: HighlightTrackingButton, icon: UIImageView)?
@@ -443,6 +398,8 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     private let inputMenu: TextInputMenu
     
     private var theme: PresentationTheme?
+    private var jerkgramInputFontRevision = Font.jerkgramRevision
+    private var deferredJerkgramFont = false
     private var strings: PresentationStrings?
     
     private let hapticFeedback = HapticFeedback()
@@ -484,7 +441,8 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     
     public var inputTextState: ChatTextInputState {
         if let richTextInputNode = self.richTextInputNode {
-            let selectionRange: Range<Int> = richTextInputNode.selectedRange.location ..< (richTextInputNode.selectedRange.location + richTextInputNode.selectedRange.length)
+            let selectedRange = richTextInputNode.selectedRange
+            let selectionRange = selectedRange.location ..< NSMaxRange(selectedRange)
             // The GET read-back passes the node's `ChatInputContent` DIRECTLY into the state (no `NSAttributedString`
             // round-trip): structural blocks (`.media`/`.table`/heading/list) only the native engine produces would
             // otherwise be flattened away by `attributedString(from:)`. For the legacy node the content is always flat,
@@ -514,6 +472,161 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         }
     }
     
+    private weak var formattingResponder: UIView?
+    private var formattingPreference: MetaDisposable?
+    private var formattingEnabled = false
+    private var formattingSelection: JerkgramFormattingSelection?
+    private var formattingToolbar: JerkgramFormattingToolbar?
+    private var formattingReservedHeight: CGFloat = 0.0
+    private var formattingTyping = JerkgramFormattingTyping()
+
+    private func liveFormattingEditor() -> ChatRichTextInputNode? {
+        guard self.chatControllerInteraction != nil, self.interfaceInteraction != nil,
+              let editor = self.richTextInputNode, editor.isInputFirstResponder else {
+            return nil
+        }
+        guard self.formattingEnabled else { return editor }
+        // Both editors expose their real text responder. Avoid flattening a native
+        // document to find out if a selection exists (it may be inside a table).
+        if let responder = self.formattingResponder, responder.isFirstResponder,
+           responder === editor.inputView || responder.isDescendant(of: editor.inputView) {
+        } else {
+            self.formattingResponder = getFirstResponderAndAccessoryHeight(editor.inputView).0
+        }
+        return editor
+    }
+
+    private func setFormattingSelection(_ selection: JerkgramFormattingSelection?) {
+        guard self.formattingSelection != selection else { return }
+        let wasVisible = self.formattingSelection != nil
+        self.formattingSelection = selection
+        if wasVisible != (selection != nil) {
+            if !self.isUpdating {
+                self.updateHeight(!UIAccessibility.isReduceMotionEnabled)
+            }
+        } else if let selection, let state = self.presentationInterfaceState {
+            self.formattingToolbar?.update(selection: selection, strings: state.strings, dark: state.theme.rootController.keyboardColor == .dark)
+        }
+    }
+
+    private func resetFormattingTyping() {
+        guard !self.formattingTyping.changes.isEmpty else { return }
+        self.formattingTyping = JerkgramFormattingTyping()
+        guard let editor = self.richTextInputNode, !editor.usesNativeRichTextEngine,
+              editor.glyphHostTextView?.markedTextRange == nil, let state = self.presentationInterfaceState else { return }
+        editor.refreshTextInputTypingAttributes(textColor: state.theme.chat.inputPanel.primaryTextColor, baseFontSize: chatTextInputBaseFontSize(for: state.fontSize))
+    }
+
+    private func stopObservingFormatting() {
+        self.formattingPreference?.dispose()
+        self.formattingPreference = nil
+        self.formattingEnabled = false
+        self.resetFormattingTyping()
+        self.setFormattingSelection(nil)
+    }
+
+    private func refreshFormattingSelection(dueToEditing: Bool = false) {
+        guard let context = self.context, let state = self.presentationInterfaceState,
+              let editor = self.liveFormattingEditor() else {
+            if self.formattingPreference != nil {
+                self.stopObservingFormatting()
+            }
+            return
+        }
+        // Bind once per focus, including an empty field. ValuePromise may emit synchronously.
+        if self.formattingPreference == nil {
+            let binding = MetaDisposable()
+            self.formattingPreference = binding
+            binding.set((context.account.jerkgramOptions.changes
+            |> map { $0.contains(.formattingToolbar) }
+            |> distinctUntilChanged
+            |> deliverOnMainQueue).start(next: { [weak self, weak binding] enabled in
+                guard let self, let binding, self.formattingPreference === binding else { return }
+                self.formattingEnabled = enabled
+                self.refreshFormattingSelection()
+            }))
+            return
+        }
+        guard self.formattingEnabled else {
+            self.resetFormattingTyping()
+            self.setFormattingSelection(nil)
+            return
+        }
+        let input = self.formattingResponder as? UITextInput
+        let hasSelection = input?.selectedTextRange?.isEmpty == false
+        // The text node resets typing attributes after edits and selection changes.
+        // Never disturb marked text or move the caret to synthesize a selection.
+        if !self.formattingTyping.changes.isEmpty, input?.markedTextRange == nil {
+            if hasSelection || editor.usesNativeRichTextEngine || (!dueToEditing && self.formattingTyping.position != editor.selectedRange.location)
+                || (editor.inputContentIsEmpty && self.formattingTyping.position != 0) {
+                self.resetFormattingTyping()
+            } else {
+                self.formattingTyping.position = editor.selectedRange.location
+                self.formattingTyping.apply(to: editor)
+            }
+        }
+        self.setFormattingSelection(JerkgramFormattingSelection(editor: editor, isSecret: state.chatLocation.peerId?.namespace == Namespaces.Peer.SecretChat, hasSelection: hasSelection, typing: self.formattingTyping))
+    }
+
+    private func performFormattingCommand(_ command: JerkgramFormatCommand) {
+        guard self.formattingToolbar?.window != nil, self.formattingSelection != nil,
+              let context = self.context, context.account.jerkgramOptions.current.contains(.formattingToolbar),
+              let state = self.presentationInterfaceState, let editor = self.liveFormattingEditor(),
+              let input = self.formattingResponder as? UITextInput, input.markedTextRange == nil, let range = input.selectedTextRange,
+              !self.updatingInputState, !self.ignoreInputStateUpdates, !self.sendingTextDisabled,
+              self.dictationStorage?.isDictating != true,
+              state.inputTextPanelState.mediaRecordingState == nil, state.interfaceState.mediaDraftState == nil else {
+            return
+        }
+        let selection = JerkgramFormattingSelection(editor: editor, isSecret: state.chatLocation.peerId?.namespace == Namespaces.Peer.SecretChat, hasSelection: !range.isEmpty, typing: self.formattingTyping)
+        guard selection.enables(command) else { return }
+        if command == .lineBreak {
+            // Software-keyboard insertion. Do not invoke the hardware Return shortcut, which may send.
+            input.insertText("\n")
+        } else if !selection.hasSelection {
+            self.formattingTyping.toggle(command, attributes: editor.inputTypingAttributes)
+            self.formattingTyping.position = editor.selectedRange.location
+            self.refreshFormattingSelection()
+        } else if selection.isNative {
+            if let action = command.nativeAction {
+                editor.performFormatAction(action)
+            } else if command == .link {
+                self.interfaceInteraction?.openLinkEditing()
+            }
+        } else {
+            // Keep the text view's undo grouping, entity handling and spoiler behavior.
+            switch command {
+            case .clear:
+                _ = self.performLegacyFormatShortcut { current in
+                    let range = NSRange(location: current.selectionRange.lowerBound, length: current.selectionRange.count)
+                    let text = JerkgramFormatCommand.clearingStyles(current.inputText, range: range)
+                    return ChatTextInputState(inputText: text, selectionRange: current.selectionRange)
+                }
+            case .bold: self.formatAttributesBold(self)
+            case .italic: self.formatAttributesItalic(self)
+            case .underline: self.formatAttributesUnderline(self)
+            case .strikethrough: self.formatAttributesStrikethrough(self)
+            case .monospace: self.formatAttributesMonospace(self)
+            case .link: self.formatAttributesLink(self)
+            case .spoiler: self.formatAttributesSpoiler(self)
+            case .quote: self.formatAttributesQuote(self)
+            case .code: self.formatAttributesCodeBlock(self)
+            case .lineBreak, .pullQuote: return
+            }
+        }
+    }
+
+    public var canBeginJerkgramMessageEdit: Bool {
+        guard !self.sendingTextDisabled, !self.updatingInputState, !self.ignoreInputStateUpdates,
+              self.dictationStorage?.isDictating != true else {
+            return false
+        }
+        if let editor = self.richTextInputNode, editor.isInputFirstResponder {
+            return (getFirstResponderAndAccessoryHeight(editor.inputView).0 as? UITextInput)?.markedTextRange == nil
+        }
+        return true
+    }
+
     public var ignoreInputStateUpdates: Bool = false
     private var ignoreChatInputTextNodeDidUpdateText: Bool = false
     
@@ -522,13 +635,28 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             self.sendActionButtons.micButton.statusBarHost = self.context?.sharedContext.mainWindow?.statusBarHost
             self.mediaActionButtons.micButton.statusBarHost = self.context?.sharedContext.mainWindow?.statusBarHost
             if self.context !== oldValue {
+                self.formattingResponder = nil
+                self.stopObservingFormatting()
                 self.dictationLanguageUsage = nil
                 if let context = self.context {
+                    self.recordingButtonPreference.set((context.account.jerkgramOptions.changes
+                    |> map { $0.contains(.hideRecordingButton) }
+                    |> distinctUntilChanged
+                    |> deliverOnMainQueue).startStrict(next: { [weak self, weak context] hidden in
+                        guard let self, let context, self.context === context, self.hideRecordingButton != hidden else { return }
+                        self.hideRecordingButton = hidden
+                        self.requestLayout()
+                    }))
                     self.dictationLanguageUsageDisposable.set((context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: ApplicationSpecificPreferencesKeys.dictationLanguageUsage))
                     |> deliverOnMainQueue).startStrict(next: { [weak self] entry in
                         self?.dictationLanguageUsage = entry?.get(DictationLanguageUsage.self) ?? .default
                     }))
                 } else {
+                    self.recordingButtonPreference.set(nil)
+                    if self.hideRecordingButton {
+                        self.hideRecordingButton = false
+                        self.requestLayout()
+                    }
                     self.dictationLanguageUsageDisposable.set(nil)
                 }
             }
@@ -537,6 +665,8 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     /// The languages messages were sent in from this account, read ahead so that dictation can start at once.
     private(set) var dictationLanguageUsage: DictationLanguageUsage?
     private let dictationLanguageUsageDisposable = MetaDisposable()
+    private let recordingButtonPreference = MetaDisposable()
+    private var hideRecordingButton = false
 
     public var micButton: ChatTextInputMediaRecordingButton? {
         return self.mediaActionButtons.micButton
@@ -630,30 +760,20 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         }
     }
             
-    private func consumeJerkgramSynchronousInputEcho(_ state: ChatTextInputState, node: ChatRichTextInputNode) -> Bool {
-        guard var echo = self.jerkgramSynchronousInputEcho else {
-            return false
+    // The chat owner already reconciles its live input before sending a model change.
+    // Preserve native replacement, decoration and undo semantics for every change that reaches us.
+    private func applyComposerState(_ state: ChatTextInputState, to node: ChatRichTextInputNode, context: AccountContext, interface: ChatPresentationInterfaceState) {
+        let selection = state.selectionRange
+        let range = NSRange(location: selection.lowerBound, length: selection.count)
+        if !node.usesNativeRichTextEngine {
+            let palette = interface.theme.chat.inputPanel
+            let fontSize = chatTextInputBaseFontSize(for: interface.fontSize)
+            let emojis = Set(context.animatedEmojiStickersValue.keys)
+            node.applyRenderingConfig(context: context, baseFontSize: fontSize, textColor: palette.inputTextColor, primaryTextColor: palette.primaryTextColor, accentTextColor: palette.panelControlAccentColor, spoilersRevealed: node.spoilersRevealed, availableEmojis: emojis, emojiViewProvider: self.emojiViewProvider)
         }
-        // A mismatch also consumes the event. Never carry provenance across a nested/external set.
-        self.jerkgramSynchronousInputEcho = nil
-        guard !node.usesNativeRichTextEngine, let interfaceState = self.presentationInterfaceState,
-            let textView = node.inputView as? UITextView, textView.markedTextRange == nil,
-            (echo.literalText as NSString).isEqual(to: node.text),
-            node.selectedRange == NSRange(location: state.selectionRange.lowerBound, length: state.selectionRange.count) else {
-            return false
-        }
-        let configuration = JerkgramInputEchoConfiguration(
-            theme: ObjectIdentifier(interfaceState.theme),
-            baseFontSize: chatTextInputBaseFontSize(for: interfaceState.fontSize),
-            spoilersRevealed: node.spoilersRevealed,
-            fullTranslucency: self.context?.sharedContext.energyUsageSettings.fullTranslucency ?? true,
-            availableEmojis: (self.context?.animatedEmojiStickersValue.keys).flatMap(Set.init) ?? Set()
-        )
-        return echo.consume(node: node, content: state.content,
-            selection: NSRange(location: state.selectionRange.lowerBound, length: state.selectionRange.count),
-            configuration: configuration, literalText: { state.content.plainText },
-            currentDisplayText: { node.attributedText ?? NSAttributedString() },
-            currentContent: { node.currentInputContent().content })
+        // Preserve the model directly, including native structural blocks and native undo handling.
+        node.setInputContent(state.content, selection: ChatInputSelection(nsRange: range, in: state.content))
+        self.refreshFormattingSelection()
     }
 
     public func updateInputTextState(_ state: ChatTextInputState, keepSendButtonEnabled: Bool, extendedSearchLayout: Bool, accessoryItems: [ChatTextInputAccessoryItem], animated: Bool) {
@@ -709,44 +829,10 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             self.ensureInputNodeKind(for: state.content)
         }
         
-        if let richTextInputNode = self.richTextInputNode, let _ = self.presentationInterfaceState, let context = self.context {
+        if let richTextInputNode = self.richTextInputNode, let interface = self.presentationInterfaceState, let context = self.context {
             self.updatingInputState = true
 
-            var textColor: UIColor = .black
-            var primaryTextColor: UIColor = .black
-            var accentTextColor: UIColor = .blue
-            var baseFontSize: CGFloat = 17.0
-            if let presentationInterfaceState = self.presentationInterfaceState {
-                textColor = presentationInterfaceState.theme.chat.inputPanel.inputTextColor
-                primaryTextColor = presentationInterfaceState.theme.chat.inputPanel.primaryTextColor
-                accentTextColor = presentationInterfaceState.theme.chat.inputPanel.panelControlAccentColor
-                baseFontSize = chatTextInputBaseFontSize(for: presentationInterfaceState.fontSize)
-            }
-            if !richTextInputNode.usesNativeRichTextEngine {
-                richTextInputNode.applyRenderingConfig(context: context, baseFontSize: baseFontSize, textColor: textColor, primaryTextColor: primaryTextColor, accentTextColor: accentTextColor, spoilersRevealed: richTextInputNode.spoilersRevealed, availableEmojis: (self.context?.animatedEmojiStickersValue.keys).flatMap(Set.init) ?? Set(), emojiViewProvider: self.emojiViewProvider)
-            }
-            if !self.consumeJerkgramSynchronousInputEcho(state, node: richTextInputNode) {
-                if richTextInputNode.usesNativeRichTextEngine {
-                    // Pass the model content DIRECTLY (not via `state.inputText`, which flattens structural blocks through
-                    // `NSAttributedString`) — see `inputTextState`. Flat for the legacy node, lossless for native.
-                    let content = state.content
-                    richTextInputNode.setInputContent(
-                        content,
-                        selection: ChatInputSelection(nsRange: NSMakeRange(state.selectionRange.lowerBound, state.selectionRange.count), in: content)
-                    )
-                } else {
-                    // The node runs the in-place fix-up (`refreshTextInputAttributes`) inside `setInputContent` now,
-                    // using the config supplied by `applyRenderingConfig` above — so the panel no longer drives it.
-                    // Pass the model content DIRECTLY (not via `state.inputText`, which flattens structural blocks through
-                    // `NSAttributedString`) — see `inputTextState`. Flat for the legacy node, lossless for native.
-                    let content = state.content
-                    richTextInputNode.setInputContent(
-                        content,
-                        selection: ChatInputSelection(nsRange: NSMakeRange(state.selectionRange.lowerBound, state.selectionRange.count), in: content)
-                    )
-                }
-            }
-
+            self.applyComposerState(state, to: richTextInputNode, context: context, interface: interface)
             self.updatingInputState = false
             self.keepSendButtonEnabled = keepSendButtonEnabled
             self.extendedSearchLayout = extendedSearchLayout
@@ -763,44 +849,10 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             self.ensureInputNodeKind(for: state.content)
         }
         
-        if let richTextInputNode = self.richTextInputNode, let _ = self.presentationInterfaceState, let context = self.context {
+        if let richTextInputNode = self.richTextInputNode, let interface = self.presentationInterfaceState, let context = self.context {
             self.updatingInputState = true
 
-            var textColor: UIColor = .black
-            var primaryTextColor: UIColor = .black
-            var accentTextColor: UIColor = .blue
-            var baseFontSize: CGFloat = 17.0
-            if let presentationInterfaceState = self.presentationInterfaceState {
-                textColor = presentationInterfaceState.theme.chat.inputPanel.inputTextColor
-                primaryTextColor = presentationInterfaceState.theme.chat.inputPanel.primaryTextColor
-                accentTextColor = presentationInterfaceState.theme.chat.inputPanel.panelControlAccentColor
-                baseFontSize = chatTextInputBaseFontSize(for: presentationInterfaceState.fontSize)
-            }
-            if !richTextInputNode.usesNativeRichTextEngine {
-                richTextInputNode.applyRenderingConfig(context: context, baseFontSize: baseFontSize, textColor: textColor, primaryTextColor: primaryTextColor, accentTextColor: accentTextColor, spoilersRevealed: richTextInputNode.spoilersRevealed, availableEmojis: (self.context?.animatedEmojiStickersValue.keys).flatMap(Set.init) ?? Set(), emojiViewProvider: self.emojiViewProvider)
-            }
-            if !self.consumeJerkgramSynchronousInputEcho(state, node: richTextInputNode) {
-                if richTextInputNode.usesNativeRichTextEngine {
-                    // Pass the model content DIRECTLY (not via `state.inputText`, which flattens structural blocks through
-                    // `NSAttributedString`) — see `inputTextState`. Flat for the legacy node, lossless for native.
-                    let content = state.content
-                    richTextInputNode.setInputContent(
-                        content,
-                        selection: ChatInputSelection(nsRange: NSMakeRange(state.selectionRange.lowerBound, state.selectionRange.count), in: content)
-                    )
-                } else {
-                    // The node runs the in-place fix-up (`refreshTextInputAttributes`) inside `setInputContent` now,
-                    // using the config supplied by `applyRenderingConfig` above — so the panel no longer drives it.
-                    // Pass the model content DIRECTLY (not via `state.inputText`, which flattens structural blocks through
-                    // `NSAttributedString`) — see `inputTextState`. Flat for the legacy node, lossless for native.
-                    let content = state.content
-                    richTextInputNode.setInputContent(
-                        content,
-                        selection: ChatInputSelection(nsRange: NSMakeRange(state.selectionRange.lowerBound, state.selectionRange.count), in: content)
-                    )
-                }
-            }
-
+            self.applyComposerState(state, to: richTextInputNode, context: context, interface: interface)
             self.updatingInputState = false
             self.updateTextNodeText(animated: false)
             self.updateSpoiler()
@@ -1125,7 +1177,8 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         }
         
         self.mediaActionButtons.micButton.beginRecording = { [weak self] in
-            if let strongSelf = self, let presentationInterfaceState = strongSelf.presentationInterfaceState, let interfaceInteraction = strongSelf.interfaceInteraction {
+            // A press can still have a delayed start when an imported setting hides the button.
+            if let strongSelf = self, !strongSelf.mediaActionButtons.isHidden, let presentationInterfaceState = strongSelf.presentationInterfaceState, let interfaceInteraction = strongSelf.interfaceInteraction {
                 if !presentationInterfaceState.voiceMessagesAvailable {
                     // Only a long press where the composer can dictate gets here (`restrictsToDictation`): audio, whatever
                     // the button's mode, pinned once its recorder is up, for its words.
@@ -1198,7 +1251,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             }
         }
         self.mediaActionButtons.micButton.switchMode = { [weak self] in
-            if let strongSelf = self, let interfaceInteraction = strongSelf.interfaceInteraction {
+            if let strongSelf = self, !strongSelf.mediaActionButtons.isHidden, let interfaceInteraction = strongSelf.interfaceInteraction {
                 interfaceInteraction.switchMediaRecordingMode()
             }
         }
@@ -1334,14 +1387,23 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         self.agentSetModelDisposable.dispose()
         self.agentSetEffortDisposable.dispose()
         self.agentMenuCooldown.cancel()
+        self.formattingPreference?.dispose()
+        self.recordingButtonPreference.dispose()
         self.dictationLanguageUsageDisposable.dispose()
         self.alwaysAIDisposable.dispose()
         self.tooltipController?.dismiss()
         self.currentEmojiSuggestion?.disposable.dispose()
     }
     
+    override public func didEnterHierarchy() {
+        super.didEnterHierarchy()
+        self.refreshFormattingSelection()
+    }
+
     override public func didExitHierarchy() {
         super.didExitHierarchy()
+        self.formattingResponder = nil
+        self.stopObservingFormatting()
         // The chat left the screen: dictation stops listening, what was heard stays.
         self.dictationStorage?.stopListening()
     }
@@ -2100,8 +2162,6 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         deviceMetrics: DeviceMetrics,
         isMediaInputExpanded: Bool
     ) -> CGFloat {
-        let jgOperation = JerkgramPerformanceDiagnostics.shared.beginOperation(.inputLayout)
-        defer { JerkgramPerformanceDiagnostics.shared.endOperation(jgOperation) }
         self.isUpdating = true
         defer {
             self.isUpdating = false
@@ -2447,13 +2507,31 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         // Text Size changes the placeholder font and the live text's decoration; neither is theme-keyed.
         // False on the first layout (no previous state): the placeholder is built by `initializedPlaceholder`
         // and the text decorated by the theme block below, so this must not decorate a second time.
-        let fontSizeUpdated = self.presentationInterfaceState.map { $0.fontSize != interfaceState.fontSize } ?? false
+        let fontRevision = Font.jerkgramRevision
+        let changedFamily = self.jerkgramInputFontRevision != fontRevision
+        let waitForIME = changedFamily && self.richTextInputNode?.glyphHostTextView?.markedTextRange != nil
+        if waitForIME != self.deferredJerkgramFont,
+           let view = self.richTextInputNode?.glyphHostTextView as? ChatInputTextView {
+            if waitForIME {
+                view.resumeTypefaceAfterComposition = { [weak self] in self?.resumeJerkgramFontIfNeeded() }
+            } else {
+                view.resumeTypefaceAfterComposition = nil
+            }
+        }
+        self.deferredJerkgramFont = waitForIME
+        if !waitForIME { self.jerkgramInputFontRevision = fontRevision }
+        let refreshLegacy = changedFamily && !waitForIME && self.richTextInputNode?.usesNativeRichTextEngine == false
+        let fontSizeUpdated = self.presentationInterfaceState.map { $0.fontSize != interfaceState.fontSize || refreshLegacy } ?? false
         
         var buttonTitleUpdated = false
         var menuTextSize = self.menuButtonTextNode.frame.size
-        if self.presentationInterfaceState != interfaceState || isFirstTime {
+        if self.presentationInterfaceState != interfaceState || isFirstTime || refreshLegacy {
             let previousState = self.presentationInterfaceState
             self.presentationInterfaceState = interfaceState
+            if self.formattingEnabled, previousState?.chatLocation != interfaceState.chatLocation {
+                self.resetFormattingTyping()
+                self.refreshFormattingSelection()
+            }
             
             if case .webView = interfaceState.botMenuButton, self.menuButtonIconNode.iconState == .menu {
                 self.menuButtonIconNode.enqueueState(.app, animated: false)
@@ -2532,11 +2610,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
                 // Text Size changed under live content: re-decorate now so the typed text and the typing
                 // attributes take the new size immediately rather than on the next keystroke.
                 let fullTranslucency = context.sharedContext.energyUsageSettings.fullTranslucency
-            do {
-                let jgOperation = JerkgramPerformanceDiagnostics.shared.beginOperation(.inputDecorate)
-                defer { JerkgramPerformanceDiagnostics.shared.endOperation(jgOperation) }
                 richTextInputNode.decorateAfterTextChange(context: context, baseFontSize: chatTextInputBaseFontSize(for: interfaceState.fontSize), textColor: interfaceState.theme.chat.inputPanel.inputTextColor, primaryTextColor: interfaceState.theme.chat.inputPanel.primaryTextColor, accentTextColor: interfaceState.theme.chat.inputPanel.panelControlAccentColor, spoilersRevealed: richTextInputNode.spoilersRevealed, fullTranslucency: fullTranslucency, availableEmojis: (self.context?.animatedEmojiStickersValue.keys).flatMap(Set.init) ?? Set(), emojiViewProvider: self.emojiViewProvider)
-            }
             }
             if self.theme !== interfaceState.theme {
                 updateSendButtonIcon = true
@@ -3061,7 +3135,8 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         
         // The layout below reserves the send slot and scales the send button in on exactly this condition.
         let sendButtonIsLaidOut = inputHasText || hasMediaDraft || hasForward || isEditingMedia
-        self.updateActionButtons(hasText: inputHasText, sendButtonIsLaidOut: sendButtonIsLaidOut, transition: transition)
+        let recordingButtonHidden = self.updateActionButtons(hasText: inputHasText, sendButtonIsLaidOut: sendButtonIsLaidOut, isRecording: isRecording, transition: transition)
+        let mediaActionButtonsHidden = sendButtonIsLaidOut || self.extendedSearchLayout || hasSlowmodeButton || recordingButtonHidden
         
         var mediaActionButtonsSize = CGSize(width: 40.0, height: 40.0)
         var sendActionButtonsSize = CGSize(width: 40.0, height: 40.0)
@@ -3158,7 +3233,26 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         }
         
         let baseWidth = width - leftInset - leftMenuInset - rightInset - rightSlowModeInset
-        let (accessoryButtonsWidth, textFieldHeight, isTextFieldOverflow) = self.calculateTextFieldMetrics(width: baseWidth, sendActionControlsWidth: sendActionButtonsSize.width, maxHeight: maxHeight, metrics: metrics, bottomInset: bottomInset, interfaceState: interfaceState)
+        let formattingLeft = max(0.0, leftInset - compactBottomSideInset) + additionalSideInsets.left
+        let formattingWidth = width - formattingLeft - max(0.0, rightInset - compactBottomSideInset) - additionalSideInsets.right
+        let formattingHeight: CGFloat
+        if self.formattingSelection != nil, !isRecording, !isDictating, !hasMediaDraft, !isMediaInputExpanded,
+           !displayBotStartButton, !sendingTextDisabled, !self.extendedSearchLayout, !isSecondary, !isAgentLayout {
+            let previewHeight: CGFloat = accessoryPanel == nil ? 0.0 : 52.0
+            formattingHeight = JerkgramFormattingLayout.reservedHeight(
+                width: formattingWidth,
+                availableHeight: maxHeight - previewHeight,
+                minimumInputHeight: minimalHeight,
+                viewportHeight: maxOverlayHeight - previewHeight
+            )
+        } else {
+            self.resetFormattingTyping()
+            formattingHeight = 0.0
+        }
+        // Budget both rows, but keep the reply/edit preview inside the field and the
+        // formatting strip below it. The field, attachment and send buttons move as one.
+        self.formattingReservedHeight = formattingHeight > 0.0 ? formattingHeight + (accessoryPanel == nil ? 0.0 : 52.0) : 0.0
+        let (accessoryButtonsWidth, textFieldHeight, isTextFieldOverflow) = self.calculateTextFieldMetrics(width: baseWidth, sendActionControlsWidth: sendActionButtonsSize.width, maxHeight: maxHeight - self.formattingReservedHeight, metrics: metrics, bottomInset: bottomInset, interfaceState: interfaceState)
         var panelHeight = self.panelHeight(textFieldHeight: textFieldHeight, metrics: metrics, bottomInset: bottomInset)
         if displayBotStartButton {
             panelHeight += 27.0
@@ -3199,8 +3293,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         }
         // The field as it is over a voice draft (`voiceDraftTextWidthDelta`).
         var voiceDraftFieldInsets = textFieldInsets
-        if inputHasText || self.extendedSearchLayout || hasMediaDraft || hasForward || hasSlowmodeButton || isEditingMedia {
-        } else {
+        if !mediaActionButtonsHidden {
             if let customRightAction = self.customRightAction, case .empty = customRightAction {
                 textFieldInsets.right = 8.0
             } else if let starReactionButtonSize, let liveMicrophoneButtonSize {
@@ -3948,7 +4041,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             let firstButtonWidth = self.accessoryItemButtons.last?.1.buttonWidth ?? 0.0
             let rowMidY = isAgentCollapsed ? textInputContainerBackgroundFrame.height * 0.5 : textInputContainerBackgroundFrame.height - self.agentToolbarHeight * 0.5
             // The emoji button stands 7pt from the send capsule, or, closer, from the mic's narrower glyph.
-            let emojiCenterInset: CGFloat = sendButtonIsLaidOut ? 68.5 : 61.0
+            let emojiCenterInset: CGFloat = sendButtonIsLaidOut ? 68.5 : (recordingButtonHidden ? 25.0 : 61.0)
             nextButtonTopRight = CGPoint(x: textInputContainerBackgroundFrame.width - emojiCenterInset + firstButtonWidth * 0.5, y: floor(rowMidY - minimalInputHeight * 0.5))
         } else if self.extendedSearchLayout {
             nextButtonTopRight.x -= 46.0
@@ -4168,7 +4261,6 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         // Recording or collapsed, there is no row and the mic stays at the container's right end, centred in what is left.
         let agentRowMidY = (isRecording || isAgentCollapsed) ? textInputContainerBackgroundFrame.midY : textInputContainerBackgroundFrame.maxY - self.agentToolbarHeight * 0.5
         var mediaActionButtonsFrame = CGRect(origin: CGPoint(x: textInputContainerBackgroundFrame.maxX + 6.0, y: textInputContainerBackgroundFrame.maxY - mediaActionButtonsSize.height), size: mediaActionButtonsSize)
-        let mediaActionButtonsHidden = inputHasText || self.extendedSearchLayout || hasMediaDraft || interfaceState.interfaceState.forwardMessageIds != nil || hasSlowmodeButton || isEditingMedia
         if isAgentLayout {
             mediaActionButtonsFrame.origin = CGPoint(x: textInputContainerBackgroundFrame.maxX - 25.0 - mediaActionButtonsSize.width * 0.5, y: floor(agentRowMidY - mediaActionButtonsSize.height * 0.5))
         } else if mediaActionButtonsHidden {
@@ -4280,7 +4372,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             self.sendActionButtons.updateAbsoluteRect(CGRect(x: rect.origin.x + sendActionButtonsFrame.origin.x, y: rect.origin.y + sendActionButtonsFrame.origin.y, width: sendActionButtonsFrame.width, height: sendActionButtonsFrame.height), within: containerSize, transition: transition)
         }
         
-        let slowModeButtonFrame = CGRect(origin: CGPoint(x: hideOffset.x + width - rightInset - 5.0 - slowModeButtonSize.width + composeButtonsOffset, y: hideOffset.y + panelHeight - minimalHeight), size: slowModeButtonSize)
+        let slowModeButtonFrame = CGRect(origin: CGPoint(x: hideOffset.x + width - rightInset - 5.0 - slowModeButtonSize.width + composeButtonsOffset, y: hideOffset.y + self.formattingReservedHeight - formattingHeight + panelHeight - minimalHeight), size: slowModeButtonSize)
         transition.updateFrame(node: self.slowModeButton, frame: slowModeButtonFrame)
         
         if let _ = interfaceState.inputTextPanelState.mediaRecordingState {
@@ -4735,6 +4827,33 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             overscrollIsland.updateAnchor(container: container, anchorFrame: anchorFrame)
         }
 
+        // Add the keyboard row only after all text-field and overlay geometry.
+        // Selection menus can float above the field without covering its tools.
+        if formattingHeight > 0.0, let selection = self.formattingSelection {
+            let gap = min(6.0, formattingHeight - JerkgramFormattingLayout.target)
+            let toolbarFrame = CGRect(x: formattingLeft, y: contentHeight + gap, width: formattingWidth, height: formattingHeight - gap)
+            let toolbar: JerkgramFormattingToolbar
+            if let current = self.formattingToolbar {
+                toolbar = current
+                transition.updateFrame(view: toolbar, frame: toolbarFrame)
+            } else {
+                toolbar = JerkgramFormattingToolbar(action: { [weak self] command in
+                    self?.performFormattingCommand(command)
+                })
+                toolbar.frame = toolbarFrame
+                self.formattingToolbar = toolbar
+                self.view.addSubview(toolbar)
+                if transition.isAnimated && !UIAccessibility.isReduceMotionEnabled {
+                    toolbar.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.15)
+                }
+            }
+            toolbar.update(selection: selection, strings: interfaceState.strings, dark: interfaceState.theme.rootController.keyboardColor == .dark)
+            contentHeight += formattingHeight
+        } else if let toolbar = self.formattingToolbar {
+            self.formattingToolbar = nil
+            toolbar.removeFromSuperview()
+        }
+
         if isAgentLayout && !isAgentCollapsed {
             return contentHeight + self.agentContainerExtraBottomInset
         }
@@ -4808,16 +4927,17 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
 
     /// The field's glass-background height (text region, excluding any accessory panel) at exactly 3 lines —
     /// the capsule height when the AI button is shown. Measured for real via the active input node
-    /// (`measuredTextFieldHeight`) and cached per (width, fontSize); recomputed only when either changes.
+    /// (`measuredTextFieldHeight`) and cached per (width, fontSize, font revision).
     private func threeLineFieldHeight(forWidth width: CGFloat, node: ChatRichTextInputNode, metrics: LayoutMetrics, bottomInset: CGFloat, textFieldInsets: UIEdgeInsets) -> CGFloat {
         let baseFontSize: CGFloat = 17.0   // the field is pinned to 17 (see calclulateTextFieldMinHeight)
-        if let cache = self.threeLineHeightCache, cache.width == width, cache.baseFontSize == baseFontSize {
+        let revision = Font.jerkgramRevision
+        if let cache = self.threeLineHeightCache, cache.revision == revision, cache.width == width, cache.baseFontSize == baseFontSize {
             return cache.value
         }
         // ceil + panelHeight mirror calculateTextFieldMetrics' `ceil(measuredHeight)` and panelHeight(textFieldHeight:).
         let threeLineTextHeight = ceil(node.measuredTextFieldHeight(forWidth: width, lineCount: 3))
         let value = self.panelHeight(textFieldHeight: threeLineTextHeight, metrics: metrics, bottomInset: bottomInset) - textFieldInsets.top
-        self.threeLineHeightCache = ThreeLineHeightCacheEntry(width: width, baseFontSize: baseFontSize, value: value)
+        self.threeLineHeightCache = ThreeLineHeightCacheEntry(revision: revision, width: width, baseFontSize: baseFontSize, value: value)
         return value
     }
 
@@ -4896,8 +5016,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     }
     
     public func chatInputTextNodeDidUpdateText() {
-        let jgOperation = JerkgramPerformanceDiagnostics.shared.beginOperation(.inputText)
-        defer { JerkgramPerformanceDiagnostics.shared.endOperation(jgOperation) }
+        self.resumeJerkgramFontIfNeeded()
         if self.ignoreChatInputTextNodeDidUpdateText {
             return
         }
@@ -4905,34 +5024,14 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         if let richTextInputNode = self.richTextInputNode, let presentationInterfaceState = self.presentationInterfaceState, let context = self.context {
             let baseFontSize = chatTextInputBaseFontSize(for: presentationInterfaceState.fontSize)
             let fullTranslucency = self.context?.sharedContext.energyUsageSettings.fullTranslucency ?? true
-            let availableEmojis = (self.context?.animatedEmojiStickersValue.keys).flatMap(Set.init) ?? Set()
-            let spoilersRevealed = richTextInputNode.spoilersRevealed
             // The node owns the per-keystroke decoration (in-place fix-up + caret typing attrs + spoiler/emoji
             // overlays) now; the panel hands it the current theme/energy inputs and then reads interface state back.
-            richTextInputNode.decorateAfterTextChange(context: context, baseFontSize: baseFontSize, textColor: presentationInterfaceState.theme.chat.inputPanel.inputTextColor, primaryTextColor: presentationInterfaceState.theme.chat.inputPanel.primaryTextColor, accentTextColor: presentationInterfaceState.theme.chat.inputPanel.panelControlAccentColor, spoilersRevealed: spoilersRevealed, fullTranslucency: fullTranslucency, availableEmojis: availableEmojis, emojiViewProvider: self.emojiViewProvider)
+            richTextInputNode.decorateAfterTextChange(context: context, baseFontSize: baseFontSize, textColor: presentationInterfaceState.theme.chat.inputPanel.inputTextColor, primaryTextColor: presentationInterfaceState.theme.chat.inputPanel.primaryTextColor, accentTextColor: presentationInterfaceState.theme.chat.inputPanel.panelControlAccentColor, spoilersRevealed: richTextInputNode.spoilersRevealed, fullTranslucency: fullTranslucency, availableEmojis: (self.context?.animatedEmojiStickersValue.keys).flatMap(Set.init) ?? Set(), emojiViewProvider: self.emojiViewProvider)
 
+            self.refreshFormattingSelection(dueToEditing: true)
             let inputTextState = self.inputTextState
             
-            do {
-                // The live field was just decorated. Only its immediate, unchanged legacy echo can
-                // skip the second model-to-display conversion and full maintenance pass. A live read
-                // in the consumer rejects reentrant edits; native editors keep their own echo guard.
-                if !richTextInputNode.usesNativeRichTextEngine {
-                    self.jerkgramSynchronousInputEcho = JerkgramSynchronousInputEcho(
-                        node: richTextInputNode, content: inputTextState.content,
-                        selection: NSRange(location: inputTextState.selectionRange.lowerBound, length: inputTextState.selectionRange.count),
-                        configuration: JerkgramInputEchoConfiguration(
-                            theme: ObjectIdentifier(presentationInterfaceState.theme), baseFontSize: baseFontSize,
-                            spoilersRevealed: spoilersRevealed, fullTranslucency: fullTranslucency,
-                            availableEmojis: availableEmojis),
-                        literalText: richTextInputNode.text,
-                        displayText: richTextInputNode.attributedText ?? NSAttributedString()
-                    )
-                }
-                defer { self.jerkgramSynchronousInputEcho = nil }
-                self.interfaceInteraction?.updateTextInputStateAndMode({ _, inputMode in return (inputTextState, inputMode) })
-                self.jerkgramSynchronousInputEcho = nil
-            }
+            self.interfaceInteraction?.updateTextInputStateAndMode({ _, inputMode in return (inputTextState, inputMode) })
             self.interfaceInteraction?.updateInputLanguage({ _ in return self.richTextInputNode?.primaryLanguage })
             self.updateTextNodeText(animated: true)
         }
@@ -5514,7 +5613,8 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         self.updateTextHeight(animated: animated)
     }
     
-    private func updateActionButtons(hasText: Bool, sendButtonIsLaidOut: Bool, transition: ContainedViewLayoutTransition) {
+    /// Returns whether the empty field can use the space normally occupied by the recording button.
+    private func updateActionButtons(hasText: Bool, sendButtonIsLaidOut: Bool, isRecording: Bool, transition: ContainedViewLayoutTransition) -> Bool {
         let alphaTransition: ContainedViewLayoutTransition = transition.isAnimated ? .animated(duration: 0.2, curve: .easeInOut) : .immediate
         let blurTransitionIn: ComponentTransition = transition.isAnimated ? .easeInOut(duration: 0.18) : .immediate
         let blurTransitionOut: ComponentTransition = transition.isAnimated ? .easeInOut(duration: 0.18) : .immediate
@@ -5522,10 +5622,6 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         
         var hideMicButton = false
         var hideMicButtonBackground = false
-        
-        if self.customRightAction != nil {
-            self.mediaActionButtons.isHidden = true
-        }
         
         var mediaInputIsActive = false
         var keepSendButtonEnabled = self.keepSendButtonEnabled
@@ -5662,8 +5758,16 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         // The mic button's press handling begins on touch-*down* (micButtonInteractionBegan),
         // so a touch that lands on it can arm a recording before the Stop tap resolves —
         // stacking stopButton on top is not enough on its own.
+        let recordingButtonHidden = chatTextInputHidesRecordingButton(
+            enabled: self.hideRecordingButton,
+            mediaInputActive: mediaInputIsActive,
+            displayStop: displayStop,
+            isRecording: isRecording,
+            hasCustomAction: self.customRightAction != nil || self.customSecondaryRightAction != nil
+        )
+        self.mediaActionButtons.isHidden = self.customRightAction != nil || recordingButtonHidden
         self.mediaActionButtons.stopButton.isHidden = !displayStop
-        self.mediaActionButtons.micButton.isUserInteractionEnabled = !displayStop
+        self.mediaActionButtons.micButton.isUserInteractionEnabled = !displayStop && !recordingButtonHidden
 
         if displayStop {
             let alphaTransition = ComponentTransition(alphaTransition)
@@ -5720,6 +5824,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         
         self.sendActionButtons.updateAccessibility()
         self.mediaActionButtons.updateAccessibility()
+        return recordingButtonHidden
     }
     
     /// The text field's height for the text it holds now, as the panel lays it out.
@@ -5729,7 +5834,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         }
         let compactBottomSideInset = self.compactBottomSideInset(bottomInset: bottomInset, deviceMetrics: deviceMetrics)
         let baseWidth = width - (leftInset + compactBottomSideInset) - self.leftMenuInset - (rightInset + compactBottomSideInset) - self.rightSlowModeInset + self.currentTextInputBackgroundWidthOffset - additionalSideInsets.right
-        return self.calculateTextFieldMetrics(width: baseWidth, sendActionControlsWidth: self.sendActionButtons.bounds.width, maxHeight: maxHeight, metrics: metrics, bottomInset: bottomInset, interfaceState: interfaceState).textFieldHeight
+        return self.calculateTextFieldMetrics(width: baseWidth, sendActionControlsWidth: self.sendActionButtons.bounds.width, maxHeight: maxHeight - self.formattingReservedHeight, metrics: metrics, bottomInset: bottomInset, interfaceState: interfaceState).textFieldHeight
     }
 
     private func updateTextHeight(animated: Bool) {
@@ -5741,8 +5846,8 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             rightInset += compactBottomSideInset
             
             let baseWidth = width - leftInset - self.leftMenuInset - rightInset - self.rightSlowModeInset + self.currentTextInputBackgroundWidthOffset - additionalSideInsets.right
-            let (_, textFieldHeight, _) = self.calculateTextFieldMetrics(width: baseWidth, sendActionControlsWidth: self.sendActionButtons.bounds.width, maxHeight: maxHeight, metrics: metrics, bottomInset: bottomInset, interfaceState: interfaceState)
-            let panelHeight = self.panelHeight(textFieldHeight: textFieldHeight, metrics: metrics, bottomInset: bottomInset)
+            let (_, textFieldHeight, _) = self.calculateTextFieldMetrics(width: baseWidth, sendActionControlsWidth: self.sendActionButtons.bounds.width, maxHeight: maxHeight - self.formattingReservedHeight, metrics: metrics, bottomInset: bottomInset, interfaceState: interfaceState)
+            let panelHeight = self.panelHeight(textFieldHeight: textFieldHeight, metrics: metrics, bottomInset: bottomInset) + self.formattingReservedHeight
             if !self.bounds.size.height.isEqual(to: panelHeight) {
                 self.updateHeight(animated)
             } else {
@@ -5827,7 +5932,16 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         }
     }
     
+    private func resumeJerkgramFontIfNeeded() {
+        guard self.deferredJerkgramFont else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.deferredJerkgramFont, self.richTextInputNode?.glyphHostTextView?.markedTextRange == nil else { return }
+            self.requestLayout()
+        }
+    }
+
     public func chatInputTextNodeDidChangeSelection(dueToEditing: Bool) {
+        self.resumeJerkgramFontIfNeeded()
         if !dueToEditing && !self.updatingInputState {
             let inputTextState = self.inputTextState
             self.interfaceInteraction?.updateTextInputStateAndMode({ _, inputMode in return (inputTextState, inputMode) })
@@ -5841,6 +5955,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             let baseFontSize = chatTextInputBaseFontSize(for: presentationInterfaceState.fontSize)
             richTextInputNode.refreshTextInputTypingAttributes(textColor: presentationInterfaceState.theme.chat.inputPanel.primaryTextColor, baseFontSize: baseFontSize)
 
+            self.refreshFormattingSelection(dueToEditing: dueToEditing)
             // The node owns the spoiler-reveal flow now; the panel just hands it the live theme inputs.
             if let context = self.context {
                 richTextInputNode.updateSpoilersRevealed(context: context, baseFontSize: chatTextInputBaseFontSize(for: presentationInterfaceState.fontSize), textColor: presentationInterfaceState.theme.chat.inputPanel.inputTextColor, primaryTextColor: presentationInterfaceState.theme.chat.inputPanel.primaryTextColor, accentTextColor: presentationInterfaceState.theme.chat.inputPanel.panelControlAccentColor, availableEmojis: (self.context?.animatedEmojiStickersValue.keys).flatMap(Set.init) ?? Set(), emojiViewProvider: self.emojiViewProvider, animated: true)
@@ -5855,6 +5970,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     }
     
     public func chatInputTextNodeDidBeginEditing() {
+        self.refreshFormattingSelection()
         guard let interfaceInteraction = self.interfaceInteraction, let presentationInterfaceState = self.presentationInterfaceState else {
             return
         }
@@ -5885,6 +6001,9 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     
     public var skipPresentationInterfaceStateUpdate = false
     public func chatInputTextNodeDidFinishEditing() {
+        self.formattingResponder = nil
+        self.stopObservingFormatting()
+        self.resumeJerkgramFontIfNeeded()
         guard let richTextInputNode = self.richTextInputNode else {
             return
         }
@@ -6188,10 +6307,15 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         // Decide at invocation, not menu construction: an account or policy may
         // change while the system menu is open. The canvas-owned ordinary action
         // preserves its original Apple sheet; mandatory local-only text uses the host.
+        let sourceLocation = self.presentationInterfaceState?.chatLocation
+        let sourceAccount = self.context?.account
         func routeTranslation(_ element: UIMenuElement) -> UIMenuElement {
             if let action = element as? UIAction, action.identifier == UIAction.Identifier("org.telegram.RichTextEditor.translate") {
-                return UIAction(title: action.title, image: action.image, identifier: action.identifier, discoverabilityTitle: action.discoverabilityTitle, attributes: action.attributes, state: action.state) { [weak self] action in
-                    guard let self, self.context != nil, let peerId = self.presentationInterfaceState?.chatLocation.peerId else { return }
+                return UIAction(title: action.title, image: action.image, identifier: action.identifier, discoverabilityTitle: action.discoverabilityTitle, attributes: action.attributes, state: action.state) { [weak self, weak richTextInputNode, weak sourceAccount] action in
+                    guard let self, let richTextInputNode, let sourceAccount,
+                          self.context?.account === sourceAccount, self.richTextInputNode === richTextInputNode,
+                          self.presentationInterfaceState?.chatLocation == sourceLocation,
+                          let peerId = self.presentationInterfaceState?.chatLocation.peerId else { return }
                     if peerId.namespace == Namespaces.Peer.SecretChat {
                         self._translate(action)
                     } else {
@@ -6200,8 +6324,11 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
                 }
             }
             if let command = element as? UICommand, command.action == makeSelectorFromString("_translate:") {
-                return UIAction(title: command.title, image: command.image, discoverabilityTitle: command.discoverabilityTitle, attributes: command.attributes, state: command.state) { [weak self] action in
-                    guard let self, self.context != nil, self.presentationInterfaceState?.chatLocation.peerId != nil else { return }
+                return UIAction(title: command.title, image: command.image, discoverabilityTitle: command.discoverabilityTitle, attributes: command.attributes, state: command.state) { [weak self, weak richTextInputNode, weak sourceAccount] action in
+                    guard let self, let richTextInputNode, let sourceAccount,
+                          self.context?.account === sourceAccount, self.richTextInputNode === richTextInputNode,
+                          self.presentationInterfaceState?.chatLocation == sourceLocation,
+                          self.presentationInterfaceState?.chatLocation.peerId != nil else { return }
                     self._translate(action)
                 }
             }
@@ -6244,30 +6371,39 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         }
     }
     
+    private var translationRequest: UInt64 = 0
+
     @objc public func _translate(_ sender: Any) {
-        var text = NSAttributedString()
-        self.interfaceInteraction?.updateTextInputStateAndMode { current, inputMode in
-            text = current.inputText.attributedSubstring(from: NSMakeRange(current.selectionRange.lowerBound, current.selectionRange.count))
+        guard let interaction = self.interfaceInteraction, let state = self.presentationInterfaceState,
+              let editor = self.richTextInputNode,
+              (getFirstResponderAndAccessoryHeight(editor.inputView).0 as? UITextInput)?.markedTextRange == nil else { return }
+        var selection: ComposerTranslationSelection?
+        interaction.updateTextInputStateAndMode { current, inputMode in
+            selection = ComposerTranslationSelection(current)
             return (current, inputMode)
         }
-        self.interfaceInteraction?.presentInputTextTranslation(text, { [weak self] attributedString in
-            guard let self else {
-                return
-            }
-            self.interfaceInteraction?.updateTextInputStateAndMode { current, inputMode in
-                if !current.selectionRange.isEmpty {
-                    let range = NSRange(location: current.selectionRange.lowerBound, length: current.selectionRange.count)
-                    return (current.replacingFlatRange(range, with: attributedString), .text)
-                } else {
-                    // No selection: the whole composer is replaced by newly translated text. Building a
-                    // fresh state is correct here — there is no existing structure to preserve, and
-                    // mapping one blob of translation back onto blocks is not well defined.
-                    return (ChatTextInputState(inputText: attributedString), inputMode)
+        guard let selection else { return }
+        let location = state.chatLocation
+        let edit = state.interfaceState.editMessage?.messageId
+        self.translationRequest &+= 1
+        let request = self.translationRequest
+        interaction.presentInputTextTranslation(selection.text, { [weak self, weak interaction, weak editor] replacement in
+            guard let self, self.translationRequest == request else { return }
+            self.translationRequest &+= 1
+            guard let interaction, self.interfaceInteraction === interaction,
+                  let editor, self.richTextInputNode === editor,
+                  (getFirstResponderAndAccessoryHeight(editor.inputView).0 as? UITextInput)?.markedTextRange == nil,
+                  let state = self.presentationInterfaceState, state.chatLocation == location,
+                  state.interfaceState.editMessage?.messageId == edit else { return }
+            interaction.updateTextInputStateAndMode { current, inputMode in
+                guard let updated = selection.applying(replacement, to: current) else {
+                    return (current, inputMode)
                 }
+                return (updated, .text)
             }
         })
     }
-    
+
     @objc public func _showTextStyleOptions(_ sender: Any) {
         if let richTextInputNode = self.richTextInputNode {
             self.inputMenu.format(view: richTextInputNode.inputView, rect: richTextInputNode.selectionRect.offsetBy(dx: 0.0, dy: -richTextInputNode.inputContentOffset.y).insetBy(dx: 0.0, dy: -1.0))
@@ -6622,7 +6758,8 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         // shows the animated emoji (matching the edit-load reconstruction). Only
         // taken when a marker actually converted, so ordinary text pastes are
         // unaffected and fall through to default paste.
-        if attributedString == nil, let plainText = pasteboard.string, plainText.contains("tg://emoji?id=") {
+        if attributedString == nil, self.context?.account.jerkgramOptions.parsesMarkdown != false,
+           let plainText = pasteboard.string, plainText.contains("tg://emoji?id=") {
             let reattached = chatInputTextWithReattachedCustomEmoji(plainText)
             if reattached.string != plainText {
                 attributedString = reattached
@@ -6788,8 +6925,6 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         if self.dictationStorage?.sendTapped() == true {
             return
         }
-        let jgOperation = JerkgramPerformanceDiagnostics.shared.beginOperation(.inputSend)
-        defer { JerkgramPerformanceDiagnostics.shared.endOperation(jgOperation) }
         if let richTextInputNode = self.richTextInputNode, let presentationInterfaceState = self.presentationInterfaceState, let editMessage = presentationInterfaceState.interfaceState.editMessage, let inputTextMaxLength = editMessage.inputTextMaxLength {
             let textCount = Int32(self.richTextInputNode?.text.count ?? 0)
             let remainingCount = inputTextMaxLength - textCount
@@ -7348,8 +7483,8 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         }
     }
     
-    // A committed navigation pop ends this composer's input ownership. A cancelled
-    // swipe never changes it. Invalidate pending taps as well as current focus.
+    // A reused panel can be attached again before the previous tap fallback fires.
+    private var inputFocusGeneration: UInt64 = 0
     public var allowsInputFocus = true {
         didSet {
             if self.allowsInputFocus != oldValue {
@@ -7357,7 +7492,6 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             }
         }
     }
-    private var inputFocusGeneration: UInt64 = 0
 
     public var isFocused: Bool {
         return self.richTextInputNode?.isInputFirstResponder ?? false
@@ -7392,7 +7526,9 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     
     private var switching = false
     public func ensureFocusedOnTap() {
-        guard self.allowsInputFocus, self.isNodeLoaded, self.view.window != nil else { return }
+        guard self.allowsInputFocus, self.isNodeLoaded, self.view.window != nil else {
+            return
+        }
         if self.richTextInputNode == nil {
             self.loadTextInputNode(useNative: self.alwaysUseNativeInput)
         }
@@ -7551,7 +7687,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     }
     
     public func frameForInputActionButton() -> CGRect? {
-        if !self.mediaActionButtons.alpha.isZero && self.mediaActionButtons.frame.minX < self.bounds.width {
+        if !self.mediaActionButtons.isHidden && !self.mediaActionButtons.alpha.isZero && self.mediaActionButtons.frame.minX < self.bounds.width {
             return self.view.convert(self.mediaActionButtons.frame, from: self.mediaActionButtons.view.superview).insetBy(dx: 0.0, dy: -4.0).offsetBy(dx: -3.0, dy: 0.0)
         }
         return nil

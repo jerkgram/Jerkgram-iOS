@@ -24,7 +24,7 @@ public final class ChatShareMessageTagView: UIView, UndoOverlayControllerAdditio
     private var reactionContextNode: ReactionContextNode?
     private var params: Params?
     
-    public init(context: AccountContext, presentationData: PresentationData, isSingleMessage: Bool, reactionItems: [ReactionItem], completion: @escaping (TelegramMediaFile, UpdateMessageReaction) -> Void) {
+    public init(context: AccountContext, presentationData: PresentationData, isSingleMessage: Bool, reactionItems: [ReactionItem], localTagUpdates: Signal<[ReactionItem], NoError>? = nil, completion: @escaping (TelegramMediaFile, UpdateMessageReaction) -> Void) {
         super.init(frame: CGRect())
         
         let reactionContextNode = ReactionContextNode(
@@ -37,6 +37,7 @@ public final class ChatShareMessageTagView: UIView, UndoOverlayControllerAdditio
             reactionsLocked: false,
             alwaysAllowPremiumReactions: false,
             allPresetReactionsAreAvailable: true,
+            localTagUpdates: localTagUpdates,
             getEmojiContent: { animationCache, animationRenderer in
                 let mappedReactionItems: [EmojiComponentReactionItem] = reactionItems.map { reaction -> EmojiComponentReactionItem in
                     return EmojiComponentReactionItem(reaction: reaction.reaction.rawValue, file: reaction.stillAnimation)
@@ -82,6 +83,13 @@ public final class ChatShareMessageTagView: UIView, UndoOverlayControllerAdditio
                 return
             }
             
+            // The chosen custom document is already in the native item.
+            // A cold or missing built-in catalogue must not drop this tap.
+            if localTagUpdates != nil, case let .custom(_, file?) = updateReaction {
+                completion(file, updateReaction)
+                self.interaction?.dismiss()
+                return
+            }
             let _ = (context.engine.stickers.availableReactions()
             |> take(1)
             |> deliverOnMainQueue).startStandalone(next: { [weak self] availableReactions in
@@ -157,6 +165,7 @@ public final class ChatShareMessageTagView: UIView, UndoOverlayControllerAdditio
             return
         }
         
+        guard params.size.width > 0.0, params.size.height > 0.0 else { return }
         let isFirstTime = reactionContextNode.bounds.isEmpty
         
         let reactionsAnchorRect = CGRect(origin: CGPoint(x: params.size.width - 1.0, y: 0.0), size: CGSize(width: 1.0, height: 1.0))

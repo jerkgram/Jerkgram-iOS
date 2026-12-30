@@ -82,6 +82,7 @@ public enum ProfileMenuItemKind: Equatable {
     case memberRestrict
     case memberRemove
     case deleteForEveryone
+    case deleteForOtherOnly
     case deleteForMe
     case block
     case telegramCall
@@ -399,7 +400,7 @@ public func profileUserMoreMenu(_ input: ProfileMoreMenuInput) -> [ProfileMenuEn
     if input.canReport {
         trailing.append(entry(.report, .report))
     }
-    trailing.append(entry(.clearMessages, nil, submenu: profileClearHistoryMenu(isSecretChat: input.isSecretChat, isBot: isBot)))
+    trailing.append(entry(.clearMessages, nil, submenu: profileClearHistoryMenu(isSecretChat: input.isSecretChat, isBot: isBot, isDeleted: input.isDeleted)))
     if !isBot && input.isContact && !input.isBlocked && !input.isSupport {
         // A secret chat's Block is not drawn as destructive, as today.
         trailing.append(entry(.block, .block, destructive: !input.isSecretChat))
@@ -430,7 +431,7 @@ public func profileAutoDeleteMenu(current: Int32?, isChannel: Bool = false) -> [
 
 /// Clear Messages: for a user, for everyone or for me; for a secret chat one choice, which clears it for both sides
 /// locally (today's `.forLocalPeer` under the "for everyone" title).
-public func profileClearHistoryMenu(isSecretChat: Bool, isBot: Bool = false) -> [ProfileMenuEntry] {
+public func profileClearHistoryMenu(isSecretChat: Bool, isBot: Bool = false, isDeleted: Bool = false) -> [ProfileMenuEntry] {
     var entries: [ProfileMenuEntry] = [entry(.back, nil), .separator, entry(.clearConfirmationTitle, nil)]
     if isSecretChat {
         entries.append(entry(.deleteForEveryone, .clearHistory(forEveryone: false), destructive: true))
@@ -440,6 +441,9 @@ public func profileClearHistoryMenu(isSecretChat: Bool, isBot: Bool = false) -> 
     } else {
         entries.append(entry(.deleteForEveryone, .clearHistory(forEveryone: true), destructive: true))
         entries.append(entry(.deleteForMe, .clearHistory(forEveryone: false), destructive: true))
+        if !isDeleted {
+            entries.append(entry(.deleteForOtherOnly, .retainAndRevokeHistory, destructive: true))
+        }
     }
     return entries
 }

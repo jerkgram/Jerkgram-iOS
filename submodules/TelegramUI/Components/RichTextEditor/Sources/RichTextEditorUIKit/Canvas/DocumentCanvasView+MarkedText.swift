@@ -196,6 +196,7 @@ extension DocumentCanvasView {
         inputBackend.setCompositionMarkedRange(nil, isPrediction: false)
         inputBackend.setCompositionSnapshot(nil)
         refreshPredictionStyling()   // clear any grey ghost colour
+        resumeTypefaceAfterComposition?()
         if let snap { registerUndo(snapshot: snap.blocks, anchor: a, head: h) }
         setNeedsDisplay()
     }
@@ -217,6 +218,7 @@ extension DocumentCanvasView {
         inputBackend.setCompositionMarkedRange(nil, isPrediction: false)
         inputBackend.setCompositionSnapshot(nil)
         refreshPredictionStyling()   // clear any grey ghost colour
+        resumeTypefaceAfterComposition?()
         setNeedsDisplay()
     }
 

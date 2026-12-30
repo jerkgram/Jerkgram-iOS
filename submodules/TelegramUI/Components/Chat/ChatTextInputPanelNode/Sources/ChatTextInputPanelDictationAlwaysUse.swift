@@ -540,8 +540,8 @@ extension ChatTextInputPanelDictation {
 /// A glass note with its tail pointing down at what it is about: the dictation hint's glass (a plain glass rectangle
 /// masked to the outline, a light rim along it), materializing out of the tail's tip.
 final class ChatTextInputAlwaysAINoticeView: UIView {
-    private static let font = Font.regular(14.0)
-    private static let boldFont = Font.semibold(14.0)
+    private static var font: UIFont { Font.regular(14.0) }
+    private static var boldFont: UIFont { Font.semibold(14.0) }
     private static let insets = UIEdgeInsets(top: 9.0, left: 14.0, bottom: 9.0, right: 14.0)
     private static let tailLength: CGFloat = 8.0
     private static let tailBase: CGFloat = 20.0

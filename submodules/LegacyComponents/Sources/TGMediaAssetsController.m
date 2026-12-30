@@ -127,6 +127,26 @@ static TGVideoEditAdjustments *TGMediaAssetsPatchedLivePhotoAdjustments(PGPhotoE
     return patchedAdjustments;
 }
 
+// Match the gallery: crop in upright asset coordinates, then mirror
+// the selected square together with the drawing, before user rotation.
+static UIImage *JGRoundThumbnail(UIImage *image, UIImage *painting, TGVideoEditAdjustments *value) {
+    CGSize size = value.originalSize;
+    if (image == nil || MIN(size.width, size.height) <= 0)
+        return image;
+    CGRect rect = value.cropRect;
+    CGFloat side = MIN(rect.size.width, rect.size.height);
+    CGFloat sx = image.size.width / size.width;
+    CGFloat sy = image.size.height / size.height;
+    CGRect square = CGRectMake((CGRectGetMidX(rect) - side * 0.5) * sx, (CGRectGetMidY(rect) - side * 0.5) * sy, side * sx, side * sy);
+    if (MIN(square.size.width, square.size.height) < 1.0)
+        return image;
+    UIImage *thumb = TGPhotoEditorCrop(image, painting, value.cropOrientation, 0, square, false, image.size, image.size, false);
+    if (!value.cropMirrored || thumb.CGImage == NULL)
+        return thumb;
+    bool sideways = value.cropOrientation == UIImageOrientationLeft || value.cropOrientation == UIImageOrientationRight;
+    return [UIImage imageWithCGImage:thumb.CGImage scale:thumb.scale orientation:sideways ? UIImageOrientationDownMirrored : UIImageOrientationUpMirrored];
+}
+
 @interface TGMediaPickerAccessView: UIView
 {
     TGMediaAssetsPallete *_pallete;
@@ -1458,6 +1478,8 @@ static TGVideoEditAdjustments *TGMediaAssetsPatchedLivePhotoAdjustments(PGPhotoE
                             if (adjustments.toolsApplied) {
                                 image = [PGPhotoEditor resultImageForImage:image adjustments:adjustments];
                             }
+                            if (adjustments.preset == TGMediaVideoConversionPresetVideoMessage)
+                                return JGRoundThumbnail(image, paintingImage, adjustments);
                             return TGPhotoEditorCrop(image, paintingImage, adjustments.cropOrientation, 0, scaledCropRect, adjustments.cropMirrored, targetSize, sourceSize, resize);
                         }
                         
@@ -1545,6 +1567,8 @@ static TGVideoEditAdjustments *TGMediaAssetsPatchedLivePhotoAdjustments(PGPhotoE
                         if (adjustments.toolsApplied) {
                             image = [PGPhotoEditor resultImageForImage:image adjustments:adjustments];
                         }
+                        if (adjustments.preset == TGMediaVideoConversionPresetVideoMessage)
+                            return JGRoundThumbnail(image, paintingImage, adjustments);
                         return TGPhotoEditorCrop(image, paintingImage, adjustments.cropOrientation, 0, scaledCropRect, adjustments.cropMirrored, targetSize, sourceSize, resize);
                     }
                     
@@ -1792,6 +1816,8 @@ static TGVideoEditAdjustments *TGMediaAssetsPatchedLivePhotoAdjustments(PGPhotoE
                     if (adjustments.toolsApplied) {
                         image = [PGPhotoEditor resultImageForImage:image adjustments:adjustments];
                     }
+                    if (adjustments.preset == TGMediaVideoConversionPresetVideoMessage)
+                        return JGRoundThumbnail(image, paintingImage, adjustments);
                     return TGPhotoEditorCrop(image, paintingImage, adjustments.cropOrientation, 0, scaledCropRect, adjustments.cropMirrored, targetSize, sourceSize, resize);
                 }
                 

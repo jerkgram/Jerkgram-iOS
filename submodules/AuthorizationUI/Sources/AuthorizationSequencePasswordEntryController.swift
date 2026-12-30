@@ -7,12 +7,13 @@ import PresentationDataUtils
 import ProgressNavigationButtonNode
 import AccountContext
 
-enum AuthorizationSequencePasswordEntryMode: Equatable {
+enum AuthorizationCredentialKind {
     case password
-    case ghostBaseBotToken
+    case bot
 }
 
 final class AuthorizationSequencePasswordEntryController: ViewController {
+    private let kind: AuthorizationCredentialKind
     private var controllerNode: AuthorizationSequencePasswordEntryControllerNode {
         return self.displayNode as! AuthorizationSequencePasswordEntryControllerNode
     }
@@ -21,7 +22,6 @@ final class AuthorizationSequencePasswordEntryController: ViewController {
     
     private let sharedContext: SharedAccountContext
     private let presentationData: PresentationData
-    private let mode: AuthorizationSequencePasswordEntryMode
     
     var loginWithPassword: ((String) -> Void)?
     var forgot: (() -> Void)?
@@ -49,10 +49,10 @@ final class AuthorizationSequencePasswordEntryController: ViewController {
         }
     }
     
-    init(sharedContext: SharedAccountContext, presentationData: PresentationData, back: @escaping () -> Void, mode: AuthorizationSequencePasswordEntryMode = .password) {
+    init(sharedContext: SharedAccountContext, presentationData: PresentationData, kind: AuthorizationCredentialKind = .password, back: @escaping () -> Void) {
+        self.kind = kind
         self.sharedContext = sharedContext
         self.presentationData = presentationData
-        self.mode = mode
         
         super.init(navigationBarPresentationData: NavigationBarPresentationData(theme: AuthorizationSequenceController.navigationBarTheme(presentationData.theme), strings: NavigationBarStrings(presentationStrings: presentationData.strings)))
         
@@ -75,7 +75,7 @@ final class AuthorizationSequencePasswordEntryController: ViewController {
     }
     
     override public func loadDisplayNode() {
-        self.displayNode = AuthorizationSequencePasswordEntryControllerNode(strings: self.presentationData.strings, theme: self.presentationData.theme, mode: self.mode)
+        self.displayNode = AuthorizationSequencePasswordEntryControllerNode(strings: self.presentationData.strings, theme: self.presentationData.theme, kind: self.kind)
         self.displayNodeDidLoad()
         
         self.controllerNode.view.disableAutomaticKeyboardHandling = [.forward, .backward]
@@ -155,19 +155,24 @@ final class AuthorizationSequencePasswordEntryController: ViewController {
     }
     
     @objc func nextPressed() {
+        guard self.kind != .bot || !self.inProgress else { return }
         let value = self.controllerNode.currentPassword
         if value.isEmpty {
             self.hapticFeedback.error()
             self.controllerNode.animateError()
         } else {
-            if self.mode == .ghostBaseBotToken {
-                self.controllerNode.clearInput()
-            }
+            if self.kind == .bot { self.controllerNode.clearInput() }
             self.loginWithPassword?(value)
         }
     }
     
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if self.kind == .bot { self.controllerNode.clearInput() }
+    }
+
     func forgotPressed() {
+        guard self.kind == .password else { return }
         if self.didForgotWithNoRecovery {
             self.present(textAlertController(sharedContext: self.sharedContext, title: nil, text: self.presentationData.strings.TwoStepAuth_RecoveryUnavailable, actions: [TextAlertAction(type: .defaultAction, title: self.presentationData.strings.Common_OK, action: {})]), in: .window(.root))
         } else {
@@ -176,6 +181,7 @@ final class AuthorizationSequencePasswordEntryController: ViewController {
     }
     
     func resetPressed() {
+        guard self.kind == .password else { return }
         self.reset?()
     }
 }

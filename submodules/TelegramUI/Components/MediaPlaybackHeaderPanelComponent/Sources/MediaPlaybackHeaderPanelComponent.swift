@@ -1,4 +1,5 @@
 import Foundation
+import JerkgramTide
 import UIKit
 import Display
 import TelegramPresentationData
@@ -55,6 +56,8 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
     }
     
     public final class View: UIView {
+        private var music: MusicTabAccessory?
+        private var tide: TideHeader? { self.music?.route }
         private var panel: MediaNavigationAccessoryPanel?
         
         private var component: MediaPlaybackHeaderPanelComponent?
@@ -86,11 +89,35 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
         }
         
         func update(component: MediaPlaybackHeaderPanelComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
-            let themeUpdated = self.component?.theme !== component.theme
-            
+            let themeUpdated = self.component?.theme !== component.theme || self.component?.strings !== component.strings
+            if self.component?.context !== component.context || self.component?.data != component.data {
+                self.playlistPreloadDisposable?.dispose()
+                self.playlistPreloadDisposable = nil
+            }
+            if self.component?.context !== component.context {
+                self.panel?.view.removeFromSuperview()
+                self.panel = nil
+            }
+
             self.component = component
             self.state = state
             
+            let data = component.data
+            self.music = MusicTabAccessory.header(self.music, in: self, context: component.context,
+                source: (data.item, data.kind, data.account), embedded: true, changed: { [weak self] in
+                    self?.state?.updated(transition: .immediate)
+                })
+            if let music = self.music, music.isAvailable {
+                self.playlistPreloadDisposable?.dispose()
+                self.playlistPreloadDisposable = nil
+                self.panel?.view.removeFromSuperview()
+                self.panel = nil
+                music.shouldPerformAction = component.shouldPerformAction
+                let size = CGSize(width: availableSize.width, height: 48.0)
+                music.layoutHeader(frame: CGRect(origin: .zero, size: size), transition: transition.containedViewLayoutTransition)
+                return size
+            }
+
             let panel: MediaNavigationAccessoryPanel
             if let current = self.panel {
                 panel = current
@@ -134,7 +161,6 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
                     }
                 }
                 
-                panel.containerNode.headerNode.displayScrubber = component.data.item.playbackData?.type != .instantVideo
                 panel.getController = { [weak self] in
                     guard let self, let component = self.component else {
                         return nil
@@ -262,13 +288,22 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
                             return
                         }
 
-                        // A RICH message's audio plays out of an `InstantPageMediaPlaylist` — the file lives in
-                        // the message's `RichTextMessageAttribute`, not in `message.media` — so neither the item
-                        // id nor the location is a `PeerMessages*` one and the branch below never matched: the
-                        // mini player was inert for it. Open the same overlay music player the chat-history
-                        // playlists open, anchored on the message the playlist came from. That works because a
-                        // rich message IS `.music`-tagged (`tagsForStoreMessage` folds the attribute's media in),
-                        // so the player's own music-tagged history list finds it.
+                        // Resolve the selected presenter before branching on the playlist
+                        // implementation. Rich messages use an InstantPage playlist too.
+                        if JerkgramMusicPlayer.isEnabled, TideHeader.supports(component.data.kind, item: component.data.item) {
+                            guard component.data.account === component.context.account else { return }
+                            let item = component.data.item
+                            self.playlistPreloadDisposable?.dispose()
+                            self.playlistPreloadDisposable = nil
+                            _ = self.tide?.open(item: item, in: self.window, retry: { [weak self, weak window = self.window, weak context = component.context] in
+                                guard let self, let window, self.window === window, let current = self.component,
+                                      current.context === context, current.data.account === current.context.account,
+                                      TideHeader.sameMusicItem(current.data.item, item) else { return }
+                                self.panel?.tapAction?()
+                            })
+                            return
+                        }
+
                         if let instantPageLocation = component.data.playlistLocation as? InstantPagePlaylistLocation {
                             // An Instant View page has no message to open — leave it inert, as before.
                             guard let messageId = instantPageLocation.messageId else {
@@ -302,7 +337,7 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
                         if let id = component.data.item.id as? PeerMessagesMediaPlaylistItemId, let playlistLocation = component.data.playlistLocation as? PeerMessagesPlaylistLocation {
                             if case .music = component.data.kind {
                                 switch playlistLocation {
-                                case .custom, .savedMusic:
+                                case .custom, .savedMusic, .singleMessage, .recentActions:
                                     let controllerContext: AccountContext
                                     if component.data.account.id == component.context.account.id {
                                         controllerContext = component.context
@@ -334,6 +369,8 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
                                     let progressDisposable = MetaDisposable()
                                     var progressStarted = false
                                     self.playlistPreloadDisposable?.dispose()
+                                    let tappedItem = component.data.item
+                                    let tappedAccount = component.data.account
                                     self.playlistPreloadDisposable = (signal
                                     |> afterDisposed {
                                         Queue.mainQueue().async {
@@ -344,6 +381,9 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
                                         guard let self, let component = self.component else {
                                             return
                                         }
+                                        guard !JerkgramMusicPlayer.isEnabled, !TideHeader.hasPresentedPlayer, component.data.account === tappedAccount,
+                                              component.data.item.id.isEqual(to: tappedItem.id),
+                                              TideHeader.sameMusicItem(component.data.item, tappedItem) else { return }
                                         if let _ = index.0 {
                                             let controllerContext: AccountContext
                                             if component.data.account.id == component.context.account.id {
@@ -366,8 +406,6 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
                                     cancelImpl = { [weak self] in
                                         self?.playlistPreloadDisposable?.dispose()
                                     }
-                                default:
-                                    break
                                 }
                             } else {
                                 component.context.sharedContext.navigateToChat(accountId: component.context.account.id, peerId: id.messageId.peerId, messageId: id.messageId)
@@ -379,6 +417,7 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
             
             let size = CGSize(width: availableSize.width, height: 40.0)
             let panelFrame = CGRect(origin: CGPoint(), size: size)
+            panel.containerNode.headerNode.displayScrubber = component.data.item.playbackData?.type != .instantVideo
             transition.setFrame(view: panel.view, frame: panelFrame)
             panel.updateLayout(size: panelFrame.size, leftInset: 0.0, rightInset: 0.0, transition: transition.containedViewLayoutTransition)
             
@@ -390,6 +429,7 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
             case .random:
                 panel.containerNode.headerNode.playbackItems = (component.data.item, nil, nil)
             }
+            panel.containerNode.headerNode.updateMusicLabel(self.tide?.panel)
             
             if themeUpdated {
                 panel.containerNode.updatePresentationData(PresentationData(

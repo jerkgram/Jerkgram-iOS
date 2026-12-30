@@ -249,7 +249,7 @@ extension ChatListV2Screen {
                                             items.append(self.showUnreadContextMenuItem(id: filterEntry.id))
                                         }
                                         
-                                        if filterId >= 0 && !data.includePeers.peers.isEmpty && data.categories.isEmpty && !data.excludeRead && !data.excludeMuted && !data.excludeArchived && data.excludePeers.isEmpty {
+                                        if !isDisabled && filter.canShareFolderLink {
                                             items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.ChatList_ContextMenuShare, textColor: .primary, badge: nil, icon: { theme in
                                                 return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Link"), color: theme.contextMenu.primaryColor)
                                             }, action: { [weak self] c, f in
@@ -257,7 +257,7 @@ extension ChatListV2Screen {
                                                     guard let self else {
                                                         return
                                                     }
-                                                    self.shareFolder(filterId: filterId, data: data, title: title)
+                                                    self.shareFolder(filter)
                                                 })
                                             })))
                                         }
@@ -338,7 +338,8 @@ extension ChatListV2Screen {
         }))
     }
 
-    func shareFolder(filterId: Int32, data: ChatListFilterData, title: ChatFolderTitle) {
+    func shareFolder(_ filter: ChatListFilter) {
+        guard case let .filter(filterId, title, _, data) = filter else { return }
         let presentationData = self.presentationData
         let progressSignal = Signal<Never, NoError> { [weak self] subscriber in
             let controller = OverlayStatusController(theme: presentationData.theme, type: .loading(cancelled: nil))
@@ -353,7 +354,7 @@ extension ChatListV2Screen {
         |> delay(0.8, queue: Queue.mainQueue())
         let progressDisposable = progressSignal.start()
         
-        let signal: Signal<[ExportedChatFolderLink]?, NoError> = self.context.engine.peers.getExportedChatFolderLinks(id: filterId)
+        let signal = chatListFolderLinksForSharing(context: self.context, folder: filter)
         |> afterDisposed {
             Queue.mainQueue().async {
                 progressDisposable.dispose()
@@ -365,7 +366,7 @@ extension ChatListV2Screen {
                 return
             }
             
-            if links == nil || links?.count == 0 {
+            if links.isEmpty {
                 openCreateChatListFolderLink(context: self.context, folderId: filterId, checkIfExists: false, title: title, peerIds: data.includePeers.peers, pushController: { [weak self] c in
                     self?.push(c)
                 }, presentController: { [weak self] c in
@@ -378,7 +379,7 @@ extension ChatListV2Screen {
             } else {
                 let previewScreen = ChatFolderLinkPreviewScreen(
                     context: self.context,
-                    subject: .linkList(folderId: filterId, initialLinks: links ?? []),
+                    subject: .linkList(folderId: filterId, initialLinks: links),
                     contents: ChatFolderLinkContents(
                         localFilterId: filterId,
                         title: title,
@@ -394,7 +395,7 @@ extension ChatListV2Screen {
     }
 
     func askForFolderRemoval(id: Int32) {
-        let apply: () -> Void = { [weak self] in
+        let apply: (ChatListFilter) -> Void = { [weak self] confirmed in
             guard let strongSelf = self else {
                 return
             }
@@ -411,7 +412,7 @@ extension ChatListV2Screen {
                 }
                 
                 let _ = (strongSelf.context.engine.peers.updateChatListFiltersInteractively { filters in
-                    return filters.filter({ $0.id != id })
+                    return filters.filter { confirmed.isPersonalFolder ? $0 != confirmed : $0.id != id }
                 }).startStandalone()
             }
             
@@ -477,7 +478,7 @@ extension ChatListV2Screen {
                             }
                         }
                         if filteredPeers.isEmpty {
-                            apply()
+                            apply(filter)
                         } else {
                             let previewScreen = ChatFolderLinkPreviewScreen(
                                 context: self.context,
@@ -520,7 +521,7 @@ extension ChatListV2Screen {
                     TextAlertAction(type: .genericAction, title: self.presentationData.strings.Common_Cancel, action: {
                     }),
                     TextAlertAction(type: .destructiveAction, title: self.presentationData.strings.ChatList_RemoveFolderAction, action: {
-                        apply()
+                        apply(filter)
                     })
                 ])
                 self.present(alertController, in: .window(.root))
@@ -533,10 +534,10 @@ extension ChatListV2Screen {
             return 0
         }
         return Int32(folders.tabEntries.count(where: { entry in
-            if case let .filter(id, _, _) = entry {
-                return id >= 0
-            } else {
+            if case .all = entry {
                 return false
+            } else {
+                return true
             }
         }))
     }

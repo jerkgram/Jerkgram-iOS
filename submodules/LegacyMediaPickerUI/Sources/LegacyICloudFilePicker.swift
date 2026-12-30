@@ -6,9 +6,12 @@ import TelegramPresentationData
 import LegacyUI
 import TelegramCore
 
-class DocumentPickerViewController: UIDocumentPickerViewController {
+private class DocumentPickerViewController: UIDocumentPickerViewController {
     var forceDarkTheme = false
     var didDisappear: (() -> Void)?
+    // UIKit's delegate is weak and the wrapper can leave before didPick.
+    // Keep the delegate until UIKit releases this picker, including late callbacks.
+    var resultOwner: UIDocumentPickerDelegate?
     
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -23,50 +26,6 @@ class DocumentPickerViewController: UIDocumentPickerViewController {
         
         self.didDisappear?()
     }
-}
-
-/// A copy-out transfer owns its source until UIKit releases the native picker.
-/// Disappearance alone is not a result: Files can disappear before its delegate
-/// notification (or during a system transition).
-final class NativeFileExportPicker: DocumentPickerViewController, UIDocumentPickerDelegate {
-    var exportLifetime: DocumentExportLifetime?
-
-    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-        self.exportLifetime?.finish([])
-    }
-
-    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        self.exportLifetime?.finish(urls)
-    }
-}
-
-/// Presents a user-selected copy-out operation directly from the attached native
-/// window, without an invisible intermediate host. On success UIKit owns the
-/// picker and the source lease. On failure the caller still owns the source.
-/// Do not use this for imports, which have distinct security-scoped URL semantics.
-@discardableResult
-public func presentNativeFileExport(from origin: UIViewController, url: URL, forceDarkTheme: Bool,
-                                    releaseSource: @escaping () -> Void, completion: @escaping ([URL]) -> Void = { _ in }) -> Bool {
-    precondition(Thread.isMainThread)
-    guard url.isFileURL,
-          let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-          attributes[.type] as? FileAttributeType == .typeRegular,
-          let size = attributes[.size] as? NSNumber, size.int64Value > 0,
-          let window = origin.viewIfLoaded?.window,
-          let presenter = window.rootViewController,
-          presenter.viewIfLoaded?.window === window,
-          presenter.presentedViewController == nil,
-          !presenter.isBeingDismissed, !origin.isBeingDismissed else {
-        return false
-    }
-    let picker = NativeFileExportPicker(forExporting: [url], asCopy: true)
-    picker.forceDarkTheme = forceDarkTheme
-    picker.exportLifetime = DocumentExportLifetime(releaseSource: releaseSource, receiveResult: completion)
-    picker.delegate = picker
-    picker.popoverPresentationController?.sourceView = window
-    picker.popoverPresentationController?.sourceRect = CGRect(x: window.bounds.midX, y: window.bounds.maxY - 1, width: 1, height: 1)
-    presenter.present(picker, animated: true)
-    return true
 }
 
 /// The host's own content: it draws nothing, so a touch that reaches it means the picker is not on top.
@@ -195,33 +154,53 @@ public enum LegacyICloudFilePickerMode {
     }
 }
 
-public func legacyICloudFilePicker(theme: PresentationTheme, mode: LegacyICloudFilePickerMode = .default, hasMultiselection: Bool = false, url: URL? = nil, documentTypes: [String] = ["public.item"], forceDarkTheme: Bool = false, completionAfterDismissal: Bool = false, dismissed: @escaping () -> Void = {}, completion: @escaping ([URL]) -> Void) -> ViewController {
-    var dismissImpl: (() -> Void)?
-    // Opt-in consumers that present a confirmation must wait for the native
-    // wrapper and UIKit document picker to finish dismissing. Existing callers
-    // keep their original callback timing by default.
-    var pendingURLs: [URL]?
-    var dismissalStarted = false
-    var dismissalFinished = false
-    var resultDelivered = false
-    let deliverResult: () -> Void = {
-        guard dismissalFinished, !resultDelivered, let urls = pendingURLs else { return }
-        resultDelivered = true
+// Confirmation UI can only be presented after Files and its wrapper are gone.
+// UIKit may deliver the delegate result on either side of that boundary.
+final class DocumentPickerResult {
+    private var completion: (([URL]) -> Void)?
+    private var urls: [URL]?
+    private var dismissed = false
+    private var dismissing = false
+
+    init(_ completion: @escaping ([URL]) -> Void) { self.completion = completion }
+
+    func receive(_ urls: [URL]) {
+        guard self.completion != nil, self.urls == nil else { return }
+        self.urls = urls
+        self.deliver()
+    }
+
+    func beginDismissal() -> Bool {
+        guard !self.dismissing else { return false }
+        self.dismissing = true
+        return true
+    }
+
+    func finishDismissal() {
+        self.dismissed = true
+        self.deliver()
+    }
+
+    private func deliver() {
+        guard self.dismissed, let urls = self.urls, let completion = self.completion else { return }
+        self.completion = nil
+        self.urls = nil
         completion(urls)
     }
+}
+
+public func legacyICloudFilePicker(theme: PresentationTheme, mode: LegacyICloudFilePickerMode = .default, hasMultiselection: Bool = false, url: URL? = nil, documentTypes: [String] = ["public.item"], forceDarkTheme: Bool = false, completionAfterDismissal: Bool = false, dismissed: @escaping () -> Void = {}, completion: @escaping ([URL]) -> Void) -> ViewController {
+    var dismissImpl: (() -> Void)?
+    let result = completionAfterDismissal ? DocumentPickerResult(completion) : nil
     let legacyController = LegacyICloudFileController(presentation: .modal(animateIn: true), theme: theme, completion: { urls in
-        if completionAfterDismissal {
-            pendingURLs = urls
-            dismissImpl?()
-        } else {
-            dismissImpl?()
-            completion(urls)
-        }
+        result?.receive(urls)
+        dismissImpl?()
+        if result == nil { completion(urls) }
     })
     legacyController.statusBar.statusBarStyle = .Black
     
     let controller: DocumentPickerViewController
-    if case .export = mode, let url {
+    if case .export = mode, let url = url {
         controller = DocumentPickerViewController(forExporting: [url], asCopy: true)
     } else {
         // The old `documentTypes:` initializer took raw UTI strings, so identifiers the system does
@@ -234,8 +213,6 @@ public func legacyICloudFilePicker(theme: PresentationTheme, mode: LegacyICloudF
     controller.forceDarkTheme = forceDarkTheme || theme.overallDarkAppearance
     controller.didDisappear = { [weak legacyController] in
         legacyController?.pickerDidDisappear()
-        // Original DocumentPickerPresentation permits the real pick delegate
-        // after disappearance. Do not invent a cancelled result here.
         dismissImpl?()
     }
     controller.delegate = legacyController
@@ -248,54 +225,182 @@ public func legacyICloudFilePicker(theme: PresentationTheme, mode: LegacyICloudF
             if let window = legacyController.view.window {
                 controller.popoverPresentationController?.sourceView = window
                 controller.popoverPresentationController?.sourceRect = CGRect(origin: CGPoint(x: window.bounds.width / 2.0, y: window.bounds.size.height - 1.0), size: CGSize(width: 1.0, height: 1.0))
-                window.rootViewController?.present(controller, animated: true)
                 legacyController.presentationCompleted = nil
+                controller.resultOwner = legacyController
+                window.rootViewController?.present(controller, animated: true)
                 legacyController.pickerPresentationRequested(controller)
             }
         }
     }
     
     dismissImpl = { [weak legacyController, weak controller] in
-        if completionAfterDismissal {
-            // didDisappear and the delegate can both request dismissal. Keep
-            // one animation and deliver selected/cancelled URLs exactly once.
-            guard !dismissalStarted else {
-                deliverResult()
-                return
-            }
-            dismissalStarted = true
-            let finished: () -> Void = {
-                dismissalFinished = true
-                dismissed()
-                deliverResult()
-            }
-            let dismissWrapper: () -> Void = { [weak legacyController] in
-                if let legacyController {
-                    legacyController.dismiss(completion: finished)
-                } else {
-                    finished()
-                }
-            }
-            // The Files controller is presented by UIKit above the native
-            // Telegram wrapper. Both layers must finish, in that order.
-            if let controller, controller.presentingViewController != nil {
-                if controller.isBeingDismissed, let transition = controller.transitionCoordinator {
-                    transition.animate(alongsideTransition: nil, completion: { _ in
-                        dismissWrapper()
-                    })
-                } else {
-                    controller.dismiss(animated: true, completion: dismissWrapper)
-                }
-            } else {
-                dismissWrapper()
-            }
-        } else {
-            if let legacyController = legacyController {
-                legacyController.dismiss()
-            }
+        guard let result else {
+            legacyController?.dismiss()
             dismissed()
+            return
         }
+        guard result.beginDismissal() else { return }
+        let finish = {
+            dismissed()
+            result.finishDismissal()
+        }
+        let dismissWrapper = { [weak legacyController] in
+            if let legacyController { legacyController.dismiss(completion: finish) }
+            else { finish() }
+        }
+        guard let controller, controller.presentingViewController != nil else {
+            dismissWrapper()
+            return
+        }
+        if controller.isBeingDismissed, let transition = controller.transitionCoordinator,
+           transition.animate(alongsideTransition: nil, completion: { _ in dismissWrapper() }) { return }
+        controller.dismiss(animated: true, completion: dismissWrapper)
     }
     legacyController.bindHost(DocumentPickerHostViewController())
     return legacyController
+}
+
+// Copy-out needs no destination URL or placeholder controller. The actual picker
+// owns the staging lease through cancellation, dismissal and provider handoff.
+/// The presenter can revoke just its own outstanding copy-out if the
+/// account or sharing permission changes. A delivered provider result is final.
+public final class PreparedExportPresentation {
+    fileprivate weak var picker: PreparedExportPicker?
+    private var watch: DocumentPickerPresentation?
+    private let interrupted: ((PreparedExportPresentation) -> Void)?
+
+    /// Losing a controller is distinct from Files confirming or cancelling.
+    /// No destination or provider outcome is inferred from that event.
+    public init(interrupted: ((PreparedExportPresentation) -> Void)? = nil) {
+        self.interrupted = interrupted
+    }
+
+    fileprivate func observe(_ picker: PreparedExportPicker) {
+        guard self.interrupted != nil else { return }
+        let watch = DocumentPickerPresentation()
+        watch.presentationRequested(picker: picker)
+        self.watch = watch
+        picker.admission = watch
+        picker.releasedWithoutResult = { [weak self] in self?.lost(watch) }
+        // UIKit can drop a remote picker before its view ever appears.
+        DispatchQueue.main.asyncAfter(deadline: .now() + DocumentPickerPresentation.presentationDelayLimit + 0.1) { [weak self] in
+            if watch.isLost { self?.lost(watch) }
+        }
+    }
+
+    private func lost(_ watch: DocumentPickerPresentation) {
+        guard self.watch === watch, watch.finish() else { return }
+        self.revoke()
+        self.interrupted?(self)
+    }
+
+    public func revoke() {
+        precondition(Thread.isMainThread)
+        self.watch = nil
+        self.picker?.revoke()
+        self.picker = nil
+    }
+}
+
+final class PreparedExportPicker: UIDocumentPickerViewController, UIDocumentPickerDelegate {
+    private var source: PreparedDocumentExport?
+
+    private var completion: (([URL]) -> Void)?
+
+    private(set) var revoked = false
+    private var finished = false
+    fileprivate var admission: DocumentPickerPresentation?
+    fileprivate var releasedWithoutResult: (() -> Void)?
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        // The delegate may be late. Keep the staging lease while the picker
+        // is alive, even when a provider covers it or dismissal has begun.
+        self.admission?.pickerDidDisappear()
+    }
+
+    deinit {
+        if let interrupted = self.releasedWithoutResult {
+            DispatchQueue.main.async { interrupted() }
+        }
+    }
+
+    private func finishObservation() {
+        _ = self.admission?.finish()
+        self.admission = nil
+        self.releasedWithoutResult = nil
+    }
+
+    func revoke() {
+        guard !self.finished else { return }
+        self.finished = true
+        self.finishObservation()
+        self.revoked = true
+        self.delegate = nil
+        self.completion = nil
+        self.source = nil
+        if self.presentingViewController != nil && !self.isBeingPresented && !self.isBeingDismissed {
+            self.dismiss(animated: false)
+        }
+    }
+
+    private func finish(_ urls: [URL]) {
+        guard !self.finished else { return }
+        self.finished = true
+        self.finishObservation()
+        let callback = self.completion
+        self.completion = nil
+        callback?(urls)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        self.finish([])
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        self.finish(urls)
+    }
+
+    static func make(source: PreparedDocumentExport, dark: Bool, presentation: PreparedExportPresentation? = nil, completion: (([URL]) -> Void)? = nil) -> PreparedExportPicker? {
+        guard presentation?.picker == nil, source.claimForPicker() else { return nil }
+        let picker = PreparedExportPicker(forExporting: [source.url], asCopy: true)
+        presentation?.picker = picker
+        picker.source = source
+        picker.completion = completion
+        picker.delegate = picker
+        if dark {
+            picker.overrideUserInterfaceStyle = .dark
+        }
+        return picker
+    }
+}
+
+extension PreparedDocumentExport {
+    /// True means presentation was requested, not that the provider saved a file.
+    /// Only a native delegate result invokes completion. Cancellation returns an
+    /// empty list. A failed admission or a disappearing view is not a result.
+    public func requestPresentation(from origin: UIViewController, dark: Bool, presentation: PreparedExportPresentation? = nil, completion: (([URL]) -> Void)? = nil) -> Bool {
+        precondition(Thread.isMainThread)
+        guard let window = origin.viewIfLoaded?.window, !window.isHidden,
+              !origin.isBeingDismissed, !origin.isBeingPresented,
+              let root = window.rootViewController, root.viewIfLoaded?.window === window,
+              !root.isBeingDismissed, !root.isBeingPresented else { return false }
+        let presenter = root.presentedViewController === origin ? origin : root
+        guard presenter.presentedViewController == nil else {
+            return false
+        }
+        if let scene = window.windowScene, scene.activationState != .foregroundActive {
+            return false
+        }
+        guard let picker = PreparedExportPicker.make(source: self, dark: dark, presentation: presentation, completion: completion) else { return false }
+        presentation?.observe(picker)
+        picker.popoverPresentationController?.sourceView = window
+        picker.popoverPresentationController?.sourceRect = CGRect(x: window.bounds.midX, y: window.bounds.maxY - 1.0, width: 1.0, height: 1.0)
+        presenter.present(picker, animated: true) { [weak picker] in
+            if let picker, picker.revoked, picker.presentingViewController != nil && !picker.isBeingDismissed {
+                picker.dismiss(animated: false)
+            }
+        }
+        return true
+    }
 }

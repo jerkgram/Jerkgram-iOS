@@ -441,7 +441,7 @@ public final class ItemListPeerItem: ListViewItem, ItemListItem, ItemListRevealO
     let presence: EnginePeer.Presence?
     let text: ItemListPeerItemText
     let label: ItemListPeerItemLabel
-    // Optional native disclosure control; row/avatar keep their normal action.
+    // The row and avatar keep their normal action when the chevron expands details.
     public var inlineDisclosureAction: (() -> Void)?
     public var inlineDisclosureExpanded = false
     public var inlineDisclosureAccessibilityLabel: String?
@@ -738,7 +738,7 @@ public final class ItemListPeerItem: ListViewItem, ItemListItem, ItemListRevealO
     }
 }
 
-private let badgeFont = Font.regular(15.0)
+private var badgeFont: UIFont { Font.regular(15.0) }
 
 public class ItemListPeerItemNode: ItemListRevealOptionsItemNode, ItemListItemNode {
     /// VoiceOver: a host that handles the row's tap itself (no `action` on the item) marks the row as a button and
@@ -1417,9 +1417,7 @@ public class ItemListPeerItemNode: ItemListRevealOptionsItemNode, ItemListItemNo
                         }
                         if let inlineActionLabel {
                             accessibilityCustomActions.append(UIAccessibilityCustomAction(name: inlineActionLabel, actionHandler: { [weak strongSelf] _ in
-                                guard let action = strongSelf?.layoutParams?.0.inlineDisclosureAction else { return false }
-                                action()
-                                return true
+                                return strongSelf?.performInlineDisclosure() ?? false
                             }))
                         }
                         strongSelf.view.accessibilityCustomActions = accessibilityCustomActions.isEmpty ? nil : accessibilityCustomActions
@@ -2020,8 +2018,6 @@ public class ItemListPeerItemNode: ItemListRevealOptionsItemNode, ItemListItemNo
                         customAvatarIconView.removeFromSuperview()
                     }
                     
-                    // displayBackground is intentionally false for the
-                    // decorations pass re-enable their opaque stock cell.
                     strongSelf.backgroundNode.isHidden =
                         !item.displayDecorations || !item.displayBackground
                     strongSelf.highlightedBackgroundNode.isHidden = !item.displayDecorations || !item.highlightable
@@ -2253,8 +2249,15 @@ public class ItemListPeerItemNode: ItemListRevealOptionsItemNode, ItemListItemNo
     }
     
     @objc private func inlineDisclosurePressed() {
-        guard self.inlineDisclosureButton?.isHidden == false else { return }
-        self.layoutParams?.0.inlineDisclosureAction?()
+        _ = self.performInlineDisclosure()
+    }
+
+    private func performInlineDisclosure() -> Bool {
+        guard self.inlineDisclosureButton?.isHidden == false,
+              let item = self.layoutParams?.0, !item.editing.editing, item.editing.revealed != true,
+              let action = item.inlineDisclosureAction else { return false }
+        action()
+        return true
     }
 
     @objc private func avatarButtonPressed() {

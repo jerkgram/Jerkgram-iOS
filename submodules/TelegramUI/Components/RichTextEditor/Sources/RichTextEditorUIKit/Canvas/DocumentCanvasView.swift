@@ -201,6 +201,7 @@ class DocumentCanvasView: UIView {
     /// that relocates the caret (typing, delete, Enter, IME-composition commit — via `editing { }` and the
     /// marked-text branch). The host uses it to scroll the caret into view, since these can land the caret
     /// off-screen (arrowing up out of a tall image; typing the line below the keyboard).
+    final var resumeTypefaceAfterComposition: (() -> Void)?
     final var onSelectionChange: (() -> Void)?
     /// Fired once when the canvas actually GAINS first-responder status (not on a repeat
     /// `becomeFirstResponder()` while already focused — the tap handlers call it unconditionally). The
@@ -1541,15 +1542,18 @@ class DocumentCanvasView: UIView {
                                              buttonIconProvider: self.mapper.buttonIconProvider)
     }
 
-    /// Builds a box per block (paragraph, image, or table). Tables become `TableBlockBox`es whose
-    /// cells the canvas reaches via `leafRegions()`.
-    final func setBlocks(_ blocks: [Block], width: CGFloat) {
-        spellResults = [:]   // stale per-block results (keyed by BlockID) must not linger across a document swap
-        spellingAlternatives = [:]   // same staleness risk (keyed by BlockID) as spellResults above
-        if width > 0 { lastLayoutWidth = width }
-        breakUndoCoalescing()   // a full document swap — programmatic set OR an undo/redo restore (the registerUndo closure calls setBlocks) — ends any open typing/deleting run
-        tableSelection = nil
-        imageSelection = nil   // a full document swap drops any transient structural selection
+    // Font-only changes keep the same blocks, selection endpoints and input backend.
+    // The host defers this call until the input method has finished its composition.
+    final func redisplayTypeface(width: CGFloat) {
+        guard markedRange == nil else { return }
+        rebuildBoxes(currentBlocks(), width: width)
+        reapplyCachedSyntaxHighlights()
+        refreshEmptyBoxWritingDirections()
+        setNeedsLayout()
+        setNeedsDisplay()
+    }
+
+    private func rebuildBoxes(_ blocks: [Block], width: CGFloat) {
         spoilerDustViews.values.forEach { $0.view.removeFromSuperview() }
         spoilerDustViews.removeAll()
         spoilerRuns = []
@@ -1563,6 +1567,18 @@ class DocumentCanvasView: UIView {
         }
         recomputeSpans()
         recomputeDocumentHasSpoilers()   // a fresh document may load spoilers, or none (gates syncSpoilers)
+    }
+
+    /// Builds a box per block (paragraph, image, or table). Tables become `TableBlockBox`es whose
+    /// cells the canvas reaches via `leafRegions()`.
+    final func setBlocks(_ blocks: [Block], width: CGFloat) {
+        spellResults = [:]   // stale per-block results (keyed by BlockID) must not linger across a document swap
+        spellingAlternatives = [:]   // same staleness risk (keyed by BlockID) as spellResults above
+        if width > 0 { lastLayoutWidth = width }
+        breakUndoCoalescing()   // a full document swap — programmatic set OR an undo/redo restore (the registerUndo closure calls setBlocks) — ends any open typing/deleting run
+        tableSelection = nil
+        imageSelection = nil   // a full document swap drops any transient structural selection
+        rebuildBoxes(blocks, width: width)
         // TASK 39: a per-endpoint CLAMP of the selection the document swap may have invalidated, applied
         // through `applyCaretOutcome` (`+Editing.swift`) — the raw, non-publishing pair — and NOT
         // through `setSelection(_:reason: .externalSynchronization)`, which the brief specified.

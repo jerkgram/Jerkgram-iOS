@@ -18,14 +18,13 @@ swift_library(
     ],
     deps = [
         "//submodules/TelegramCore/SyncCore:LeanSyncCoreC",
-        "//submodules/JerkgramCore:JerkgramCore",
         "//submodules/TelegramApi:TelegramApi",
         "//submodules/MtProtoKit:MtProtoKit",
         "//submodules/MediaPreuploadRegistry:MediaPreuploadRegistry",
         "//submodules/WebProxyTransport:WebProxyTransport",
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
-        "//submodules/Postbox:Postbox",
         "//submodules/sqlcipher:sqlcipher",
+        "//submodules/Postbox:Postbox",
         "//submodules/CloudData:CloudData",
         "//submodules/EncryptionProvider:EncryptionProvider",
         "//submodules/CryptoUtils:CryptoUtils",
@@ -56,8 +55,6 @@ swift_library(
     ],
     deps = [
         ":TelegramCore",
-        "//third-party/ZipArchive:ZipArchive",
-        "//submodules/JerkgramCore:JerkgramCore",
         # The Lean model server (SyncCore/Model/), for ServerModelDifferentialTests.
         "//submodules/TelegramCore/SyncCore:LeanSyncCoreC",
         "//submodules/TelegramCore/SyncCore:LeanSyncModelC",

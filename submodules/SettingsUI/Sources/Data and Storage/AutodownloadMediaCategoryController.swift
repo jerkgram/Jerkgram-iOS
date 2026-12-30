@@ -206,8 +206,8 @@ private enum AutodownloadMediaCategoryEntry: ItemListNodeEntry {
                 })
             case let .sizeHeader(_, text):
                 return ItemListSectionHeaderItem(presentationData: presentationData, text: text, sectionId: self.section)
-            case let .sizeItem(theme, strings, decimalSeparator, text, value, accessibilityLabel):
-                return AutodownloadSizeLimitItem(theme: theme, strings: strings, systemStyle: .glass, decimalSeparator: decimalSeparator, text: text, value: value, range: nil, sectionId: self.section, updated: { value in
+            case let .sizeItem(_, strings, decimalSeparator, text, value, accessibilityLabel):
+                return AutodownloadSizeLimitItem(theme: presentationData.theme, strings: strings, systemStyle: .glass, decimalSeparator: decimalSeparator, text: text, value: value, range: nil, sectionId: self.section, updated: { value in
                     arguments.adjustSize(value)
                 }, accessibilityLabel: accessibilityLabel)
             case let .sizePreload(_, text, value, enabled):

@@ -11,6 +11,53 @@ import MtProtoKit
 // answer's age (`applyLoadMessageHistoryThreadsResultMerging`). A forum page's pts goes to the channel machine.
 // `managedForumTopicListHoles` feeds the holes its views show instead of filling them.
 
+// A by-id response can invalidate an entire local Saved Messages thread.
+// Check the complete set before returning any omitted thread as removed.
+private func confirmedRemovedSavedDialogs(_ result: Api.messages.SavedDialogs, asked: [Int64], monoforum: Bool) -> [Int64] {
+    let dialogs: [Api.SavedDialog]
+    switch result {
+    case let .savedDialogs(data):
+        dialogs = data.dialogs
+    case let .savedDialogsSlice(data):
+        guard Int(data.count) == data.dialogs.count else { return [] }
+        dialogs = data.dialogs
+    case .savedDialogsNotModified:
+        return []
+    }
+    var remaining = Set(asked)
+    guard remaining.count == asked.count else { return [] }
+    for dialog in dialogs {
+        let id: Int64
+        switch dialog {
+        case let .savedDialog(data):
+            guard !monoforum else { return [] }
+            id = data.peer.peerId.toInt64()
+        case let .monoForumDialog(data):
+            guard monoforum else { return [] }
+            id = data.peer.peerId.toInt64()
+        }
+        guard remaining.remove(id) != nil else { return [] }
+    }
+    return asked.filter { remaining.contains($0) }
+}
+
+// Ordinary forums require an explicit tombstone. An unknown or duplicated
+// topic must not remove an unrelated thread, even with a valid-looking id.
+private func confirmedRemovedForumTopics(_ topics: [Api.ForumTopic], asked: [Int32]) -> [Int64] {
+    var remaining = Set(asked)
+    var removed: [Int64] = []
+    for topic in topics {
+        switch topic {
+        case let .forumTopic(data):
+            guard remaining.remove(data.id) != nil else { return [] }
+        case let .forumTopicDeleted(data):
+            guard remaining.remove(data.id) != nil else { return [] }
+            removed.append(Int64(data.id))
+        }
+    }
+    return removed
+}
+
 /// A topic-list hole as the machine knows it: its peer, and its boundary as three numbers that give it back (none:
 /// from the top).
 struct SyncCoreTopicListHoleKey: Hashable {
@@ -56,6 +103,9 @@ final class SyncCoreTopicListPageBox {
     let resetEpoch: Int
     /// The counter changes noted before the request went out (`Transaction.messageCounterChangeMark`).
     let counterMark: Int64?
+    // The highest local cloud message before asking about a missing
+    // Saved Messages dialog. A later arrival invalidates the answer.
+    var savedTops: [Int64: MessageIndex] = [:]
 
     init(entry: ForumTopicListHolesEntry, result: LoadMessageHistoryThreadsResult, fetchStartedAt: Double, resetEpoch: Int, counterMark: Int64?) {
         self.entry = entry
@@ -109,15 +159,23 @@ extension AccountStateManager.Impl {
         |> mapToSignal { _ -> Signal<LoadMessageHistoryThreadsResult, LoadMessageHistoryThreadsError> in
             return _internal_requestMessageHistoryThreads(accountPeerId: accountPeerId, postbox: postbox, network: network, peerId: entry.peerId, query: nil, offsetIndex: entry.index, limit: 100)
         })
-        |> mapToSignal { result -> Signal<(LoadMessageHistoryThreadsResult, [Int64]), LoadMessageHistoryThreadsError> in
-            return postbox.transaction { transaction -> (LoadMessageHistoryThreadsResult, [Int64]) in
-                return (result, syncCoreTopicListLeftOut(transaction: transaction, entry: entry, result: result))
+        |> mapToSignal { result -> Signal<(LoadMessageHistoryThreadsResult, [Int64], [Int64: MessageIndex]), LoadMessageHistoryThreadsError> in
+            return postbox.transaction { transaction -> (LoadMessageHistoryThreadsResult, [Int64], [Int64: MessageIndex]) in
+                let missing = syncCoreTopicListLeftOut(transaction: transaction, entry: entry, result: result)
+                var savedTops: [Int64: MessageIndex] = [:]
+                if entry.peerId == accountPeerId {
+                    for threadId in missing {
+                        savedTops[threadId] = transaction.getMessageHistoryThreadTopMessage(peerId: accountPeerId, threadId: threadId, namespaces: [Namespaces.Message.Cloud])
+                    }
+                }
+                return (result, missing, savedTops)
             }
             |> castError(LoadMessageHistoryThreadsError.self)
         }
-        host.topicListInFlight(token).set(signal.start(next: { [weak host] result, leftOut in
+        host.topicListInFlight(token).set(signal.start(next: { [weak host] result, leftOut, savedTops in
             queue.async {
                 let box = SyncCoreTopicListPageBox(entry: entry, result: result, fetchStartedAt: fetchStartedAt, resetEpoch: resetEpoch, counterMark: counterMark.with { $0 })
+                box.savedTops = savedTops
                 host?.feedTopicList(.answered(token: token, answer: .page(content: box, leftOut: leftOut.map { UInt64(bitPattern: $0) })))
             }
         }, error: { [weak host] _ in
@@ -168,37 +226,14 @@ extension AccountStateManager.Impl {
                 let parentPeer: Api.InputPeer? = peerId == accountPeerId ? nil : inputPeer
                 return network.request(Api.functions.messages.getSavedDialogsByID(flags: parentPeer == nil ? 0 : 1 << 1, parentPeer: parentPeer, ids: inputPeers))
                 |> map { result -> [Int64] in
-                    var present = Set<Int64>()
-                    let dialogs: [Api.SavedDialog]
-                    switch result {
-                    case let .savedDialogs(data):
-                        dialogs = data.dialogs
-                    case let .savedDialogsSlice(data):
-                        dialogs = data.dialogs
-                    case .savedDialogsNotModified:
-                        // Nothing to tell: nothing is taken as deleted.
-                        return []
-                    }
-                    for dialog in dialogs {
-                        switch dialog {
-                        case let .savedDialog(data):
-                            present.insert(data.peer.peerId.toInt64())
-                        case let .monoForumDialog(data):
-                            present.insert(data.peer.peerId.toInt64())
-                        }
-                    }
-                    return asked.filter { !present.contains($0) }
+                    return confirmedRemovedSavedDialogs(result, asked: asked, monoforum: parentPeer != nil)
                 }
             } else {
-                return network.request(Api.functions.messages.getForumTopicsByID(peer: inputPeer, topics: threadIds.map { Int32(clamping: $0) }))
+                let asked = threadIds.compactMap { Int32(exactly: $0) }
+                guard !asked.isEmpty else { return .single([]) }
+                return network.request(Api.functions.messages.getForumTopicsByID(peer: inputPeer, topics: asked))
                 |> map { result -> [Int64] in
-                    var gone: [Int64] = []
-                    for topic in result.payload.topics {
-                        if case let .forumTopicDeleted(deleted) = topic {
-                            gone.append(Int64(deleted.id))
-                        }
-                    }
-                    return gone
+                    return confirmedRemovedForumTopics(result.payload.topics, asked: asked)
                 }
             }
         }
@@ -232,6 +267,7 @@ extension AccountStateManager.Impl {
         let openPeers = host.refsOpenPeers
         let skeletons = host.refsSkeletons
         let removed = plan.removed.map { Int64(bitPattern: $0) }
+        let mediaBox = self.postbox.mediaBox
         let chatListResetEpoch = self.chatListResetEpoch
         let signal = self.postbox.transaction { transaction -> (SyncCoreTopicListCommitResult, Bool, (PeerId, Int32, SyncCoreChannelState?, Bool)?) in
             if chatListResetEpoch.with({ $0 }) != box.resetEpoch {
@@ -246,7 +282,13 @@ extension AccountStateManager.Impl {
                 Logger.shared.log("State", "SyncCoreHost: topic list \(entry.peerId) page from \(String(describing: entry.index)): the answer is too old to store, writing nothing")
                 return (.boundaryMoved, true, nil)
             }
-            applyLoadMessageHistoryThreadsResultMerging(accountPeerId: accountPeerId, transaction: transaction, result: box.result, removed: removed, fetchStartedAt: box.fetchStartedAt, counterMark: box.counterMark)
+            if entry.peerId == accountPeerId {
+                for threadId in removed {
+                    let current = transaction.getMessageHistoryThreadTopMessage(peerId: accountPeerId, threadId: threadId, namespaces: [Namespaces.Message.Cloud])
+                    guard current == box.savedTops[threadId] else { return (.boundaryMoved, true, nil) }
+                }
+            }
+            applyLoadMessageHistoryThreadsResultMerging(accountPeerId: accountPeerId, transaction: transaction, result: box.result, removed: removed, fetchStartedAt: box.fetchStartedAt, counterMark: box.counterMark, mediaBox: mediaBox)
             // What the page's top messages reference (their stories, reply targets, emoji) is registered as follow-ups
             // in its transaction, as the chat list's and the history's pages register theirs (M7b): a story no longer
             // live was never asked for (the truth server's stories wait, 2026-11-06).

@@ -77,7 +77,7 @@ public struct SearchMessagesState: Equatable {
     fileprivate let additional: SearchMessagesPeerState?
 }
 
-private func mergedState(transaction: Transaction, seedConfiguration: SeedConfiguration, accountPeerId: PeerId, state: SearchMessagesPeerState?, result: Api.messages.Messages?) -> SearchMessagesPeerState? {
+private func mergedState(transaction: Transaction, seedConfiguration: SeedConfiguration, accountPeerId: PeerId, state: SearchMessagesPeerState?, result: Api.messages.Messages?, historyPeerId: PeerId? = nil, omitting: Set<Int32> = []) -> SearchMessagesPeerState? {
     guard let result = result else {
         return state
     }
@@ -132,6 +132,14 @@ private func mergedState(transaction: Transaction, seedConfiguration: SeedConfig
         }
     }
     
+    // getHistory can omit already known peers. Keep the returned objects authoritative
+    // and only supplement the read-only history page from this account's transaction.
+    if let historyPeerId {
+        for id in [accountPeerId, historyPeerId] where peers[id] == nil {
+            peers[id] = transaction.getPeer(id)
+        }
+    }
+
     var peerIdsSet: Set<PeerId> = Set()
     var readStates: [PeerId: CombinedPeerReadState] = [:]
     var threadInfo: [MessageId : MessageHistoryThreadData] = [:]
@@ -141,16 +149,22 @@ private func mergedState(transaction: Transaction, seedConfiguration: SeedConfig
     
     var renderedMessages: [Message] = []
     for message in messages {
+        if !omitting.isEmpty && omitting.contains(message.rawId) { continue }
         var peerIsForum = false
         if let peerId = message.peerId, let peer = peers[peerId], peer.isForumOrMonoForum {
             peerIsForum = true
         }
         if let message = StoreMessage(apiMessage: message, accountPeerId: accountPeerId, peerIsForum: peerIsForum) {
+            if historyPeerId != nil {
+                for case let id? in [message.authorId, message.forwardInfo?.authorId, message.forwardInfo?.sourceId] where peers[id] == nil {
+                    peers[id] = transaction.getPeer(id)
+                }
+            }
             var associatedThreadInfo: Message.AssociatedThreadInfo?
             if let threadId = message.threadId, let threadInfo = transaction.getMessageHistoryThreadInfo(peerId: message.id.peerId, threadId: threadId) {
                 associatedThreadInfo = seedConfiguration.decodeMessageThreadInfo(threadInfo.data)
             }
-            if let renderedMessage = locallyRenderedMessage(message: message, peers: peers, associatedThreadInfo: associatedThreadInfo) {
+            if let renderedMessage = locallyRenderedMessage(message: message, peers: peers, associatedThreadInfo: associatedThreadInfo, historyGroupingKey: historyPeerId == nil ? nil : message.groupingKey) {
                 let peerId = renderedMessage.id.peerId
                 renderedMessages.append(renderedMessage)
                 peerIdsSet.insert(peerId)
@@ -1162,5 +1176,415 @@ func _internal_refreshGlobalPostSearchState(account: Account) -> Signal<Never, N
             })
         }
         |> ignoreValues
+    }
+}
+
+// Read-only cursor. Do not equate transport failures or unrenderable pages
+// with an empty history, and do not insert exported messages into Postbox.
+func jgExportPage(account: Account, peerId: PeerId, offset: Int32, until: Int32, checkingThrough: Int32? = nil, requestFailed: ((MTRpcError) -> Void)? = nil, invalidContent: ((String) -> Void)? = nil, validatePage: ((Int, Int?) -> Bool)? = nil) -> Signal<([Message], Int32)?, NoError> {
+    return jgConversationPage(account: account, peerId: peerId, offset: offset, until: until,
+        allowOmissions: false, checkingThrough: checkingThrough, requestFailed: requestFailed,
+        invalidContent: invalidContent, validatePage: validatePage)
+    |> map { page in page.map { ($0.messages, $0.next) } }
+}
+
+// Only known, non-copyable items may be excluded. A damaged or unknown
+// projection, transport failure or incomplete page still blocks the revoke.
+func jerkgramNonCopyableRow(_ reason: String) -> Bool {
+    let kind = reason.hasPrefix("REPLY-") ? reason.dropFirst(6) : reason[...]
+    switch kind {
+    case "PROTECTED", "RESTRICTED", "EPHEMERAL", "TTL", "AUTOCLEAR", "SECRET", "PREVIEW", "EXPIRED",
+         "PHOTO-ONCE", "ROUND-ONCE", "VOICE-ONCE", "FILE-ONCE",
+         "PHOTO-TIMER", "ROUND-TIMER", "VOICE-TIMER", "FILE-TIMER",
+         "PHOTO-EXPIRED", "ROUND-EXPIRED", "VOICE-EXPIRED", "FILE-EXPIRED":
+        return true
+    default:
+        return false
+    }
+}
+
+typealias JerkgramConversationPage = (messages: [Message], next: Int32, omitted: Set<Int32>)
+
+func jgConversationPage(account: Account, peerId: PeerId, offset: Int32, until: Int32,
+    allowOmissions: Bool, checkingThrough: Int32? = nil, requestFailed: ((MTRpcError) -> Void)? = nil,
+    invalidContent: ((String) -> Void)? = nil, validatePage: ((Int, Int?) -> Bool)? = nil
+) -> Signal<JerkgramConversationPage?, NoError> {
+    guard !allowOmissions || (validatePage != nil && peerId.namespace == Namespaces.Peer.CloudUser && peerId != account.peerId) else {
+        return .single(nil)
+    }
+    return account.postbox.transaction { transaction -> Api.InputPeer? in
+        guard let peer = transaction.getPeer(peerId), account.jerkgramArchiveAccessAllowed,
+              jerkgramPermitsConversationCopy(transaction: transaction, peer: peerId, owner: account.peerId) else { return nil }
+        return apiInputPeer(peer)
+    }
+    |> mapToSignal { input -> Signal<JerkgramConversationPage?, NoError> in
+        guard let input else { return .single(nil) }
+        return account.network.request(Api.functions.messages.getHistory(peer: input, offsetId: offset, offsetDate: offset == 0 ? until : 0, addOffset: 0, limit: 100, maxId: 0, minId: 0, hash: 0),
+            automaticFloodWait: requestFailed == nil, failOnServerErrors: requestFailed != nil)
+        |> map { Optional($0) }
+        |> `catch` { error -> Signal<Api.messages.Messages?, NoError> in
+            requestFailed?(error)
+            return .single(nil)
+        }
+        |> mapToSignal { response -> Signal<JerkgramConversationPage?, NoError> in
+            guard let response else { return .single(nil) }
+            let raw: [Api.Message]
+            switch response {
+            case let .messages(data): raw = data.messages
+            case let .messagesSlice(data): raw = data.messages
+            case let .channelMessages(data): raw = data.messages
+            case .messagesNotModified: return .single(nil)
+            }
+            // Read the wire headers before a decoder can drop a nested timer.
+            // Read-only export still counts marked rows. A partial retention
+            // scan returns only cloud keys for exclusions, never their payloads.
+            var denied = Set<Int32>()
+            for value in raw {
+                if let checkingThrough, value.rawId > checkingThrough { continue }
+                if let issue = jerkgramRawConversationRowIssue(value) {
+                    if validatePage != nil && !(allowOmissions && jerkgramNonCopyableRow(issue)) {
+                        invalidContent?(issue)
+                        return .single(nil)
+                    }
+                    if allowOmissions {
+                        guard let key = value.id(), key.peerId == peerId, key.namespace == Namespaces.Message.Cloud else { return .single(nil) }
+                    }
+                    denied.insert(value.rawId)
+                }
+            }
+            if let validatePage {
+                let total: Int?
+                switch response {
+                case let .messagesSlice(slice):
+                    // Never schedule a clear based on an estimated result count.
+                    // Ordinary export does not supply validatePage.
+                    guard (slice.flags & (1 << 1)) == 0 else { return .single(nil) }
+                    total = Int(slice.count)
+                case .messages: total = offset == 0 ? raw.count : nil
+                default: return .single(nil)
+                }
+                // Int32.max is the unbounded history sentinel, never a
+                // confirmed upper bound for a retained deletion.
+                guard raw.allSatisfy({ $0.rawId < Int32.max }), validatePage(raw.count, total) else { return .single(nil) }
+            }
+            guard let cursor = raw.lazy.map({ $0.rawId }).min() else { return .single(([], 0, [])) }
+            guard cursor > 0, Set(raw.map { $0.rawId }).count == raw.count,
+                  offset == 0 || raw.allSatisfy({ $0.rawId < offset }) else { return .single(nil) }
+            let skipped = denied
+            let omitted = allowOmissions ? skipped : []
+            return account.postbox.transaction { tx -> JerkgramConversationPage? in
+                guard account.jerkgramArchiveAccessAllowed,
+                      jerkgramPermitsConversationCopy(transaction: tx, peer: peerId, owner: account.peerId),
+                      let page = mergedState(transaction: tx, seedConfiguration: account.postbox.seedConfiguration, accountPeerId: account.peerId, state: nil, result: response, historyPeerId: peerId, omitting: omitted) else { return nil }
+                let requested = raw.compactMap { item -> Int32? in
+                    if omitted.contains(item.rawId) { return nil }
+                    if case .messageEmpty = item { return nil }
+                    return item.rawId
+                }
+                guard page.messages.count == requested.count, Set(requested).count == requested.count,
+                      Set(page.messages.map { $0.id.id }) == Set(requested),
+                      page.messages.allSatisfy({ $0.id.peerId == peerId && (offset == 0 || $0.id.id < offset) }) else { return nil }
+                if validatePage != nil {
+                    // A valid id does not imply a lossless conversion. A failed
+                    // media/action decoder can still produce a row with text.
+                    var rows: [Int32: Message] = [:]
+                    for row in page.messages { rows[row.id.id] = row }
+                    for value in raw {
+                        if let checkingThrough, value.rawId > checkingThrough { continue }
+                        if omitted.contains(value.rawId) { continue }
+                        guard let row = rows[value.rawId], jerkgramConversationProjectionMatches(value, row) else {
+                            invalidContent?("INCOMPLETE")
+                            return nil
+                        }
+                    }
+                }
+                guard !skipped.isEmpty && !allowOmissions else { return (page.messages, cursor, omitted) }
+                let projected = page.messages.map { row in
+                    skipped.contains(row.id.id) ? row.withUpdatedFlags(row.flags.union(.CopyProtected)) : row
+                }
+                return (projected, cursor, [])
+            }
+        }
+    }
+}
+
+private func jerkgramRawConversationRowIssue(_ raw: Api.Message) -> String? {
+    let reply: Api.MessageReplyHeader?
+    switch raw {
+    case let .message(value):
+        if (value.flags & (1 << 26)) != 0 { return "PROTECTED" }
+        if let ttl = value.ttlPeriod { return ttl > 0 ? "TTL" : "INVALIDTTL" }
+        if let rules = value.restrictionReason, !rules.isEmpty { return "RESTRICTED" }
+        if let issue = jerkgramRawConversationIssue(value.media) { return issue }
+        reply = value.replyTo
+    case let .messageService(value):
+        if (value.flags & (1 << 26)) != 0 { return "PROTECTED" }
+        if let ttl = value.ttlPeriod { return ttl > 0 ? "TTL" : "INVALIDTTL" }
+        let answer: Api.PollAnswer?
+        switch value.action {
+        case let .messageActionPollAppendAnswer(action): answer = action.answer
+        case let .messageActionPollDeleteAnswer(action): answer = action.answer
+        default: answer = nil
+        }
+        if let answer, let issue = jerkgramRawConversationOptionIssue(answer, depth: 1) { return issue }
+        reply = value.replyTo
+    case .messageEmpty: return "INCOMPLETE"
+    }
+    guard case let .messageReplyHeader(header)? = reply else { return nil }
+    if header.flags & (1 << 13) != 0 { return "REPLY-EPHEMERAL" }
+    if let issue = jerkgramRawConversationIssue(header.replyMedia) { return "REPLY-" + issue }
+    return nil
+}
+
+// A preview is never permission to fetch the corresponding original.
+private func jerkgramRawConversationIssue(_ media: Api.MessageMedia?, depth: Int = 0) -> String? {
+    guard let media else { return nil }
+    guard depth < 32 else { return "UNSUPPORTED" }
+    switch media {
+    case let .messageMediaPhoto(photo):
+        if let ttl = photo.ttlSeconds, ttl < 0 { return "INVALIDTTL" }
+        // A missing body is rendered as ExpiredContent, even if a stale TTL
+        // is still on the wire. Never substitute that marker for an original.
+        guard let body = photo.photo else {
+            return photo.video == nil ? "PHOTO-EXPIRED" : "INCOMPLETE"
+        }
+        guard case .photo = body else { return "INCOMPLETE" }
+        if case .documentEmpty? = photo.video { return "INCOMPLETE" }
+        if let ttl = photo.ttlSeconds {
+            if ttl == Int32.max { return "PHOTO-ONCE" }
+            if ttl > 0 { return "PHOTO-TIMER" }
+        }
+    case let .messageMediaDocument(file):
+        let kind = (file.flags & (1 << 7)) != 0 ? "ROUND" : (file.flags & (1 << 8)) != 0 ? "VOICE" : "FILE"
+        if let ttl = file.ttlSeconds, ttl < 0 { return "INVALIDTTL" }
+        guard let body = file.document else {
+            guard file.altDocuments == nil, file.videoCover == nil, file.videoTimestamp == nil else { return "INCOMPLETE" }
+            return kind + "-EXPIRED"
+        }
+        guard case .document = body else { return "INCOMPLETE" }
+        if case .photoEmpty? = file.videoCover { return "INCOMPLETE" }
+        if let ttl = file.ttlSeconds {
+            if ttl == Int32.max { return kind + "-ONCE" }
+            if ttl > 0 { return kind + "-TIMER" }
+        }
+        for alternative in file.altDocuments ?? [] {
+            if case .documentEmpty = alternative { return "INCOMPLETE" }
+        }
+    case .messageMediaUnsupported, .messageMediaStory, .messageMediaVideoStream, .messageMediaWidget:
+        return "UNSUPPORTED"
+    case let .messageMediaInvoice(invoice):
+        if let extended = invoice.extendedMedia {
+            guard case let .messageExtendedMedia(full) = extended else { return "PREVIEW" }
+            return jerkgramRawConversationIssue(full.media, depth: depth + 1)
+        }
+    case .messageMediaPaidMedia:
+        return "PROTECTED"
+    case let .messageMediaPoll(value):
+        if let issue = jerkgramRawConversationIssue(value.attachedMedia, depth: depth + 1) { return issue }
+        switch value.poll {
+        case let .poll(poll):
+            for answer in poll.answers {
+                if let issue = jerkgramRawConversationOptionIssue(answer, depth: depth + 1) { return issue }
+            }
+        }
+        switch value.results {
+        case let .pollResults(results):
+            if let solutionMedia = results.solutionMedia {
+                if let issue = jerkgramRawConversationIssue(solutionMedia, depth: depth + 1) { return issue }
+                // TelegramMediaPollResults discards the whole solution without its text.
+                guard results.solution?.isEmpty == false, results.solutionEntities != nil else { return "UNSUPPORTED" }
+            }
+        }
+    default:
+        break
+    }
+    return nil
+}
+
+private func jerkgramRawConversationOptionIssue(_ answer: Api.PollAnswer, depth: Int) -> String? {
+    switch answer {
+    case let .pollAnswer(option):
+        if let issue = jerkgramRawConversationIssue(option.media, depth: depth) { return issue }
+        if option.media != nil && (option.flags & 1) == 0 { return "UNSUPPORTED" }
+    case let .inputPollAnswer(option):
+        if option.media != nil { return "UNSUPPORTED" }
+    }
+    return nil
+}
+
+// Whole-history retention must not mistake a lossy API projection for an
+// empty message. Ordinary export intentionally does not use this gate.
+private func jerkgramConversationProjectionMatches(_ raw: Api.Message, _ row: Message) -> Bool {
+    // An automatic preview can be withdrawn by Telegram. In that case the
+    // text (including a link hidden behind an entity) is the only original.
+    func containsLink(_ url: String?, in text: String, entities: [MessageTextEntity]) -> Bool {
+        guard !text.isEmpty else { return false }
+        guard let url else { return true }
+        if text.utf8.elementsEqual(url.utf8) { return true }
+        guard !url.isEmpty else { return false }
+        let length = text.utf16.count
+        return entities.contains { entity in
+            guard entity.range.lowerBound >= 0, entity.range.upperBound <= length, !entity.range.isEmpty,
+                  let range = Range(NSRange(entity.range), in: text) else { return false }
+            switch entity.type {
+            case .Url: return text[range].utf8.elementsEqual(url.utf8)
+            case let .TextUrl(target): return target.utf8.elementsEqual(url.utf8)
+            default: return false
+            }
+        }
+    }
+
+    let reply: Api.MessageReplyHeader?
+    switch raw {
+    case let .message(value):
+        if case let .messageMediaWebPage(preview)? = value.media, case let .webPageEmpty(empty) = preview.webpage {
+            let entities = row.textEntitiesAttribute?.entities ?? []
+            guard preview.flags & (1 << 3) == 0, row.media.isEmpty,
+                  row.text.utf8.elementsEqual(value.message.utf8),
+                  entities == messageTextEntitiesFromApiEntities(value.entities ?? []),
+                  containsLink(empty.url, in: row.text, entities: entities) else { return false }
+        } else {
+            guard jerkgramProjectedMediaMatches(value.media, row.media.first) else { return false }
+        }
+        reply = value.replyTo
+    case let .messageService(value):
+        guard let action = row.media.first as? TelegramMediaAction else { return false }
+        switch (value.action, action.action) {
+        case let (.messageActionChatEditPhoto, .photoUpdated(image)),
+             let (.messageActionSuggestProfilePhoto, .suggestedProfilePhoto(image)):
+            guard image != nil else { return false }
+        case (.messageActionChatEditPhoto, _), (.messageActionSuggestProfilePhoto, _): return false
+        case let (.messageActionPollAppendAnswer(raw), .pollOptionAppended(item)):
+            guard jerkgramProjectedOptionMatches(raw.answer, item.media) else { return false }
+        case let (.messageActionPollDeleteAnswer(raw), .pollOptionDeleted(item)):
+            guard jerkgramProjectedOptionMatches(raw.answer, item.media) else { return false }
+        case (.messageActionPollAppendAnswer, _), (.messageActionPollDeleteAnswer, _): return false
+        default: break
+        }
+        reply = value.replyTo
+    case .messageEmpty:
+        return false
+    }
+    if case let .messageReplyHeader(header)? = reply, let rawQuote = header.replyMedia {
+        // StoreMessage can emit both attributes for one cross-chat reply.
+        // Match each wire reference exactly. Both must point at the same
+        // projected attachment before Postbox storage and deduplication.
+        let replies = row.attributes.compactMap { $0 as? ReplyMessageAttribute }
+        let sources = row.attributes.compactMap { $0 as? QuotedReplyMessageAttribute }
+        guard header.replyToMsgId != nil || header.replyFrom != nil,
+              replies.count == (header.replyToMsgId == nil ? 0 : 1),
+              sources.count == (header.replyFrom == nil ? 0 : 1) else { return false }
+        if let reply = replies.first, let source = sources.first, reply.quote?.media !== source.quote?.media {
+            return false
+        }
+        let attachment = replies.first?.quote?.media ?? sources.first?.quote?.media
+        if case let .messageMediaWebPage(preview) = rawQuote, case let .webPageEmpty(empty) = preview.webpage {
+            guard preview.flags & (1 << 3) == 0, attachment == nil, let text = header.quoteText,
+                  let quote = replies.first?.quote ?? sources.first?.quote, quote.text.utf8.elementsEqual(text.utf8),
+                  containsLink(empty.url, in: quote.text, entities: quote.entities) else { return false }
+        } else {
+            guard jerkgramProjectedMediaMatches(rawQuote, attachment) else { return false }
+        }
+        let expected = engineReplyQuote(text: header.quoteText, entities: header.quoteEntities,
+            offset: header.quoteOffset, rich: header.quoteRich, media: attachment)
+        let isQuote = header.flags & (1 << 9) != 0
+        if let id = header.replyToMsgId, let reply = replies.first {
+            let key = MessageId(peerId: header.replyToPeerId?.peerId ?? row.id.peerId, namespace: Namespaces.Message.Cloud, id: id)
+            guard reply.messageId == key, reply.isQuote == isQuote, reply.quote == expected else { return false }
+        }
+        if let from = header.replyFrom, let source = sources.first {
+            let author = QuotedReplyMessageAttribute(apiHeader: from, quote: expected, isQuote: isQuote)
+            guard source.peerId == author.peerId, source.authorName == author.authorName,
+                  source.isQuote == isQuote, source.quote == expected else { return false }
+        }
+    }
+    return true
+}
+
+private func jerkgramProjectedOptionMatches(_ option: Api.PollAnswer, _ item: Media?) -> Bool {
+    switch option {
+    case let .pollAnswer(answer): return jerkgramProjectedMediaMatches(answer.media, item)
+    case .inputPollAnswer: return false
+    }
+}
+
+// The raw pass bounded the depth before rendering. Inspect every original
+// that the API adapters convert with optional constructors or compactMap.
+private func jerkgramProjectedMediaMatches(_ raw: Api.MessageMedia?, _ item: Media?) -> Bool {
+    guard let raw else { return item == nil }
+    switch raw {
+    case .messageMediaEmpty: return item == nil
+    case let .messageMediaPhoto(photo):
+        guard let image = item as? TelegramMediaImage else { return false }
+        return (photo.video != nil) == (image.video != nil)
+    case let .messageMediaDocument(file):
+        guard let document = item as? TelegramMediaFile else { return false }
+        return (file.videoCover != nil) == (document.videoCover != nil)
+            && (file.altDocuments?.count ?? 0) == document.alternativeRepresentations.count
+    case let .messageMediaPaidMedia(paid):
+        guard let content = item as? TelegramMediaPaidContent, !paid.extendedMedia.isEmpty,
+              content.extendedMedia.count == paid.extendedMedia.count else { return false }
+        for (entry, projected) in zip(paid.extendedMedia, content.extendedMedia) {
+            guard case let .messageExtendedMedia(raw) = entry, case let .full(full) = projected,
+                  jerkgramProjectedMediaMatches(raw.media, full) else { return false }
+        }
+        return true
+    case let .messageMediaInvoice(invoice):
+        guard let content = item as? TelegramMediaInvoice, (invoice.photo != nil) == (content.photo != nil) else { return false }
+        if let extended = invoice.extendedMedia {
+            guard case let .messageExtendedMedia(raw) = extended, case let .full(full)? = content.extendedMedia else { return false }
+            return jerkgramProjectedMediaMatches(raw.media, full)
+        }
+        return content.extendedMedia == nil
+    case let .messageMediaPoll(value):
+        guard let poll = item as? TelegramMediaPoll, case let .poll(question) = value.poll,
+              case let .pollResults(results) = value.results, question.answers.count == poll.options.count,
+              jerkgramProjectedMediaMatches(value.attachedMedia, poll.attachedMedia),
+              jerkgramProjectedMediaMatches(results.solutionMedia, poll.results.solution?.media) else { return false }
+        return zip(question.answers, poll.options).allSatisfy { jerkgramProjectedOptionMatches($0.0, $0.1.media) }
+    case .messageMediaContact: return item is TelegramMediaContact
+    // The ordinary API converter projects geoPointEmpty to (0, 0).
+    case let .messageMediaGeo(value):
+        guard case .geoPoint = value.geo else { return false }
+        return item is TelegramMediaMap
+    case let .messageMediaGeoLive(value):
+        guard case .geoPoint = value.geo else { return false }
+        return item is TelegramMediaMap
+    case let .messageMediaVenue(value):
+        guard case .geoPoint = value.geo else { return false }
+        return item is TelegramMediaMap
+    case let .messageMediaWebPage(value):
+        guard case let .webPage(page) = value.webpage, let web = item as? TelegramMediaWebpage,
+              case let .Loaded(content) = web.content, content.story == nil,
+              (page.photo != nil) == (content.image != nil), (page.document != nil) == (content.file != nil),
+              (page.attributes?.count ?? 0) == content.attributes.count else { return false }
+        for (attr, local) in zip(page.attributes ?? [], content.attributes) {
+            switch (attr, local) {
+            case let (.webPageAttributeTheme(theme), .theme(stored)):
+                guard (theme.documents?.count ?? 0) == stored.files.count,
+                      (theme.settings != nil) == (stored.settings != nil) else { return false }
+            case let (.webPageAttributeStickerSet(set), .stickerPack(stored)):
+                guard set.stickers.count == stored.files.count else { return false }
+            case let (.webPageAttributeStarGiftCollection(collection), .giftCollection(stored)):
+                guard collection.icons.count == stored.files.count else { return false }
+            case (.webPageAttributeUniqueStarGift, .starGift), (.webPageAttributeStarGiftAuction, .giftAuction),
+                 (.webPageAttributeAiComposeTone, .aiTextStyle): break
+            default: return false
+            }
+        }
+        if case let .page(cached)? = page.cachedPage {
+            guard let local = content.instantPage?._parse(), local.isComplete,
+                  local.rawMedia.count == cached.photos.count + cached.documents.count else { return false }
+        } else if content.instantPage != nil { return false }
+        return true
+    case .messageMediaDice: return item is TelegramMediaDice
+    case .messageMediaToDo: return item is TelegramMediaTodo
+    case let .messageMediaGame(value):
+        guard case let .game(game) = value.game, let local = item as? TelegramMediaGame else { return false }
+        return local.image != nil && (game.document != nil) == (local.file != nil)
+    case .messageMediaGiveaway: return item is TelegramMediaGiveaway
+    case .messageMediaGiveawayResults: return item is TelegramMediaGiveawayResults
+    case .messageMediaUnsupported, .messageMediaStory, .messageMediaVideoStream, .messageMediaWidget:
+        return false
     }
 }

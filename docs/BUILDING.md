@@ -1,40 +1,45 @@
-# Building Jerkgram from Source
+# Building Jerkgram 2.0.0
 
-This guide describes the public build contract for Jerkgram Stable source snapshots.
+The public source tag is [v2.0.0](https://github.com/jerkgram/Jerkgram-iOS/tree/v2.0.0) for Build 243. It uses [Telegram for iOS 13.5](../UPSTREAM.md). The Xcode project is generated with the Telegram build system in this tree.
 
-## Base
+### 1. Get the tagged source
 
-```text
-TelegramMessenger/Telegram-iOS
-release-13.5
-4334a025cfdfcbf10ed5d98d5f07914797e7c19f
+```sh
+git clone --branch v2.0.0 --single-branch --recurse-submodules https://github.com/jerkgram/Jerkgram-iOS.git
+cd Jerkgram-iOS
+git submodule status --recursive
 ```
 
-## Stable source snapshot
+Git records 14 dependency revisions. See [submodules.tsv](submodules.tsv) for their paths, repositories and commits. If your checkout was made without submodules, run `git submodule update --init --recursive` at the tag. The source archive includes the same dependency list. A Git checkout is the simplest way to populate these directories.
 
-The public Stable snapshot contains the release source tree and the corresponding build material included with that source, including the relevant Bazel/build definitions and source dependencies.
+### 2. Set up your build
 
-For Jerkgram 1.3.1 / Build203, use the public source tag `v1.3.1` and verify the release metadata in `JERKGRAM_RELEASE.json` before building.
+Use the toolchain versions in [versions.json](../versions.json). Obtain [your own Telegram API credentials](https://core.telegram.org/api/obtaining_api_id), choose a distinct application identity and configure your own Apple development team. Keep developer-specific configuration outside the repository.
 
-## What you provide yourself
+```sh
+cp build-system/template_minimal_development_configuration.json ../jerkgram-local.json
+```
 
-You are expected to provide your own:
+Fill in your local copy of the template. The sample configuration and upstream test fixtures in the tree are for development. You must supply signing and provisioning appropriate for your own app.
 
-- Telegram `api_id` / `api_hash`;
-- Apple signing identity;
-- provisioning setup;
-- bundle identifiers and Apple configuration appropriate to your build.
+### 3. Generate the project
 
-The public repository does not provide personal certificates, provisioning profiles, private keys, user sessions or private secrets.
+Run from the checkout root on macOS with Xcode installed.
 
-## High-level flow
+```sh
+python3 build-system/Make/Make.py \
+    --cacheDir="$HOME/telegram-bazel-cache" \
+    generateProject \
+    --configurationPath=../jerkgram-local.json \
+    --xcodeManagedCodesigning
+```
 
-1. Check out the exact Stable source tag.
-2. Verify `JERKGRAM_RELEASE.json` and `public-source-manifest.json`.
-3. Configure your own Telegram API credentials and application identity.
-4. Configure your own Apple signing environment.
-5. Build using the build system included in the tagged release source tree.
+Select your development team and device in the generated project. The upstream app target is named Telegram. See the [upstream guide](https://github.com/TelegramMessenger/Telegram-iOS/blob/4334a025cfdfcbf10ed5d98d5f07914797e7c19f/README.md) for additional toolchain options.
 
-## Build environment
+### Scope
 
-Jerkgram keeps the Telegram for iOS build system that is present in the corresponding release source. Local signing, provisioning and developer-specific configuration are intentionally not published as part of the Stable source record.
+This describes an independent developer build. Build 243 was compiled on a Linux host with host-specific build adaptations. The public tree keeps the original Xcode build definitions. See [Source transparency](SOURCE_TRANSPARENCY.md) for the recorded differences. Local signing, bundle configuration, packaging and toolchain differences affect the final bytes. Use the published IPA checksum only for the unmodified download.
+
+---
+
+**Для сборки на macOS** клонируйте тег вместе с подмодулями. Укажите собственные данные приложения Telegram и команды Apple в локальной копии шаблона, затем создайте проект командой выше. Версии инструментов указаны в [versions.json](../versions.json). Контрольная сумма IPA относится к файлу из релиза до подписи.
