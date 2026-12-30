@@ -548,7 +548,7 @@ public final class ThemeAccentColorController: ViewController {
                 } else {
                     let presentationTheme = makePresentationTheme(mediaBox: strongSelf.context.sharedContext.accountManager.mediaBox, themeReference: themeReference)!
                     if case let .cloud(theme) = themeReference, let themeSettings = theme.theme.settings?.first {                        
-                        accentColor = UIColor(argb: themeSettings.accentColor)
+                        accentColor = UIColor(rgb: themeSettings.accentColor)
                         
                         if let customWallpaper = settings.themeSpecificChatWallpapers[themeReference.index] {
                             wallpaper = customWallpaper

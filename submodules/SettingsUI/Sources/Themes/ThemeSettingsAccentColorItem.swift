@@ -95,7 +95,7 @@ enum ThemeSettingsColorOption: Equatable {
                 return color.color
             case let .theme(reference):
             if case let .cloud(theme) = reference, let settings = theme.theme.settings?.first {
-                    return UIColor(argb: settings.accentColor)
+                    return UIColor(rgb: settings.accentColor)
                 } else {
                     return nil
                 }
