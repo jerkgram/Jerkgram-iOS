@@ -21,7 +21,8 @@ final class TideShare {
     var changed: (() -> Void)?
 
     static func available(_ session: TelegramSession) -> Bool {
-        guard session.mayReadLyrics, let item = session.state?.item as? MessageMediaPlaylistItem,
+        guard session.presenter === session.context, session.mayReadLyrics,
+              let item = session.state?.item as? MessageMediaPlaylistItem,
               session.fileForQueue(item) != nil else { return false }
         if item.isSavedMusic { return session.acceptsProfileMessage(item.message) }
         guard let message = session.shareMessage else { return false }

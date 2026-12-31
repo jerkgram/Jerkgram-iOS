@@ -1187,6 +1187,15 @@ public final class Transaction {
         assert(!self.disposed)
         return self.postbox?.getMessage(id)
     }
+
+    /// Read only the attributes of this row without rendering its media,
+    /// associated messages or peers. No history scan for a missing id.
+    public func storedMessageAttributes(_ id: MessageId) -> [MessageAttribute]? {
+        assert(!self.disposed)
+        guard let box = self.postbox, let index = box.messageHistoryIndexTable.getIndex(id),
+              let row = box.messageHistoryTable.getMessage(index), row.index == index, row.id == id else { return nil }
+        return MessageHistoryTable.renderMessageAttributes(row)
+    }
     
     public func getMessageGroup(_ id: MessageId) -> [Message]? {
         assert(!self.disposed)
@@ -1303,6 +1312,23 @@ public final class Transaction {
     public func confirmedMissingHistoryIndex(_ id: MessageId) -> Bool {
         guard self.queue.isCurrent(), !self.disposed, let box = self.postbox else { return false }
         return box.valueBox.checkedHistoryRead { !box.messageHistoryIndexTable.exists(id) } == true
+    }
+
+    public enum HistoryGap {
+        case missingIndex
+        case missingBody
+    }
+
+    /// Recheck a failed render in the same transaction. A successful read of
+    /// a dangling index can isolate one row. An SQL error or a second read
+    /// that finds the body cannot authorize a partial cleanup.
+    public func checkedHistoryGap(_ id: MessageId) -> HistoryGap? {
+        guard self.queue.isCurrent(), !self.disposed, let box = self.postbox else { return nil }
+        return box.valueBox.checkedHistoryRead { () -> HistoryGap? in
+            guard let index = box.messageHistoryIndexTable.getIndex(id) else { return .missingIndex }
+            guard box.messageHistoryTable.getMessage(index) == nil else { return nil }
+            return .missingBody
+        }
     }
 
     public func clearItemCacheCollection(collectionId: ItemCacheCollectionId) {
@@ -1616,6 +1642,28 @@ public final class Transaction {
         return self.postbox?.messageCountersIndex.changes.changed(key, since: mark) ?? false
     }
 
+    public func observeReactionReads(_ observer: MessageReactionReadObserver) {
+        assert(!self.disposed)
+        self.postbox?.messageCountersIndex.changes.observeReactionReads(observer)
+    }
+
+    public func keepReactionView(id: MessageId, action: PendingMessageActionData, tag: PeerOperationLogTag, indices: [Int32]) {
+        assert(!self.disposed)
+        self.postbox?.messageCountersIndex.changes.keepReactionView(id: id, action: action, tag: tag, indices: indices)
+    }
+
+    public func overlappingReactionView(id: MessageId) -> PendingMessageActionData? {
+        assert(!self.disposed)
+        return self.postbox?.messageCountersIndex.changes.overlappingReactionView(id: id)
+    }
+
+    /// Call only for an actual read, before clearing the unseen bits. A
+    /// replay kept out while a read awaits acknowledgement is not a read.
+    public func noteReactionRead(id: MessageId, attribute: MessageAttribute) {
+        assert(!self.disposed)
+        self.postbox?.messageCountersIndex.changes.noteReactionRead(id: id, attribute: attribute)
+    }
+
     /// Every key of the chat that has stats: the chat's own and its threads'.
     public func getMessageCounterKeys(peerId: PeerId) -> [MessageCounterKey] {
         assert(!self.disposed)
@@ -1769,13 +1817,35 @@ public final class Transaction {
         return postbox.messageHistoryTable.fetch(peerId: peerId, namespace: namespace, tag: nil, customTag: nil, threadId: nil, from: from, includeFrom: includeFrom, to: to, ignoreMessagesInTimestampRange: nil, ignoreMessageIds: Set(), limit: limit).map(postbox.renderIntermediateMessage(_:))
     }
 
-    /// Checked ascending read. Advance by the last raw row even when no
-    /// author matches. Do not resolve peers and media for unrelated rows.
+    /// Full-dialog reads advance by raw row. For a descending topic read
+    /// use the native thread index, including sparse and retained messages.
+    /// A dangling index is a read failure, never an apparent end of history.
     public func checkedAuthorHistoryPage(from: MessageIndex, to: MessageIndex, limit: Int,
                                          authors: Set<PeerId>, threadId: Int64?) -> (rows: [Message], next: MessageIndex?)? {
-        guard self.queue.isCurrent(), !self.disposed, let box = self.postbox, from < to,
+        guard self.queue.isCurrent(), !self.disposed, let box = self.postbox,
               from.id.peerId == to.id.peerId, from.id.namespace == to.id.namespace,
               limit > 0, Int32(exactly: limit) != nil else { return nil }
+        if let threadId, from > to {
+            return box.valueBox.checkedHistoryRead {
+                let indices = box.messageHistoryThreadsTable.earlierIndices(threadId: threadId, peerId: from.id.peerId,
+                    namespace: from.id.namespace, index: from, includeFrom: false, count: limit)
+                var previous = from
+                var rows = [Message]()
+                for index in indices {
+                    guard index < previous, index.id.peerId == from.id.peerId,
+                          index.id.namespace == from.id.namespace else { return nil }
+                    if index <= to { break }
+                    guard let entry = box.messageHistoryTable.getMessage(index), entry.index == index,
+                          entry.threadId == threadId else { return nil }
+                    previous = index
+                    if let author = entry.authorId, authors.contains(author) {
+                        rows.append(box.renderIntermediateMessage(entry))
+                    }
+                }
+                return (rows, previous == from ? nil : previous)
+            }
+        }
+        guard from < to else { return nil }
         return box.valueBox.checkedHistoryRead {
             let raw = box.messageHistoryTable.fetch(peerId: from.id.peerId, namespace: from.id.namespace, tag: nil,
                 customTag: nil, threadId: nil, from: from, includeFrom: false, to: to,
@@ -1859,10 +1929,10 @@ public final class Transaction {
 
     /// Observe only mutations relevant to a paged read, including writes
     /// made through another connection. Register during the first page.
-    public func observeHistoryScan(through: MessageId, changed: @escaping () -> Void) -> Disposable {
+    public func observeHistoryScan(through: MessageId, threadId: Int64? = nil, changed: @escaping () -> Void) -> Disposable {
         precondition(self.queue.isCurrent() && !self.disposed)
         guard let postbox = self.postbox else { changed(); return EmptyDisposable }
-        return postbox.observeCombinedView(keys: [.historyScan(through: through)], emitInitial: false) { _ in changed() }
+        return postbox.observeCombinedView(keys: [.historyScan(through: through, threadId: threadId)], emitInitial: false) { _ in changed() }
     }
 
     /// Start watching a summary in the transaction which just read it. No
@@ -5534,15 +5604,21 @@ final class PostboxImpl {
     }
     
     fileprivate func operationLogRemoveEntry(peerId: PeerId, tag: PeerOperationLogTag, tagLocalIndex: Int32) -> Bool {
-        return self.peerOperationLogTable.removeEntry(peerId: peerId, tag: tag, tagLocalIndex: tagLocalIndex, operations: &self.currentPeerMergedOperationLogOperations)
+        let removed = self.peerOperationLogTable.removeEntry(peerId: peerId, tag: tag, tagLocalIndex: tagLocalIndex, operations: &self.currentPeerMergedOperationLogOperations)
+        if removed {
+            self.messageCountersIndex.changes.removedOperations(peerId: peerId, tag: tag, indices: tagLocalIndex ... tagLocalIndex)
+        }
+        return removed
     }
     
     fileprivate func operationLogRemoveAllEntries(peerId: PeerId, tag: PeerOperationLogTag) {
         self.peerOperationLogTable.removeAllEntries(peerId: peerId, tag: tag, operations: &self.currentPeerMergedOperationLogOperations)
+        self.messageCountersIndex.changes.removedOperations(peerId: peerId, tag: tag, indices: Int32.min ... Int32.max)
     }
     
     fileprivate func operationLogRemoveEntries(peerId: PeerId, tag: PeerOperationLogTag, withTagLocalIndicesEqualToOrLowerThan maxTagLocalIndex: Int32) {
         self.peerOperationLogTable.removeEntries(peerId: peerId, tag: tag, withTagLocalIndicesEqualToOrLowerThan: maxTagLocalIndex, operations: &self.currentPeerMergedOperationLogOperations)
+        self.messageCountersIndex.changes.removedOperations(peerId: peerId, tag: tag, indices: Int32.min ... maxTagLocalIndex)
     }
     
     fileprivate func operationLogUpdateEntry(peerId: PeerId, tag: PeerOperationLogTag, tagLocalIndex: Int32, _ f: (PeerOperationLogEntry?) -> PeerOperationLogEntryUpdate) {

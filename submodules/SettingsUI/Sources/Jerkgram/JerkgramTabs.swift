@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(TelegramCore)
+import TelegramCore
+#endif
 
 /// Uses the account record identifier, not the Telegram user id. The native
 /// calls and news switches remain authoritative when either tab is unavailable.
@@ -12,8 +15,13 @@ public struct JerkgramTabs: Equatable {
 
     static func key(_ account: Int64) -> String { "Jerkgram.tabs.v1.\(account)" }
 
-    public init(account: Int64, defaults: UserDefaults = .standard) {
-        self.keys = Set(defaults.stringArray(forKey: Self.key(account)) ?? [])
+    private static func activeKey(_ record: Int64, _ owner: Int64, _ defaults: UserDefaults) -> String {
+        if let shared = JerkgramSettingsProfile.sharedPrefix(accountId: owner, defaults: defaults) { return shared + "tabs" }
+        return self.key(record)
+    }
+
+    public init(account: Int64, owner: Int64 = 0, defaults: UserDefaults = .standard) {
+        self.keys = Set(defaults.stringArray(forKey: Self.activeKey(account, owner, defaults)) ?? [])
     }
 
     init?(portable: [String]) {
@@ -40,9 +48,14 @@ public struct JerkgramTabs: Equatable {
                 calls && !self.contains(.hideCalls), feed)
     }
 
-    func store(account: Int64, defaults: UserDefaults = .standard) {
+    func store(account: Int64, owner: Int64 = 0, defaults: UserDefaults = .standard) {
         precondition(Thread.isMainThread)
-        defaults.set(self.keys.sorted(), forKey: Self.key(account))
-        NotificationCenter.default.post(name: Self.changed, object: account)
+        let key = Self.activeKey(account, owner, defaults)
+        defaults.set(self.keys.sorted(), forKey: key)
+        if key == Self.key(account) {
+            NotificationCenter.default.post(name: Self.changed, object: account)
+        } else {
+            JerkgramSettingsProfile.didChange(defaults: defaults, group: .tabs)
+        }
     }
 }

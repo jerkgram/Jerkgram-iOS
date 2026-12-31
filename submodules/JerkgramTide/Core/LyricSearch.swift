@@ -10,7 +10,7 @@ enum LyricProvider: String, Codable {
     var host: String { self == .red ? "lrc.red" : "lrclib.net" }
     var credit: URL { URL(string: "https://\(host)/")! }
 
-    static let agent = "Jerkgram/2.0.0 (https://jerkgram.github.io/; jerkgram@gmail.com)"
+    static let agent = "Jerkgram/2.0.1 (https://jerkgram.github.io/; jerkgram@gmail.com)"
 
     func request(_ query: TrackQuery, isrc: String? = nil) throws -> URLRequest {
         try makeRequest(query, isrc: isrc, metadata: false)

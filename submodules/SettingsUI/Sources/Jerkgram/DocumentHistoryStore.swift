@@ -118,6 +118,17 @@ struct DocumentHistoryStore {
 
         mutating func receive(_ page: Data, allowed: () -> Bool, opener: () throws -> ((Data) throws -> Data),
                               consume: (Data) throws -> Void) throws {
+            try self.receiveLines(page, allowed: allowed, opener: opener) { bytes in
+                var array = Data(capacity: bytes.count + 2)
+                array.append(91)
+                array.append(bytes)
+                array.append(93)
+                try consume(array)
+            }
+        }
+
+        mutating func receiveLines(_ page: Data, allowed: () -> Bool, opener: () throws -> ((Data) throws -> Data),
+                                   consume: (Data) throws -> Void) throws {
             var start = page.startIndex
             while let end = page[start...].firstIndex(of: 10) {
                 guard allowed() else { throw Failure.unavailable }
@@ -139,11 +150,7 @@ struct DocumentHistoryStore {
                 self.record = Data()
                 guard !bytes.isEmpty, bytes.count < DocumentMessageHistory.limit - self.decoded, allowed() else { throw Failure.invalid }
                 self.decoded += bytes.count + 1
-                var array = Data(capacity: bytes.count + 2)
-                array.append(91)
-                array.append(bytes)
-                array.append(93)
-                try consume(array)
+                try consume(bytes)
                 start = end + 1
             }
             self.record.append(page[start...])
@@ -335,6 +342,8 @@ struct DocumentHistoryStore {
 // an archive manifest and a previous interrupted operation never do so.
 extension DocumentHistoryStore {
     struct LegacyReview {
+        struct ReplacementTooLarge: Error {}
+
         private struct Version: Equatable {
             let device: UInt64
             let inode: UInt64
@@ -390,6 +399,7 @@ extension DocumentHistoryStore {
         private var log: Version?
         private var index: Version?
         private var media = [Data: Version]()
+        private var invalidMedia = false
         private(set) var mediaBytes: Int64 = 0
         var logBytes: Int64 { self.log?.bytes ?? 0 }
         var hasEventData: Bool { self.logBytes > 0 || (self.index?.bytes ?? 0) > 0 }
@@ -402,19 +412,23 @@ extension DocumentHistoryStore {
         mutating func record(_ relative: String, bytes: Int64) throws {
             guard relative == self.logName || relative == self.indexName || relative.hasPrefix("media/") ||
                   relative.hasPrefix("recovered-media/") else { return }
+            guard !self.owner.isTesting, self.owner.peerId > 0, bytes >= 0 else { throw Failure.invalid }
             let file = self.folder.appendingPathComponent(relative)
             var info = stat()
-            guard !self.owner.isTesting, self.owner.peerId > 0, lstat(file.path, &info) == 0,
-                  info.st_size == bytes else { throw Failure.invalid }
-            let version = try Version(info)
-            switch relative {
-            case self.logName: self.log = version
-            case self.indexName: self.index = version
-            default:
-                let path = "accounts/\(self.owner.peerId)/" + relative
-                guard DocumentMessageHistory.canonicalSuffix(path, owner: self.owner.peerId) == relative,
-                      self.media.updateValue(version, forKey: Data(path.utf8)) == nil else { throw Failure.invalid }
-                self.mediaBytes += bytes
+            if relative == self.logName || relative == self.indexName {
+                guard lstat(file.path, &info) == 0, info.st_size == bytes else { throw Failure.invalid }
+                if relative == self.logName { self.log = try Version(info) }
+                else { self.index = try Version(info) }
+                return
+            }
+            guard bytes <= Int64.max - self.mediaBytes else { throw Failure.invalid }
+            self.mediaBytes += bytes
+            let path = "accounts/\(self.owner.peerId)/" + relative
+            guard DocumentMessageHistory.canonicalSuffix(path, owner: self.owner.peerId) == relative,
+                  lstat(file.path, &info) == 0, info.st_size == bytes, let version = try? Version(info),
+                  self.media.updateValue(version, forKey: Data(path.utf8)) == nil else {
+                self.invalidMedia = true
+                return
             }
         }
 
@@ -425,35 +439,60 @@ extension DocumentHistoryStore {
             return true
         }
 
-        private func checkMedia(remove: Bool, allowed: () -> Bool) throws {
-            for (key, version) in self.media {
-                let path = String(decoding: key, as: UTF8.self)
-                guard allowed(), let relative = DocumentMessageHistory.canonicalSuffix(path, owner: self.owner.peerId) else {
-                    throw Failure.unavailable
-                }
-                let url = self.folder.appendingPathComponent(relative)
-                let parent = url.deletingLastPathComponent()
-                let name = url.lastPathComponent
-                guard parent.resolvingSymlinksInPath().standardizedFileURL.path == parent.standardizedFileURL.path,
-                      let directory = DocumentImportJournal.DirectoryLease(parent), directory.matches(parent),
-                      try Version.read(directory.fd, name) == version else { throw Failure.unavailable }
-                if remove {
-                    guard allowed(), directory.matches(parent), try Version.read(directory.fd, name) == version,
-                          unlinkat(directory.fd, name, 0) == 0, try Version.read(directory.fd, name) == nil else {
-                        throw Failure.unavailable
+        private enum MediaPass { case verify, remove, verifyAbsent }
+
+        // Walk from the held account directory. An expired file is acceptable
+        // only if it is still missing, including after an interrupted unlink.
+        private func checkMedia(_ paths: Set<Data>, in directory: DocumentImportJournal.DirectoryLease,
+                                pass: MediaPass, allowed: () -> Bool) throws -> Bool {
+            files: for key in paths {
+                guard allowed() else { throw Failure.unavailable }
+                let expected = pass == .verifyAbsent ? nil : self.media[key]
+                guard let suffix = DocumentMessageHistory.canonicalSuffix(String(decoding: key, as: UTF8.self),
+                                                                         owner: self.owner.peerId) else { return false }
+                var parts = suffix.split(separator: "/").map(String.init)
+                let name = parts.removeLast()
+                var parent = directory.fd
+                defer { if parent != directory.fd { _ = close(parent) } }
+                for part in parts {
+                    let child = openat(parent, part, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+                    if child < 0 {
+                        guard errno == ENOENT && expected == nil else { return false }
+                        continue files
                     }
+                    if parent != directory.fd { _ = close(parent) }
+                    parent = child
+                }
+                do {
+                    guard try Version.read(parent, name) == expected else { return false }
+                } catch { return false }
+                if pass == .remove, let expected {
+                    let url = self.folder.appendingPathComponent(suffix).deletingLastPathComponent()
+                    var held = stat()
+                    var current = stat()
+                    guard allowed(), try self.matches(directory), fstat(parent, &held) == 0,
+                          lstat(url.path, &current) == 0, current.st_dev == held.st_dev, current.st_ino == held.st_ino,
+                          try Version.read(parent, name) == expected,
+                          unlinkat(parent, name, 0) == 0, try Version.read(parent, name) == nil else { return false }
                 }
             }
+            return true
         }
 
-        // Run under the transfer lease, off the main queue, before mutating
-        // any owner. Never convert an encrypted JG1 source to plaintext.
-        func prepare(owner: DocumentImportJournal.Owner, categories: DocumentMessageHistory.Removal,
-                     allowed: () -> Bool) throws -> ((() -> Bool) throws -> Void)? {
+        // Both readers validate the exact same log and optional index. Only
+        // prepare builds a replacement. A nil path set disallows media edits
+        // without blocking an independent history clear on a valid log.
+        private func scan(owner: DocumentImportJournal.Owner, verifyMedia: Bool, allowed: () -> Bool,
+                          consume: (DocumentMessageHistory.Event, Data, JSONEncoder) throws -> Void) throws -> Set<Data>? {
             guard allowed(), self.owner == owner, owner.peerId > 0, !owner.isTesting else { throw Failure.unavailable }
             guard let log = self.log else {
-                if categories.media && !self.media.isEmpty { throw Failure.invalid }
-                return nil
+                guard (self.index?.bytes ?? 0) == 0 else { throw Failure.invalid }
+                var info = stat()
+                if lstat(self.folder.path, &info) == 0 {
+                    guard let directory = DocumentImportJournal.DirectoryLease(self.folder),
+                          try self.matches(directory) else { throw Failure.unavailable }
+                } else if errno != ENOENT { throw Failure.unavailable }
+                return self.media.isEmpty && !self.invalidMedia ? [] : nil
             }
             guard let directory = DocumentImportJournal.DirectoryLease(self.folder), try self.matches(directory) else {
                 throw Failure.unavailable
@@ -472,8 +511,8 @@ extension DocumentHistoryStore {
 
             var offset = 0
             var indexLength: Int64 = 0
-            var changed = false
-            var replacement = Data()
+            var validMedia = verifyMedia && !self.invalidMedia
+            var matchedFiles = 0
             var seen = Set<String>()
             var referenced = Set<Data>()
             let encoder = JSONEncoder()
@@ -481,8 +520,7 @@ extension DocumentHistoryStore {
             let decoder = JSONDecoder()
             var frames = LegacyFrames()
             let source = try DocumentHistoryStore.pages(fd, allowed: allowed) { page in
-                try frames.receive(page, allowed: allowed, opener: { throw Failure.invalid }) { array in
-                    let line = Data(array.dropFirst().dropLast())
+                try frames.receiveLines(page, allowed: allowed, opener: { throw Failure.invalid }) { line in
                     let row = try DocumentMessageHistory.originalEvent(line, owner: owner.peerId, decoder: decoder, encoder: encoder)
                     guard seen.insert(row.eventId).inserted else { throw Failure.conflict }
                     if let sidecar {
@@ -497,42 +535,76 @@ extension DocumentHistoryStore {
                         indexLength += Int64(expected.count)
                     }
                     offset += line.count + 1
-                    if categories.media, let path = row.payload.mediaRelativePath, let file = self.media[Data(path.utf8)] {
-                        guard row.payload.mediaByteCount == file.bytes else { throw Failure.invalid }
-                        referenced.insert(Data(path.utf8))
+                    if validMedia, let path = row.payload.mediaRelativePath {
+                        let key = Data(path.utf8)
+                        let first = referenced.insert(key).inserted
+                        if let file = self.media[key] {
+                            if row.payload.mediaByteCount != file.bytes { validMedia = false }
+                            if first { matchedFiles += 1 }
+                        }
                     }
-                    let retained = categories.retained(row)
-                    if retained != row { changed = true }
-                    if let retained {
-                        if retained == row { replacement.append(line) }
-                        else { replacement.append(try encoder.encode(retained)) }
-                        replacement.append(10)
-                    }
+                    try consume(row, line, encoder)
                 }
             }
             try frames.finish()
             guard try Version(source) == log, offset == log.bytes, indexLength == (self.index?.bytes ?? 0),
                   allowed(), try self.matches(directory) else { throw Failure.unavailable }
-            if categories.media {
-                guard referenced.count == self.media.count else { throw Failure.invalid }
-                try self.checkMedia(remove: false, allowed: allowed)
-            }
-            guard changed else { return nil }
-            return { [replacement] allowed in try self.commit(replacement, categories: categories, allowed: allowed) }
+            guard validMedia, matchedFiles == self.media.count else { return nil }
+            let verified = try self.checkMedia(referenced, in: directory, pass: .verify, allowed: allowed)
+            guard allowed(), try self.matches(directory) else { throw Failure.unavailable }
+            return verified ? referenced : nil
         }
 
-        private func commit(_ replacement: Data, categories: DocumentMessageHistory.Removal, allowed: () -> Bool) throws {
+        func verifiedUsage(owner: DocumentImportJournal.Owner,
+                           allowed: () -> Bool) throws -> (messages: Int64, media: Int64?, profiles: Int64) {
+            var usage = DocumentMessageHistory.Footprint()
+            let files = try self.scan(owner: owner, verifyMedia: true, allowed: allowed) { row, line, encoder in
+                try usage.record(row, bytes: Int64(line.count + 1), encoder: encoder)
+            }
+            let verified = files != nil && usage.media <= Int64.max - self.mediaBytes
+            return (usage.messages, verified ? usage.media + self.mediaBytes : nil, usage.profiles)
+        }
+
+        // Run under the transfer lease, off the main queue, before mutating
+        // any owner. Never convert an encrypted JG1 source to plaintext.
+        func prepare(owner: DocumentImportJournal.Owner, categories: DocumentMessageHistory.Removal,
+                     allowed: () -> Bool) throws -> ((() -> Bool) throws -> Void)? {
+            var changed = false
+            var replacement = Data()
+            let files = try self.scan(owner: owner, verifyMedia: categories.media, allowed: allowed) { row, line, encoder in
+                let retained = categories.retained(row)
+                if retained != row { changed = true }
+                if let retained {
+                    if retained == row { replacement.append(line) }
+                    else { replacement.append(try encoder.encode(retained)) }
+                    replacement.append(10)
+                    guard replacement.count <= DocumentMessageHistory.limit else { throw ReplacementTooLarge() }
+                }
+            }
+            guard !categories.media || files != nil else { throw Failure.invalid }
+            guard changed else { return nil }
+            return { [replacement] allowed in try self.commit(replacement, files: files, allowed: allowed) }
+        }
+
+        private func commit(_ replacement: Data, files: Set<Data>?, allowed: () -> Bool) throws {
             try DocumentHistoryStore.replace(replacement, folder: self.folder, filename: self.logName, allowed: allowed) { directory in
                 guard allowed(), try self.matches(directory) else { return false }
-                if categories.media { try self.checkMedia(remove: false, allowed: allowed) }
+                // Stage and verify the replacement first. Keep the original
+                // ownership records until every selected file is gone so a
+                // fresh, confirmed review can resume a partial unlink.
+                if let files {
+                    guard try self.checkMedia(files, in: directory, pass: .verify, allowed: allowed),
+                          try self.checkMedia(files, in: directory, pass: .remove, allowed: allowed) else { return false }
+                }
                 guard allowed(), try self.matches(directory) else { return false }
                 // Like 203, invalidate only the reproducible index before
                 // publishing. A crash here leaves the old log recoverable.
                 if self.index != nil && unlinkat(directory.fd, self.indexName, 0) != 0 { return false }
-                guard allowed(), try Version.read(directory.fd, self.indexName) == nil else { return false }
+                guard allowed() else { return false }
+                if let files, try !self.checkMedia(files, in: directory, pass: .verifyAbsent, allowed: allowed) { return false }
+                guard try Version.read(directory.fd, self.indexName) == nil else { return false }
                 return try Version.read(directory.fd, self.logName) == self.log
             }
-            if categories.media { try self.checkMedia(remove: true, allowed: allowed) }
         }
     }
 }

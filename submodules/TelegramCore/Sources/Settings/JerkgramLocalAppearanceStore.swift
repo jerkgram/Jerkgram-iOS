@@ -27,9 +27,14 @@ public struct JerkgramLocalAppearanceSnapshot: Equatable {
     }
 }
 
-// One store per AccountContext, one account's Postbox. No global preferences,
-// peer writes, server setters, layout I/O or process-wide appearance cache.
+// One store per AccountContext. Personal values always come from this account's
+// Postbox. A shared profile only projects its switch values on that snapshot.
 public final class JerkgramLocalAppearanceStore {
+    private typealias Switches = JerkgramSettingsProfile.Appearance
+    private let preferenceId: Int64
+    private var profileObservation: JerkgramSettingsProfile.Observation?
+    private var personal = Switches(emoji: false, colors: false)
+    private var profilePrefix: String?
     private let postbox: Postbox
     private let owner: Int64
     private let peerId: PeerId
@@ -72,11 +77,20 @@ public final class JerkgramLocalAppearanceStore {
     public var updates: Signal<JerkgramLocalAppearanceSnapshot, NoError> { promise.get() }
 
     public init(account: Account, clock: @escaping () -> Double = { Date().timeIntervalSince1970 }) {
+        self.preferenceId = account.jerkgramOptions.accountId
         self.clock = clock
         self.postbox = account.postbox; self.owner = account.id.int64
         self.peerId = account.peerId; self.testing = account.testingEnvironment
         let initial = JerkgramLocalAppearanceSnapshot(settings: JerkgramLocalAppearanceSettings(owner: account.id.int64, peer: account.peerId.toInt64(), testing: account.testingEnvironment), ownUser: nil, active: false)
         self.value = Atomic(value: initial); self.promise = ValuePromise(initial, ignoreRepeated: true)
+        if self.preferenceId > 0 {
+            self.profileObservation = JerkgramSettingsProfile.observe(.appearance) { [weak self] in
+                guard let self else { return }
+                var next = self.snapshot
+                self.projectSwitches(&next)
+                if next != self.snapshot { self.publish(next) }
+            }
+        }
         self.master.set((account.jerkgramOptions.changes
         |> map { $0.contains(.localPremium) }
         |> distinctUntilChanged
@@ -99,15 +113,31 @@ public final class JerkgramLocalAppearanceStore {
                 owner: self.owner, peer: self.peerId.toInt64(), testing: self.testing)
             next.storageReadable = stored != nil
             if let stored {
-                if next.settings.colorsEnabled != stored.colorsEnabled || next.settings.emojiEnabled != stored.emojiEnabled {
-                    guard next.activityGeneration < Int64.max else { return }
-                    next.activityGeneration += 1
-                }
+                self.personal = Switches(emoji: stored.emojiEnabled, colors: stored.colorsEnabled)
                 next.settings = stored
+                self.projectSwitches(&next)
             }
             if case let .user(user)? = peer { next.ownUser = user } else { next.ownUser = nil }
             self.publish(next)
         }))
+    }
+
+    private func projectSwitches(_ next: inout JerkgramLocalAppearanceSnapshot) {
+        let current = self.snapshot
+        let prefix = JerkgramSettingsProfile.sharedPrefix(accountId: self.preferenceId)
+        let flags: Switches
+        if let prefix {
+            flags = Switches.read(prefix) ?? Switches(emoji: false, colors: false)
+        } else {
+            flags = self.personal
+        }
+        if prefix != self.profilePrefix || current.settings.emojiEnabled != flags.emoji || current.settings.colorsEnabled != flags.colors {
+            guard next.activityGeneration < Int64.max else { next.active = false; return }
+            next.activityGeneration += 1
+        }
+        self.profilePrefix = prefix
+        next.settings.emojiEnabled = flags.emoji
+        next.settings.colorsEnabled = flags.colors
     }
 
     public func setActive(_ active: Bool) {
@@ -169,13 +199,23 @@ public final class JerkgramLocalAppearanceStore {
         }
         var copy = state.settings
         transform(&copy)
+        let shared = self.profilePrefix
+        let before = Switches(emoji: state.settings.emojiEnabled, colors: state.settings.colorsEnabled)
+        let after = Switches(emoji: copy.emojiEnabled, colors: copy.colorsEnabled)
+        let updatingSwitches = shared != nil && before != after
+        if updatingSwitches {
+            copy.emojiEnabled = before.emoji
+            copy.colorsEnabled = before.colors
+            // A single action must never partially commit across two stores.
+            guard copy == state.settings else { completion?(false); return }
+        }
         let target = copy
         let owner = self.owner
         let peer = self.peerId
         let testing = self.testing
         let allowed: () -> Bool = { [weak self] in
             guard let current = self?.snapshot, current.eligible, current.masterEnabled else { return false }
-            return expectedGeneration.map { $0 == current.activityGeneration } ?? true
+            return current.activityGeneration == state.activityGeneration
         }
         let result = self.postbox.personalImport(allowed: allowed) { transaction -> Bool? in
             guard let auth = transaction.getState() as? AuthorizedAccountState, auth.peerId == peer,
@@ -191,7 +231,13 @@ public final class JerkgramLocalAppearanceStore {
             return true
         }
         let _ = (result |> deliverOnMainQueue).startStandalone(next: { value in
-            completion?(value == true)
+            guard value == true else { completion?(false); return }
+            if updatingSwitches, let shared {
+                let saved = allowed() && after.replace(before, prefix: shared)
+                completion?(saved)
+            } else {
+                completion?(true)
+            }
         })
     }
 

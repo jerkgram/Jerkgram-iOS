@@ -72,6 +72,7 @@ public enum JerkgramGhostPeerOverride: Equatable {
 /// All account and peer identifiers are canonical PeerId.toInt64() values.
 public final class JerkgramGhostModePolicy {
     public static let shared = JerkgramGhostModePolicy()
+    public static let profileReloaded = Notification.Name("JerkgramGhostModePolicy.profileReloaded")
 
     /// A live Account owns one token. Duplicate contexts for the same account
     /// share a reference count; the final token release makes it evictable.
@@ -116,14 +117,16 @@ public final class JerkgramGhostModePolicy {
     }
 
     public func selectedBeforeLogin(_ login: Login) -> Bool? {
-        lock.lock()
-        defer { lock.unlock() }
+        edits.lock()
+        defer { edits.unlock() }
+        if !login.testingEnvironment && JerkgramSettingsProfile.activePrefix(defaults: defaults) != nil { return nil }
         return pendingSelection(login)
     }
 
     public func selectBeforeLogin(_ login: Login, enabled: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
+        guard beginEdit() else { return }
+        defer { endEdit() }
+        if enabled && !login.testingEnvironment && JerkgramSettingsProfile.activePrefix(defaults: defaults) != nil { return }
         guard let current = pendingSelection(login), current != enabled else { return }
         if enabled {
             defaults.set(login.identifier, forKey: Self.pendingKey)
@@ -152,14 +155,15 @@ public final class JerkgramGhostModePolicy {
         var flags: [JerkgramGhostFlag: Bool] = [:]
         var overrides: [Int64: [JerkgramGhostFlag: JerkgramGhostPeerOverride]] = [:]
         var valid = true
+        var legacyPeers = false
 
-        // Absence of the story key denotes the pre-split format. Project
-        // legacy decisions in memory, even with no active account, without
-        // writing defaults on a read, login or interrupted archive restore.
+        // The global story flag and the personal exception map can come
+        // from different generations. Project their legacy choices independently.
         var includingLegacyStories: Configuration {
-            guard valid, flags[.anonymousStories] == nil else { return self }
+            guard valid else { return self }
             var value = self
-            value.flags[.anonymousStories] = flags[.readMessages]
+            if flags[.anonymousStories] == nil { value.flags[.anonymousStories] = flags[.readMessages] }
+            guard legacyPeers else { return value }
             for (peer, rules) in overrides where rules[.anonymousStories] == nil {
                 if let choice = rules[.readMessages] {
                     value.overrides[peer]?[.anonymousStories] = choice
@@ -171,6 +175,12 @@ public final class JerkgramGhostModePolicy {
 
     private let defaults: UserDefaults
     private let cacheLimit: Int
+    // Never hold the hot-path lock across defaults access, parsing or
+    // notification delivery. Synchronous defaults observers can reenter.
+    private let edits = NSRecursiveLock()
+    private var editing = false
+    private var pendingReload = false
+    private var observation: JerkgramSettingsProfile.Observation?
     private let lock = NSLock()
     private var configurations: [Int64: Configuration] = [:]
     private var recency: [Int64] = []
@@ -179,10 +189,47 @@ public final class JerkgramGhostModePolicy {
     public init(defaults: UserDefaults = .standard, cacheLimit: Int = 8) {
         self.defaults = defaults
         self.cacheLimit = min(16, max(4, cacheLimit))
+        self.observation = JerkgramSettingsProfile.observe(.ghost, defaults: defaults) { [weak self] in
+            self?.reloadProfile()
+        }
     }
 
-    private func key(_ accountPeerId: Int64, _ suffix: String) -> String {
-        return "jerkgram.account.\(accountPeerId).setting.\(suffix)"
+    private func beginEdit() -> Bool {
+        edits.lock()
+        guard !editing else {
+            edits.unlock()
+            return false
+        }
+        editing = true
+        return true
+    }
+
+    private func endEdit(publish: Bool = false) {
+        let reload = pendingReload
+        pendingReload = false
+        editing = false
+        edits.unlock()
+        if reload { reloadProfile() }
+        if publish { JerkgramSettingsProfile.didChange(defaults: defaults, group: .ghost) }
+    }
+
+    private struct Scope {
+        let account: Int64
+        let personal: String
+        let settings: String
+
+        init(_ account: Int64, defaults: UserDefaults) {
+            self.account = account
+            self.personal = "jerkgram.account.\(account).setting."
+            self.settings = JerkgramSettingsProfile.prefix(accountId: account, defaults: defaults)
+        }
+
+        var shared: Bool { settings != personal }
+        var exceptions: String { personal + JerkgramGhostExceptionsSnapshot.key }
+        var master: String { settings + "jerkgram.GhostMode.Enabled" }
+        func current(_ defaults: UserDefaults) -> Bool {
+            settings == JerkgramSettingsProfile.prefix(accountId: account, defaults: defaults)
+        }
     }
 
     // UserDefaults stores booleans as CFBoolean NSNumbers. Reject numeric/string
@@ -196,21 +243,41 @@ public final class JerkgramGhostModePolicy {
         return number.boolValue
     }
 
-    private func readStored(_ accountPeerId: Int64) -> Configuration {
+    private func controls(_ prefix: String) -> Configuration {
         var result = Configuration()
-        if let value = defaults.object(forKey: key(accountPeerId, "jerkgram.GhostMode.Enabled")) {
+        if let value = defaults.object(forKey: prefix + "jerkgram.GhostMode.Enabled") {
             if let enabled = boolean(value) { result.masterEnabled = enabled }
             else { result.masterEnabled = false; result.valid = false }
         }
         for flag in JerkgramGhostFlag.allCases {
-            if let value = defaults.object(forKey: key(accountPeerId, flag.rawValue)) {
+            if let value = defaults.object(forKey: prefix + flag.rawValue) {
                 if let enabled = boolean(value) { result.flags[flag] = enabled }
                 else { result.valid = false }
             }
         }
-        guard let object = defaults.object(forKey: key(accountPeerId, JerkgramGhostExceptionsSnapshot.key)) else {
+        return result
+    }
+
+    private func readStored(_ scope: Scope, personal: Bool = false, reuseSharedPeers: Bool = false) -> Configuration {
+        var result = controls(personal ? scope.personal : scope.settings)
+        // A shared control edit never mutates a personal peer map. Only reuse
+        // a validated projection. Explicit reload, activation and exception
+        // edits still read the stored map, including its legacy story format.
+        if reuseSharedPeers && scope.shared && !personal {
+            lock.lock()
+            let cached = configurations[scope.account]
+            lock.unlock()
+            if let cached, cached.valid {
+                result.overrides = cached.overrides
+                return result
+            }
+        }
+        guard let object = defaults.object(forKey: scope.exceptions) else {
             return result
         }
+        result.legacyPeers = scope.shared && !personal
+            ? defaults.object(forKey: scope.personal + JerkgramGhostFlag.anonymousStories.rawValue) == nil
+            : result.flags[.anonymousStories] == nil
         guard let peers = object as? [String: Any] else {
             result.valid = false
             return result
@@ -233,10 +300,54 @@ public final class JerkgramGhostModePolicy {
         return result
     }
 
-    private func cache(_ configuration: Configuration, for accountPeerId: Int64) {
-        configurations[accountPeerId] = configuration.includingLegacyStories
+    private func cache(_ configuration: Configuration, for accountPeerId: Int64, register: Bool = false, shareControls: Bool = false) {
+        let projected = configuration.includingLegacyStories
+        lock.lock()
+        defer { lock.unlock() }
+        if register { registrations[accountPeerId, default: 0] += 1 }
+        configurations[accountPeerId] = projected
+        if shareControls {
+            // A background editor publishes on main asynchronously. Keep
+            // sibling registrations consistent even before that delivery.
+            for id in recency where id > 0 && id != accountPeerId && configurations[id]?.valid == true {
+                configurations[id]?.masterEnabled = projected.masterEnabled
+                configurations[id]?.flags = projected.flags
+            }
+        }
         touch(accountPeerId)
         trimCache()
+    }
+
+    private func reloadProfile() {
+        edits.lock()
+        if editing {
+            pendingReload = true
+            edits.unlock()
+            return
+        }
+        lock.lock()
+        let previous = configurations
+        lock.unlock()
+        // Neither a shared flag edit nor a profile switch changes a personal
+        // peer map. On OFF only the controls return to the personal source.
+        let common = JerkgramSettingsProfile.activePrefix(defaults: defaults).map {
+            controls($0 + "setting.").includingLegacyStories
+        }
+        var updated: [Int64: Configuration] = [:]
+        for (account, cached) in previous where account > 0 {
+            if cached.valid {
+                var next = common ?? controls(Scope(account, defaults: defaults).personal).includingLegacyStories
+                next.overrides = cached.overrides
+                updated[account] = next
+            } else {
+                updated[account] = readStored(Scope(account, defaults: defaults)).includingLegacyStories
+            }
+        }
+        lock.lock()
+        for (account, value) in updated where configurations[account] != nil { configurations[account] = value }
+        lock.unlock()
+        edits.unlock()
+        NotificationCenter.default.post(name: Self.profileReloaded, object: self)
     }
 
     private func trimCache() {
@@ -255,48 +366,59 @@ public final class JerkgramGhostModePolicy {
     private static let loginFlags = JerkgramGhostFlag.allCases.filter { $0 != .scheduledSend }
     private static let numberChangeFlags: [JerkgramGhostFlag] = [.readMessages, .typingActions, .presence]
 
-    /// A signed-in owner changes the current profile, never a pending login or another account.
+    /// An explicit number-change action edits the active profile, never a pending login.
     public func toggleForNumberChange(accountPeerId: Int64) {
+        guard accountPeerId != 0, beginEdit() else { return }
         lock.lock()
-        defer { lock.unlock() }
-        guard accountPeerId != 0, registrations[accountPeerId] != nil else { return }
-        let stored = readStored(accountPeerId)
-        guard stored.valid else {
-            cache(stored, for: accountPeerId)
+        let registered = registrations[accountPeerId] != nil
+        lock.unlock()
+        guard registered else {
+            endEdit()
             return
         }
-        if !stored.masterEnabled && stored.flags.isEmpty && stored.overrides.isEmpty {
+        let scope = Scope(accountPeerId, defaults: defaults)
+        let stored = readStored(scope, reuseSharedPeers: true)
+        defer { finish(scope, original: stored, reuseSharedPeers: true) }
+        guard stored.valid else { return }
+        if !stored.masterEnabled && stored.flags.isEmpty && (scope.shared || stored.overrides.isEmpty) {
             for flag in Self.numberChangeFlags {
-                defaults.set(true, forKey: key(accountPeerId, flag.rawValue))
+                guard scope.current(defaults) else { return }
+                defaults.set(true, forKey: scope.settings + flag.rawValue)
             }
-            let actual = readStored(accountPeerId)
+            let actual = readStored(scope, reuseSharedPeers: true)
             guard actual.valid, Self.numberChangeFlags.allSatisfy({ actual.flags[$0] == true }) else {
                 // No child values existed on entry. A failed initialization
                 // must not make a subsequent retry look like a saved preset.
                 for flag in Self.numberChangeFlags where actual.flags[flag] == true {
-                    defaults.removeObject(forKey: key(accountPeerId, flag.rawValue))
+                    guard scope.current(defaults) else { return }
+                    defaults.removeObject(forKey: scope.settings + flag.rawValue)
                 }
-                cache(readStored(accountPeerId), for: accountPeerId)
                 return
             }
         }
-        defaults.set(!stored.masterEnabled, forKey: key(accountPeerId, "jerkgram.GhostMode.Enabled"))
-        cache(readStored(accountPeerId), for: accountPeerId)
+        guard scope.current(defaults) else { return }
+        defaults.set(!stored.masterEnabled, forKey: scope.master)
     }
 
-    private func applyLoginSelection(_ login: Login, to accountPeerId: Int64, stored: Configuration) -> Configuration {
-        guard accountPeerId != 0, pendingSelection(login) == true else { return stored }
+    private func applyLoginSelection(_ login: Login, to scope: Scope, stored: Configuration) -> Configuration {
+        guard scope.account != 0, pendingSelection(login) == true else { return stored }
         // Once the account is known, bind retries to the actual peer before
         // committing any flag. A pre-existing subset of ON flags is not
         // evidence of an interrupted login.
-        let applying = "applying1/\(login.identifier)/\(accountPeerId)"
+        let applying = "applying1/\(login.identifier)/\(scope.account)"
         let pending = defaults.string(forKey: Self.pendingKey)
         let resuming = pending == applying
         guard resuming || pending == login.identifier else { return stored }
-        let master = key(accountPeerId, "jerkgram.GhostMode.Enabled")
+        // A staged login is not permission to change every account's master
+        // or to change the personal preset restored when sharing ends.
+        if scope.shared {
+            defaults.removeObject(forKey: Self.pendingKey)
+            return stored
+        }
+        let master = scope.master
         let flags = Self.loginFlags
         guard stored.valid, defaults.object(forKey: master) == nil,
-              defaults.object(forKey: key(accountPeerId, JerkgramGhostExceptionsSnapshot.key)) == nil,
+              defaults.object(forKey: scope.exceptions) == nil,
               stored.flags.isEmpty || (resuming && stored.flags.allSatisfy({ flags.contains($0.key) && $0.value })) else {
             // A saved choice (including OFF), exception or unsupported value wins.
             defaults.removeObject(forKey: Self.pendingKey)
@@ -307,13 +429,14 @@ public final class JerkgramGhostModePolicy {
             guard defaults.string(forKey: Self.pendingKey) == applying else { return stored }
         }
         for flag in flags where stored.flags[flag] == nil {
-            defaults.set(true, forKey: key(accountPeerId, flag.rawValue))
+            guard scope.current(defaults) else { return stored }
+            defaults.set(true, forKey: scope.settings + flag.rawValue)
         }
-        guard flags.allSatisfy({ flag in
-            defaults.object(forKey: key(accountPeerId, flag.rawValue)).flatMap(boolean) == true
-        }) else { return readStored(accountPeerId) }
+        guard scope.current(defaults), flags.allSatisfy({ flag in
+            defaults.object(forKey: scope.settings + flag.rawValue).flatMap(boolean) == true
+        }) else { return readStored(scope) }
         defaults.set(true, forKey: master)
-        let actual = readStored(accountPeerId)
+        let actual = readStored(scope)
         if actual.valid && actual.masterEnabled && flags.allSatisfy({ actual.flags[$0] == true }) {
             defaults.removeObject(forKey: Self.pendingKey)
         }
@@ -321,14 +444,17 @@ public final class JerkgramGhostModePolicy {
     }
 
     public func retain(accountPeerId: Int64, login: Login? = nil) -> Registration {
-        lock.lock()
-        registrations[accountPeerId, default: 0] += 1
-        var configuration = readStored(accountPeerId)
-        if let login, login.testingEnvironment == (accountPeerId < 0) {
-            configuration = applyLoginSelection(login, to: accountPeerId, stored: configuration)
+        edits.lock()
+        let outermost = !editing
+        editing = true
+        let scope = Scope(accountPeerId, defaults: defaults)
+        var configuration = readStored(scope)
+        if outermost, let login, login.testingEnvironment == (accountPeerId < 0) {
+            configuration = applyLoginSelection(login, to: scope, stored: configuration)
         }
-        cache(configuration, for: accountPeerId)
-        lock.unlock()
+        if !scope.current(defaults) { configuration = readStored(Scope(accountPeerId, defaults: defaults)) }
+        cache(configuration, for: accountPeerId, register: true)
+        if outermost { endEdit() } else { edits.unlock() }
         return Registration(release: { [weak self] in self?.release(accountPeerId: accountPeerId) })
     }
 
@@ -346,9 +472,9 @@ public final class JerkgramGhostModePolicy {
     }
 
     public func reload(accountPeerId: Int64) {
-        lock.lock()
-        defer { lock.unlock() }
-        cache(readStored(accountPeerId), for: accountPeerId)
+        edits.lock()
+        defer { edits.unlock() }
+        cache(readStored(Scope(accountPeerId, defaults: defaults)), for: accountPeerId)
     }
 
     public func shouldSuppress(accountPeerId: Int64, peerId: Int64? = nil, flag: JerkgramGhostFlag) -> Bool {
@@ -402,8 +528,38 @@ public final class JerkgramGhostModePolicy {
         return configurations[accountPeerId]?.overrides ?? [:]
     }
 
+    private func finish(_ scope: Scope, original: Configuration, reuseSharedPeers: Bool = false) {
+        let current = Scope(scope.account, defaults: defaults)
+        let actual = readStored(current, reuseSharedPeers: reuseSharedPeers && scope.shared)
+        let changed = scope.shared && scope.settings == current.settings &&
+            (original.masterEnabled != actual.masterEnabled || original.flags != actual.flags)
+        cache(actual, for: scope.account, shareControls: changed && actual.valid)
+        endEdit(publish: changed)
+    }
+
+    /// Only an explicit personal exception edit can split the owner's legacy
+    /// peer map in shared mode. The frozen personal value comes from that
+    /// owner's read setting. A shared control edit freezes only shared flags.
+    private func splitStories(_ stored: Configuration, in scope: Scope, personal: Bool) -> Bool {
+        guard stored.valid, scope.current(defaults) else { return false }
+        guard stored.flags[.anonymousStories] == nil else { return true }
+        if personal {
+            let prior = stored.includingLegacyStories
+            if prior.overrides != stored.overrides {
+                writeOverrides(prior.overrides, in: scope)
+                let actual = readStored(scope, personal: true)
+                guard actual.valid, actual.overrides == prior.overrides else { return false }
+            }
+        }
+        let value = stored.flags[.readMessages] ?? false
+        let key = (personal ? scope.personal : scope.settings) + JerkgramGhostFlag.anonymousStories.rawValue
+        guard scope.current(defaults), defaults.object(forKey: key) == nil else { return false }
+        defaults.set(value, forKey: key)
+        return defaults.object(forKey: key).flatMap(boolean) == value
+    }
+
     /// One serialized account batch. Missing fields retain their stored values.
-    /// .inherit removes that flag; seven inherits remove the entire peer entry.
+    /// .inherit removes that flag; an empty peer entry is removed.
     /// Presence/scheduledSend peer entries are ignored and never persisted.
     public func update(
         accountPeerId: Int64,
@@ -411,80 +567,60 @@ public final class JerkgramGhostModePolicy {
         flags: [JerkgramGhostFlag: Bool] = [:],
         peerOverrides: [Int64: [JerkgramGhostFlag: JerkgramGhostPeerOverride]] = [:]
     ) {
-        lock.lock()
-        defer { lock.unlock() }
-        let original = readStored(accountPeerId)
-        guard original.valid else {
-            cache(original, for: accountPeerId)
-            return
-        }
-        let changingReceipts = flags[.readMessages] != nil || flags[.anonymousStories] != nil ||
-            peerOverrides.values.contains { $0[.readMessages] != nil || $0[.anonymousStories] != nil }
-        var originalOverrides = original.overrides
-        if original.flags[.anonymousStories] == nil && changingReceipts {
-            // Freeze the old effective choices before changing either axis.
-            // Copy peers first. The global Boolean (including explicit OFF)
-            // finishes the split and makes later .inherit unambiguous. On a
-            // failed write neither old choice may be changed by this update.
-            let prior = original.includingLegacyStories
-            if prior.overrides != original.overrides {
-                writeOverrides(prior.overrides, accountPeerId: accountPeerId)
-                let stored = readStored(accountPeerId)
-                guard stored.valid, stored.overrides == prior.overrides else {
-                    cache(stored, for: accountPeerId)
-                    return
+        guard beginEdit() else { return }
+        let scope = Scope(accountPeerId, defaults: defaults)
+        let original = readStored(scope, reuseSharedPeers: peerOverrides.isEmpty)
+        defer { finish(scope, original: original, reuseSharedPeers: peerOverrides.isEmpty) }
+        guard original.valid else { return }
+        let changingGlobal = flags[.readMessages] != nil || flags[.anonymousStories] != nil
+        let changingPeers = peerOverrides.values.contains { $0[.readMessages] != nil || $0[.anonymousStories] != nil }
+        let splitPersonal = changingPeers || (changingGlobal && !scope.shared)
+        let initial = splitPersonal ? original.includingLegacyStories.overrides : original.overrides
+        var overrides = initial
+        for (peerId, values) in peerOverrides {
+            for (flag, value) in values where flag.supportsPeerOverride {
+                switch value {
+                case .inherit: overrides[peerId]?.removeValue(forKey: flag)
+                case .suppress, .allow: overrides[peerId, default: [:]][flag] = value
                 }
             }
-            let value = prior.flags[.anonymousStories] ?? false
-            let storyKey = key(accountPeerId, JerkgramGhostFlag.anonymousStories.rawValue)
-            defaults.set(value, forKey: storyKey)
-            guard defaults.object(forKey: storyKey).flatMap(boolean) == value else {
-                cache(readStored(accountPeerId), for: accountPeerId)
-                return
-            }
-            originalOverrides = prior.overrides
+            if overrides[peerId]?.isEmpty == true { overrides.removeValue(forKey: peerId) }
+        }
+        let edited = !peerOverrides.isEmpty && overrides != initial
+        if splitPersonal && (!scope.shared || edited) {
+            let stored = scope.shared ? readStored(scope, personal: true) : original
+            guard splitStories(stored, in: scope, personal: true) else { return }
+        }
+        if scope.shared && changingGlobal {
+            guard splitStories(original, in: scope, personal: false) else { return }
         }
         if let enabled = masterEnabled {
-            defaults.set(enabled, forKey: key(accountPeerId, "jerkgram.GhostMode.Enabled"))
+            guard scope.current(defaults) else { return }
+            defaults.set(enabled, forKey: scope.master)
         }
         for (flag, enabled) in flags {
-            defaults.set(enabled, forKey: key(accountPeerId, flag.rawValue))
+            guard scope.current(defaults) else { return }
+            defaults.set(enabled, forKey: scope.settings + flag.rawValue)
         }
-        if !peerOverrides.isEmpty {
-            var overrides = originalOverrides
-            for (peerId, values) in peerOverrides {
-                for (flag, value) in values where flag.supportsPeerOverride {
-                    switch value {
-                    case .inherit: overrides[peerId]?.removeValue(forKey: flag)
-                    case .suppress, .allow: overrides[peerId, default: [:]][flag] = value
-                    }
-                }
-                if overrides[peerId]?.isEmpty == true { overrides.removeValue(forKey: peerId) }
-            }
-            writeOverrides(overrides, accountPeerId: accountPeerId)
-        }
-        cache(readStored(accountPeerId), for: accountPeerId)
+        if edited && scope.current(defaults) { writeOverrides(overrides, in: scope) }
     }
 
     @discardableResult
     public func removePeerOverride(accountPeerId: Int64, peerId: Int64) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        let original = readStored(accountPeerId)
-        guard original.valid else {
-            cache(original, for: accountPeerId)
-            return false
-        }
+        guard beginEdit() else { return false }
+        let scope = Scope(accountPeerId, defaults: defaults)
+        let original = readStored(scope)
+        defer { finish(scope, original: original) }
+        guard original.valid, scope.current(defaults) else { return false }
         var overrides = original.overrides
         overrides.removeValue(forKey: peerId)
-        writeOverrides(overrides, accountPeerId: accountPeerId)
-        let actual = readStored(accountPeerId)
-        cache(actual, for: accountPeerId)
-        return actual.valid && actual.overrides == overrides
+        writeOverrides(overrides, in: scope)
+        let actual = readStored(scope)
+        return scope.current(defaults) && actual.valid && actual.overrides == overrides
     }
 
     private func writeOverrides(
-        _ overrides: [Int64: [JerkgramGhostFlag: JerkgramGhostPeerOverride]], accountPeerId: Int64
+        _ overrides: [Int64: [JerkgramGhostFlag: JerkgramGhostPeerOverride]], in scope: Scope
     ) {
         var stored: [String: [String: Bool]] = [:]
         for (peerId, values) in overrides {
@@ -496,6 +632,6 @@ public final class JerkgramGhostModePolicy {
                 }
             }
         }
-        defaults.set(stored, forKey: key(accountPeerId, JerkgramGhostExceptionsSnapshot.key))
+        if scope.current(defaults) { defaults.set(stored, forKey: scope.exceptions) }
     }
 }

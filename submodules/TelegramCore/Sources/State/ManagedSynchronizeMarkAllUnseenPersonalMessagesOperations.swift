@@ -341,10 +341,13 @@ func markUnseenReactionOrPollVotesMessage(transaction: Transaction, id: MessageI
         }
         
         if consume {
+            var readAttribute: ReactionsMessageAttribute?
             transaction.updateMessage(id, update: { currentMessage in
                 var attributes = currentMessage.attributes
                 loop: for j in 0 ..< attributes.count {
                     if let attribute = attributes[j] as? ReactionsMessageAttribute {
+                        transaction.noteReactionRead(id: id, attribute: attribute)
+                        readAttribute = attribute
                         attributes[j] = attribute.withAllSeen()
                         break loop
                     }
@@ -361,7 +364,7 @@ func markUnseenReactionOrPollVotesMessage(transaction: Transaction, id: MessageI
             })
             
             if addSynchronizeAction {
-                transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: ReadReactionAction())
+                enqueueReactionRead(transaction: transaction, id: id, reading: readAttribute)
             }
         }
     }

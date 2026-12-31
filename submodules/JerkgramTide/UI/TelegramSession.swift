@@ -19,7 +19,10 @@ final class TelegramSession {
     }
 
     let profileID = TideProbe.allocate()
+    // All reads, settings and commands stay with the playback owner. A
+    // different primary account can host the screen, but never its data.
     let context: AccountContext
+    let presenter: AccountContext
     private let transport = MetaDisposable()
     private let protection = MetaDisposable()
     private var routeRefresh: DisposableSet?
@@ -106,6 +109,20 @@ final class TelegramSession {
               Self.localFile(item) != nil else { return nil }
         return item.message
     }
+    // Saved profile music uses synthetic local ids. Only a verified
+    // message-backed track has a destination in the owner's history.
+    var sourceMessageId: EngineMessage.Id? {
+        guard let id = shareMessage?.id,
+              id.namespace == Namespaces.Message.Cloud || id.namespace == Namespaces.Message.Local else { return nil }
+        return id
+    }
+
+    func openSourceMessage(_ id: EngineMessage.Id, version expected: Int) {
+        guard version == expected, sourceMessageId == id, mayControlPlayback, let state, controls(state),
+              JerkgramMusicPlayer.isEnabled, UIApplication.shared.applicationState == .active else { return }
+        context.sharedContext.navigateToChat(accountId: context.account.id, peerId: id.peerId, messageId: id)
+    }
+
     private(set) var title = ""
     private(set) var artist = ""
     private(set) var image: UIImage?
@@ -125,8 +142,9 @@ final class TelegramSession {
     // picker. Only the validated, same-item path below supplies these ticks.
     var routePositionChanged: (() -> Void)?
 
-    init(context: AccountContext) {
+    init(context: AccountContext, presenter: AccountContext) {
         self.context = context
+        self.presenter = presenter
         let account = URL(fileURLWithPath: context.account.basePath, isDirectory: true)
         desk = LyricDesk(files: LyricFiles(account: account))
         desk.changed = { [weak self] in
@@ -614,11 +632,12 @@ final class TelegramSession {
         transportEpoch &+= 1
         let generation = transportEpoch
         let stream = combineLatest(shared.mediaManager.globalMediaPlayerState,
-                                   shared.appLockContext.isPasscodeLocked, shared.activeAccountsWithInfo)
+                                   shared.appLockContext.isPasscodeLocked,
+                                   TideHeader.musicOwner(in: presenter, source: context.account))
         transport.set((stream |> deliverOnMainQueue).startStrict(next: { [weak self] value in
             guard let self, self.active, self.foreground, self.transportEpoch == generation else { return }
-            let (player, locked, accounts) = value
-            guard accounts.primary == self.context.account.id else {
+            let (player, locked, owner) = value
+            guard owner === self.context else {
                 self.reset()
                 self.changed?()
                 return

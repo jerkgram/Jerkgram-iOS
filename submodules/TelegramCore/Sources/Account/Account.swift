@@ -1414,6 +1414,7 @@ public class Account {
     }
     public var jerkgramArchiveAccessAllowed: Bool { self.jerkgramArchiveRevision != nil }
     private let ghostRegistration: JerkgramGhostModePolicy.Registration
+    private var ghostProfileObserver: NSObjectProtocol?
     private let hidesPresence = ValuePromise<Bool>(ignoreRepeated: true)
 
     /// Only changes publication of presence. Foreground sync, calls and keepalive still
@@ -1594,6 +1595,10 @@ public class Account {
         if isBot {
             visiblePresence = .single(false)
         } else {
+            self.ghostProfileObserver = NotificationCenter.default.addObserver(forName: JerkgramGhostModePolicy.profileReloaded, object: nil, queue: nil) { [weak self] note in
+                guard (note.object as? JerkgramGhostModePolicy) === JerkgramGhostModePolicy.shared else { return }
+                self?.refreshJerkgramPresence()
+            }
             self.refreshJerkgramPresence()
             visiblePresence = combineLatest(self.shouldKeepOnlinePresence.get(), self.hidesPresence.get())
             |> map { online, hidden in online && !hidden }
@@ -1926,6 +1931,7 @@ public class Account {
     }
     
     deinit {
+        if let ghostProfileObserver { NotificationCenter.default.removeObserver(ghostProfileObserver) }
         self.botHistory?.cancel(.cancelled)
         if !self.supplementary && self.postbox.jerkgramHistoryIsMainProcess {
             JerkgramLegacyProfileHistoryLifecycle.shared.unregister(instance: self.postbox.jerkgramHistoryOwnerInstance)

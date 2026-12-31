@@ -100,7 +100,34 @@ public enum UniversalVideoNodeFetchControl {
     case cancel
 }
 
+/// One owner per avatar. Overlapping settings controllers share its native player.
+public final class SettingsAvatarPlayback {
+    private var users = 0
+    public var requested: Bool { self.users > 0 }
+    public init() {}
+
+    public func acquire(start: () -> Void, stop: @escaping () -> Void) -> Disposable {
+        self.users += 1
+        if self.users == 1 { start() }
+        return ActionDisposable { [weak self] in
+            guard let self else { return }
+            self.users -= 1
+            if self.users == 0 { stop() }
+        }
+    }
+}
+
 public final class UniversalVideoNode: ASDisplayNode {
+    // Limit this to the content currently owned by this avatar, never another
+    // presentation that happens to use the same media manager key.
+    public var settingsAvatarVisible = false {
+        didSet {
+            if oldValue != self.settingsAvatarVisible {
+                self.contentNode?.setCanPlaybackWithoutHierarchy(self.settingsAvatarVisible)
+            }
+        }
+    }
+
     private let context: AccountContext
     private let postbox: Postbox
     private let audioSession: ManagedAudioSession
@@ -256,6 +283,9 @@ public final class UniversalVideoNode: ASDisplayNode {
     deinit {
         assert(Queue.mainQueue().isCurrent())
         
+        if self.settingsAvatarVisible {
+            self.contentNode?.setCanPlaybackWithoutHierarchy(false)
+        }
         if let outputs = self.avatarOutputs {
             self.contentNode = nil
             for refresh in outputs.copyItems() { refresh() }
@@ -274,6 +304,10 @@ public final class UniversalVideoNode: ASDisplayNode {
         let previous = self.contentNode
         self.contentNode = contentNode?.0
         if previous !== contentNode?.0 {
+            if self.settingsAvatarVisible {
+                previous?.setCanPlaybackWithoutHierarchy(false)
+                self.contentNode?.setCanPlaybackWithoutHierarchy(true)
+            }
             if let previous = previous, contentNode?.0 == nil && self.snapshotContentWhenGone {
                 if let snapshotView = previous.view.snapshotView(afterScreenUpdates: false) {
                     self.decoration.updateContentNodeSnapshot(snapshotView)

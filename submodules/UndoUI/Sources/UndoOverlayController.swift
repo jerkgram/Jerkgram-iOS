@@ -141,9 +141,14 @@ public final class UndoOverlayController: ViewController {
     }
 
     private func reportAction(_ value: UndoOverlayAction, fromNode: Bool = false) -> Bool {
-        guard self.cancelOnInterruption, value != .info else { return self.action(value) }
+        guard value != .info else { return self.action(value) }
+        // The timer can still fire while an Undo or replacement animation fades out.
+        if !self.cancelOnInterruption {
+            guard case .removedChat = self.content else { return self.action(value) }
+        }
         guard !self.countdownResolved else { return false }
         self.countdownResolved = true
+        guard self.cancelOnInterruption else { return self.action(value) }
         let userCancelled = value == .undo && fromNode
         guard let window = self.countdownWindow, Self.countdowns.object(forKey: window) === self else {
             if !userCancelled { self.countdownInterrupted?() }

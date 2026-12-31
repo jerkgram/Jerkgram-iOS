@@ -87,8 +87,12 @@ final class ProfilePhotoView: UIView {
             switch page.item {
             case .topImage?,
                  .image(_, _, _, _, _, nil)?:
+                let still = material.selectedStill(page.imageNode, poster: page.currentPoster, observe: page.observePoster)
+                if still != nil, let peer, !peer.isDeleted, !peer.isCopyProtectionEnabled {
+                    material.useSettingsVideo(owner: page) { page.acquireSettingsVideo() }
+                }
                 material.offerAvatarVideo(page.playingAvatar)
-                return material.selectedStill(page.imageNode, poster: page.currentPoster, observe: page.observePoster)
+                return still
             default:
                 if list.currentIndex != 0 { return nil }
             }
@@ -101,13 +105,20 @@ final class ProfilePhotoView: UIView {
                list.currentIndex == 0, list.currentItemNode?.imageNode.captureProtected == true {
                 return nil
             }
-            material.offerAvatarVideo(self.compactAvatarVideo(for: peer, context: context, material: material))
         }
         // Warm the same shared request while the small avatar is in flight.
         // A ready full image alone never authorizes painting the background.
         let ready = self.primaryStill != nil
         guard ready || (!self.materialExpanded && !self.isSettings && self.underlayPending) else { return nil }
         let full = material.compactStill(for: peer, sharing: self.settingsImageSource())
+        if !self.materialExpanded {
+            if ready, full != nil, !peer.isDeleted, !peer.isCopyProtectionEnabled,
+               self.listContext === context, let list = self.listContainer, list.peer?.id == peer.id,
+               list.currentIndex == 0, let page = list.currentItemNode, !page.imageNode.captureProtected {
+                material.useSettingsVideo(owner: page) { page.acquireSettingsVideo() }
+            }
+            material.offerAvatarVideo(self.compactAvatarVideo(for: peer, context: context, material: material))
+        }
         return ready ? full : nil
     }
 

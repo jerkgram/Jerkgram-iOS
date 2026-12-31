@@ -14,12 +14,14 @@ public struct PasscodeConfiguration: Equatable, Sendable {
     public let processRole: ProcessRole
     public let biometricKeychainService: String?
     public let keychainScope: String?
+    public let privateStorage: Bool
 
-    public init(appGroupIdentifier: String, processRole: ProcessRole, biometricKeychainService: String? = nil, keychainScope: String? = nil) {
+    public init(appGroupIdentifier: String, processRole: ProcessRole, biometricKeychainService: String? = nil, keychainScope: String? = nil, privateStorage: Bool = false) {
         self.appGroupIdentifier = appGroupIdentifier
         self.processRole = processRole
         self.biometricKeychainService = biometricKeychainService
         self.keychainScope = keychainScope
+        self.privateStorage = privateStorage
     }
 }
 
@@ -52,6 +54,7 @@ public final class PasscodeEnvironment: @unchecked Sendable {
             return
         }
         guard configuration.processRole != .mainApp || privateAccessGroup != nil else { throw PasscodeError.unavailable }
+        guard !configuration.privateStorage || configuration.processRole == .mainApp else { throw PasscodeError.unavailable }
         self.configuration = configuration
         self.resolvePrivateAccessGroup = privateAccessGroup
     }
@@ -71,8 +74,10 @@ public final class PasscodeEnvironment: @unchecked Sendable {
 
     public func sharedAccessGroup() throws -> String {
         self.mutex.lock()
-        defer { self.mutex.unlock() }
-        guard let configuration = self.configuration else { throw PasscodeError.unavailable }
+        let current = self.configuration
+        self.mutex.unlock()
+        guard let configuration = current else { throw PasscodeError.unavailable }
+        if configuration.privateStorage { return try self.privateAccessGroup() }
         return configuration.appGroupIdentifier
     }
 
@@ -113,6 +118,46 @@ protocol PasscodeStorage {
     func write(_ data: Data, account: String, biometric: Bool) throws
     func remove(_ account: String) throws
 }
+
+#if os(iOS)
+public extension PasscodeEnvironment {
+    /// Identify the existing *host* store without changing its access group.
+    /// A record is also created on an ordinary first launch without a code.
+    /// No item, device key or biometric enrollment is copied to an extension.
+    static func privatePasscodeProfile(group: String, hasGroup: Bool, privateAccessGroup: @escaping () -> String?) throws -> (scoped: Bool, shareable: Bool)? {
+        guard let host = Bundle.main.bundleIdentifier, !host.isEmpty else { throw PasscodeError.unavailable }
+        var source: PasscodeKeychain?
+        var scoped = false
+        for service: String? in [nil, host] {
+            let owner = PasscodeEnvironment()
+            try owner.configure(PasscodeConfiguration(appGroupIdentifier: group, processRole: .mainApp,
+                keychainScope: service, privateStorage: true), privateAccessGroup: privateAccessGroup)
+            let keychain = PasscodeKeychain(environment: owner)
+            let query = try keychain.query("credential")
+            switch SecItemCopyMatching(query as CFDictionary, nil) {
+            case errSecSuccess:
+                // Ambiguous ownership is not permission to pick one.
+                guard source == nil else { throw PasscodeError.unavailable }
+                source = keychain
+                scoped = service != nil
+            case errSecItemNotFound: continue
+            default: throw PasscodeError.unavailable
+            }
+        }
+        guard let source else { return nil }
+        guard hasGroup else { return (scoped, false) }
+        let target = PasscodeEnvironment()
+        try target.configure(PasscodeConfiguration(appGroupIdentifier: group, processRole: .appExtension,
+            keychainScope: group == "group." + host ? nil : host))
+        let query = try PasscodeKeychain(environment: target).query("credential")
+        guard SecItemCopyMatching(query as CFDictionary, nil) == errSecItemNotFound else {
+            return (scoped, false)
+        }
+        let store = PasscodeCredentialStore(storage: source)
+        return (scoped, try store.canShareWithoutPrivateLock())
+    }
+}
+#endif
 
 @available(macOS 10.15, *)
 final class PasscodeKeychain: PasscodeStorage {
@@ -291,6 +336,9 @@ public final class PasscodeCredentialStore: @unchecked Sendable {
     private let mutex = NSRecursiveLock()
     private var lockPath: String?
     private var expectsCredential = false
+    // Only installed by the main app for a pre-existing, host-only
+    // credential. Extensions cannot use this credential to unlock anything.
+    private var revokePrivateSharing: (() throws -> Void)?
     private let iterationCount: () -> Int
     private let clock: () -> (boot: Int64, uptime: TimeInterval)
 
@@ -400,6 +448,14 @@ public final class PasscodeCredentialStore: @unchecked Sendable {
     }
 
     private func save(_ record: Record, notify: Bool = true) throws {
+        if !self.permitsSharing(record) {
+            // Withdraw the host receipt *before* committing a new lock, in
+            // the same serialized operation. A failed write stays closed.
+            if let revoke = self.revokePrivateSharing {
+                try revoke()
+                self.revokePrivateSharing = nil
+            }
+        }
         try self.storage.write(JSONEncoder().encode(record), account: "credential", biometric: false)
         if notify {
             Queue.mainQueue().async {
@@ -425,6 +481,35 @@ public final class PasscodeCredentialStore: @unchecked Sendable {
 
     private func reference(_ record: Record) -> PasscodeCredentialReference? {
         record.kind.map { PasscodeCredentialReference(id: record.id, kind: $0) }
+    }
+
+    private func permitsSharing(_ record: Record?) -> Bool {
+        guard let record else { return false }
+        return record.managedPasscode && record.kind == nil && !record.protectionEnabled &&
+            record.biometricAccount == nil && record.pendingBiometricAccount == nil
+    }
+
+    fileprivate func canShareWithoutPrivateLock() throws -> Bool {
+        return try self.serialized { self.permitsSharing(try self.load()) }
+    }
+
+    /// Recheck after opening the manager, since it can migrate a legacy
+    /// challenge. No in-flight lock change may race receipt publication.
+    public func publishPrivateSharing(revoke: @escaping () throws -> Void, publish: () throws -> Void) throws {
+        // Install the withdrawal action before even opening the file lock.
+        // A later save must still close sharing if this attempt fails.
+        self.mutex.lock()
+        defer { self.mutex.unlock() }
+        self.revokePrivateSharing = revoke
+        do {
+            try self.serialized {
+                guard self.permitsSharing(try self.load()) else { return try revoke() }
+                try publish()
+            }
+        } catch {
+            try revoke()
+            throw error
+        }
     }
 
     public func protectionSettings() throws -> PasscodeProtectionSettings {

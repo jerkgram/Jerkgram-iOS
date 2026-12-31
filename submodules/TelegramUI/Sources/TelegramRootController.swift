@@ -88,6 +88,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     public var accountSettingsController: PeerInfoScreen?
     private var nativeTabs = (calls: false, news: false)
     private var tabsObserver: NSObjectProtocol?
+    private var sharedTabsObserver: JerkgramSettingsProfile.Observation?
     public var newsController: NewsScreen?
     
     private var permissionsDisposable: Disposable?
@@ -250,7 +251,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     }
     
     private func visibleTabs() -> (contacts: Bool, calls: Bool, news: Bool) {
-        let options = JerkgramTabs(account: self.context.account.id.int64)
+        let options = JerkgramTabs(account: self.context.account.id.int64, owner: self.context.account.jerkgramPreferenceId)
         return options.visibility(calls: self.nativeTabs.calls && !jerkgramSettingsIsBotAccount(context: self.context, peer: nil), news: self.nativeTabs.news)
     }
 
@@ -260,6 +261,10 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         if let tabsObserver { NotificationCenter.default.removeObserver(tabsObserver) }
         self.tabsObserver = NotificationCenter.default.addObserver(forName: JerkgramTabs.changed, object: nil, queue: .main) { [weak self] note in
             guard let self, (note.object as? Int64) == self.context.account.id.int64 else { return }
+            self.updateRootControllers(showCallsTab: self.nativeTabs.calls, showNewsTab: self.nativeTabs.news)
+        }
+        self.sharedTabsObserver = JerkgramSettingsProfile.observe(.tabs) { [weak self] in
+            guard let self, self.context.account.jerkgramPreferenceId > 0 else { return }
             self.updateRootControllers(showCallsTab: self.nativeTabs.calls, showNewsTab: self.nativeTabs.news)
         }
         let tabBarController = TabBarControllerImpl(theme: self.presentationData.theme, strings: self.presentationData.strings)

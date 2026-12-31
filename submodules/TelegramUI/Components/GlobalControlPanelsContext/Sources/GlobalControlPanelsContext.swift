@@ -180,6 +180,34 @@ public final class GlobalControlPanelsContext {
             return false
         }
         var mediaStatusDisposable: Disposable?
+        private weak var foreignMusicAccount: Account?
+        private var musicRegistration: MetaDisposable?
+        private var musicAccountAvailable = true
+
+        // A shared playlist can outlive its originating login. Invalidate the
+        // outer panel as well as its controls, so no header space is reserved
+        // for an account which is no longer available. Only subscribe for a
+        // cross-account track, never for a voice message or a playback tick.
+        private func trackMusicAccount(_ account: Account?) {
+            guard self.foreignMusicAccount !== account || (account == nil && self.musicRegistration != nil) else { return }
+            self.musicRegistration?.dispose()
+            self.musicRegistration = nil
+            self.foreignMusicAccount = account
+            self.musicAccountAvailable = account == nil
+            guard let account else { return }
+            let registration = MetaDisposable()
+            self.musicRegistration = registration
+            registration.set((self.context.sharedContext.activeAccountContexts
+            |> deliverOnMainQueue).start(next: { [weak self, weak registration, weak account] active in
+                guard let self, let registration, self.musicRegistration === registration, let account else { return }
+                let available = active.primary === self.context && active.accounts.contains {
+                    $0.0 == account.id && $0.1.account === account
+                }
+                guard self.musicAccountAvailable != available else { return }
+                self.musicAccountAvailable = available
+                if self.playlistStateAndType?.5 === account { self.notifyStateUpdated() }
+            }))
+        }
         
         var liveLocationState: (mode: LiveLocationMode, peers: [EnginePeer], messages: [EngineMessage.Id: EngineMessage], canClose: Bool, version: Int)?
         var liveLocationDisposable: Disposable?
@@ -219,7 +247,7 @@ public final class GlobalControlPanelsContext {
                     // same item without changing its display metadata.
                     let changedSource: Bool
                     if let previous = strongSelf.playlistStateAndType, let (account, state, kind) = playlistStateAndType,
-                       kind != .voice, state.playlistLocation is PeerMessagesPlaylistLocation {
+                       kind != .voice {
                         changedSource = previous.5 !== account || strongSelf.playerIndex != state.playerIndex
                             || !previous.0.id.isEqual(to: state.item.id)
                             || !previous.6.isEqual(to: state.playlistLocation)
@@ -243,6 +271,13 @@ public final class GlobalControlPanelsContext {
                         
                         strongSelf.tempVoicePlaylistCurrentItem = updatedVoiceItem
                         strongSelf.tempVoicePlaylistItemChanged?(previousVoiceItem, updatedVoiceItem)
+                        if let (account, state, kind) = playlistStateAndType, kind == .music || kind == .file,
+                           account !== strongSelf.context.account, let data = state.item.playbackData,
+                           data.type == .music, case .telegramFile(_, _, false) = data.source {
+                            strongSelf.trackMusicAccount(account)
+                        } else {
+                            strongSelf.trackMusicAccount(nil)
+                        }
                         if let playlistStateAndType = playlistStateAndType {
                             strongSelf.playlistStateAndType = (playlistStateAndType.1.item, playlistStateAndType.1.previousItem, playlistStateAndType.1.nextItem, playlistStateAndType.1.order, playlistStateAndType.2, playlistStateAndType.0, playlistStateAndType.1.playlistLocation, 0)
                         } else {
@@ -620,6 +655,7 @@ public final class GlobalControlPanelsContext {
 
         deinit {
             self.mediaStatusDisposable?.dispose()
+            self.musicRegistration?.dispose()
             self.liveLocationDisposable?.dispose()
             self.suggestedChatListNoticeDisposable?.dispose()
             self.currentGroupCallDisposable?.dispose()
@@ -628,6 +664,7 @@ public final class GlobalControlPanelsContext {
         private func notifyStateUpdated() {
             self.stateValue = State(
                 mediaPlayback: self.playlistStateAndType.flatMap { playlistStateAndType in
+                    guard self.musicAccountAvailable else { return nil }
                     return MediaPlayback(
                         version: playlistStateAndType.7,
                         item: playlistStateAndType.0,

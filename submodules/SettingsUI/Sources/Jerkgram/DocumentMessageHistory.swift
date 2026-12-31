@@ -90,6 +90,34 @@ final class DocumentMessageHistory {
         var messages: Int64 = 0
         var profiles: Int64 = 0
         var media: Int64 = 0
+
+        private struct MediaFields: Encodable {
+            let mediaRelativePath: String?
+            let mediaByteCount: Int64?
+        }
+
+        // The same row can survive a media-only clear. Account for the two
+        // removable fields even when their file has expired or a previous
+        // clear unlinked it before publishing the replacement.
+        mutating func record(_ row: Event, bytes: Int64, encoder: JSONEncoder) throws {
+            if row.kind == "recoveredMedia" {
+                self.media += bytes
+                return
+            }
+            var history = bytes
+            if row.payload.mediaRelativePath != nil || row.payload.mediaByteCount != nil {
+                let fields = MediaFields(mediaRelativePath: row.payload.mediaRelativePath, mediaByteCount: row.payload.mediaByteCount)
+                // The enclosing payload already has metadata. Replace the
+                // braces of this small object with one separating comma.
+                let size = Int64(try encoder.encode(fields).count - 1)
+                history -= size
+                self.media += size
+            }
+            switch row.kind {
+            case "profileSnapshot", "presence", "gift", "personalChannel": self.profiles += history
+            default: self.messages += history
+            }
+        }
     }
 
     private(set) var footprint = Footprint()
@@ -156,23 +184,19 @@ final class DocumentMessageHistory {
             return
         }
         guard bytes.count + 1 <= Self.limit - self.body.count else { throw Failure.invalid }
+        let size = Int64(bytes.count + (self.identities.isEmpty ? 2 : 1))
+        try self.footprint.record(item, bytes: size, encoder: self.encoder)
         self.body.removeLast()
         if !self.identities.isEmpty { self.body.append(44) }
         let start = self.body.count
         self.body.append(bytes)
         let range = start..<self.body.count
         self.body.append(93)
-        let size = Int64(bytes.count + (self.identities.isEmpty ? 2 : 1))
         switch item.kind {
         case "recoveredMedia", "editedMessage", "deletedMessage", "deletedReply":
             self.copyChatPeerIds.insert(item.chatPeerId)
         default:
             if item.payload.mediaRelativePath != nil { self.copyChatPeerIds.insert(item.chatPeerId) }
-        }
-        switch item.kind {
-        case "recoveredMedia": self.footprint.media += size
-        case "profileSnapshot", "presence", "gift", "personalChannel": self.footprint.profiles += size
-        default: self.footprint.messages += size
         }
         self.identities[key] = range
         if item.kind == "editedMessage" || item.kind == "deletedMessage",

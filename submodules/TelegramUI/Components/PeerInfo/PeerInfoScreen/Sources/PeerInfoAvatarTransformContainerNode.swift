@@ -25,7 +25,38 @@ final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
     
     let avatarNode: AvatarNode
     private(set) var avatarStoryView: ComponentView<Empty>?
-    var videoNode: UniversalVideoNode?
+    var videoChanged: (() -> Void)?
+    private let settingsPlayback = SettingsAvatarPlayback()
+
+    func acquireSettingsVideo() -> Disposable {
+        return self.settingsPlayback.acquire(start: {
+            if self.videoNode == nil { self.updateFromParams() }
+            self.videoNode?.settingsAvatarVisible = true
+        }, stop: { [weak self] in
+            guard let self else { return }
+            self.videoNode?.settingsAvatarVisible = false
+            // A push or cancelled pop can transfer ownership in the same turn.
+            DispatchQueue.main.async { [weak self] in self?.releaseHiddenVideo() }
+        })
+    }
+
+    private func releaseHiddenVideo() {
+        guard !self.hierarchyTrackingLayer.isInHierarchy, !self.settingsPlayback.requested else { return }
+        self.playbackStartDisposable.set(nil)
+        self.videoNode?.removeFromSupernode()
+        self.videoNode = nil
+        self.videoContent = nil
+    }
+
+    var videoNode: UniversalVideoNode? {
+        didSet {
+            if oldValue !== self.videoNode {
+                oldValue?.settingsAvatarVisible = false
+                self.videoNode?.settingsAvatarVisible = self.settingsPlayback.requested
+                self.videoChanged?()
+            }
+        }
+    }
     var markupNode: AvatarVideoNode?
     var iconView: ComponentView<Empty>?
     private var videoContent: NativeVideoContent?
@@ -108,12 +139,7 @@ final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
                 // A move to another superview (the chat ↔ profile expansion lends the avatar, then returns it) leaves the
                 // hierarchy and re-enters it in one turn: the video goes only if the avatar stays out.
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.hierarchyTrackingLayer.isInHierarchy else {
-                        return
-                    }
-                    self.videoNode?.removeFromSupernode()
-                    self.videoNode = nil
-                    self.videoContent = nil
+                    self?.releaseHiddenVideo()
                 }
             }
         }
@@ -488,7 +514,7 @@ final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
                     if videoContent.id != self.videoContent?.id {
                         self.videoNode?.removeFromSupernode()
                         
-                        if self.hierarchyTrackingLayer.isInHierarchy {
+                        if self.hierarchyTrackingLayer.isInHierarchy || self.settingsPlayback.requested {
                             let mediaManager = self.context.sharedContext.mediaManager
                             let videoNode = UniversalVideoNode(context: self.context, postbox: self.context.account.postbox, audioSession: mediaManager.audioSession, manager: mediaManager.universalVideoManager, decoration: GalleryVideoDecoration(), content: videoContent, priority: .embedded)
                             videoNode.isUserInteractionEnabled = false
@@ -508,11 +534,10 @@ final class PeerInfoAvatarTransformContainerNode: ASDisplayNode {
                                     return playing
                                 }
                                 |> take(1)
-                                |> deliverOnMainQueue).start(completed: { [weak self] in
-                                    if let strongSelf = self {
-                                        Queue.mainQueue().after(0.15) {
-                                            strongSelf.videoNode?.isHidden = false
-                                        }
+                                |> deliverOnMainQueue).start(completed: { [weak self, weak videoNode] in
+                                    Queue.mainQueue().after(0.15) { [weak self, weak videoNode] in
+                                        guard let videoNode, self?.videoNode === videoNode else { return }
+                                        videoNode.isHidden = false
                                     }
                                 }))
                             } else {

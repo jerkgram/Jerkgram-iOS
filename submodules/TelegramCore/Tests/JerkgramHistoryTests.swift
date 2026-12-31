@@ -754,6 +754,65 @@ final class JerkgramHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testAuthorTopicCursorKeepsSparseRowsAcrossMovesAndReopen() throws {
+        let peer = PeerId(9)
+        let other = PeerId(10)
+        let lower = MessageIndex.lowerBound(peerId: peer, namespace: Namespaces.Message.Cloud)
+        let upper = MessageIndex.upperBound(peerId: peer, namespace: Namespaces.Message.Cloud)
+        func id(_ value: Int32) -> MessageId {
+            MessageId(peerId: peer, namespace: Namespaces.Message.Cloud, id: value)
+        }
+        func row(_ value: Int32, thread: Int64) -> StoreMessage {
+            // Same-second rows must page by the complete index, including ID.
+            StoreMessage(id: id(value), customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: thread,
+                timestamp: 100, flags: [.Incoming], tags: [], globalTags: [], localTags: [], forwardInfo: nil,
+                authorId: value > 4 && thread == 1 ? other : peer, text: "test", attributes: [], media: [])
+        }
+        func check(_ box: Postbox, moved: Bool) throws {
+            try self.firstFoundationValue(box.transaction { tx -> Void in
+                let first = tx.checkedAuthorHistoryPage(from: upper, to: lower, limit: 128, authors: [peer], threadId: 1)
+                XCTAssertEqual(first?.rows.count, 0)
+                guard let next = first?.next else { return XCTFail("Unmatched topic page lost its cursor") }
+                XCTAssertEqual(next, MessageIndex(id: id(6), timestamp: 100))
+                let last = tx.checkedAuthorHistoryPage(from: next, to: lower, limit: 128, authors: [peer], threadId: 1)
+                XCTAssertEqual(last?.rows.map { $0.id }, moved ? [id(2)] : [id(4), id(2)])
+                guard let end = last?.next else { return XCTFail("Missing topic tail") }
+                let empty = tx.checkedAuthorHistoryPage(from: end, to: lower, limit: 128, authors: [peer], threadId: 1)
+                XCTAssertEqual(empty?.rows.count, 0)
+                XCTAssertNil(empty?.next)
+                let sibling = tx.checkedAuthorHistoryPage(from: upper, to: lower, limit: 256, authors: [peer], threadId: 7)
+                XCTAssertEqual(sibling?.rows.count, moved ? 131 : 130)
+                XCTAssertEqual(sibling?.rows.contains(where: { $0.id == id(4) }), moved)
+            })
+        }
+        try self.withFoundationPostbox({ box in
+            try self.firstFoundationValue(box.transaction { tx -> Void in
+                for owner in [peer, other] {
+                    let user = TelegramUser(id: owner, accessHash: nil, firstName: "Author", lastName: nil, username: nil,
+                        phone: nil, photo: [], botInfo: nil, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [],
+                        storiesHidden: nil, nameColor: nil, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil,
+                        subscriberCount: nil, verificationIconFileId: nil)
+                    updatePeersCustom(transaction: tx, peers: [user], update: { _, updated in updated })
+                }
+                tx.addSparseHistory((Int32(1) ... 260).map { row($0, thread: $0.isMultiple(of: 2) ? 1 : 7) })
+            })
+            try check(box, moved: false)
+            #if JERKGRAM_PERF_AUDIT
+            box.interruptHistoryReadForTesting(.page)
+            try self.firstFoundationValue(box.transaction { tx -> Void in
+                XCTAssertNil(tx.checkedAuthorHistoryPage(from: upper, to: lower, limit: 128, authors: [peer], threadId: 1))
+            })
+            #endif
+            try self.firstFoundationValue(box.transaction { tx -> Void in
+                tx.updateMessage(id(4)) { _ in .update(row(4, thread: 7)) }
+            })
+            try check(box, moved: true)
+        }, reopen: [{ box in
+            try check(box, moved: true)
+        }])
+    }
+
+    @MainActor
     func testReviewedHistoryClearRefusesAnotherPostboxAndChangedRows() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

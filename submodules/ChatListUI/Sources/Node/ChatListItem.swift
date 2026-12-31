@@ -2503,13 +2503,13 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
             if case let .peer(peerData) = item.content, peerData.isSideListAllThreadsItem, item.interaction.isSideListMode, item.interaction.highlightedChatLocation == nil {
                 reallyHighlighted = true
             }
-            if let itemChatLocation = item.content.chatLocation {
-                if itemChatLocation == item.interaction.highlightedChatLocation?.location {
+            if let location = item.interaction.highlightedChatLocation?.location {
+                if item.interaction.isInlineMode, !item.interaction.isSideListMode, case let .forum(peerId) = item.chatListLocation, case let .forum(_, _, threadId, _, _) = item.index {
+                    // Inline topics share the parent's chat location. A split detail identifies one thread.
+                    reallyHighlighted = reallyHighlighted || ChatListSideListHighlightKey.thread(peerId: peerId, threadId: threadId).matchesThread(location)
+                } else if item.content.chatLocation == location || item.sideListHighlightKey?.matchesThread(location) == true {
                     reallyHighlighted = true
                 }
-            }
-            if item.sideListHighlightKey?.matchesThread(item.interaction.highlightedChatLocation?.location) == true {
-                reallyHighlighted = true
             }
             if case let .peer(peerData) = item.content, let customMessageListData = peerData.customMessageListData {
                 if customMessageListData.isInTransparentContainer {

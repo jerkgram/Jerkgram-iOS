@@ -1,8 +1,8 @@
 import Foundation
 import SwiftSignalKit
 
-/// Local choices are scoped to one account and DC environment. Consumers never
-/// read a global projection of whichever account most recently opened Settings.
+/// The live snapshot always belongs to an account. The optional profile
+/// changes its preference source, never its identity or captured data.
 public enum JerkgramOption: String, CaseIterable {
     case localPremium = "jerkgram.LocalPremium.Enabled"
     case icons = "jerkgram.LocalPremium.AppIcons"
@@ -48,6 +48,8 @@ public enum JerkgramOption: String, CaseIterable {
     case deviceMicVideo = "jerkgram.DeviceMic.Video"
     case deviceMicRoundVideo = "jerkgram.DeviceMic.RoundVideo"
 
+    public var usesSharedSettings: Bool { self != .roundVideoPlaceholder }
+
     fileprivate var enabledByDefault: Bool {
         switch self {
         case .protectedEnabled, .protectedGalleryShare, .protectedGallerySave, .protectedGalleryCopy,
@@ -71,9 +73,16 @@ public final class JerkgramOptions {
     public let retention: JerkgramRetentionPreferences
     // Build203 has no editor for this menu action. Honour an older explicit
     // account choice before the app-wide fallback, never across DC environments.
-    public let offersForwardWithoutAuthor: Bool
+    public var offersForwardWithoutAuthor: Bool {
+        let key = "jerkgram.Messages.ForwardWithoutAuthor"
+        return (self.defaults.object(forKey: self.prefix + key) as? Bool)
+            ?? (self.accountId > 0 ? self.defaults.object(forKey: key) as? Bool : nil)
+            ?? true
+    }
     private let defaults: UserDefaults
-    private let prefix: String
+    private var prefix: String { JerkgramSettingsProfile.prefix(accountId: self.accountId, defaults: self.defaults) }
+    private var optionsObservation: JerkgramSettingsProfile.Observation?
+    private var retentionObservation: JerkgramSettingsProfile.Observation?
     private struct Snapshot {
         let options: Set<JerkgramOption>
         let translationGeneration: UUID
@@ -98,35 +107,62 @@ public final class JerkgramOptions {
         }
     }
 
-    private static func publishHotSettings(_ enabled: Set<JerkgramOption>, defaults: UserDefaults) {
-        guard defaults === UserDefaults.standard else { return }
-        for option in JerkgramOption.allCases where self.publishesToHotSettings(option) {
-            defaults.set(enabled.contains(option), forKey: option.rawValue)
+    // Account construction can run in parallel, including for inactive
+    // accounts. Only the foreground context owns the compatibility mirror.
+    private static weak var hotOwner: JerkgramOptions?
+
+    public static func activateHotSettings(_ options: JerkgramOptions?) {
+        precondition(Thread.isMainThread)
+        self.hotOwner = options
+        guard let options else { return }
+        options.refresh()
+        options.publishHotSettings(options.current)
+    }
+
+    private func publishHotSettings(_ enabled: Set<JerkgramOption>, previous: Set<JerkgramOption>? = nil) {
+        guard self === Self.hotOwner, self.defaults === UserDefaults.standard else { return }
+        var changed = false
+        for option in JerkgramOption.allCases where Self.publishesToHotSettings(option) {
+            let value = enabled.contains(option)
+            guard previous?.contains(option) != value else { continue }
+            self.defaults.set(value, forKey: option.rawValue)
+            changed = true
         }
-        JerkgramHotSettings.invalidate()
+        if changed { JerkgramHotSettings.invalidate() }
     }
 
     init(accountId: Int64, defaults: UserDefaults = .standard, invalidateTranslations: @escaping (UUID) -> Void = { _ in }) {
         self.invalidateTranslations = invalidateTranslations
-        let prefix = "jerkgram.account.\(accountId).setting."
+        let prefix = JerkgramSettingsProfile.prefix(accountId: accountId, defaults: defaults)
         self.accountId = accountId
-        self.prefix = prefix
-        let forwardKey = "jerkgram.Messages.ForwardWithoutAuthor"
-        self.offersForwardWithoutAuthor = (defaults.object(forKey: prefix + forwardKey) as? Bool)
-            ?? (accountId > 0 ? defaults.object(forKey: forwardKey) as? Bool : nil)
-            ?? true
         self.defaults = defaults
         self.retention = JerkgramRetentionPreferences(accountId: accountId, defaults: defaults)
         self.boost = Atomic(value: JerkgramDownloadBoostMode(rawValue: defaults.string(forKey: prefix + "jerkgram.DownloadBoost.Mode") ?? "") ?? .off)
-        let enabled = Self.readEnabled(defaults, prefix: prefix)
+        let enabled = Self.readEnabled(defaults, prefix: prefix, accountId: accountId)
         self.snapshot = Atomic(value: Snapshot(options: enabled, translationGeneration: UUID(), tagsGeneration: 0, mediaGeneration: 0))
         self.values = ValuePromise(enabled, ignoreRepeated: true)
-        Self.publishHotSettings(enabled, defaults: defaults)
+        if accountId > 0 {
+            self.optionsObservation = JerkgramSettingsProfile.observe(.options, defaults: defaults) { [weak self] in
+                self?.refresh()
+            }
+            self.retentionObservation = JerkgramSettingsProfile.observe(.retention, defaults: defaults) { [weak self] in
+                self?.retention.refresh()
+            }
+            // Account construction can race a main-thread edit between the
+            // first read and registration, even within the same generation.
+            if !Thread.isMainThread || self.prefix != prefix {
+                DispatchQueue.main.async { [weak self] in
+                    self?.refresh()
+                    self?.retention.refresh()
+                }
+            }
+        }
     }
 
-    private static func readEnabled(_ defaults: UserDefaults, prefix: String) -> Set<JerkgramOption> {
+    private static func readEnabled(_ defaults: UserDefaults, prefix: String, accountId: Int64) -> Set<JerkgramOption> {
         return Set(JerkgramOption.allCases.filter { option in
-            guard let stored = defaults.object(forKey: prefix + option.rawValue) else {
+            let source = option.usesSharedSettings ? prefix : "jerkgram.account.\(accountId).setting."
+            guard let stored = defaults.object(forKey: source + option.rawValue) else {
                 return option.enabledByDefault
             }
             guard let value = stored as? NSNumber,
@@ -139,10 +175,11 @@ public final class JerkgramOptions {
 
     public func refresh() {
         precondition(Thread.isMainThread)
-        let enabled = Self.readEnabled(self.defaults, prefix: self.prefix)
-        let raw = self.defaults.string(forKey: self.prefix + "jerkgram.DownloadBoost.Mode")
+        let prefix = self.prefix
+        let enabled = Self.readEnabled(self.defaults, prefix: prefix, accountId: self.accountId)
+        let raw = self.defaults.string(forKey: prefix + "jerkgram.DownloadBoost.Mode")
         _ = self.boost.swap(raw.flatMap(JerkgramDownloadBoostMode.init(rawValue:)) ?? .off)
-        self.publish(enabled)
+        if enabled != self.current { self.publish(enabled) }
     }
 
     public func localFeature(_ option: JerkgramOption) -> Bool {
@@ -155,12 +192,16 @@ public final class JerkgramOptions {
     public func setDownloadMode(_ mode: JerkgramDownloadBoostMode) {
         precondition(Thread.isMainThread)
         guard self.current.contains(.localPremium), mode != self.downloadMode else { return }
-        let key = self.prefix + "jerkgram.DownloadBoost.Mode"
+        let prefix = self.prefix
+        let key = prefix + "jerkgram.DownloadBoost.Mode"
         if let stored = self.defaults.object(forKey: key) {
             guard let raw = stored as? String, JerkgramDownloadBoostMode(rawValue: raw) == self.downloadMode else { return }
         }
         self.defaults.set(mode.rawValue, forKey: key)
-        if self.defaults.string(forKey: key) == mode.rawValue { _ = self.boost.swap(mode) }
+        if self.prefix == prefix, self.defaults.string(forKey: key) == mode.rawValue {
+            _ = self.boost.swap(mode)
+            JerkgramSettingsProfile.didChange(defaults: self.defaults, group: .options)
+        }
     }
 
     public var hidesSponsoredMessages: Bool {
@@ -195,6 +236,7 @@ public final class JerkgramOptions {
         _ = self.snapshot.swap(Snapshot(options: enabled, translationGeneration: changed ? UUID() : previous.translationGeneration,
             tagsGeneration: tagsChanged ? previous.tagsGeneration &+ 1 : previous.tagsGeneration,
             mediaGeneration: mediaChanged ? previous.mediaGeneration &+ 1 : previous.mediaGeneration))
+        self.publishHotSettings(enabled, previous: previous.options)
         if tagsChanged {
             NotificationCenter.default.post(name: Self.savedTagsChanged, object: self)
         }
@@ -228,14 +270,15 @@ public final class JerkgramOptions {
         precondition(Thread.isMainThread)
         var newValue = self.current
         guard newValue.contains(option) != enabled else { return }
-        let key = self.prefix + option.rawValue
+        let prefix = self.prefix
+        let key = (option.usesSharedSettings ? prefix : "jerkgram.account.\(self.accountId).setting.") + option.rawValue
         if let stored = self.defaults.object(forKey: key) {
             guard let number = stored as? NSNumber,
                   String(cString: number.objCType) == String(cString: NSNumber(value: true).objCType),
                   number.boolValue == newValue.contains(option) else { return }
         }
         self.defaults.set(enabled, forKey: key)
-        guard let actual = self.defaults.object(forKey: key) as? NSNumber,
+        guard self.prefix == prefix, let actual = self.defaults.object(forKey: key) as? NSNumber,
               String(cString: actual.objCType) == String(cString: NSNumber(value: true).objCType),
               actual.boolValue == enabled else { return }
         if enabled {
@@ -243,10 +286,9 @@ public final class JerkgramOptions {
         } else {
             newValue.remove(option)
         }
-        if Self.publishesToHotSettings(option), self.defaults === UserDefaults.standard {
-            self.defaults.set(enabled, forKey: option.rawValue)
-            JerkgramHotSettings.invalidate()
-        }
         self.publish(newValue)
+        if option.usesSharedSettings {
+            JerkgramSettingsProfile.didChange(defaults: self.defaults, group: .options)
+        }
     }
 }

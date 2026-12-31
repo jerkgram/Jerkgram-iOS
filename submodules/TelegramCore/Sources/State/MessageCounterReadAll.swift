@@ -160,6 +160,201 @@ func forgetMessageCountersMovedAfterClears(transaction: Transaction) {
     }
 }
 
+/// Owned by one refresh. Both snapshots and reads between them are confined
+/// to the Postbox queue. A counter or ACK alone cannot tell which events
+/// in a mixed response the user actually saw.
+final class ReactionRefreshSnapshot: MessageReactionReadObserver {
+    typealias Event = ReactionsMessageAttribute.RecentPeer
+    let mark: Int64
+    let inspectedRows: Bool
+    let reactionMessageIds: Set<MessageId>
+    private(set) var recent: [MessageId: [Event]] = [:]
+    private var pendingViews = Set<MessageId>()
+    private let readThrough: [Int64?: Int32]
+    private(set) var observed: [MessageId: Set<Event>] = [:]
+    private(set) var deferred = Set<MessageId>()
+
+    init(transaction: Transaction, peerId: PeerId, messageIds: [MessageId]) {
+        self.mark = transaction.messageCounterChangeMark()
+        self.reactionMessageIds = Set(messageIds)
+        let chat = MessageCounterKey(peerId: peerId, threadId: nil, kind: .reaction)
+        let hasViews = (transaction.getPendingMessageActionsSummary(peerId: peerId, type: .readReactionOrPollVote, namespace: Namespaces.Message.Cloud) ?? 0) > 0
+        // A pending operation may have been acknowledged by the time the
+        // answer arrives. Keep its exact scope, including the upper bound.
+        var limits: [Int64?: Int32] = [:]
+        transaction.operationLogEnumerateEntries(peerId: peerId, tag: OperationLogTags.SynchronizeMarkAllUnseenReactions, { entry in
+            if let read = entry.contents as? SynchronizeMarkAllUnseenReactionsOperation {
+                limits[read.threadId] = max(limits[read.threadId] ?? Int32.min, read.maxId)
+            }
+            return true
+        })
+        self.readThrough = limits
+        let stats = transaction.getMessageCounterStats(chat)
+        self.inspectedRows = hasViews || !limits.isEmpty || stats?.confirmed != true || stats?.count != 0
+        transaction.observeReactionReads(self)
+        guard self.inspectedRows else { return }
+        for id in self.reactionMessageIds where id.peerId == peerId && id.namespace == Namespaces.Message.Cloud {
+            let view = hasViews ? transaction.getPendingMessageAction(type: .readReactionOrPollVote, id: id) : nil
+            let overlap = limits.isEmpty ? nil : transaction.overlappingReactionView(id: id)
+            if let action = (view ?? overlap) as? ReadReactionAction {
+                self.pendingViews.insert(id)
+                if action.exceededLimit {
+                    self.deferred.insert(id)
+                    continue
+                }
+                if !action.readEvents.isEmpty { self.observed[id] = Set(action.readEvents) }
+            }
+            guard let attributes = transaction.storedMessageAttributes(id) else { continue }
+            for case let reactions as ReactionsMessageAttribute in attributes where !reactions.isTags && !reactions.recentPeers.isEmpty {
+                self.recent[id] = reactions.recentPeers
+                break
+            }
+        }
+    }
+
+    func hadPendingReadAll(_ id: MessageId, threadId: Int64?) -> Bool {
+        // A pending view has its own evidence. Its row can contain a
+        // newer event kept temporarily seen *after* a chat-wide read.
+        if self.pendingViews.contains(id) { return false }
+        return id.id <= (self.readThrough[nil] ?? Int32.min)
+            || id.id <= (self.readThrough[threadId] ?? Int32.min)
+    }
+
+    func didReadReactions(id: MessageId, attribute: MessageAttribute) {
+        guard !self.deferred.contains(id),
+              let reactions = attribute as? ReactionsMessageAttribute, !reactions.isTags else { return }
+        for event in reactions.recentPeers where event.isUnseen && (event.timestamp ?? 0) > 0 {
+            if self.observed[id, default: []].insert(event).inserted, (self.observed[id]?.count ?? 0) > ReadReactionAction.eventLimit {
+                // An unusually long request on a busy row must not retain
+                // unbounded history. Only defer this row until the next RPC.
+                self.observed[id] = nil
+                self.deferred.insert(id)
+                return
+            }
+        }
+    }
+}
+
+private func enumerateCoveringReactionReads(transaction: Transaction, id: MessageId, threadId: @autoclosure () -> Int64?, visit: (Int32) -> Bool) {
+    var topic: Int64??
+    transaction.operationLogEnumerateEntries(peerId: id.peerId, tag: OperationLogTags.SynchronizeMarkAllUnseenReactions, { entry in
+        guard let read = entry.contents as? SynchronizeMarkAllUnseenReactionsOperation, id.id <= read.maxId else { return true }
+        if let scope = read.threadId {
+            if topic == nil { topic = .some(threadId()) }
+            guard topic == .some(scope) else { return true }
+        }
+        return visit(entry.tagLocalIndex)
+    })
+}
+
+private func queuedReactionReadCovers(transaction: Transaction, id: MessageId, threadId: @autoclosure () -> Int64?) -> Bool {
+    var pending = false
+    enumerateCoveringReactionReads(transaction: transaction, id: id, threadId: threadId()) { _ in
+        pending = true
+        return false
+    }
+    return pending
+}
+
+/// During a pending single view the storage layer temporarily marks all
+/// incoming siblings seen. If the single ACK arrives first, a queued read-all
+/// must not take these bits as evidence that the user read every sibling.
+func finishReactionView(transaction: Transaction, id: MessageId) {
+    var indices: [Int32] = []
+    enumerateCoveringReactionReads(transaction: transaction, id: id, threadId: transaction.getMessage(id)?.threadId) { index in
+        indices.append(index)
+        return true
+    }
+    if !indices.isEmpty, let action = transaction.getPendingMessageAction(type: .readReactionOrPollVote, id: id) as? ReadReactionAction {
+        transaction.keepReactionView(id: id, action: action, tag: OperationLogTags.SynchronizeMarkAllUnseenReactions, indices: indices)
+    }
+    transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: nil)
+}
+
+/// Both interactive hooks can process the same input batch. The second
+/// sees an already-read row. It and a poll-only read must not replace the
+/// actual events captured by the first hook or restart a duplicate action.
+func enqueueReactionRead(transaction: Transaction, id: MessageId, reading attribute: ReactionsMessageAttribute?) {
+    let pending = transaction.getPendingMessageAction(type: .readReactionOrPollVote, id: id) as? ReadReactionAction
+    if let pending, pending.exceededLimit || attribute?.hasUnseen != true { return }
+    // When read-all came first, keep the already-seen events from that
+    // scope too. Once this view is queued the row is no longer evidence.
+    let evidence = pending ?? (transaction.overlappingReactionView(id: id) as? ReadReactionAction)
+    let afterReadAll = evidence == nil && attribute?.recentPeers.contains(where: { !$0.isUnseen }) == true
+        && queuedReactionReadCovers(transaction: transaction, id: id, threadId: transaction.getMessage(id)?.threadId)
+    let action = ReadReactionAction(reading: attribute, merging: evidence, afterReadAll: afterReadAll)
+    if let pending, action.isEqual(to: pending) { return }
+    transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: action)
+}
+
+/// A refresh may have left before a read, or arrive while a read-all is
+/// queued. Keep only the reads of those exact events. A fresh reaction on
+/// the same message must still move the counter, even in the same response.
+func reactionsAfterLocalRead(transaction: Transaction, id: MessageId, threadId: Int64?, previous: ReactionsMessageAttribute, updated: ReactionsMessageAttribute, refresh: ReactionRefreshSnapshot? = nil) -> ReactionsMessageAttribute {
+    guard !previous.isTags, !updated.isTags else { return updated }
+    let original = refresh?.recent[id]
+    let observed = refresh?.observed[id]
+    guard !previous.recentPeers.isEmpty || original != nil || observed != nil else { return updated }
+    let hasUnread = updated.hasUnseen
+    guard hasUnread || (refresh != nil && previous.hasUnseen) else { return updated }
+    let raced: Bool
+    if previous.hasUnseen, let refresh, !refresh.inspectedRows, transaction.messageCounterChangeMark() != refresh.mark {
+        let chat = MessageCounterKey(peerId: id.peerId, threadId: nil, kind: .reaction)
+        let topic = MessageCounterKey(peerId: id.peerId, threadId: threadId, kind: .reaction)
+        let key = threadId != nil && transaction.getMessageCounterStats(topic) != nil ? topic : chat
+        raced = transaction.messageCounterChanged(key, since: refresh.mark)
+    } else {
+        raced = false
+    }
+    // The counter spans several messages. An ACK for a neighbour must
+    // not block a real removal here. Conversely a push can replace an
+    // unread event without changing the count. Protect only new events
+    // in this row, including a tie or a stale empty refresh.
+    var before: Set<ReactionsMessageAttribute.RecentPeer>?
+    if (raced || refresh?.inspectedRows == true) && previous.hasUnseen && previous.recentPeers != original {
+        before = Set(original ?? [])
+        let incoming = Set(updated.recentPeers)
+        let latest = incoming.lazy.filter(\.isUnseen).compactMap(\.timestamp).max() ?? 0
+        for event in previous.recentPeers where event.isUnseen && before?.contains(event) != true && !incoming.contains(event) {
+            if let date = event.timestamp, date > 0 && date >= latest { return previous }
+        }
+    }
+    guard hasUnread else { return updated }
+    let existing = Set(previous.recentPeers)
+    var recent = updated.recentPeers
+    var changed = false
+    var superseded = false
+    var pending: Bool?
+    for i in recent.indices where recent[i].isUnseen {
+        guard let date = recent[i].timestamp, date > 0, !existing.contains(recent[i]) else { continue }
+        var read = recent[i]
+        read.isUnseen = false
+        let absent = !existing.contains(read)
+        if let refresh {
+            if before == nil, let original { before = Set(original) }
+            // A push while a single read is pending temporarily clears
+            // *all* unseen flags. Never infer a read of a new sibling from it.
+            guard observed?.contains(recent[i]) == true || before?.contains(recent[i]) == true
+                || (before?.contains(read) == true && refresh.hadPendingReadAll(id, threadId: threadId)) else { continue }
+        } else {
+            guard !absent else { continue }
+            if pending == nil { pending = queuedReactionReadCovers(transaction: transaction, id: id, threadId: threadId) }
+            guard pending == true else { continue }
+            if let view = transaction.overlappingReactionView(id: id) as? ReadReactionAction,
+               !view.readEvents.contains(recent[i]) { continue }
+        }
+        if absent { superseded = true }
+        recent[i] = read
+        changed = true
+    }
+    guard changed else { return updated }
+    // A pure echo must not replace the live deletion or replacement. A
+    // mixed response can still deliver a genuinely new event in this RPC.
+    if superseded && !recent.contains(where: \.isUnseen) { return previous }
+    return ReactionsMessageAttribute(canViewList: updated.canViewList, isTags: updated.isTags,
+        reactions: updated.reactions, recentPeers: recent, topPeers: updated.topPeers)
+}
+
 /// "Mark all mentions read" in a chat (`threadId` nil) or a topic: its stored mentions consumed, its counter key zeroed,
 /// and the server's read queued when the key had any to read (`messageCounterReadAllIsSent`). Returns the consumed ids.
 func markAllMentionsSeenInteractively(transaction: Transaction, peerId: PeerId, threadId: Int64?) -> Set<MessageId> {
@@ -200,6 +395,7 @@ func markAllReactionsAndPollVotesSeenInteractively(transaction: Transaction, pee
     let pollVoteIds = messageCounterReadAllStoredIds(transaction: transaction, peerId: peerId, threadId: threadId, kind: .pollVote)
 
     let ids = reactionIds.union(pollVoteIds)
+    var overlapping: [(id: MessageId, threadId: Int64?, view: ReadReactionAction)] = []
 
     for id in ids {
         transaction.updateMessage(id, update: { currentMessage in
@@ -207,6 +403,12 @@ func markAllReactionsAndPollVotesSeenInteractively(transaction: Transaction, pee
             var attributes = currentMessage.attributes
             for i in 0 ..< attributes.count {
                 if let attribute = attributes[i] as? ReactionsMessageAttribute {
+                    transaction.noteReactionRead(id: id, attribute: attribute)
+                    // A second read-all can be for the chat or for its topic.
+                    // Extend only the events this read actually cleared.
+                    if attribute.hasUnseen, let prior = transaction.overlappingReactionView(id: id) as? ReadReactionAction {
+                        overlapping.append((id, currentMessage.threadId, ReadReactionAction(reading: attribute, merging: prior)))
+                    }
                     attributes[i] = attribute.withAllSeen()
                     break
                 }
@@ -226,6 +428,25 @@ func markAllReactionsAndPollVotesSeenInteractively(transaction: Transaction, pee
     let maxId = messageCounterReadAllMaxId(transaction: transaction, peerId: peerId)
     if sendsReactionsRead {
         addSynchronizeMarkAllUnseenReactionsOperation(transaction: transaction, peerId: peerId, maxId: maxId, threadId: threadId, counterVersion: reactionVersion)
+    }
+    if !overlapping.isEmpty {
+        // Enqueueing may have replaced one of the log entries. Bind the
+        // views to both surviving scopes in a single pass over the log.
+        let tag = OperationLogTags.SynchronizeMarkAllUnseenReactions
+        var indices: [MessageId: [Int32]] = [:]
+        transaction.operationLogEnumerateEntries(peerId: peerId, tag: tag, { entry in
+            if let read = entry.contents as? SynchronizeMarkAllUnseenReactionsOperation {
+                for row in overlapping where row.id.id <= read.maxId && (read.threadId == nil || read.threadId == row.threadId) {
+                    indices[row.id, default: []].append(entry.tagLocalIndex)
+                }
+            }
+            return true
+        })
+        for row in overlapping {
+            if let entries = indices[row.id] {
+                transaction.keepReactionView(id: row.id, action: row.view, tag: tag, indices: entries)
+            }
+        }
     }
     if sendsPollVotesRead {
         addSynchronizeMarkAllUnseenPollVotesOperation(transaction: transaction, peerId: peerId, maxId: maxId, threadId: threadId, counterVersion: pollVoteVersion)

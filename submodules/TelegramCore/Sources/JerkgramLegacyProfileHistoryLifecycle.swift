@@ -13,6 +13,16 @@ public struct JerkgramLegacyProfileHistoryToken: Equatable {
     public var defaultsPrefix: String {
         return self.testingEnvironment ? "jerkgram.testing." : "jerkgram."
     }
+
+    // The transfer journal and the profile store recover independently. A
+    // missing database is not proof of an outstanding profile deletion.
+    public var canDismissProfileClearNotice: Bool {
+        do {
+            return try JerkgramProfileClearReceipt.read(self)?.pending != true
+        } catch {
+            return false
+        }
+    }
 }
 
 /// Both Build203 stores use the logical account's receipt, independent

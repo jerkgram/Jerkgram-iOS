@@ -165,7 +165,7 @@ public final class AuthorizationSequencePhoneEntryController: ViewController, MF
             let item = UIBarButtonItem(image: icon, style: .plain, target: self, action: #selector(self.ghostPressed))
             item.accessibilityIdentifier = "Auth.PhoneEntry.GhostModeButton"
             item.accessibilityLabel = selection.map { strings.authGhostModeLabel(enabled: $0) } ?? strings.ghostMode
-            item.accessibilityHint = strings.authGhostModeHint
+            item.accessibilityHint = selection == nil ? nil : strings.authGhostModeHint
             item.requiresOwnSection = true
             item.staysInRow = true
             self.ghostItem = item

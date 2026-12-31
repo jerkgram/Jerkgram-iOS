@@ -23,7 +23,7 @@ public final class TideHeader {
     private weak var screen: PlayerScreen? {
         didSet {
             if (oldValue == nil) != (screen == nil) {
-                NotificationCenter.default.post(name: Self.coverageChanged, object: session.context)
+                NotificationCenter.default.post(name: Self.coverageChanged, object: session.presenter)
             }
         }
     }
@@ -37,7 +37,7 @@ public final class TideHeader {
         let owner = ObjectIdentifier(context)
         let refresh: @MainActor @Sendable () -> Void = { [weak context] in
             guard let context else { return }
-            update(peers.allObjects.contains { $0.session.context === context && $0.screen != nil })
+            update(peers.allObjects.contains { $0.session.presenter === context && $0.screen != nil })
         }
         let token = NotificationCenter.default.addObserver(forName: coverageChanged, object: nil, queue: nil) { note in
             guard let subject = note.object as AnyObject?, ObjectIdentifier(subject) == owner else { return }
@@ -51,8 +51,11 @@ public final class TideHeader {
     private var attached = false
     private var direct: (() -> Void)?
 
-    public init(context: AccountContext) {
-        session = Self.peers.allObjects.first(where: { $0.session.context === context })?.session ?? TelegramSession(context: context)
+    public init(context: AccountContext, presenter: AccountContext? = nil) {
+        let presenter = presenter ?? context
+        session = Self.peers.allObjects.first(where: {
+            $0.session.context === context && $0.session.presenter === presenter
+        })?.session ?? TelegramSession(context: context, presenter: presenter)
         Self.peers.add(self)
         session.changed = { [weak session] in
             guard let session else { return }

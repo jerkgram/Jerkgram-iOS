@@ -98,11 +98,11 @@ struct PersonalSettingsArchive: Codable, Equatable {
         return "jerkgram.account.\(account).setting." + key
     }
 
-    static func capture(_ id: Int64, record: Int64? = nil, defaults: UserDefaults = .standard) -> Self {
+    private static func scalars(_ id: Int64, defaults: UserDefaults) -> Self {
         let prefix = "jerkgram.account.\(id).setting."
         var unreadable = false
         var switches: [String: Bool] = [:]
-        for key in Self.switches {
+        for key in Self.switches where key != JerkgramLocalGramBalance.enabledKey && key != JerkgramLocalStarsBalance.enabledKey {
             switch StoredValue.read(defaults, key: prefix + key) {
             case let .flag(value): switches[key] = value
             case .absent: break
@@ -110,7 +110,7 @@ struct PersonalSettingsArchive: Codable, Equatable {
             }
         }
         var values: [String: String] = [:]
-        for key in Self.texts {
+        for key in Self.texts where key != JerkgramLocalGramBalance.amountKey && key != JerkgramLocalStarsBalance.amountKey {
             guard let stored = defaults.object(forKey: prefix + key) else { continue }
             guard let value = stored as? String, Self.valid(value, key: key) else {
                 unreadable = true
@@ -118,6 +118,19 @@ struct PersonalSettingsArchive: Codable, Equatable {
             }
             values[key] = value
         }
+        // Never seed a profile or export a mixture of two editor revisions.
+        func balance(_ pair: (enabled: Bool?, amount: String?)?, _ enabledKey: String, _ amountKey: String) {
+            guard let pair, pair.amount.map({ Self.valid($0, key: amountKey) }) ?? true else {
+                unreadable = true
+                return
+            }
+            switches[enabledKey] = pair.enabled
+            values[amountKey] = pair.amount
+        }
+        balance(JerkgramLocalGramBalance.personalValues(accountPeerId: id, defaults: defaults),
+                JerkgramLocalGramBalance.enabledKey, JerkgramLocalGramBalance.amountKey)
+        balance(JerkgramLocalStarsBalance.personalValues(accountPeerId: id, defaults: defaults),
+                JerkgramLocalStarsBalance.enabledKey, JerkgramLocalStarsBalance.amountKey)
         var integers: [String: Int64] = [:]
         for key in Self.integers {
             switch StoredValue.read(defaults, key: prefix + key) {
@@ -128,6 +141,37 @@ struct PersonalSettingsArchive: Codable, Equatable {
         }
         var snapshot = Self(accountPeerId: id, toggles: switches, stringValues: values, integerValues: integers)
         snapshot.unreadableSettings = unreadable
+        return snapshot
+    }
+
+    // The portable scalar allow-list is also the boundary for a new shared
+    // profile. Do not copy a defaults domain, imported receipts or exceptions.
+    static func sharedSeed(accountId: Int64, record: Int64, winter: String, defaults: UserDefaults = .standard,
+                           reusing preferences: JerkgramRetentionPreferences? = nil,
+                           appearance: JerkgramSettingsProfile.Appearance = .init(emoji: false, colors: false)) -> [String: Any]? {
+        guard accountId > 0 else { return nil }
+        let personal = self.scalars(accountId, defaults: defaults)
+        let tabs = defaults.object(forKey: JerkgramTabs.key(record)) ?? [String]()
+        guard !personal.unreadableSettings, let keys = tabs as? [String], let options = JerkgramTabs(portable: keys),
+              let retention = JerkgramRetentionPreferences.sharedSeed(accountId: accountId, defaults: defaults, reusing: preferences) else { return nil }
+        var result: [String: Any] = ["retention": retention, "tabs": options.keys.sorted(), "winter.owner": winter]
+        result[JerkgramSettingsProfile.Appearance.key] = appearance.stored
+        for (key, value) in personal.toggles where JerkgramOption(rawValue: key)?.usesSharedSettings != false {
+            result["setting." + key] = value
+        }
+        for (key, value) in personal.stringValues { result["setting." + key] = value }
+        let forward = "jerkgram.Messages.ForwardWithoutAuthor"
+        switch StoredValue.read(defaults, key: storageKey(forward, account: accountId)) {
+        case let .flag(value): result["setting." + forward] = value
+        case .absent: break
+        default: return nil
+        }
+        return result
+    }
+
+    static func capture(_ id: Int64, record: Int64? = nil, defaults: UserDefaults = .standard) -> Self {
+        var snapshot = self.scalars(id, defaults: defaults)
+        let prefix = "jerkgram.account.\(id).setting."
         if let stored = defaults.object(forKey: prefix + JerkgramGhostExceptionsSnapshot.key) {
             snapshot.ghostExceptions = JerkgramGhostExceptionsSnapshot(stored: stored)
             if snapshot.ghostExceptions == nil { snapshot.unreadableSettings = true }

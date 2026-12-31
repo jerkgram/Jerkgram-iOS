@@ -1,5 +1,8 @@
 import Foundation
 import SwiftSignalKit
+#if canImport(TelegramCore)
+import TelegramCore
+#endif
 
 /// Main-thread account preference. Only the editor or an enabled style reads the child keys.
 /// A nil style restores the native presentation without resetting the children.
@@ -40,7 +43,9 @@ public final class JerkgramGlassPreference {
     }
 
     private let defaults: UserDefaults
-    private let prefix: String
+    private let accountPeerId: Int64
+    private var observation: JerkgramSettingsProfile.Observation?
+    private var prefix: String { JerkgramSettingsProfile.prefix(accountId: self.accountPeerId, defaults: self.defaults) + "jerkgram." }
     private let published: ValuePromise<Selection>
     private var model: Selection
     private var hasLoadedOptions = false
@@ -48,12 +53,13 @@ public final class JerkgramGlassPreference {
     public var settingsEnabled: Bool { self.model.enabled && self.model.settings }
 
     public init(accountPeerId: Int64, defaults: UserDefaults = .standard) {
-        let prefix = "jerkgram.account.\(accountPeerId).setting.jerkgram."
+        let prefix = JerkgramSettingsProfile.prefix(accountId: accountPeerId, defaults: defaults) + "jerkgram."
         self.defaults = defaults
-        self.prefix = prefix
+        self.accountPeerId = accountPeerId
         let value = Self.read(defaults, prefix: prefix, editing: false)
         self.model = value
         self.published = ValuePromise<Selection>(value, ignoreRepeated: true)
+        self.observation = JerkgramSettingsProfile.observe(.appearance, defaults: defaults) { [weak self] in self?.refresh() }
     }
 
     private static func read(_ defaults: UserDefaults, prefix: String, editing: Bool) -> Selection {
@@ -107,6 +113,7 @@ public final class JerkgramGlassPreference {
         let key = self.prefix + "Glass.Enabled"
         if self.defaults.object(forKey: key) as? Bool != value {
             self.defaults.set(value, forKey: key)
+            JerkgramSettingsProfile.didChange(defaults: self.defaults, group: .appearance)
         }
         self.refresh()
     }
@@ -117,6 +124,7 @@ public final class JerkgramGlassPreference {
         let key = self.prefix + option.key
         if self.defaults.object(forKey: key) as? Bool != enabled {
             self.defaults.set(enabled, forKey: key)
+            JerkgramSettingsProfile.didChange(defaults: self.defaults, group: .appearance)
         }
         self.refresh()
     }

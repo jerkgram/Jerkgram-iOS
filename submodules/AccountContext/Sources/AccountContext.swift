@@ -204,7 +204,7 @@ public struct ChatAvailableMessageActions {
 }
 
 public extension ChatAvailableMessageActions {
-    func canForwardFromProfile(_ message: EngineRawMessage, screenProtected: Bool, options: JerkgramOptions? = nil) -> Bool {
+    func canForwardFromProfile(_ message: EngineRawMessage, screenProtected: Bool, options: JerkgramOptions) -> Bool {
         let protectedOverride = JerkgramProtectedContentPolicy.allows(.chatForward, for: message, options: options)
         guard self.options.contains(.forward),
               message.id.peerId.namespace != Namespaces.Peer.SecretChat, !message.containsSecretMedia,

@@ -38,17 +38,61 @@ import ContextControllerImpl
 import AlertComponent
 import ComponentFlow
 
-private var installedSharedLogger = false
+private enum ShareAuthorizationError {
+    case unauthorized
+    case unavailable
+}
 
-private func setupSharedLogger(rootPath: String, path: String) {
-    if !installedSharedLogger {
-        installedSharedLogger = true
-        Logger.setSharedLogger(Logger(rootPath: rootPath, basePath: path))
+// Match the widget's eight-second read budget. A timeout and a late first
+// result must be serialized. No timer runs over passcode input or sending.
+private func shareStartupResult<Value>(_ source: Signal<Value, NoError>, wait: Double = 8.0) -> Signal<Value, ShareAuthorizationError> {
+    return source
+    |> castError(ShareAuthorizationError.self)
+    |> then(.fail(.unauthorized))
+    |> deliverOnMainQueue
+    |> timeout(wait, queue: .mainQueue(), alternate: .fail(.unavailable))
+    |> take(1)
+}
+
+// Opening the temporary manager can wait on another process's file lock.
+// Cancellation stops delivery, but the worker still owns its slot until the
+// synchronous open returns. Repeated requests cannot queue behind a stuck open.
+private let shareManagerQueue = Queue(name: "ShareExtension.OpenAccountManager")
+private let openingShareManager = Atomic(value: false)
+
+private func openShareManager<Value>(_ open: @escaping () -> Value?) -> Signal<Value, NoError> {
+    return Signal { subscriber in
+        guard !openingShareManager.swap(true) else {
+            subscriber.putCompletion()
+            return EmptyDisposable
+        }
+        shareManagerQueue.async {
+            let result = open()
+            let _ = openingShareManager.swap(false)
+            if let result {
+                subscriber.putNext(result)
+            }
+            subscriber.putCompletion()
+        }
+        return EmptyDisposable
     }
 }
 
-private enum ShareAuthorizationError {
-    case unauthorized
+// A warm extension has one account context, logger and TempBox. Replacing
+// TempBox on every invocation would clean up an earlier request's files.
+private var shareStorage: (rootPath: String, isCurrent: () -> Bool)?
+
+private func prepareShareStorage(rootPath: String, isCurrent: @escaping () -> Bool) -> Bool {
+    guard isCurrent() else { return false }
+    if let storage = shareStorage {
+        return storage.rootPath == rootPath && storage.isCurrent()
+    }
+    shareStorage = (rootPath, isCurrent)
+    EngineTempBox.initializeShared(basePath: rootPath, processType: "share", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
+    let logsPath = rootPath + "/logs/share-logs"
+    try? FileManager.default.createDirectory(atPath: logsPath, withIntermediateDirectories: true)
+    Logger.setSharedLogger(Logger(rootPath: rootPath, basePath: logsPath))
+    return true
 }
 
 private final class ShareControllerExtensionEnvironment: ShareControllerEnvironment {
@@ -103,9 +147,10 @@ public struct ShareRootControllerInitializationData {
     public let appVersion: String
     public let bundleData: Data?
     public let useBetaFeatures: Bool
+    public let isStorageCurrent: () -> Bool
     public let makeTempContext: (AccountManager<TelegramAccountManagerTypes>, AppLockContext, TelegramApplicationBindings, InitialPresentationDataAndSettings, NetworkInitializationArguments) -> Signal<AccountContext, NoError>
     
-    public init(appBundleId: String, appBuildType: TelegramAppBuildType, appGroupPath: String, apiId: Int32, apiHash: String, languagesCategory: String, encryptionParameters: (Data, Data), appVersion: String, bundleData: Data?, useBetaFeatures: Bool, makeTempContext: @escaping (AccountManager<TelegramAccountManagerTypes>, AppLockContext, TelegramApplicationBindings, InitialPresentationDataAndSettings, NetworkInitializationArguments) -> Signal<AccountContext, NoError>) {
+    public init(appBundleId: String, appBuildType: TelegramAppBuildType, appGroupPath: String, apiId: Int32, apiHash: String, languagesCategory: String, encryptionParameters: (Data, Data), appVersion: String, bundleData: Data?, useBetaFeatures: Bool, isStorageCurrent: @escaping () -> Bool, makeTempContext: @escaping (AccountManager<TelegramAccountManagerTypes>, AppLockContext, TelegramApplicationBindings, InitialPresentationDataAndSettings, NetworkInitializationArguments) -> Signal<AccountContext, NoError>) {
         self.appBundleId = appBundleId
         self.appBuildType = appBuildType
         self.appGroupPath = appGroupPath
@@ -116,6 +161,7 @@ public struct ShareRootControllerInitializationData {
         self.appVersion = appVersion
         self.bundleData = bundleData
         self.useBetaFeatures = useBetaFeatures
+        self.isStorageCurrent = isStorageCurrent
         self.makeTempContext = makeTempContext
     }
 }
@@ -182,6 +228,7 @@ public class ShareRootControllerImpl {
     private var currentPasscodeController: ViewController?
     private var isDismissed = false
     
+    private let bootstrapDisposable = MetaDisposable()
     private let disposable = MetaDisposable()
     private let passcodeDisposable = MetaDisposable()
     private var observer1: AnyObject?
@@ -220,6 +267,7 @@ public class ShareRootControllerImpl {
     }
     
     deinit {
+        self.bootstrapDisposable.dispose()
         self.disposable.dispose()
         self.passcodeDisposable.dispose()
         if let observer = self.observer1 {
@@ -239,14 +287,30 @@ public class ShareRootControllerImpl {
     
     public func viewWillDisappear() {
         self.isDismissed = true
+        self.bootstrapDisposable.dispose()
         self.disposable.dispose()
         self.passcodeDisposable.dispose()
         self.currentPasscodeController?.dismiss()
         self.currentPasscodeController = nil
     }
+
+    private func cancelUnavailable(_ code: CocoaError.Code = .fileReadUnknown) {
+        guard !self.isDismissed else { return }
+        self.viewWillDisappear()
+        self.getExtensionContext()?.cancelRequest(withError: CocoaError(code))
+    }
+
+    private func canPresentShare() -> Bool {
+        guard !self.isDismissed else { return false }
+        guard self.initializationData.isStorageCurrent() else {
+            self.cancelUnavailable()
+            return false
+        }
+        return true
+    }
     
     public func viewDidLayoutSubviews(view: UIView, traitCollection: UITraitCollection) {
-        if self.mainWindow == nil {
+        if self.mainWindow == nil && !self.isDismissed {
             let mainWindow = Window1(hostView: childWindowHostView(parent: view), statusBarHost: nil)
             mainWindow.hostView.eventView.backgroundColor = UIColor.clear
             mainWindow.hostView.eventView.isHidden = false
@@ -257,18 +321,12 @@ public class ShareRootControllerImpl {
             view.addSubview(mainWindow.hostView.containerView)
             mainWindow.hostView.containerView.frame = bounds
             
-            guard case let .success(rootPath) = preparedAppGroupRoot(self.initializationData.appGroupPath) else {
-                self.isDismissed = true
-                self.getExtensionContext()?.cancelRequest(withError: CocoaError(.fileReadUnknown))
+            guard self.initializationData.isStorageCurrent(),
+                  case let .success(rootPath) = preparedAppGroupRoot(self.initializationData.appGroupPath),
+                  prepareShareStorage(rootPath: rootPath, isCurrent: self.initializationData.isStorageCurrent) else {
+                self.cancelUnavailable()
                 return
             }
-            
-            EngineTempBox.initializeShared(basePath: rootPath, processType: "share", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
-            
-            let logsPath = rootPath + "/logs/share-logs"
-            let _ = try? FileManager.default.createDirectory(atPath: logsPath, withIntermediateDirectories: true, attributes: nil)
-            
-            setupSharedLogger(rootPath: rootPath, path: logsPath)
             
             let applicationBindings = TelegramApplicationBindings(isMainApp: false, appBundleId: self.initializationData.appBundleId, appBuildType: self.initializationData.appBuildType, containerPath: self.initializationData.appGroupPath, appSpecificScheme: "tg", openUrl: { [weak self] url in
                 self?.openUrl(url)
@@ -300,58 +358,53 @@ public class ShareRootControllerImpl {
             }, forceOrientation: { _ in
             })
             
-            guard let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManagerPreservingData(basePath: rootPath + "/accounts-metadata", useCaches: false) else {
-                self.isDismissed = true
-                self.getExtensionContext()?.cancelRequest(withError: CocoaError(.fileReadUnknown))
-                return
-            }
-            initializeAccountManagement()
-            
-            do {
-                let semaphore = DispatchSemaphore(value: 0)
-                var loggingSettings = LoggingSettings.defaultSettings
-                if self.initializationData.appBuildType == .internal {
-                    loggingSettings = LoggingSettings(logToFile: true, logToConsole: false, redactSensitiveData: true)
-                }
-                let _ = (accountManager.transaction { transaction -> LoggingSettings? in
-                    if let value = transaction.getSharedData(SharedDataKeys.loggingSettings)?.get(LoggingSettings.self) {
-                        return value
-                    } else {
-                        return nil
-                    }
-                }).start(next: { value in
-                    if let value {
-                        loggingSettings = value
-                    }
-                    semaphore.signal()
-                })
-                semaphore.wait()
-                
-                Logger.shared.logToFile = loggingSettings.logToFile
-                Logger.shared.logToConsole = loggingSettings.logToConsole
-                Logger.shared.redactSensitiveData = loggingSettings.redactSensitiveData
-            }
-            
-            var initialPresentationDataAndSettings: InitialPresentationDataAndSettings?
-            let semaphore = DispatchSemaphore(value: 0)
             let systemUserInterfaceStyle: WindowUserInterfaceStyle
             if #available(iOSApplicationExtension 12.0, iOS 12.0, *) {
                 systemUserInterfaceStyle = WindowUserInterfaceStyle(style: traitCollection.userInterfaceStyle)
             } else {
                 systemUserInterfaceStyle = .light
             }
-            let _ = currentPresentationDataAndSettings(accountManager: accountManager, systemUserInterfaceStyle: systemUserInterfaceStyle).start(next: { value in
-                initialPresentationDataAndSettings = value
-                semaphore.signal()
-            })
-            semaphore.wait()
-            
+            let isStorageCurrent = self.initializationData.isStorageCurrent
+            let startup = openShareManager { () -> AccountManager<TelegramAccountManagerTypes>? in
+                guard isStorageCurrent() else { return nil }
+                return setupAccountManagerPreservingData(basePath: rootPath + "/accounts-metadata", useCaches: false)
+            }
+            |> deliverOnMainQueue
+            |> mapToSignal { accountManager -> Signal<(AccountManager<TelegramAccountManagerTypes>, LoggingSettings?, InitialPresentationDataAndSettings), NoError> in
+                guard isStorageCurrent() else { return .complete() }
+                initializeAccountManagement()
+                let logging = accountManager.transaction { transaction -> LoggingSettings? in
+                    transaction.getSharedData(SharedDataKeys.loggingSettings)?.get(LoggingSettings.self)
+                }
+                let presentation = currentPresentationDataAndSettings(accountManager: accountManager, systemUserInterfaceStyle: systemUserInterfaceStyle)
+                return combineLatest(logging, presentation)
+                |> map { settings, initial in (accountManager, settings, initial) }
+            }
+            self.bootstrapDisposable.set(shareStartupResult(startup).start(next: { [weak self] accountManager, settings, initial in
+                guard let self else { return }
+                self.loadAccounts(rootPath: rootPath, applicationBindings: applicationBindings, accountManager: accountManager,
+                    settings: settings, initialPresentationDataAndSettings: initial)
+            }, error: { [weak self] _ in self?.cancelUnavailable() }))
+        }
+    }
+
+    private func loadAccounts(rootPath: String, applicationBindings: TelegramApplicationBindings,
+                              accountManager: AccountManager<TelegramAccountManagerTypes>, settings: LoggingSettings?,
+                              initialPresentationDataAndSettings: InitialPresentationDataAndSettings) {
+        if self.canPresentShare() {
+            let loggingSettings = settings ?? (self.initializationData.appBuildType == .internal
+                ? LoggingSettings(logToFile: true, logToConsole: false, redactSensitiveData: true)
+                : LoggingSettings.defaultSettings)
+            Logger.shared.logToFile = loggingSettings.logToFile
+            Logger.shared.logToConsole = loggingSettings.logToConsole
+            Logger.shared.redactSensitiveData = loggingSettings.redactSensitiveData
+
             let presentationDataPromise = Promise<PresentationData>()
             
             let appLockContext = AppLockContextImpl(rootPath: rootPath, window: nil, rootController: nil, applicationBindings: applicationBindings, accountManager: accountManager, presentationDataSignal: presentationDataPromise.get(), lockIconInitialFrame: {
                 return nil
             })
-            let presentationData = initialPresentationDataAndSettings!.presentationData
+            let presentationData = initialPresentationDataAndSettings.presentationData
             presentationDataPromise.set(.single(presentationData))
             
             var immediatePeerId: EnginePeer.Id?
@@ -418,6 +471,7 @@ public class ShareRootControllerImpl {
             |> take(1)*/
             
             let initializationData = self.initializationData
+            let isStorageCurrent = initializationData.isStorageCurrent
             
             let networkArguments = NetworkInitializationArguments(
                 apiId: initializationData.apiId,
@@ -437,14 +491,14 @@ public class ShareRootControllerImpl {
             )
             
             let accountData: Signal<(ShareControllerEnvironment, ShareControllerAccountContext, [ShareControllerSwitchableAccount]), NoError> = initializationData.makeTempContext(
-                accountManager, appLockContext, applicationBindings, initialPresentationDataAndSettings!, networkArguments
+                accountManager, appLockContext, applicationBindings, initialPresentationDataAndSettings, networkArguments
             )
             |> mapToSignal { context in
                 context.sharedContext.activeAccountContexts
-                |> filter { $0.primary != nil }
                 |> take(1)
                 |> mapToSignal { accounts -> Signal<(ShareControllerEnvironment, ShareControllerAccountContext, [ShareControllerSwitchableAccount]), NoError> in
-                    guard var primary = accounts.primary else { return .complete() }
+                    guard accounts.primary != nil, accounts.accounts.contains(where: { $0.1 === context }) else { return .complete() }
+                    var primary = context
                     let contexts = accounts.accounts.map { $0.1 }
                     // A Saved Messages shortcut names its own account's user: open that account, where the
                     // peer is Saved Messages, rather than select it as a regular user in the primary one.
@@ -465,9 +519,8 @@ public class ShareRootControllerImpl {
                 }
             }
 
-            let applicationInterface: Signal<(ShareControllerEnvironment, ShareControllerAccountContext, PostboxAccessChallengeData, [ShareControllerSwitchableAccount]), ShareAuthorizationError> = accountData
-            |> castError(ShareAuthorizationError.self)
-            |> mapToSignal { data -> Signal<(ShareControllerEnvironment, ShareControllerAccountContext, PostboxAccessChallengeData, [ShareControllerSwitchableAccount]), ShareAuthorizationError> in
+            let startup = accountData
+            |> mapToSignal { data -> Signal<(ShareControllerEnvironment, ShareControllerAccountContext, PostboxAccessChallengeData, [ShareControllerSwitchableAccount]), NoError> in
                 let (environment, context, otherAccounts) = data
                 
                 let limitsConfigurationAndContentSettings = TelegramEngine.EngineData(accountPeerId: context.stateManager.accountPeerId, postbox: context.stateManager.postbox).get(
@@ -479,56 +532,57 @@ public class ShareRootControllerImpl {
                 return combineLatest(accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.presentationPasscodeSettings]), limitsConfigurationAndContentSettings, accountManager.accessChallengeData())
                 |> take(1)
                 |> deliverOnMainQueue
-                |> castError(ShareAuthorizationError.self)
                 |> map { sharedData, limitsConfigurationAndContentSettings, data -> (ShareControllerEnvironment, ShareControllerAccountContext, PostboxAccessChallengeData, [ShareControllerSwitchableAccount]) in
                     updateLegacyLocalization(strings: environment.presentationData.strings)
                     
                     return (environment, context, data.data, otherAccounts)
                 }
             }
-            |> deliverOnMainQueue
+            let applicationInterface = shareStartupResult(startup)
             |> afterNext { [weak self] environment, context, accessChallengeData, otherAccounts in
-                
+                guard self?.canPresentShare() == true else { return }
+
                 initializeLegacyComponents(application: nil, currentSizeClassGetter: { return .compact }, currentHorizontalClassGetter: { return .compact }, documentsPath: "", currentApplicationBounds: { return CGRect() }, canOpenUrl: { _ in return false}, openUrl: { _ in })
                 setContextMenuControllerProvider { arguments in
                     return ContextMenuControllerImpl(arguments)
                 }
                 
                 let displayShare: () -> Void = {
+                    guard self?.canPresentShare() == true else { return }
                     var cancelImpl: (() -> Void)?
                     
                     let beginShare: () -> Void = {
-                        let requestUserInteraction: ([UnpreparedShareItemContent]) -> Signal<[PreparedShareItemContent], NoError> = { content in
+                        let requestUserInteraction: ([UnpreparedShareItemContent]) -> Signal<[PreparedShareItemContent], ShareControllerError> = { content in
                             return Signal { [weak self] subscriber in
-                                switch content[0] {
+                                guard content.count == 1, let item = content.first, let self, !self.isDismissed, let window = self.mainWindow, isStorageCurrent() else {
+                                    subscriber.putError(.generic)
+                                    return EmptyDisposable
+                                }
+                                switch item {
                                     case let .contact(data):
                                         let controller = deviceContactInfoController(context: context, environment: environment, subject: .filter(peer: nil, contactId: nil, contactData: data, completion: { peer, contactData in
-                                            let phone = contactData.basicData.phoneNumbers[0].value
-                                            if let vCardData = contactData.serializedVCard() {
-                                                subscriber.putNext([.media(.media(.standalone(media: TelegramMediaContact(firstName: contactData.basicData.firstName, lastName: contactData.basicData.lastName, phoneNumber: phone, peerId: nil, vCardData: vCardData))))])
+                                            guard let phone = contactData.basicData.phoneNumbers.first?.value, let vCardData = contactData.serializedVCard() else {
+                                                subscriber.putError(.generic)
+                                                return
                                             }
+                                            subscriber.putNext([.media(.media(.standalone(media: TelegramMediaContact(firstName: contactData.basicData.firstName, lastName: contactData.basicData.lastName, phoneNumber: phone, peerId: nil, vCardData: vCardData))))])
                                             subscriber.putCompletion()
                                         }), completed: nil, cancelled: {
                                             cancelImpl?()
                                         })
                                         
-                                        if let strongSelf = self, let window = strongSelf.mainWindow {
-                                            controller.presentationArguments = ViewControllerPresentationArguments(presentationAnimation: .modalSheet)
-                                            window.present(controller, on: .root)
-                                        }
+                                        controller.presentationArguments = ViewControllerPresentationArguments(presentationAnimation: .modalSheet)
+                                        window.present(controller, on: .root)
                                         break
                                 }
                                 return EmptyDisposable
                             } |> runOn(Queue.mainQueue())
                         }
                         
-                        let sentItems: ([EnginePeer.Id], [EnginePeer.Id: Int64], [EnginePeer.Id: StarsAmount], [PreparedShareItemContent], ShareControllerAccountContext, Bool, String) -> Signal<ShareControllerExternalStatus, NoError> = { peerIds, threadIds, requireStars, contents, account, silently, additionalText in
-                            let sentItems = sentShareItems(accountPeerId: account.accountPeerId, postbox: account.stateManager.postbox, network: account.stateManager.network, stateManager: account.stateManager, auxiliaryMethods: makeTelegramAccountAuxiliaryMethods(uploadInBackground: nil), to: peerIds, threadIds: threadIds, requireStars: requireStars, items: contents, silently: silently, additionalText: additionalText)
-                            |> `catch` { _ -> Signal<
-                                Float, NoError> in
-                                return .complete()
-                            }
-                            return sentItems
+                        let sentItems: ([EnginePeer.Id], [EnginePeer.Id: Int64], [EnginePeer.Id: StarsAmount], [PreparedShareItemContent], ShareControllerAccountContext, Bool, String) -> Signal<ShareControllerExternalStatus, ShareControllerError> = { peerIds, threadIds, requireStars, contents, account, silently, additionalText in
+                            guard !contents.isEmpty, isStorageCurrent() else { return .fail(.generic) }
+                            return sentShareItems(accountPeerId: account.accountPeerId, postbox: account.stateManager.postbox, network: account.stateManager.network, stateManager: account.stateManager, auxiliaryMethods: makeTelegramAccountAuxiliaryMethods(uploadInBackground: nil), to: peerIds, threadIds: threadIds, requireStars: requireStars, items: contents, silently: silently, additionalText: additionalText)
+                            |> mapError { _ in ShareControllerError.generic }
                             |> map { value -> ShareControllerExternalStatus in
                                 return .progress(value)
                             }
@@ -540,22 +594,26 @@ public class ShareRootControllerImpl {
 
                         guard let appContext = context as? ShareControllerAppAccountContext else { return }
                         let shareController = ShareScreen(context: appContext.context, subject: .fromExternal(itemCount, { peerIds, threadIds, requireStars, additionalText, account, silently in
+                            guard isStorageCurrent() else { return .fail(.generic) }
                             if let strongSelf = self, let inputItems = strongSelf.getExtensionContext()?.inputItems, !inputItems.isEmpty, !peerIds.isEmpty {
-                                let rawSignals = TGItemProviderSignals.itemSignals(forInputItems: inputItems)!
+                                guard let rawSignals = TGItemProviderSignals.itemSignals(forInputItems: inputItems), !rawSignals.isEmpty else {
+                                    return .fail(.generic)
+                                }
+                                // A provider can offer a preview as well as a contact. Only
+                                // field selection can authorize sending this contact.
+                                let requiresContactConfirmation = inputItems.contains { item in
+                                    (item as? NSExtensionItem)?.attachments?.contains { $0.hasItemConformingToTypeIdentifier(UTType.vCard.identifier) } == true
+                                }
                                 return preparedShareItems(postbox: account.stateManager.postbox, network: account.stateManager.network, to: peerIds[0], dataItems: rawSignals)
-                                |> map(Optional.init)
-                                |> `catch` { error -> Signal<PreparedShareItems?, ShareControllerError> in
+                                |> mapError { error -> ShareControllerError in
                                     switch error {
                                         case .generic:
-                                            return .fail(.generic)
+                                            return .generic
                                         case let .fileTooBig(size):
-                                            return .fail(.fileTooBig(size))
+                                            return .fileTooBig(size)
                                     }
                                 }
                                 |> mapToSignal { state -> Signal<ShareControllerExternalStatus, ShareControllerError> in
-                                    guard let state = state else {
-                                        return .single(.done)
-                                    }
                                     switch state {
                                     case let .preparing(long):
                                         return .single(.preparing(long))
@@ -563,18 +621,16 @@ public class ShareRootControllerImpl {
                                         return .single(.progress(value))
                                     case let .userInteractionRequired(value):
                                         return requestUserInteraction(value)
-                                        |> castError(ShareControllerError.self)
                                         |> mapToSignal { contents -> Signal<ShareControllerExternalStatus, ShareControllerError> in
                                             return sentItems(peerIds, threadIds, requireStars, contents, account, silently, additionalText)
-                                            |> castError(ShareControllerError.self)
                                         }
                                     case let .done(contents):
+                                        guard !requiresContactConfirmation else { return .fail(.generic) }
                                         return sentItems(peerIds, threadIds, requireStars, contents, account, silently, additionalText)
-                                        |> castError(ShareControllerError.self)
                                     }
                                 }
                             } else {
-                                return .single(.done)
+                                return .fail(.generic)
                             }
                         }), externalShare: false, externalConfiguration: ShareScreenExternalConfiguration(environment: environment, accounts: otherAccounts.compactMap { account in
                             guard let context = account.account as? ShareControllerAppAccountContext else { return nil }
@@ -586,26 +642,31 @@ public class ShareRootControllerImpl {
                             self?.completion.finish()
                         }
                         
-                        var canShareToStory = true
-                        var canSendInHighQuality = false
-                        if let inputItems = self?.getExtensionContext()?.inputItems, inputItems.count == 1, let item = inputItems[0] as? NSExtensionItem, let attachments = item.attachments {
+                        func storyMedia(_ inputItems: [Any]?) -> (attachments: [NSItemProvider], hasImage: Bool)? {
+                            guard let inputItems, inputItems.count == 1, let item = inputItems.first as? NSExtensionItem,
+                                  let attachments = item.attachments, !attachments.isEmpty else { return nil }
+                            var hasImage = false
                             for attachment in attachments {
+                                guard !attachment.hasItemConformingToTypeIdentifier(UTType.vCard.identifier) else { return nil }
                                 if attachment.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                                    canSendInHighQuality = true
-                                } else if attachment.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
-                                } else {
-                                    canShareToStory = false
+                                    hasImage = true
+                                } else if !attachment.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
+                                    return nil
                                 }
                             }
+                            return (attachments, hasImage)
                         }
                         
-                        if canShareToStory {
-                            shareController.canSendInHighQuality = canSendInHighQuality
+                        if let media = storyMedia(self?.getExtensionContext()?.inputItems) {
+                            shareController.canSendInHighQuality = media.hasImage
                             shareController.shareStory = { [weak self] in
                                 guard let self else {
                                     return
                                 }
-                                if let inputItems = self.getExtensionContext()?.inputItems, inputItems.count == 1, let item = inputItems[0] as? NSExtensionItem, let attachments = item.attachments {
+                                // ShareScreen dismisses before this handoff. Its file providers
+                                // may complete later, after the shared directory was replaced.
+                                guard isStorageCurrent() else { return }
+                                if let attachments = storyMedia(self.getExtensionContext()?.inputItems)?.attachments {
                                     let sessionId = Int64.random(in: 1000000 ..< .max)
                                     
                                     let storiesPath = rootPath + "/share/stories/\(sessionId)"
@@ -619,7 +680,7 @@ public class ShareRootControllerImpl {
                                         if attachment.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                                             dispatchGroup.enter()
                                             attachment.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier, completionHandler: { url, _ in
-                                                if let url, let imageData = try? Data(contentsOf: url) {
+                                                if let url, let imageData = try? Data(contentsOf: url), isStorageCurrent() {
                                                     let filePath = storiesPath + "/\(fileIndex).jpg"
                                                     try? FileManager.default.removeItem(atPath: filePath)
                                                     
@@ -634,7 +695,7 @@ public class ShareRootControllerImpl {
                                         } else if attachment.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
                                             dispatchGroup.enter()
                                             attachment.loadFileRepresentation(forTypeIdentifier: UTType.movie.identifier, completionHandler: { url, _ in
-                                                if let url {
+                                                if let url, isStorageCurrent() {
                                                     let filePath = storiesPath + "/\(fileIndex).mp4"
                                                     try? FileManager.default.removeItem(atPath: filePath)
                                                     
@@ -651,6 +712,7 @@ public class ShareRootControllerImpl {
                                     }
                                     
                                     dispatchGroup.notify(queue: .main) {
+                                        guard isStorageCurrent() else { return }
                                         self.openUrl("tg://shareStory?session=\(sessionId)")
                                     }
                                 }
@@ -694,203 +756,181 @@ public class ShareRootControllerImpl {
                         }
                     }
                     
-                    if let strongSelf = self, let inputItems = strongSelf.getExtensionContext()?.inputItems, inputItems.count == 1, let item = inputItems[0] as? NSExtensionItem, let attachments = item.attachments {
-                        for attachment in attachments {
-                            if attachment.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                                attachment.loadItem(forTypeIdentifier: UTType.fileURL.identifier, completionHandler: { result, error in
-                                    Queue.mainQueue().async {
-                                        guard let url = result as? URL, url.isFileURL else {
-                                            beginShare()
-                                            return
-                                        }
-                                        guard let fileName = url.pathComponents.last else {
-                                            beginShare()
-                                            return
-                                        }
-                                        let fileExtension = (fileName as NSString).pathExtension
-                                        
-                                        var archivePathValue: String?
-                                        let _ = archivePathValue
-                                        var otherEntries: [(SSZipEntry, String, TelegramEngine.HistoryImport.MediaType)] = []
-                                        var mainFile: EngineTempBoxFile?
-                                        
-                                        let appConfiguration = context.appConfiguration
-                                        
-                                        if fileExtension.lowercased() == "zip" {
-                                            let archivePath = url.path
-                                            archivePathValue = archivePath
-                                            
-                                            guard let entries = SSZipArchive.getEntriesForFile(atPath: archivePath) else {
-                                                beginShare()
-                                                return
-                                            }
-                                            
-                                            var mainFileNameExpressions: [String] = [
-                                                "_chat\\.txt",
-                                                "KakaoTalkChats\\.txt",
-                                                "Talk_.*?\\.txt",
-                                            ]
-                                            
-                                            if let data = appConfiguration.data, let dict = data["history_import_filters"] as? [String: Any] {
-                                                if let zip = dict["zip"] as? [String: Any] {
-                                                    if let patterns = zip["main_file_patterns"] as? [String] {
-                                                        mainFileNameExpressions = patterns
-                                                    }
-                                                }
-                                            }
-                                            
-                                            let mainFileNames: [NSRegularExpression] = mainFileNameExpressions.compactMap { string -> NSRegularExpression? in
-                                                return try? NSRegularExpression(pattern: string)
-                                            }
-                                            
-                                            var maybeMainFileName: String?
-                                            mainFileLoop: for entry in entries {
-                                                let entryFileName = entry.path.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "..", with: "_")
-                                                let fullRange = NSRange(entryFileName.startIndex ..< entryFileName.endIndex, in: entryFileName)
-                                                for expression in mainFileNames {
-                                                    if expression.firstMatch(in: entryFileName, options: [], range: fullRange) != nil {
-                                                        maybeMainFileName = entryFileName
-                                                        break mainFileLoop
-                                                    }
-                                                }
-                                            }
-                                            
-                                            guard let mainFileName = maybeMainFileName else {
-                                                beginShare()
-                                                return
-                                            }
-                                            
-                                            let photoRegex = try! NSRegularExpression(pattern: ".*?\\.jpg")
-                                            let videoRegex = try! NSRegularExpression(pattern: "[\\d]+-VIDEO-.*?\\.mp4")
-                                            let stickerRegex = try! NSRegularExpression(pattern: "[\\d]+-STICKER-.*?\\.webp")
-                                            let voiceRegex = try! NSRegularExpression(pattern: "[\\d]+-AUDIO-.*?\\.opus")
-                                            
-                                            do {
-                                                for entry in entries {
-                                                    let entryPath = entry.path.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "..", with: "_")
-                                                    if entryPath.isEmpty {
-                                                        continue
-                                                    }
-                                                    let tempFile = EngineTempBox.shared.tempFile(fileName: entryPath)
-                                                    if entryPath == mainFileName {
-                                                        if SSZipArchive.extractFileFromArchive(atPath: archivePath, filePath: entry.path, toPath: tempFile.path) {
-                                                            mainFile = tempFile
-                                                        }
-                                                    } else {
-                                                        let entryFileName = (entryPath as NSString).lastPathComponent
-                                                        if !entryFileName.isEmpty {
-                                                            let mediaType: TelegramEngine.HistoryImport.MediaType
-                                                            let fullRange = NSRange(entryFileName.startIndex ..< entryFileName.endIndex, in: entryFileName)
-                                                            if photoRegex.firstMatch(in: entryFileName, options: [], range: fullRange) != nil {
-                                                                mediaType = .photo
-                                                            } else if videoRegex.firstMatch(in: entryFileName, options: [], range: fullRange) != nil {
-                                                                mediaType = .video
-                                                            } else if stickerRegex.firstMatch(in: entryFileName, options: [], range: fullRange) != nil {
-                                                                mediaType = .sticker
-                                                            } else if voiceRegex.firstMatch(in: entryFileName, options: [], range: fullRange) != nil {
-                                                                mediaType = .voice
-                                                            } else {
-                                                                mediaType = .file
-                                                            }
-                                                            otherEntries.append((entry, entryFileName, mediaType))
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        } else if fileExtension.lowercased() == "txt" {
-                                            var fileScanExpressions: [String] = [
-                                                "^\\[LINE\\]",
-                                            ]
-                                            
-                                            if let data = appConfiguration.data, let dict = data["history_import_filters"] as? [String: Any] {
-                                                if let zip = dict["txt"] as? [String: Any] {
-                                                    if let patterns = zip["patterns"] as? [String] {
-                                                        fileScanExpressions = patterns
-                                                    }
-                                                }
-                                            }
-                                            
-                                            let filePatterns: [NSRegularExpression] = fileScanExpressions.compactMap { string -> NSRegularExpression? in
-                                                return try? NSRegularExpression(pattern: string)
-                                            }
-                                            
-                                            if let mainFileTextHeader = extractTextFileHeader(path: url.path) {
-                                                let fullRange = NSRange(mainFileTextHeader.startIndex ..< mainFileTextHeader.endIndex, in: mainFileTextHeader)
-                                                var foundMatch = false
-                                                for pattern in filePatterns {
-                                                    if pattern.firstMatch(in: mainFileTextHeader, options: [], range: fullRange) != nil {
-                                                        foundMatch = true
-                                                        break
-                                                    }
-                                                }
-                                                if !foundMatch {
-                                                    beginShare()
-                                                    return
-                                                }
-                                            } else {
-                                                beginShare()
-                                                return
-                                            }
-                                            
-                                            let tempFile = EngineTempBox.shared.tempFile(fileName: "History.txt")
-                                            if let _ = try? FileManager.default.copyItem(atPath: url.path, toPath: tempFile.path) {
-                                                mainFile = tempFile
-                                            } else {
-                                                beginShare()
-                                                return
-                                            }
-                                        }
-                                        
-                                        if let mainFile = mainFile, let mainFileHeader = extractTextFileHeader(path: mainFile.path) {
-                                            let _ = mainFileHeader
-                                            
-                                            let presentationData = environment.presentationData
-                                            let navigationController = NavigationController(mode: .single, theme: NavigationControllerTheme(presentationTheme: presentationData.theme))
-                                            strongSelf.navigationController = navigationController
-                                            navigationController.viewControllers = [ChatImportTempController(presentationData: environment.presentationData)]
-                                            strongSelf.mainWindow?.present(navigationController, on: .root)
-                                            
-                                            if let mainWindow = strongSelf.mainWindow {
-                                                attemptChatImport(
-                                                    context: context,
-                                                    requestCompletion: strongSelf.completion,
-                                                    accountManager: accountManager,
-                                                    appLockContext: appLockContext,
-                                                    applicationBindings: applicationBindings,
-                                                    initialPresentationDataAndSettings: initialPresentationDataAndSettings!,
-                                                    networkInitializationArguments: networkArguments,
-                                                    presentationData: environment.presentationData,
-                                                    makeTempContext: initializationData.makeTempContext,
-                                                    mainWindow: mainWindow,
-                                                    navigationController: navigationController,
-                                                    archivePathValue: archivePathValue,
-                                                    mainFileHeader: mainFileHeader,
-                                                    mainFile: mainFile,
-                                                    otherEntries: otherEntries,
-                                                    beginShare: beginShare
-                                                )
-                                            } else {
-                                                beginShare()
-                                            }
-                                        } else {
-                                            beginShare()
-                                            return
-                                        }
+                    // Movies and contacts can also offer a file URL. Waiting for
+                    // that alternate representation can block the recipient picker.
+                    guard let owner = self, let inputItems = owner.getExtensionContext()?.inputItems, inputItems.count == 1,
+                          let item = inputItems.first as? NSExtensionItem, let attachments = item.attachments,
+                          attachments.count == 1, let attachment = attachments.first,
+                          attachment.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+                          !attachment.hasItemConformingToTypeIdentifier(UTType.vCard.identifier),
+                          !attachment.hasItemConformingToTypeIdentifier(UTType.movie.identifier) else {
+                        beginShare()
+                        return
+                    }
+                    guard let mainWindow = owner.mainWindow else {
+                        owner.cancelUnavailable()
+                        return
+                    }
+
+                    // One cancellable screen covers both a silent file provider and
+                    // the later import lookup. No deadline applies to a download.
+                    let presentationData = environment.presentationData
+                    let navigation = NavigationController(mode: .single, theme: NavigationControllerTheme(presentationTheme: presentationData.theme))
+                    let waiting = ChatImportTempController(presentationData: presentationData, cancel: { [weak current = owner, weak stack = navigation] in
+                        guard let current, let stack, current.navigationController === stack,
+                              stack.viewControllers.first is ChatImportTempController else { return }
+                        current.cancelUnavailable(.userCancelled)
+                    })
+                    waiting.title = presentationData.strings.ShareMenu_ShareTo
+                    navigation.viewControllers = [waiting]
+                    owner.navigationController = navigation
+                    mainWindow.present(navigation, on: .root)
+
+                    typealias ImportPreview = (archive: String?, header: String, file: EngineTempBoxFile, entries: [(SSZipEntry, String, TelegramEngine.HistoryImport.MediaType)])
+                    enum FileInspection {
+                        static let queue = Queue(name: "ShareExtension.InspectFile")
+                    }
+                    let filters = context.appConfiguration.data?["history_import_filters"] as? [String: Any]
+                    let cancelled = Atomic(value: false)
+                    func inspect(_ url: URL?) -> ImportPreview? {
+                        func stopped() -> Bool { cancelled.with { $0 } }
+                        guard !stopped(), isStorageCurrent(), let url, url.isFileURL else { return nil }
+                        func temporaryFile(_ name: String) -> EngineTempBoxFile? {
+                            guard !stopped(), isStorageCurrent(), let file = EngineTempBox.shared.protectedTempFile(fileName: name) else { return nil }
+                            #if os(iOS)
+                            let directory = (file.path as NSString).deletingLastPathComponent
+                            guard (try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: directory)) != nil else { return nil }
+                            #endif
+                            return file
+                        }
+
+                        var archive: String?
+                        var otherEntries: [(SSZipEntry, String, TelegramEngine.HistoryImport.MediaType)] = []
+                        var mainFile: EngineTempBoxFile?
+                        switch url.pathExtension.lowercased() {
+                        case "zip":
+                            let archivePath = url.path
+                            archive = archivePath
+                            guard let entries = SSZipArchive.getEntriesForFile(atPath: archivePath), !stopped() else { return nil }
+                            let patterns = (filters?["zip"] as? [String: Any])?["main_file_patterns"] as? [String] ?? [
+                                "_chat\\.txt",
+                                "KakaoTalkChats\\.txt",
+                                "Talk_.*?\\.txt"
+                            ]
+                            let mainFileNames = patterns.compactMap { try? NSRegularExpression(pattern: $0) }
+                            var maybeMainFileName: String?
+                            mainFileLoop: for entry in entries {
+                                guard !stopped() else { return nil }
+                                let entryFileName = entry.path.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "..", with: "_")
+                                let fullRange = NSRange(entryFileName.startIndex ..< entryFileName.endIndex, in: entryFileName)
+                                for expression in mainFileNames {
+                                    if expression.firstMatch(in: entryFileName, options: [], range: fullRange) != nil {
+                                        maybeMainFileName = entryFileName
+                                        break mainFileLoop
                                     }
-                                })
+                                }
+                            }
+                            guard let mainFileName = maybeMainFileName else { return nil }
+                            let photoRegex = try! NSRegularExpression(pattern: ".*?\\.jpg")
+                            let videoRegex = try! NSRegularExpression(pattern: "[\\d]+-VIDEO-.*?\\.mp4")
+                            let stickerRegex = try! NSRegularExpression(pattern: "[\\d]+-STICKER-.*?\\.webp")
+                            let voiceRegex = try! NSRegularExpression(pattern: "[\\d]+-AUDIO-.*?\\.opus")
+                            for entry in entries {
+                                guard !stopped() else { return nil }
+                                let entryPath = entry.path.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "..", with: "_")
+                                if entryPath.isEmpty { continue }
+                                if entryPath == mainFileName {
+                                    guard let tempFile = temporaryFile(entryPath) else { return nil }
+                                    if SSZipArchive.extractFileFromArchive(atPath: archivePath, filePath: entry.path, toPath: tempFile.path) {
+                                        mainFile = tempFile
+                                    }
+                                } else {
+                                    let entryFileName = (entryPath as NSString).lastPathComponent
+                                    if !entryFileName.isEmpty {
+                                        let mediaType: TelegramEngine.HistoryImport.MediaType
+                                        let fullRange = NSRange(entryFileName.startIndex ..< entryFileName.endIndex, in: entryFileName)
+                                        if photoRegex.firstMatch(in: entryFileName, options: [], range: fullRange) != nil {
+                                            mediaType = .photo
+                                        } else if videoRegex.firstMatch(in: entryFileName, options: [], range: fullRange) != nil {
+                                            mediaType = .video
+                                        } else if stickerRegex.firstMatch(in: entryFileName, options: [], range: fullRange) != nil {
+                                            mediaType = .sticker
+                                        } else if voiceRegex.firstMatch(in: entryFileName, options: [], range: fullRange) != nil {
+                                            mediaType = .voice
+                                        } else {
+                                            mediaType = .file
+                                        }
+                                        otherEntries.append((entry, entryFileName, mediaType))
+                                    }
+                                }
+                            }
+                        case "txt":
+                            let patterns = (filters?["txt"] as? [String: Any])?["patterns"] as? [String] ?? ["^\\[LINE\\]"]
+                            guard let text = extractTextFileHeader(path: url.path), !stopped() else { return nil }
+                            let fullRange = NSRange(text.startIndex ..< text.endIndex, in: text)
+                            guard patterns.contains(where: { pattern in
+                                (try? NSRegularExpression(pattern: pattern))?.firstMatch(in: text, options: [], range: fullRange) != nil
+                            }), let tempFile = temporaryFile("History.txt"),
+                            (try? FileManager.default.copyItem(atPath: url.path, toPath: tempFile.path)) != nil else { return nil }
+                            mainFile = tempFile
+                        default:
+                            return nil
+                        }
+                        guard !stopped(), let mainFile, let header = extractTextFileHeader(path: mainFile.path) else { return nil }
+                        return (archive, header, mainFile, otherEntries)
+                    }
+
+                    // loadItem has no cancellation handle. Its callback holds only
+                    // the subscriber, whose observers are released on disposal.
+                    let inspection = Signal<URL?, NoError> { subscriber in
+                        attachment.loadItem(forTypeIdentifier: UTType.fileURL.identifier, completionHandler: { result, _ in
+                            subscriber.putNext(result as? URL)
+                        })
+                        return EmptyDisposable
+                    }
+                    |> take(1)
+                    |> runOn(Queue.concurrentDefaultQueue())
+                    |> deliverOn(FileInspection.queue)
+                    |> map(inspect)
+                    |> deliverOnMainQueue
+                    |> afterDisposed { _ = cancelled.swap(true) }
+
+                    // Install this subscription after startup has returned its
+                    // disposable, even when startup delivered synchronously.
+                    Queue.mainQueue().justDispatch { [weak current = owner, weak stack = navigation, weak progress = waiting] in
+                        guard let current, current.canPresentShare() else { return }
+                        current.disposable.set(inspection.start(next: { [weak current, weak stack, weak progress] preview in
+                            guard let current, current.canPresentShare(), let stack, let progress,
+                                  current.navigationController === stack, stack.viewControllers.first === progress else { return }
+                            guard let preview, let window = current.mainWindow else {
+                                beginShare()
                                 return
                             }
-                        }
-                        beginShare()
-                    } else {
-                        beginShare()
+                            progress.title = presentationData.strings.ChatImport_Title
+                            current.disposable.set(attemptChatImport(
+                                context: context,
+                                requestCompletion: current.completion,
+                                canPresent: { [weak controller = current] in controller?.canPresentShare() == true },
+                                unavailable: { [weak controller = current] in controller?.cancelUnavailable() },
+                                accountManager: accountManager,
+                                appLockContext: appLockContext,
+                                applicationBindings: applicationBindings,
+                                initialPresentationDataAndSettings: initialPresentationDataAndSettings,
+                                networkInitializationArguments: networkArguments,
+                                presentationData: presentationData,
+                                makeTempContext: initializationData.makeTempContext,
+                                mainWindow: window,
+                                navigationController: stack,
+                                archivePathValue: preview.archive,
+                                mainFileHeader: preview.header,
+                                mainFile: preview.file,
+                                otherEntries: preview.entries,
+                                beginShare: beginShare
+                            ))
+                        }))
                     }
                 }
                 
-                guard self?.isDismissed == false else {
-                    return
-                }
-
                 var requiresPasscode = accessChallengeData.isLockable
                 if requiresPasscode,
                    let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))),
@@ -909,7 +949,9 @@ public class ShareRootControllerImpl {
                     modalPresentation = false
                 }
                 
-                self?.passcodeDisposable.set(passcodeEntryController(
+                // Only the two metadata reads that create the controller are
+                // bounded. Entering the passcode may take as long as needed.
+                let passcode = passcodeEntryController(
                     accountManager: accountManager,
                     applicationBindings: applicationBindings,
                     presentationData: environment.presentationData,
@@ -919,7 +961,10 @@ public class ShareRootControllerImpl {
                     animateIn: true,
                     modalPresentation: modalPresentation,
                     completion: { [weak self] value in
-                        guard let self, !self.isDismissed else { return }
+                        // If a second challenge read unexpectedly returns .none,
+                        // the factory calls completion(true) before emitting nil.
+                        guard let self, !self.isDismissed, self.currentPasscodeController != nil else { return }
+                        self.currentPasscodeController = nil
                         if value {
                             displayShare()
                         } else {
@@ -929,27 +974,29 @@ public class ShareRootControllerImpl {
                             })
                         }
                     }
-                ).start(next: { controller in
-                    guard let strongSelf = self, !strongSelf.isDismissed, let controller = controller else {
+                )
+                self?.passcodeDisposable.set(shareStartupResult(passcode).start(next: { [weak self] controller in
+                    guard let self, self.canPresentShare() else { return }
+                    guard let controller else {
+                        self.cancelUnavailable()
                         return
                     }
-                    
-                    if let currentPasscodeController = strongSelf.currentPasscodeController {
-                        currentPasscodeController.dismiss()
-                    }
-                    strongSelf.currentPasscodeController = controller
-                    strongSelf.mainWindow?.present(controller, on: .root)
-                }))
+                    self.currentPasscodeController = controller
+                    self.mainWindow?.present(controller, on: .root)
+                }, error: { [weak self] _ in self?.cancelUnavailable() }))
             }
             
             self.disposable.set(applicationInterface.start(next: { _, _, _, _ in }, error: { [weak self] error in
-                guard let strongSelf = self else {
+                guard let strongSelf = self, strongSelf.canPresentShare() else {
+                    return
+                }
+                if case .unavailable = error {
+                    strongSelf.cancelUnavailable()
                     return
                 }
                 let controller = AlertScreen(title: presentationData.strings.Share_AuthTitle, text: presentationData.strings.Share_AuthDescription, actions: [
                     .init(title: presentationData.strings.Common_OK, type: .default, action: {
-                        //inForeground.set(false)
-                        self?.completion.finish()
+                        self?.cancelUnavailable(.userCancelled)
                     })
                 ], updatedPresentationData: (initial: presentationData, signal: .single(presentationData)))
                 strongSelf.mainWindow?.present(controller, on: .root)
@@ -973,6 +1020,8 @@ private func chatImportErrorAlertScreen(presentationData: PresentationData, text
 private func attemptChatImport(
     context: ShareControllerAccountContext,
     requestCompletion: ShareRequestCompletion,
+    canPresent: @escaping () -> Bool,
+    unavailable: @escaping () -> Void,
     accountManager: AccountManager<TelegramAccountManagerTypes>,
     appLockContext: AppLockContext,
     applicationBindings: TelegramApplicationBindings,
@@ -987,20 +1036,24 @@ private func attemptChatImport(
     mainFile: EngineTempBoxFile,
     otherEntries: [(SSZipEntry, String, TelegramEngine.HistoryImport.MediaType)],
     beginShare: @escaping () -> Void
-) {
-    let _ = (makeTempContext(
+) -> Disposable {
+    let requestedAccount = context.accountId
+    let disposables = DisposableSet()
+    disposables.add(shareStartupResult(makeTempContext(
         accountManager,
         appLockContext,
         applicationBindings,
         initialPresentationDataAndSettings,
         networkInitializationArguments
-    )
-    |> deliverOnMainQueue).start(next: { [mainWindow] context in
+    )).start(next: { [weak disposables, mainWindow] context in
+        guard let disposables, canPresent() else { return }
+        guard context.account.id == requestedAccount else { unavailable(); return }
         context.account.resetStateManagement()
         context.account.shouldBeServiceTaskMaster.set(.single(.now))
         
-        let _ = (TelegramEngine.HistoryImport(postbox: context.account.stateManager.postbox, network: context.account.stateManager.network).getInfo(header: mainFileHeader)
+        disposables.add((TelegramEngine.HistoryImport(postbox: context.account.stateManager.postbox, network: context.account.stateManager.network).getInfo(header: mainFileHeader)
         |> deliverOnMainQueue).start(next: { [weak mainWindow] parseInfo in
+            guard canPresent() else { return }
             switch parseInfo {
             case let .group(groupTitle):
                 var attemptSelectionImpl: ((EnginePeer) -> Void)?
@@ -1409,9 +1462,11 @@ private func attemptChatImport(
                 navigationController.viewControllers = [controller]
             }
         }, error: { _ in
+            guard canPresent() else { return }
             beginShare()
-        })
-    })
+        }))
+    }, error: { _ in unavailable() }))
+    return disposables
 }
 
 private final class ShareControllerSwitchableAccount: Equatable {

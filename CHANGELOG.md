@@ -1,56 +1,39 @@
 [English](CHANGELOG.md) · [Русский](CHANGELOG_RU.md)　/　[All releases](https://github.com/jerkgram/Jerkgram-iOS/releases)
 
-# Jerkgram 2.0.0
+# Jerkgram 2.0.1
 
-**Stable · Build 243 · Telegram for iOS 13.5 · iOS 15+**
+**Stable · Build 248 · Telegram for iOS 13.5 · iOS 15+**
 
-Changes since [1.3.1, Build 203](https://github.com/jerkgram/Jerkgram-iOS/releases/tag/v1.3.1). [Release files](https://github.com/jerkgram/Jerkgram-iOS/releases/tag/v2.0.0) · [Source comparison](https://github.com/jerkgram/Jerkgram-iOS/compare/v1.3.1...v2.0.0)
+Changes since [2.0.0, Build 243](https://github.com/jerkgram/Jerkgram-iOS/releases/tag/v2.0.0). [Release files](https://github.com/jerkgram/Jerkgram-iOS/releases/tag/v2.0.1) · [Source comparison](https://github.com/jerkgram/Jerkgram-iOS/compare/v2.0.0...v2.0.1)
 
-## Start here
+## Launch and settings
 
-**Updating from 1.3.1** · Existing supported preferences and exceptions carry over. Story views and read receipts start with their previous behavior and can now be changed independently.
+**Startup after updating** · Fixed a launch issue when installing over Build 243. Jerkgram checks the existing account storage before opening it and keeps the app passcode check in place.
 
-**Fresh installation** · Turn on the features you want in **Settings → Jerkgram**. The music player, automatic cover lookup, local history, extra profile details, seasonal effects and new chat layout options are off by default. Usage statistics are on by default. You can turn them off in **About Jerkgram**.
+**Settings backgrounds** · Video avatars can keep playing behind nested settings pages. Returning to the main page reuses the same player when available. Leaving settings releases it. Low Power Mode and Reduce Motion still use a still image.
 
-## Music
+**Appearance** · The app switcher uses a blurred preview that preserves the background’s proportions. Snowfall resumes when the settings screen becomes active again.
 
-- Open music and audio files in Jerkgram’s optional player from chats, search, shared media and profiles. Voice messages keep the standard player.
-- Move between the mini-player, artwork, queue and full screen. Shuffle, reverse the queue or repeat a track.
-- Tap a timed lyric to seek. When available, follow individual words, adjust timing in half-second steps and save a preferred match. Online lyrics and cover lookup have separate controls.
-- Fast scrubbing now uses the last position you choose. Fixed stale artwork after track changes and lyrics losing sync while the AirPlay picker is open.
-- Choose a blurred or animated background. Animation adapts to Low Power Mode and temperature. When the device gets too hot, the player switches to blur until it cools down.
+**Shared settings** · Turn on “Shared settings for all accounts” at the bottom of Jerkgram settings to share supported preferences, including tabs, appearance, Ghost Mode and retention periods. It starts off. Turning it off restores each account’s previous choices. Chat exceptions, history and files stay separate.
 
-## Chats and messages
+## Chats and local data
 
-- In supported groups and topics, select an author’s messages beyond 10,000 results, mute their notifications or hide their messages. Large selections show progress.
-- Hide the stories bar in Chats and Archive, hide the recording button or expand channel posts. Choose separately for each account.
-- Disable automatic Markdown to send characters such as `******` exactly as typed. Manual formatting and the optional keyboard toolbar remain available.
-- Double-tap an editable message of your own to change it. Fixed keyboard behavior when swiping back and opening message menus.
-- Manage local tags in Saved Messages, including custom emoji. Filtering by a tag is available separately from text search.
+**Forum topics** · Selecting an author’s messages checks the current topic, including General. In large topics, Jerkgram narrows the search by date when results disagree, avoiding a full scan where possible.
 
-## Local history and export
+**Undo deletion** · When you leave a topic, the undo bar can stay visible for eligible local copies. Tapping Undo near the end of the countdown cancels the pending deletion. Dismissing a bar twice no longer applies the action twice.
 
-> [!WARNING]
-> **Delete for the other person** requests deletion of the original conversation **for both people** in Telegram. The local copies stay on this device only. If you accept an incomplete copy, messages with unavailable attachments are skipped in full, including their captions.
+**Reactions** · Fixed a case where a delayed update could mark reactions unread again after “Read all”.
 
-- In private cloud chats, check which messages and files can be kept before confirming. Review the counts and cancel during the five-second countdown.
-- Export a supported cloud chat from its profile. Choose HTML or JSON, a date range and attachment types. The export is for reading or processing. Use a Jerkgram backup for restoring data.
-- Improved attachment verification, interrupted operations and selective cleanup. Local copies remain subject to retention settings and manual cleanup.
-- Backups now include more appearance preferences, tab settings and local tag associations.
+**Local storage** · Cleanup can continue with verified files when a history entry is missing. Unverified data is left untouched.
 
-## Appearance and privacy
+## Music and sharing
 
-- Import TTF, OTF, TTC and OTC fonts from Files. Preview them or return to the system font.
-- Choose which bottom tabs to show, preview avatar decorations and adjust the intensity and placement of seasonal effects.
-- Fixed disappearing snow under pop-ups, overlapping results in exception lists and inconsistent avatar decorations when switching apps.
-- Control anonymous story viewing separately from message read receipts, with exceptions per person. Ask for confirmation before viewing a story or placing a call.
-- Choose Ghost Mode on the sign-in screen. Additional Jerkgram tabs for profile history, presence, gift history and personal channels are disabled.
+**Music** · Playback controls follow the account that started the track. “Go to message” opens the original chat or topic when the source is available. Track titles and artist names handle hidden separators more reliably.
 
-## Recording, files and iOS
+**Share sheet** · A single video can open the chat list without waiting for a history import check. Sharing a link preserves accompanying attachments. A single contact opens the field picker. If the contact cannot be read, the full card is not sent.
 
-- Prefer the built-in microphone with headphones connected, separately for calls, voice chats, voice notes, video and round video messages.
-- Start round videos with the rear camera, pause and resume recording, or crop a clip of up to 60 seconds from Photos.
-- Save eligible photos and videos purchased with Stars to Photos. **Burn** consumes a one-time view or starts the media timer without opening the content. Confirming sends a view receipt even in Ghost Mode.
-- Improved launch and widget compatibility on iOS 15, selection of multiple files, iCloud documents and recovery after cancellation.
+**Sharing limitation** · Direct chat selection requires the app and its extension to have access to the same App Group. If signing does not provide that access, the extension explains why chats are unavailable.
 
-[Installation and verification](docs/RELEASES.md) · [Earlier versions](docs/HISTORY.md) · [Report a problem](https://github.com/jerkgram/Jerkgram-iOS/issues/new/choose)
+On a fresh install, turn on the music player and local history in Jerkgram settings if you want them. **Sign the IPA before installing.** Jerkgram has no push notifications. You can keep the official Telegram app installed alongside it for alerts.
+
+[2.0.0 · Build 243](https://github.com/jerkgram/Jerkgram-iOS/blob/v2.0.0/CHANGELOG.md)

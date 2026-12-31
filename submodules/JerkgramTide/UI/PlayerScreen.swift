@@ -715,7 +715,7 @@ final class PlayerScreen: UIViewController, UIGestureRecognizerDelegate, AVRoute
         showQueue.accessibilityValue = queueOpen ? labels("Открыта", "Open") : labels("Скрыта", "Hidden")
         if hasList && visible { queue.show() } else { queue.hide() }
         let canShare = TideShare.available(session)
-        let flags = [String(canShare), String(state.status.baseRate), mode.rawValue, String(labels.russian), String(session.style.rawValue), String(session.desk.editVersion), session.desk.permission.rawValue, String(session.desk.changing), String(session.desk.restoring),
+        let flags = [String(canShare), String(session.sourceMessageId != nil), String(state.status.baseRate), mode.rawValue, String(labels.russian), String(session.style.rawValue), String(session.desk.editVersion), session.desk.permission.rawValue, String(session.desk.changing), String(session.desk.restoring),
                      String(session.desk.track != nil), String(session.provider != nil),
                      String(session.metadata.canEditCover), String(describing: session.metadata.coverOrigin), String(artwork != nil)]
         if menuFlags != flags || menuVersion != version || menuShift != session.shift || menuBusy != session.fetching || menuTimed != (session.score != nil) {
@@ -910,6 +910,20 @@ final class PlayerScreen: UIViewController, UIGestureRecognizerDelegate, AVRoute
                 guard let self, self.visible, !self.closing, self.version == stamp, self.session.version == stamp,
                       self.presentedViewController == nil else { return }
                 self.share.open(self.session, from: self.view)
+            }, at: 0)
+        }
+        if let id = session.sourceMessageId {
+            playback.insert(UIAction(title: labels("Перейти к сообщению", "Go to Message"), image: UIImage(systemName: "arrowshape.turn.up.left")) { [weak self] _ in
+                guard let self, self.visible, !self.closing, self.version == stamp, self.session.version == stamp,
+                      self.presentedViewController == nil, !self.share.presenting, self.session.sourceMessageId == id,
+                      let state = self.session.state, self.session.controls(state) else { return }
+                // Finish presentation before asking Telegram to switch accounts.
+                // Validate again before the route releases the last active session.
+                self.didDismiss = { [session = self.session, release = self.didDismiss] in
+                    session.openSourceMessage(id, version: stamp)
+                    release?()
+                }
+                self.close(immediate: true)
             }, at: 0)
         }
         let label: String

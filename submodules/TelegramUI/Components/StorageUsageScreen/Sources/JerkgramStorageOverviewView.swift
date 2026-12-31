@@ -19,13 +19,22 @@ public struct JerkgramStorageChartCategory {
     public let id: String
     public let title: String
     public let bytes: Int64
+    let standaloneBytes: Int64
     public let color: UIColor
 
-    public init(id: String, title: String, bytes: Int64, color: UIColor) {
+    public init(id: String, title: String, bytes: Int64, standaloneBytes: Int64? = nil, color: UIColor) {
         self.id = id
         self.title = title
         self.bytes = bytes
+        self.standaloneBytes = standaloneBytes ?? bytes
         self.color = color
+    }
+
+    func size(for selected: Set<String>) -> Int64 {
+        guard selected.contains(self.id) else { return self.bytes }
+        if self.id == "media" && !selected.contains("messages") { return self.standaloneBytes }
+        if self.id == "messages" && !selected.contains("media") { return self.standaloneBytes }
+        return self.bytes
     }
 }
 
@@ -54,7 +63,7 @@ private final class JerkgramStorageOverviewComponent: Component {
 
     static func == (lhs: JerkgramStorageOverviewComponent, rhs: JerkgramStorageOverviewComponent) -> Bool {
         return lhs.theme === rhs.theme && lhs.strings === rhs.strings && lhs.safeInsets == rhs.safeInsets && lhs.decimalSeparator == rhs.decimalSeparator && lhs.isCleaning == rhs.isCleaning && lhs.categories.count == rhs.categories.count && zip(lhs.categories, rhs.categories).allSatisfy { a, b in
-            a.id == b.id && a.title == b.title && a.bytes == b.bytes && a.color == b.color
+            a.id == b.id && a.title == b.title && a.bytes == b.bytes && a.standaloneBytes == b.standaloneBytes && a.color == b.color
         }
     }
 
@@ -84,11 +93,16 @@ private final class JerkgramStorageOverviewComponent: Component {
                 }
             }
             let nonempty = component.categories.filter { $0.bytes > 0 }.sorted { $0.bytes > $1.bytes }
-            let displayBytes = nonempty.filter { self.selectedCategories.contains(key($0.id)) }.reduce(Int64(0)) { $0 + $1.bytes }
+            let checked = self.selectedCategories
+            let selected = Set(nonempty.filter { checked.contains(key($0.id)) }.map { $0.id })
+            let displayBytes = nonempty.reduce(Int64(0)) { sum, category in
+                sum + (selected.contains(category.id) ? category.size(for: selected) : 0)
+            }
             let decimalSeparator = component.decimalSeparator
             let listCategories = nonempty.map { category -> StorageCategoriesComponent.CategoryData in
-                let fraction = self.selectedCategories.contains(key(category.id)) && displayBytes > 0 ? Double(category.bytes) / Double(displayBytes) : 0.0
-                return .init(key: key(category.id), color: category.color, title: category.title, size: category.bytes, sizeFraction: fraction, isSelected: self.selectedCategories.contains(key(category.id)), subcategories: [])
+                let bytes = category.size(for: selected)
+                let fraction = selected.contains(category.id) && displayBytes > 0 ? Double(bytes) / Double(displayBytes) : 0.0
+                return .init(key: key(category.id), color: category.color, title: category.title, size: bytes, sizeFraction: fraction, isSelected: selected.contains(category.id), subcategories: [])
             }
             let chartItems = listCategories.map { category -> PieChartComponent.ChartData.Item in
                 return PieChartComponent.ChartData.Item(id: category.key, displayValue: category.sizeFraction, displaySize: category.size, value: category.sizeFraction, color: category.color, particle: category.key.particle, title: category.title, mergeable: false, mergeFactor: 1.0, decimalSeparator: decimalSeparator)
@@ -152,15 +166,22 @@ private final class JerkgramStorageOverviewComponent: Component {
                 if self.selectedCategories.contains(category) { self.selectedCategories.remove(category) } else { self.selectedCategories.insert(category) }
                 state?.updated(transition: ComponentTransition(animation: .curve(duration: 0.3, curve: .spring)))
             }, toggleOtherExpanded: {}, clearAction: { [weak self] in
-                guard let self, !component.isCleaning, displayBytes > 0 else { return }
-                component.cleanup(Set(nonempty.filter { self.selectedCategories.contains(key($0.id)) }.map { $0.id }))
+                guard let self, !component.isCleaning, displayBytes > 0, self.selectedCategories == checked else { return }
+                component.cleanup(selected)
             })), environment: {}, containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0))
             if let view = self.categories.view {
                 if view.superview == nil { self.addSubview(view) }
                 transition.setFrame(view: view, frame: CGRect(origin: CGPoint(x: sideInset, y: y), size: categoriesSize))
             }
             y += categoriesSize.height + 8.0
-            let explanationText = ru ? "Выберите категории для безвозвратного удаления. Остальные данные и правила автоматической очистки сохранятся. Другие данные включают настройки и служебные индексы и не удаляются этой кнопкой." : "Select categories to permanently delete. Other data and automatic retention rules stay unchanged. Other Data includes settings and service indexes and is not deleted by this button."
+            var explanationText = ru
+                ? "Показан размер выбранных записей. Служебные данные останутся, поэтому на диске может освободиться меньше места. Настройки и правила хранения сохранятся."
+                : "This is the size of the selected records. Service data stays on disk, so clearing may free less space. Settings and retention rules will be kept."
+            if nonempty.contains(where: { $0.standaloneBytes < $0.bytes }) {
+                explanationText = (ru
+                    ? "Чтобы удалить копии переписок вместе с вложениями, отметьте и историю сообщений, и восстановленные медиа.\n\n"
+                    : "To remove saved conversations with their attachments, select both Message History and Recovered Media.\n\n") + explanationText
+            }
             let explanationSize = self.explanation.update(transition: transition, component: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: explanationText, font: Font.regular(13.0), textColor: component.theme.list.freeTextColor)), maximumNumberOfLines: 0)), environment: {}, containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset - 30.0, height: 10000.0))
             if let view = self.explanation.view {
                 if view.superview == nil { self.addSubview(view) }

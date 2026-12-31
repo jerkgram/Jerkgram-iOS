@@ -214,7 +214,7 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
         // The first data, in the first layout (the async opening): the data subscription applies what follows.
         self.currentData = firstData
         self.isContactForced = firstData.forceIsContact
-        self.disablesScreenshots = peerInfoIsCopyProtected(data: firstData, sharedMediaFromForumTopic: sharedMediaFromForumTopic)
+        self.disablesScreenshots = peerInfoIsCopyProtected(data: firstData, sharedMediaFromForumTopic: sharedMediaFromForumTopic, options: context.account.jerkgramOptions)
         self.initialDataReplay = firstData
         // Before the reaction's message arrives (`reactionState`).
         var initialReaction: ProfileReactionState?
@@ -452,7 +452,7 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
                 self.search.prepareMembersSearch(peerId: peerId)
             }
             self.memberHandler.record(data.members)
-            self.disablesScreenshots = peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: self.sharedMediaFromForumTopic)
+            self.disablesScreenshots = peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: self.sharedMediaFromForumTopic, options: self.context.account.jerkgramOptions)
             if self.isNodeLoaded {
                 setLayerDisableScreenshots(self.displayNode.layer, self.disablesScreenshots)
             }
@@ -1355,7 +1355,7 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
     /// toast says why.
     private func copyFromWidgetPage(_ text: String) {
         let presentationData = self.presentationData
-        let copyProtected = self.currentData.map { peerInfoIsCopyProtected(data: $0, sharedMediaFromForumTopic: nil) } ?? false
+        let copyProtected = self.currentData.map { peerInfoIsCopyProtected(data: $0, sharedMediaFromForumTopic: nil, options: self.context.account.jerkgramOptions) } ?? false
         let content: UndoOverlayContent
         if copyProtected {
             content = .info(title: nil, text: presentationData.strings.Conversation_CopyProtectionInfoPrivate(self.currentData?.peer?.compactDisplayTitle ?? "").string, timeout: nil, customUndoText: nil)

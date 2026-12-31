@@ -139,7 +139,9 @@ func managedJerkgramAttachments(postbox: Postbox, options: JerkgramOptions, peer
     // Explicit copies also exist when passive capture is disabled.
     jerkgramAttachmentQueue.async {
         guard let token = JerkgramLegacyProfileHistoryLifecycle.shared.token(instance: instance, accountPeerId: peerId.toInt64()) else { return }
-        _ = prepareAttachmentDirectory(mediaBox, token: token, allowed: { active(token) })
+        guard prepareAttachmentDirectory(mediaBox, token: token, allowed: { active(token) }) else { return }
+        JerkgramRetainedMedia.resumeRemovals(root: attachmentRoot(mediaBox), owner: token.accountPeerId,
+            record: token.recordId, allowed: { active(token) })
     }
     return options.retention.changes.start(next: { _ in
         guard let state = options.retention.state, state.historyConfirmed || state.mediaConfirmed,
@@ -466,12 +468,15 @@ public final class JerkgramAttachmentSelection {
     fileprivate let files: [JerkgramRetainedMedia]
     public let directory: URL
     public let bytes: Int64
+    public let complete: Bool
+    public var verifiedEmpty: Bool { self.complete && self.files.isEmpty }
 
-    fileprivate init(token: JerkgramLegacyProfileHistoryToken, files: [JerkgramRetainedMedia], directory: URL, bytes: Int64) {
+    fileprivate init(token: JerkgramLegacyProfileHistoryToken, files: [JerkgramRetainedMedia], directory: URL, bytes: Int64, complete: Bool) {
         self.token = token
         self.files = files
         self.directory = directory
         self.bytes = bytes
+        self.complete = complete
     }
 }
 
@@ -489,15 +494,16 @@ func jerkgramPrepareAttachmentSnapshot(_ account: Account, allowed: () -> Bool) 
 public func jerkgramReviewAttachments(_ account: Account, allowed: () -> Bool) -> JerkgramAttachmentSelection? {
     guard let token = jerkgramPrepareAttachmentSnapshot(account, allowed: allowed) else { return nil }
     let root = attachmentRoot(account.postbox.mediaBox)
+    var complete = true
     guard let files = JerkgramRetainedMedia.review(root: root, owner: token.accountPeerId,
-        record: token.recordId, allowed: allowed) else { return nil }
+        record: token.recordId, skipped: { complete = false }, allowed: allowed) else { return nil }
     var bytes: Int64 = 0
     for file in files {
         guard allowed(), let size = file.footprint(root: root), bytes <= Int64.max - size else { return nil }
         bytes += size
     }
     guard allowed() && active(token) else { return nil }
-    return JerkgramAttachmentSelection(token: token, files: files, directory: root, bytes: bytes)
+    return JerkgramAttachmentSelection(token: token, files: files, directory: root, bytes: bytes, complete: complete)
 }
 
 public func jerkgramClearReviewedAttachments(_ account: Account, selection: JerkgramAttachmentSelection,

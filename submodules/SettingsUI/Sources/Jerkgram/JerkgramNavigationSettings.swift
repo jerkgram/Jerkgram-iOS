@@ -34,11 +34,11 @@ extension JerkgramTabs {
         return result
     }
 
-    static func update(_ change: Change, account: Int64) {
-        let old = JerkgramTabs(account: account).keys
+    static func update(_ change: Change, account: Int64, owner: Int64) {
+        let old = JerkgramTabs(account: account, owner: owner).keys
         let next = applying(change, to: old)
         guard next != old else { return }
-        JerkgramTabs(portable: Array(next))?.store(account: account)
+        JerkgramTabs(portable: Array(next))?.store(account: account, owner: owner)
     }
 }
 
@@ -93,12 +93,17 @@ private func preferencePage(context: AccountContext, content: Signal<(Presentati
 
 func jerkgramTabBarController(context: AccountContext) -> ViewController {
     let account = context.account.id.int64
+    let owner = context.account.jerkgramPreferenceId
     let changes = Signal<Void, NoError> { subscriber in
+        let profile = JerkgramSettingsProfile.observe(.tabs) { subscriber.putNext(()) }
         let observer = NotificationCenter.default.addObserver(forName: JerkgramTabs.changed, object: nil, queue: .main) { note in
             if (note.object as? Int64) == account { subscriber.putNext(()) }
         }
         subscriber.putNext(())
-        return ActionDisposable { NotificationCenter.default.removeObserver(observer) }
+        return ActionDisposable {
+            NotificationCenter.default.removeObserver(observer)
+            withExtendedLifetime(profile) {}
+        }
     }
     let calls = context.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.callListSettings])
     |> map { view -> Bool in
@@ -114,7 +119,7 @@ func jerkgramTabBarController(context: AccountContext) -> ViewController {
         let ru = data.strings.jerkgram.languageCode.hasPrefix("ru")
         let news = isNewsFeedEnabled(appConfiguration: configuration, isPremium: peer?.isPremium ?? false)
         let canCall = calls && !jerkgramSettingsIsBotAccount(context: context, peer: peer)
-        let tabs = JerkgramTabs(account: account).visibility(calls: canCall, news: news)
+        let tabs = JerkgramTabs(account: account, owner: owner).visibility(calls: canCall, news: news)
         return (data, ru ? "Нижняя панель" : "Tab Bar", [
             .init(0, 0, .toggle(.contacts, tabs.contacts, true), ru ? "Контакты" : "Contacts"),
             .init(1, 0, .toggle(.calls, tabs.calls, canCall), ru ? "Звонки" : "Calls"),
@@ -123,9 +128,9 @@ func jerkgramTabBarController(context: AccountContext) -> ViewController {
     }
     return preferencePage(context: context, content: content) { choice, value in
         switch choice {
-        case .contacts: JerkgramTabs.update(.showContacts(value), account: account)
-        case .calls: JerkgramTabs.update(.showCalls(value), account: account)
-        case let .news(contacts): JerkgramTabs.update(.showNews(value, contacts: contacts), account: account)
+        case .contacts: JerkgramTabs.update(.showContacts(value), account: account, owner: owner)
+        case .calls: JerkgramTabs.update(.showCalls(value), account: account, owner: owner)
+        case let .news(contacts): JerkgramTabs.update(.showNews(value, contacts: contacts), account: account, owner: owner)
         }
     }
 }

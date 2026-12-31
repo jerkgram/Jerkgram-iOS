@@ -238,7 +238,7 @@ private struct Entry: ItemListNodeEntry {
                 maximumNumberOfLines: 0, sectionId: section, style: .blocks, updated: { store.update(.area(area, $0)) },
                 action: { store.update(.area(area, !selected)) })
         case .clearOwn:
-            return check { store.update(.ownerChoice(account, context.account.peerId.toInt64(), nil)) }
+            return check { store.update(.ownerChoice(account, context.account.peerId.toInt64(), nil), profileId: context.account.jerkgramPreferenceId) }
         case .randomOthers:
             return check { store.update(.others(.random)) }
         case let .disableOthers(id):
@@ -267,7 +267,7 @@ private struct Entry: ItemListNodeEntry {
                 }, action: {
                     let own = context.account.peerId.toInt64()
                     if mine {
-                        store.update(.ownerChoice(account, own, option))
+                        store.update(.ownerChoice(account, own, option), profileId: context.account.jerkgramPreferenceId)
                     } else if let rule = WinterSettings.Assignment(rawValue: option.rawValue) {
                         if let target { store.update(.override(account, target, rule, own: own)) }
                         else { store.update(.others(rule)) }
@@ -333,7 +333,7 @@ private func snapshots(_ context: AccountContext, _ page: Page) -> Signal<[Int64
     case let .personal(id):
         ids = .single([id])
     case .exceptions:
-        ids = WinterPreferences.shared.changes |> map { settings in
+        ids = WinterPreferences.shared.changes(profileId: context.account.jerkgramPreferenceId) |> map { settings in
             settings.exceptionIds(context.account.id.int64, own: context.account.peerId.toInt64())
         } |> distinctUntilChanged
     default:
@@ -537,7 +537,7 @@ private func winterPage(_ page: Page, context: AccountContext) -> ViewController
     let environment = combineLatest(compact.get(), images, motion)
     let account = context.account.id.int64
     let own = context.account.peerId.toInt64()
-    let pageSettings = WinterPreferences.shared.changes
+    let pageSettings = WinterPreferences.shared.changes(profileId: context.account.jerkgramPreferenceId)
     |> map { page.projection($0, account: account, own: own) }
     |> distinctUntilChanged
     let signal = combineLatest(context.sharedContext.presentationData, pageSettings,

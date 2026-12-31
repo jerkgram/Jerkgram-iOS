@@ -105,10 +105,19 @@ public struct JerkgramMusicMetadata: Equatable {
         return title
     }
 
+    // Some exporters insert WORD JOINER between every two visible letters.
+    // Bound the input first, then validate the visible text as usual, including
+    // URL, handle, path, length and control-character checks. Keep ZWJ intact.
+    private static func unjoined(_ value: String?) -> String? {
+        guard let value, value.utf8.count <= 1024 else { return nil }
+        guard value.unicodeScalars.contains("\u{2060}") else { return value }
+        return value.replacingOccurrences(of: "\u{2060}", with: "", options: .literal)
+    }
+
     /// Keep a safe filename extension until its origin has been recorded.
     /// This also makes normalization safe when several consumers see a value.
     public static func descriptor(_ value: String?, artist: Bool) -> String? {
-        guard let value, value.utf8.count <= 1024 else { return nil }
+        guard let value = unjoined(value) else { return nil }
         let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !(artist ? isMissingArtist(text) : isMissingTitle(text)) else { return nil }
         let normalized = text.precomposedStringWithCompatibilityMapping
@@ -121,10 +130,10 @@ public struct JerkgramMusicMetadata: Equatable {
 
     /// Accept plain audio basenames, never a path, handle, tracking code or URL.
     public static func filenameStem(_ filename: String?) -> String? {
-        guard let filename, filename.utf8.count <= 240 else { return nil }
+        guard let filename = unjoined(filename), filename.utf8.count <= 240 else { return nil }
         let name = filename.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespaces)
         guard name.rangeOfCharacter(from: .controlCharacters) == nil,
-              name.range(of: #"[\\/#@?%:=]|https?\.|\d{7,}|(?:^|\s)(?:www|t)\."#, options: [.regularExpression, .caseInsensitive]) == nil,
+              name.range(of: #"[\\/#@?%=]|(?<!\boriginal sound by):|:(?!\s)|https?\.|\d{7,}|(?:^|\s)(?:www|t)\."#, options: [.regularExpression, .caseInsensitive]) == nil,
               let match = audio.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
               let ext = Range(match.range, in: name) else { return nil }
         let raw = String(name[..<ext.lowerBound]).trimmingCharacters(in: .whitespaces)

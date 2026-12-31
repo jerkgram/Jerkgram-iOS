@@ -133,7 +133,7 @@ public final class AuthorizationSequenceSplashController: ViewController {
 
     private func refreshGhostButton() {
         let selected = JerkgramGhostModePolicy.shared.selectedBeforeLogin(self.account.jerkgramGhostLogin)
-        self.ghostButton.title = selected == true ? "👻 Ghost Mode: ON" : "👻 Ghost Mode: OFF"
+        self.ghostButton.title = selected.map { $0 ? "👻 Ghost Mode: ON" : "👻 Ghost Mode: OFF" } ?? "👻 Ghost Mode"
         self.ghostButton.isEnabled = selected != nil
     }
     

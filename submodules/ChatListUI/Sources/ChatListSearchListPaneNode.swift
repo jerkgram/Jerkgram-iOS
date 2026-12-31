@@ -5132,17 +5132,19 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
         }
         transition.updateFrame(node: self.mediaAccessoryPanelContainer, frame: CGRect(origin: CGPoint(), size: CGSize(width: size.width, height: self.musicHeader?.isAvailable == true ? 56.0 : MediaNavigationAccessoryHeaderNode.minimizedHeight)))
         var topPanelHeight: CGFloat = 0.0
-        if let musicHeader = self.musicHeader, musicHeader.isAvailable {
+        if let musicHeader = self.musicHeader, musicHeader.replacesNativePanel {
             self.playlistPreloadDisposable?.dispose()
             self.playlistPreloadDisposable = nil
             self.dismissingPanel?.removeFromSupernode()
             self.dismissingPanel = nil
             self.mediaAccessoryPanel?.0.removeFromSupernode()
             self.mediaAccessoryPanel = nil
-            topPanelHeight = 56.0
-            musicHeader.layoutHeader(frame: CGRect(x: sideInsets.left + 14.0, y: topPanelHeight - 52.0,
-                width: max(0.0, size.width - sideInsets.left - sideInsets.right - 28.0), height: 48.0),
-                visible: visibleHeight > 0.0, current: self.isCurrent, transition: transition)
+            if musicHeader.isAvailable {
+                topPanelHeight = 56.0
+                musicHeader.layoutHeader(frame: CGRect(x: sideInsets.left + 14.0, y: topPanelHeight - 52.0,
+                    width: max(0.0, size.width - sideInsets.left - sideInsets.right - 28.0), height: 48.0),
+                    visible: visibleHeight > 0.0, current: self.isCurrent, transition: transition)
+            }
         } else if let (item, previousItem, nextItem, order, type, _) = self.playlistStateAndType {
             let panelHeight = MediaNavigationAccessoryHeaderNode.minimizedHeight
             topPanelHeight = panelHeight
@@ -5312,18 +5314,13 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                               TideHeader.sameMusicItem(current.0, state) else { return }
                         if let id = state.id as? PeerMessagesMediaPlaylistItemId, let playlistLocation = strongSelf.playlistLocation as? PeerMessagesPlaylistLocation {
                             if type == .music {
+                                guard let controllerContext = MusicTabAccessory.nativeOwner(in: strongSelf.context, source: account, header: strongSelf.musicHeader) else { return }
                                 if case .custom = playlistLocation {
-                                    let controllerContext: AccountContext
-                                    if account.id == strongSelf.context.account.id {
-                                        controllerContext = strongSelf.context
-                                    } else {
-                                        controllerContext = strongSelf.context.sharedContext.makeTempAccountContext(account: account)
-                                    }
                                     let controller = strongSelf.context.sharedContext.makeOverlayAudioPlayerController(context: controllerContext, chatLocation: .peer(id: id.messageId.peerId), type: type, initialMessageId: id.messageId, initialOrder: order, playlistLocation: playlistLocation, parentNavigationController: navigationController)
                                     strongSelf.interaction.dismissInput()
                                     strongSelf.interaction.present(controller, nil)
                                 } else if case let .messages(chatLocation, _, _) = playlistLocation {
-                                    let signal = strongSelf.context.sharedContext.messageFromPreloadedChatHistoryViewForLocation(id: id.messageId, location: ChatHistoryLocationInput(content: .InitialSearch(subject: MessageHistoryInitialSearchSubject(location: .id(id.messageId)), count: 60, highlight: true, setupReply: false), id: 0), context: strongSelf.context, chatLocation: chatLocation, subject: nil, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>(value: nil), tag: .tag(EngineMessage.Tags.music))
+                                    let signal = strongSelf.context.sharedContext.messageFromPreloadedChatHistoryViewForLocation(id: id.messageId, location: ChatHistoryLocationInput(content: .InitialSearch(subject: MessageHistoryInitialSearchSubject(location: .id(id.messageId)), count: 60, highlight: true, setupReply: false), id: 0), context: controllerContext, chatLocation: chatLocation, subject: nil, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>(value: nil), tag: .tag(EngineMessage.Tags.music))
 
                                     var cancelImpl: (() -> Void)?
                                     let presentationData = strongSelf.context.sharedContext.currentPresentationData.with { $0 }
@@ -5357,12 +5354,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                                               current.5 === account, current.0.id.isEqual(to: state.id),
                                               TideHeader.sameMusicItem(current.0, state) else { return }
                                         if let _ = index.0 {
-                                            let controllerContext: AccountContext
-                                            if account.id == strongSelf.context.account.id {
-                                                controllerContext = strongSelf.context
-                                            } else {
-                                                controllerContext = strongSelf.context.sharedContext.makeTempAccountContext(account: account)
-                                            }
+                                            guard MusicTabAccessory.nativeOwner(in: strongSelf.context, source: account, header: strongSelf.musicHeader) === controllerContext else { return }
                                             let controller = strongSelf.context.sharedContext.makeOverlayAudioPlayerController(context: controllerContext, chatLocation: chatLocation, type: type, initialMessageId: id.messageId, initialOrder: order, playlistLocation: nil, parentNavigationController: navigationController)
                                             strongSelf.interaction.dismissInput()
                                             strongSelf.interaction.present(controller, nil)
@@ -5379,7 +5371,8 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                                     }
                                 }
                             } else {
-                                strongSelf.context.sharedContext.navigateToChat(accountId: strongSelf.context.account.id, peerId: id.messageId.peerId, messageId: id.messageId)
+                                if type == .file && MusicTabAccessory.nativeOwner(in: strongSelf.context, source: account, header: strongSelf.musicHeader) == nil { return }
+                                strongSelf.context.sharedContext.navigateToChat(accountId: type == .file ? account.id : strongSelf.context.account.id, peerId: id.messageId.peerId, messageId: id.messageId)
                             }
                         }
                     }

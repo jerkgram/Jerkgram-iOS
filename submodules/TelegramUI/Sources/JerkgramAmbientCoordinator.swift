@@ -21,6 +21,9 @@ final class JerkgramAmbientCoordinator {
     private var scheduled = false
     private var observer: NSObjectProtocol?
     private var navigation: DisposableSet?
+    private var recovery: DispatchWorkItem?
+    private var recoveryStep = 0
+    private static let recoveryDelays = [0.06, 0.18, 0.45, 0.9]
 
     init(root: TelegramRootController, context: AccountContext) {
         self.root = root
@@ -31,13 +34,19 @@ final class JerkgramAmbientCoordinator {
             return accounts.primary === context
         } |> distinctUntilChanged
         subscriptions.add((combineLatest(WinterPreferences.shared.ambientChanges, primary,
-                                         shared.applicationBindings.applicationInForeground, shared.appLockContext.isPasscodeLocked)
-        |> deliverOnMainQueue).start(next: { [weak self] value, current, foreground, locked in
+                                         shared.applicationBindings.applicationInForeground,
+                                         shared.applicationBindings.applicationIsActive, shared.appLockContext.isPasscodeLocked)
+        |> deliverOnMainQueue).start(next: { [weak self] value, current, foreground, active, locked in
             guard let self else { return }
-            self.settings = current && foreground && !locked && value.mode != .off ? value : nil
-            if self.settings == nil {
+            if !current || locked || value.mode == .off {
+                self.settings = nil
                 self.endNavigation()
+            } else if !foreground || !active {
+                self.settings = nil
+                self.endNavigation(suspending: true)
             } else {
+                if self.settings == nil { self.recoveryStep = 0 }
+                self.settings = value
                 self.watchNavigation()
                 self.schedule()
             }
@@ -55,12 +64,17 @@ final class JerkgramAmbientCoordinator {
         subscriptions.add(root.overlayControllersSignal.start(next: { [weak self] _ in self?.schedule() }))
     }
 
-    private func endNavigation() {
+    private func endNavigation(suspending: Bool = false) {
+        finishRecovery()
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         navigation?.dispose()
         navigation = nil
-        stop()
+        if suspending, let surface, surface.window != nil {
+            surface.suspend()
+        } else {
+            stop()
+        }
     }
 
     deinit {
@@ -74,6 +88,7 @@ final class JerkgramAmbientCoordinator {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.scheduled = false
+            guard self.settings != nil else { return }
             self.update()
         }
     }
@@ -81,6 +96,27 @@ final class JerkgramAmbientCoordinator {
     private func stop() {
         surface?.removeFromSuperview()
         surface = nil
+    }
+
+    // The active notification can precede UIKit restoring the ancestor's
+    // visibility. No layout is guaranteed when just its alpha changes.
+    private func recoverWhenVisible() {
+        guard recovery == nil, recoveryStep < Self.recoveryDelays.count else { return }
+        let delay = Self.recoveryDelays[recoveryStep]
+        recoveryStep += 1
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.recovery = nil
+            self.schedule()
+        }
+        recovery = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func finishRecovery() {
+        recovery?.cancel()
+        recovery = nil
+        recoveryStep = Self.recoveryDelays.count
     }
 
     private func area(_ owner: ViewController, root: TelegramRootController) -> WinterSettings.Area? {
@@ -117,14 +153,14 @@ final class JerkgramAmbientCoordinator {
         }
         guard let owner = candidate else { stop(); return }
         guard let area = area(owner, root: root) else { stop(); return }
-        guard owner.isViewLoaded else { stop(); return }
+        guard owner.isViewLoaded else { stop(); recoverWhenVisible(); return }
         // ChatController binds its own SGNY snow only when it owns the wallpaper.
         let external = (owner as? ChatControllerImpl)?.externalWallpaper != nil
         let snow = area == .chats && !external ? Float(0) : settings.snowRate(in: area)
         let flight = settings.flightRate(in: area)
         guard snow > 0 || flight > 0 else { stop(); return }
         let provider = (owner as? JerkgramAmbientProviding) ?? (owner.displayNode as? JerkgramAmbientProviding)
-        guard let plane = provider?.jerkgramAmbientPlane else { stop(); return }
+        guard let plane = provider?.jerkgramAmbientPlane else { stop(); recoverWhenVisible(); return }
         let field = surface ?? AmbientSurface(frame: .zero)
         surface = field
         // A chat picker uses ChatListItem's native plate policy without
@@ -132,6 +168,11 @@ final class JerkgramAmbientCoordinator {
         let list = area == .lists || (area == .settings &&
             (owner is PeerSelectionController || owner is ContactMultiselectionControllerImpl))
         field.attach(to: plane, snow: snow, flight: flight, chat: area == .chats, list: list)
+        if field.ready {
+            finishRecovery()
+        } else {
+            recoverWhenVisible()
+        }
     }
 }
 
@@ -143,6 +184,8 @@ private final class AmbientSurface: UIView {
     private var installedRate: Float = 0
     private var transferring = false
     private var paused = false
+    private var suspended = false
+    private(set) var ready = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -173,6 +216,7 @@ private final class AmbientSurface: UIView {
     }
 
     func attach(to plane: JerkgramAmbientPlane, snow: Float, flight: Float, chat: Bool = false, preview: Bool = false, list: Bool = false) {
+        ready = false
         let host: UIView
         let content: UIView?
         switch plane {
@@ -213,7 +257,36 @@ private final class AmbientSurface: UIView {
                   index == 0 || host.subviews[index - 1] !== self {
             host.insertSubview(self, belowSubview: content)
         }
+        if suspended {
+            suspended = false
+            paused = false
+        }
         update()
+    }
+
+    // Pause only the decorative field, never the navigation or profile layers.
+    // Resuming in the parent's clock keeps the existing particles in place.
+    func suspend() {
+        suspended = true
+        update()
+    }
+
+    private func freeze(_ value: Bool) {
+        guard value != (layer.speed == 0) else { return }
+        let now = CACurrentMediaTime()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if value {
+            let local = layer.convertTime(now, from: nil)
+            layer.speed = 0
+            layer.timeOffset = local
+        } else {
+            let parent = layer.superlayer?.convertTime(now, from: nil) ?? now
+            layer.beginTime = parent - layer.timeOffset
+            layer.timeOffset = 0
+            layer.speed = 1
+        }
+        CATransaction.commit()
     }
 
     @objc private func changed(_ note: Notification) {
@@ -253,9 +326,16 @@ private final class AmbientSurface: UIView {
         let scene = window?.windowScene?.activationState
         // Resigning active is also how iOS snapshots an app for the switcher.
         // Keep the existing particles until foreground exit or a real detach.
-        if attached, scene == .foregroundInactive || (paused && scene == .foregroundActive),
-           process.thermalState != .critical, !bounds.isEmpty { return }
+        ready = false
+        if window != nil, process.thermalState != .critical,
+           suspended || paused || scene == .foregroundInactive ||
+           (layer.speed == 0 && (!attached || bounds.isEmpty)) {
+            freeze(true)
+            return
+        }
+        freeze(false)
         let visible = attached && scene == .foregroundActive && !bounds.isEmpty && process.thermalState != .critical
+        ready = visible || process.thermalState == .critical
         if visible && multiplier > 0 {
             let field = snow ?? AmbientSnowSurface()
             if snow == nil {

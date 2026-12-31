@@ -1,6 +1,6 @@
 <p align="center"><strong>English</strong>　·　<a href="README_RU.md">Русский</a></p>
 
-<p align="center"><img src="assets/readme/hero.png" width="100%" alt="Jerkgram 2.0.0 for iOS"></p>
+<p align="center"><img src="assets/readme/hero.png" width="100%" alt="Jerkgram 2.0.1 for iOS"></p>
 
 <p align="center">
   <strong>An independent Telegram client for iPhone and iPad.</strong><br>
@@ -12,9 +12,9 @@
 
 ## Get Jerkgram
 
-**[Download the IPA](https://github.com/jerkgram/Jerkgram-iOS/releases/download/v2.0.0/Jerkgram-2.0.0.ipa)** · [Release notes](https://github.com/jerkgram/Jerkgram-iOS/releases/tag/v2.0.0) · [Verify the file](docs/RELEASES.md)
+**[Download the IPA](https://github.com/jerkgram/Jerkgram-iOS/releases/download/v2.0.1/Jerkgram-2.0.1.ipa)** · [Release notes](https://github.com/jerkgram/Jerkgram-iOS/releases/tag/v2.0.1) · [Verify the file](docs/RELEASES.md)
 
-**2.0.0** · Build 243 · Based on Telegram for iOS 13.5 · Requires iOS 15 or later
+**2.0.1** · Build 248 · Based on Telegram for iOS 13.5 · Requires iOS 15 or later
 
 > [!IMPORTANT]
 > Sign the IPA before installing. This build has no push notifications. You can keep the official Telegram app installed on the same device to receive alerts.

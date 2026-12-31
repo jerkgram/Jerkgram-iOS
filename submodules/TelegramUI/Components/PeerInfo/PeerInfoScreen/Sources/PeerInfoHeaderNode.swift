@@ -444,6 +444,9 @@ final class PeerInfoHeaderNode: ASDisplayNode {
         self.avatarListNode.avatarContainerNode.emojiTapped = { [weak self] in
             self?.displayEmojiPackTooltip?()
         }
+        self.avatarListNode.avatarContainerNode.videoChanged = { [weak self] in
+            self?.materialPageChanged?()
+        }
         
         self.editingContentNode.avatarNode.tapped = { [weak self] confirm in
             self?.initiateAvatarExpansion(gallery: true, first: true)

@@ -60,6 +60,25 @@ public struct AccountManagerModifier<Types: AccountManagerTypes> {
     public let setStoredLoginTokens: ([Data]) -> Void
 }
 
+// Extensions cannot repair a disagreement between lock records. Wait for
+// the app to reconcile it. A missing private record is only valid for a
+// consistently unlocked store, never for a missing or unreadable lock.
+private func verifiedExtensionChallenge(
+    snapshot: PostboxAccessChallengeData,
+    stored: PostboxAccessChallengeData,
+    resolve: (PostboxAccessChallengeData?, Bool) throws -> PostboxAccessChallengeData?
+) -> PostboxAccessChallengeData? {
+    guard snapshot == stored else { return nil }
+    do {
+        if let current = try resolve(snapshot, false) {
+            return current == snapshot ? current : nil
+        }
+        return snapshot.isLockable ? nil : snapshot
+    } catch {
+        return nil
+    }
+}
+
 final class AccountManagerImpl<Types: AccountManagerTypes> {
     private let queue: Queue
     private let basePath: String
@@ -69,6 +88,7 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
     private let guardValueBox: ValueBox?
     private let valueBox: ValueBox
     private let canCleanPasscodeMetadata: Bool
+    private let isExtensionReader: Bool
     private let resolveAccessChallenge: (PostboxAccessChallengeData?, Bool) throws -> PostboxAccessChallengeData?
     
     private var tables: [Table] = []
@@ -153,6 +173,7 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
         self.loginTokensPath = "\(basePath)/login-tokens"
         self.temporarySessionId = temporarySessionId
         self.canCleanPasscodeMetadata = !isReadOnly && !isTemporary
+        self.isExtensionReader = preserveOnOpenError && isTemporary
         self.resolveAccessChallenge = accessChallenge.resolve
         // Pre-read the existing snapshot before opening or changing
         // metadata database owners. No fallback on decode/permission/I/O errors.
@@ -321,42 +342,47 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
         }
 
         let tableAccessChallengeData = self.legacyMetadataTable.getAccessChallengeData()
-        if self.currentAtomicState.accessChallengeData != .none {
-            if tableAccessChallengeData == .none && !(preserveOnOpenError && isTemporary) {
-                self.legacyMetadataTable.setAccessChallengeData(self.currentAtomicState.accessChallengeData)
-            }
-        } else if tableAccessChallengeData != .none {
-            self.currentAtomicState.accessChallengeData = tableAccessChallengeData
-            if !isReadOnly && !(preserveOnOpenError && isTemporary) {
-                if preserveOnOpenError {
-                    if !self.persistStartupAtomicState() { return nil }
-                } else {
-                    self.syncAtomicStateToFile()
+        if self.isExtensionReader {
+            guard verifiedExtensionChallenge(snapshot: self.currentAtomicState.accessChallengeData,
+                stored: tableAccessChallengeData, resolve: self.resolveAccessChallenge) != nil else { return nil }
+        } else {
+            if self.currentAtomicState.accessChallengeData != .none {
+                if tableAccessChallengeData == .none {
+                    self.legacyMetadataTable.setAccessChallengeData(self.currentAtomicState.accessChallengeData)
                 }
-            }
-        }
-        
-        do {
-            let allowMigration = !isReadOnly && !isTemporary
-            let migrated = try self.resolveAccessChallenge(self.currentAtomicState.accessChallengeData, allowMigration)
-            if allowMigration {
-                if let migrated, migrated != self.currentAtomicState.accessChallengeData || migrated != self.legacyMetadataTable.getAccessChallengeData() {
-                    self.valueBox.begin()
-                    self.legacyMetadataTable.setAccessChallengeData(migrated)
-                    self.valueBox.commit()
-                    self.currentAtomicState.accessChallengeData = migrated
+            } else if tableAccessChallengeData != .none {
+                self.currentAtomicState.accessChallengeData = tableAccessChallengeData
+                if !isReadOnly {
                     if preserveOnOpenError {
                         if !self.persistStartupAtomicState() { return nil }
                     } else {
                         self.syncAtomicStateToFile()
                     }
                 }
-                self.cleanPasscodeMetadataIfNeeded()
-                try accessChallenge.finishInitialization()
             }
-        } catch {
-            // An unavailable credential must not remove the existing lock.
-            postboxLog("AccountManager: access challenge credential migration deferred")
+
+            do {
+                let allowMigration = !isReadOnly && !isTemporary
+                let migrated = try self.resolveAccessChallenge(self.currentAtomicState.accessChallengeData, allowMigration)
+                if allowMigration {
+                    if let migrated, migrated != self.currentAtomicState.accessChallengeData || migrated != self.legacyMetadataTable.getAccessChallengeData() {
+                        self.valueBox.begin()
+                        self.legacyMetadataTable.setAccessChallengeData(migrated)
+                        self.valueBox.commit()
+                        self.currentAtomicState.accessChallengeData = migrated
+                        if preserveOnOpenError {
+                            if !self.persistStartupAtomicState() { return nil }
+                        } else {
+                            self.syncAtomicStateToFile()
+                        }
+                    }
+                    self.cleanPasscodeMetadataIfNeeded()
+                    try accessChallenge.finishInitialization()
+                }
+            } catch {
+                // An unavailable credential must not remove the existing lock.
+                postboxLog("AccountManager: access challenge credential migration deferred")
+            }
         }
 
         if !preserveOnOpenError {
@@ -436,6 +462,9 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
             let updated = f(self.sharedDataTable.get(key: key))
             self.sharedDataTable.set(key: key, value: updated, updatedKeys: &self.currentUpdatedSharedDataKeys)
         }, getAccessChallengeData: {
+            // Metadata only. The extension's authorization path rechecks
+            // authority in accessChallengeDataInternal on each request.
+            if self.isExtensionReader { return self.currentAtomicState.accessChallengeData }
             let current = self.legacyMetadataTable.getAccessChallengeData()
             if let migrated = try? self.resolveAccessChallenge(current, true), migrated != current {
                 self.legacyMetadataTable.setAccessChallengeData(migrated)
@@ -446,6 +475,7 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
             }
             return current
         }, setAccessChallengeData: { proposed in
+            guard !self.isExtensionReader else { return }
             guard let data = try? self.resolveAccessChallenge(nil, false) else {
                 return
             }
@@ -607,7 +637,7 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
     }
     
     private func beforeCommit() {
-        if self.currentAtomicStateUpdated {
+        if self.currentAtomicStateUpdated && !self.isExtensionReader {
             self.syncAtomicStateToFile()
         }
         
@@ -778,6 +808,13 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
     }
     
     private func accessChallengeDataInternal(transaction: AccountManagerModifier<Types>) -> Signal<AccessChallengeDataView, NoError> {
+        if self.isExtensionReader {
+            guard let verified = verifiedExtensionChallenge(snapshot: self.currentAtomicState.accessChallengeData,
+                stored: self.legacyMetadataTable.getAccessChallengeData(), resolve: self.resolveAccessChallenge) else {
+                return .complete()
+            }
+            return .single(AccessChallengeDataView(MutableAccessChallengeDataView(data: verified)))
+        }
         let mutableView = MutableAccessChallengeDataView(data: transaction.getAccessChallengeData())
         
         let queue = self.queue

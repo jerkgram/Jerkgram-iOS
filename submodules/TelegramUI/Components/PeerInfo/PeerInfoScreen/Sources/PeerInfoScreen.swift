@@ -906,7 +906,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
                 
                 var isCopyProtected = false
                 if let data = strongSelf.data {
-                    isCopyProtected = peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: strongSelf.sharedMediaFromForumTopic)
+                    isCopyProtected = peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: strongSelf.sharedMediaFromForumTopic, options: strongSelf.context.account.jerkgramOptions)
                 }
                 
                 var items: [ContextMenuItem] = []
@@ -926,7 +926,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
                     })))
                 }
                 
-                if actions.canForwardFromProfile(message, screenProtected: isCopyProtected) {
+                if actions.canForwardFromProfile(message, screenProtected: isCopyProtected, options: strongSelf.context.account.jerkgramOptions) {
                     items.append(.action(ContextMenuActionItem(text: strongSelf.presentationData.strings.Conversation_ContextMenuForward, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Forward"), color: theme.contextMenu.primaryColor) }, action: { c, _ in
                         c?.dismiss(completion: {
                             if let strongSelf = self {
@@ -1043,7 +1043,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
                 if let previewData = previewData {
                     var isCopyProtected = false
                     if let data = strongSelf.data {
-                        isCopyProtected = peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: strongSelf.sharedMediaFromForumTopic)
+                        isCopyProtected = peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: strongSelf.sharedMediaFromForumTopic, options: strongSelf.context.account.jerkgramOptions)
                     }
                     
                     let context = strongSelf.context
@@ -1058,7 +1058,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
                             })
                         })))
                         
-                        if actions.canForwardFromProfile(message, screenProtected: isCopyProtected) {
+                        if actions.canForwardFromProfile(message, screenProtected: isCopyProtected, options: context.account.jerkgramOptions) {
                             items.append(.action(ContextMenuActionItem(text: strings.Conversation_ContextMenuForward, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Forward"), color: theme.contextMenu.primaryColor) }, action: { c, f in
                                 c?.dismiss(completion: {
                                     if let strongSelf = self {
@@ -2985,7 +2985,12 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
         }
         guard self.headerNode.isAvatarExpanded else {
             let primary = primaryImage()
-            if primary != nil { material.offerAvatarVideo(container.videoNode) }
+            if primary != nil {
+                if !peer.isCopyProtectionEnabled {
+                    material.useSettingsVideo(owner: container) { container.acquireSettingsVideo() }
+                }
+                material.offerAvatarVideo(container.videoNode)
+            }
             return primary
         }
         let list = self.headerNode.avatarListNode.listContainerNode
@@ -2995,8 +3000,12 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
              let .image(_, representations, _, _, _, nil)?:
             guard let resource = representations.last?.representation.resource.id.stringRepresentation,
                   !container.removedPhotoResourceIds.contains(resource) else { return nil }
+            let still = material.selectedStill(page.imageNode, poster: page.currentPoster, observe: page.observePoster)
+            if still != nil, !peer.isCopyProtectionEnabled {
+                material.useSettingsVideo(owner: page) { page.acquireSettingsVideo() }
+            }
             material.offerAvatarVideo(page.playingAvatar)
-            return material.selectedStill(page.imageNode, poster: page.currentPoster, observe: page.observePoster)
+            return still
         default:
             return list.currentIndex == 0 ? primaryImage() : nil
         }
@@ -3253,7 +3262,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
             }
         }
         
-        setLayerDisableScreenshots(self.layer, peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: self.sharedMediaFromForumTopic))
+        setLayerDisableScreenshots(self.layer, peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: self.sharedMediaFromForumTopic, options: self.context.account.jerkgramOptions))
     }
     
     func scrollToTop() {

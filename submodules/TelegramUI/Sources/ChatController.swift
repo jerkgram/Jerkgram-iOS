@@ -682,6 +682,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
     var currentSendStarsUndoCount: Int = 0
     
     weak var currentPaidMessageUndoController: UndoOverlayController?
+    weak var topicCopyUndoController: UndoOverlayController?
     
     var jerkgramHistoryFilterRequestGeneration: UInt64 = 0
     private var jerkgramPremiumObserver: NSObjectProtocol?
@@ -8328,7 +8329,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
         self.updateIsOnScreen()
         self.saveInterfaceState()
         
-        self.dismissAllTooltips()
+        self.dismissAllTooltips(except: self.topicCopyUndoController)
         
         self.sendMessageActionsController?.dismiss()
         self.themeScreen?.dismiss()
@@ -10731,7 +10732,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
         }
     }
     
-    func dismissAllTooltips() {
+    func dismissAllTooltips(except preserved: UndoOverlayController? = nil) {
         self.emojiTooltipController?.dismiss()
         self.sendingOptionsTooltipController?.dismiss()
         self.searchResultsTooltipController?.dismiss()
@@ -10745,7 +10746,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
         self.guestChatMessageTooltipController?.dismiss()
         
         self.window?.forEachController({ controller in
-            if let controller = controller as? UndoOverlayController {
+            if let controller = controller as? UndoOverlayController, controller !== preserved {
                 controller.dismissWithCommitAction()
             }
             if let controller = controller as? QuickShareToastScreen {

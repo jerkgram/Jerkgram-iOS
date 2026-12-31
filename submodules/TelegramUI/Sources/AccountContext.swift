@@ -141,6 +141,7 @@ public final class AccountContextImpl: AccountContext, JerkgramGroupVisibilityPr
     public let jerkgramMessageSeconds: JerkgramMessageSecondsPreference
     public let jerkgramLocalAppearance: JerkgramLocalAppearanceStore
     private var jerkgramAppearanceActiveDisposable: Disposable?
+    private var jerkgramBalanceObservation: JerkgramSettingsProfile.Observation?
     private var outgoingCallConfirmation: MetaDisposable?
     public private(set) lazy var jerkgramOwnPhone = JerkgramOwnPhonePreference(accountPeerId: self.account.jerkgramPreferenceId)
     // Used and populated on the main queue by the active root only.
@@ -753,6 +754,7 @@ public final class AccountContextImpl: AccountContext, JerkgramGroupVisibilityPr
             }
         }
         if sharedContext.applicationBindings.isMainApp && !temp {
+            self.jerkgramBalanceObservation = JerkgramLocalGramBalance.observeSharedPresentation(accountPeerId: account.jerkgramPreferenceId)
             let appearance = self.jerkgramLocalAppearance
             self.jerkgramAppearanceActiveDisposable = (sharedContext.activeAccountContexts
             |> map { [weak self] primary, _, _ in

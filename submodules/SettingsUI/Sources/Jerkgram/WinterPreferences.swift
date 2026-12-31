@@ -1,5 +1,8 @@
 import Foundation
 import SwiftSignalKit
+#if canImport(TelegramCore)
+import TelegramCore
+#endif
 
 /// The only writer of the installation's Winter settings. Commands are ordered on main.
 public final class WinterPreferences {
@@ -12,6 +15,15 @@ public final class WinterPreferences {
     private var originalToArchive: Any?
     private let values = ValuePromise<WinterSettings>(ignoreRepeated: true)
     private var current: WinterSettings?
+#if canImport(TelegramCore)
+    private var profileObservation: JerkgramSettingsProfile.Observation?
+
+    private static func sharedOwner(in defaults: UserDefaults, prefix: String) -> String? {
+        guard let value = defaults.object(forKey: prefix + "winter.owner") as? String,
+              WinterSettings.validOwnerValue(value) else { return nil }
+        return value
+    }
+#endif
     private var readGeneration: UInt64 = 0
     // While reading (including bootstrap), the base is unknown. Keep intent, not a stale snapshot.
     private var pendingChanges: [WinterSettings.Change]?
@@ -49,7 +61,24 @@ public final class WinterPreferences {
         }
     }
 
+    /// The signed preferences id distinguishes test accounts. Their real peer
+    /// ids remain unchanged for artwork eligibility and personal exceptions.
+    public func changes(profileId: Int64) -> Signal<WinterSettings, NoError> {
+        guard profileId <= 0 else { return self.changes }
+        return self.changes |> map { settings -> WinterSettings in
+            var personal = settings
+            personal.sharedOwner = nil
+            return personal
+        } |> distinctUntilChanged
+    }
+
     private init() {
+#if canImport(TelegramCore)
+        self.profileObservation = JerkgramSettingsProfile.observe(.winter) { [weak self] in
+            guard let self, let current = self.current else { return }
+            self.publish(current, persist: false)
+        }
+#endif
         self.refresh()
     }
 
@@ -76,8 +105,24 @@ public final class WinterPreferences {
         }
     }
 
-    func update(_ change: WinterSettings.Change) {
+    func update(_ change: WinterSettings.Change, profileId: Int64? = nil) {
         precondition(Thread.isMainThread)
+#if canImport(TelegramCore)
+        // Resolve the destination before queuing personal changes. A pending
+        // bootstrap or import must never replay a shared edit into a local record.
+        if case let .ownerChoice(_, own, choice) = change, own > 0,
+           let prefix = JerkgramSettingsProfile.sharedPrefix(accountId: profileId ?? own) {
+            if let choice, !WinterSettings.Decoration.catalog(WinterSettings.rawUser(own)).contains(choice) { return }
+            let defaults = UserDefaults.standard
+            let value = choice?.rawValue ?? "off"
+            guard let previous = Self.sharedOwner(in: defaults, prefix: prefix), value != previous else { return }
+            defaults.set(value, forKey: prefix + "winter.owner")
+            guard JerkgramSettingsProfile.sharedPrefix(accountId: own) == prefix,
+                  Self.sharedOwner(in: defaults, prefix: prefix) == value else { return }
+            JerkgramSettingsProfile.didChange(defaults: defaults, group: .winter)
+            return
+        }
+#endif
         let reading = self.pendingChanges != nil
         // Even a command equal to the old value can differ from the pending read.
         self.pendingChanges?.append(change)
@@ -88,7 +133,16 @@ public final class WinterPreferences {
     }
 
     private func publish(_ value: WinterSettings, persist: Bool) {
-        self.current = value
+#if canImport(TelegramCore)
+        var snapshot = value
+        let defaults = UserDefaults.standard
+        snapshot.sharedOwner = JerkgramSettingsProfile.activePrefix(defaults: defaults).map { prefix in
+            Self.sharedOwner(in: defaults, prefix: prefix) ?? "off"
+        }
+#else
+        let snapshot = value
+#endif
+        self.current = snapshot
         if persist {
             // Queue before notification so a reentrant command cannot be persisted out of order.
             self.io.async {
@@ -113,6 +167,6 @@ public final class WinterPreferences {
                 }
             }
         }
-        self.enqueueDelivery { self.values.set(value) }
+        self.enqueueDelivery { [snapshot] in self.values.set(snapshot) }
     }
 }

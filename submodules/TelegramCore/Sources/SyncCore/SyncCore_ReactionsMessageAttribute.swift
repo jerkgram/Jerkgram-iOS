@@ -277,7 +277,7 @@ public final class ReactionsMessageAttribute: Equatable, MessageAttribute {
         }
     }
     
-    public struct RecentPeer: Equatable, PostboxCoding {
+    public struct RecentPeer: Hashable, PostboxCoding {
         public var value: MessageReaction.Reaction
         public var isLarge: Bool
         public var isUnseen: Bool

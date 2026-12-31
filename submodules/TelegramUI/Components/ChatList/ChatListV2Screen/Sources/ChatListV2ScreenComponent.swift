@@ -1453,6 +1453,7 @@ final class ChatListV2ScreenComponent: Component {
 
         func clearRowHighlight() {
             self.page?.selectionRecognizer.clearHighlight(animated: true)
+            self.inlinePage?.selectionRecognizer.clearHighlight(animated: true)
         }
 
         /// The status bar tap and the tab's re-tap: the stories strip back to its start, the list to its top.

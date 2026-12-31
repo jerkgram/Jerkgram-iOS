@@ -1123,29 +1123,61 @@ private extension ChatControllerImpl {
         var lastUpdate = ProcessInfo.processInfo.systemUptime
         let status = ValuePromise<String>(latest, ignoreRepeated: true)
         let omitted = Atomic<Int>(value: 0)
+        let failure = Atomic<JerkgramAuthorSelection.Failure>(value: .search)
         let title = ru ? "Выбор сообщений автора" : "Selecting messages by author"
+        let ask = ValuePromise<Bool>(false, ignoreRepeated: true)
+        let approval = ValuePromise<Bool>()
+        var running = true
+        var deciding = false
+        var topicSize: Int?
+        var waitUntil: TimeInterval?
+        let waitTimer = SwiftSignalKit.Timer(timeout: 1.0, repeat: true, completion: {
+            guard running, !deciding else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if let end = waitUntil, end > now {
+                let seconds = Int(ceil(end - now))
+                status.set(latest + (ru ? "\nПауза Telegram — ещё \(seconds) с" : "\nTelegram rate limit — \(seconds)s left"))
+                return
+            }
+            let elapsed = Int(now - lastUpdate)
+            guard elapsed >= 3 else { return }
+            status.set(latest + (ru ? "\nБез обновления — \(elapsed) с" : "\nLast update \(elapsed)s ago"))
+        }, queue: .mainQueue())
         let content = status.get() |> deliverOnMainQueue |> map { text -> [AnyComponentWithIdentity<AlertComponentEnvironment>] in
             return [
                 AnyComponentWithIdentity(id: "title", component: AnyComponent(AlertTitleComponent(title: title))),
                 AnyComponentWithIdentity(id: "status", component: AnyComponent(AlertTextComponent(content: .plain(text))))
             ]
         }
+        let cancel = AlertScreen.Action(title: self.presentationData.strings.Common_Cancel, action: { [weak job] in
+            job?.dispose()
+        }, autoDismiss: false)
+        let showDeleted = account.jerkgramOptions.current.contains(.showDeleted)
+        let actions = ask.get() |> deliverOnMainQueue |> map { [weak self, weak account, weak job] needed -> [AlertScreen.Action] in
+            guard needed else { return [cancel] }
+            return [AlertScreen.Action(title: ru ? "Проверить всю тему" : "Check entire topic", action: { [weak self, weak account, weak job] in
+                guard running, deciding else { return }
+                guard let self, let account, self.jerkgramMessageChatIsCurrent(account, anchor.peerId),
+                      self.chatLocation == location, !self.isUpdatingChatLocationThread,
+                      self.presentationInterfaceState.interfaceState.selectionState == nil,
+                      account.jerkgramOptions.current.contains(.showDeleted) == showDeleted else {
+                    job?.dispose()
+                    return
+                }
+                deciding = false
+                ask.set(false)
+                lastUpdate = ProcessInfo.processInfo.systemUptime
+                waitTimer.start()
+                approval.set(true)
+            }, autoDismiss: false), cancel]
+        }
         let overlay = AlertScreen(
-            configuration: AlertScreen.Configuration(dismissOnOutsideTap: false, allowInputInset: true),
+            configuration: AlertScreen.Configuration(actionAlignment: .vertical, dismissOnOutsideTap: false, allowInputInset: true),
             contentSignal: content,
-            actionsSignal: .single([AlertScreen.Action(title: self.presentationData.strings.Common_Cancel, action: { [weak job] in
-                job?.dispose()
-            }, autoDismiss: false)]),
+            actionsSignal: actions,
             updatedPresentationData: self.updatedPresentationData
         )
         overlay.dismissed = { [weak job] _ in job?.dispose() }
-        var running = true
-        let waitTimer = SwiftSignalKit.Timer(timeout: 1.0, repeat: true, completion: {
-            guard running else { return }
-            let elapsed = Int(ProcessInfo.processInfo.systemUptime - lastUpdate)
-            guard elapsed >= 3 else { return }
-            status.set(latest + (ru ? "\nОжидание — \(elapsed) с" : "\nWaiting — \(elapsed)s"))
-        }, queue: .mainQueue())
         Queue.mainQueue().after(0.35) { [weak self, weak account, weak job] in
             guard running else { return }
             guard let self, let account, self.jerkgramMessageChatIsCurrent(account, anchor.peerId),
@@ -1154,17 +1186,44 @@ private extension ChatControllerImpl {
                 job?.dispose()
                 return
             }
-            waitTimer.start()
+            if !deciding { waitTimer.start() }
             self.present(overlay, in: .window(.root))
         }
-        let showDeleted = account.jerkgramOptions.current.contains(.showDeleted)
-        let signal = JerkgramAuthorSelection.ids(account: account, anchor: anchor, authorId: author, threadId: location.threadId, showDeleted: showDeleted, retainedOnly: retainedOnly, progress: { progress in
+        let signal = JerkgramAuthorSelection.ids(account: account, anchor: anchor, authorId: author, threadId: location.threadId, showDeleted: showDeleted, retainedOnly: retainedOnly, confirmTopicScan: { total in
+            Queue.mainQueue().async {
+                guard running else { return }
+                deciding = true
+                waitTimer.invalidate()
+                waitUntil = nil
+                topicSize = total
+                let size = total.map { ru ? "В теме сообщений — \($0). " : "Messages in this topic — \($0). " } ?? ""
+                status.set(ru ? "Результаты поиска по автору расходятся. \(size)Полная проверка может занять время."
+                    : "Author search results disagree. \(size)Checking the entire topic may take a while.")
+                ask.set(true)
+            }
+            return approval.get()
+        }, failed: { reason in
+            _ = failure.swap(reason)
+        }, progress: { progress in
             let text: String
             switch progress {
             case let .searching(count):
                 text = ru ? "Найдено сообщений — \(count)" : "Messages found — \(count)"
             case let .rechecking(done, total):
                 text = ru ? "Сверяем по датам — \(done) из \(total)" : "Checking by date — \(done) of \(total)"
+            case let .checkingTopic(count):
+                text = count > 0
+                    ? (ru ? "Проверено в теме — \(count)" : "Messages checked in this topic — \(count)")
+                    : (ru ? "Сверяем с историей темы…" : "Checking topic history…")
+            case let .checkingSender(count):
+                text = ru ? "Проверяем по автору и дате — \(count)" : "Checking by sender and date — \(count)"
+            case let .floodWait(seconds):
+                Queue.mainQueue().async {
+                    guard running, !deciding else { return }
+                    waitUntil = ProcessInfo.processInfo.systemUptime + Double(seconds)
+                    status.set(latest + (ru ? "\nПауза Telegram — ещё \(seconds) с" : "\nTelegram rate limit — \(seconds)s left"))
+                }
+                return
             case let .verifying(count):
                 text = count > 0
                     ? (ru ? "Проверяем сообщения (\(count))…" : "Checking messages (\(count))…")
@@ -1174,10 +1233,15 @@ private extension ChatControllerImpl {
                 return
             }
             Queue.mainQueue().async {
-                guard running else { return }
+                guard running, !deciding else { return }
                 lastUpdate = ProcessInfo.processInfo.systemUptime
-                latest = text
-                status.set(text)
+                waitUntil = nil
+                if case let .checkingTopic(count) = progress, let total = topicSize, count <= total {
+                    latest = text + (ru ? " из \(total)" : " of \(total)")
+                } else {
+                    latest = text
+                }
+                status.set(latest)
             }
         })
         job.set((signal
@@ -1192,8 +1256,24 @@ private extension ChatControllerImpl {
             guard let self, let account, self.jerkgramMessageChatIsCurrent(account, anchor.peerId),
                   self.chatLocation == location, !self.isUpdatingChatLocationThread,
                   self.presentationInterfaceState.interfaceState.selectionState == nil else { return }
-            guard let ids, !ids.isEmpty, self.context.account.jerkgramOptions.current.contains(.showDeleted) == showDeleted else {
-                self.jerkgramAuthorAlert(ru ? "Не удалось проверить все сообщения автора. Повторите попытку." : "Could not verify all messages by this author. Try again.")
+            let changed = self.context.account.jerkgramOptions.current.contains(.showDeleted) != showDeleted
+            guard let ids, !ids.isEmpty, !changed else {
+                let message: String
+                switch changed ? .changed : failure.with({ $0 }) {
+                case .search:
+                    message = ru ? "Не удалось завершить поиск сообщений автора. Повторите попытку." : "Could not finish searching for messages by this author. Try again."
+                case .topicHistory:
+                    message = ru ? "Не удалось загрузить всю историю темы. Повторите попытку." : "Could not load the full topic history. Try again."
+                case .topicMismatch:
+                    message = ru ? "Часть найденных сообщений отсутствует в истории темы. Повторите поиск." : "Some search results are missing from the topic history. Search again."
+                case .changed:
+                    message = ru ? "Во время проверки изменилась история или настройки. Повторите поиск." : "History or settings changed during verification. Search again."
+                case .localRead, .missingRows:
+                    message = ru ? "Не удалось открыть все найденные сообщения на устройстве. Повторите попытку." : "Could not open all matching messages on this device. Try again."
+                case .missingAnchor:
+                    message = ru ? "Исходное сообщение недоступно для выбора. Выберите другое сообщение автора." : "The original message is unavailable. Select another message by this author."
+                }
+                self.jerkgramAuthorAlert(message)
                 return
             }
             self.interfaceInteraction?.beginMessageSelection(ids, { _ in })

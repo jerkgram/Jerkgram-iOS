@@ -162,8 +162,10 @@ struct JerkgramHistoryMaintenanceAuthorization: Codable, Equatable {
     let accountPeerId: Int64
     let duration: JerkgramHistoryDuration
     let chats: [String: JerkgramHistoryDuration]
+    let sharedRevision: JerkgramMaintenanceRevision?
 
-    init(_ configuration: JerkgramRetentionConfiguration) {
+    init(_ configuration: JerkgramRetentionConfiguration, sharedRevision: JerkgramMaintenanceRevision? = nil) {
+        self.sharedRevision = sharedRevision
         self.accountPeerId = configuration.accountPeerId
         self.duration = configuration.accountPolicy.historyDuration
         var chats: [String: JerkgramHistoryDuration] = [:]
@@ -181,8 +183,10 @@ struct JerkgramMediaMaintenanceAuthorization: Codable, Equatable {
     let accountPeerId: Int64
     let limit: JerkgramMediaByteLimit
     let chats: [String: JerkgramMediaByteLimit]
+    let sharedRevision: JerkgramMaintenanceRevision?
 
-    init(_ configuration: JerkgramRetentionConfiguration) {
+    init(_ configuration: JerkgramRetentionConfiguration, sharedRevision: JerkgramMaintenanceRevision? = nil) {
+        self.sharedRevision = sharedRevision
         self.accountPeerId = configuration.accountPeerId
         self.limit = configuration.accountPolicy.mediaByteLimit
         var chats: [String: JerkgramMediaByteLimit] = [:]
@@ -193,6 +197,79 @@ struct JerkgramMediaMaintenanceAuthorization: Codable, Equatable {
     }
 }
 
+struct JerkgramMaintenanceRevision: Codable, Equatable {
+    let profile: String
+    let revision: UInt64
+    let changeId: UUID?
+}
+
+/// No account identity, chat rules or approvals in the shared value. Separate
+/// revisions prevent A's approval from reviving after B changes a limit back.
+fileprivate struct JerkgramSharedRetention: Codable, Equatable {
+    var accountPolicy: JerkgramRetentionPolicy
+    var historyRevision: UInt64 = 0
+    var mediaRevision: UInt64 = 0
+    // A staged receipt may survive a process interruption or a refused
+    // rollback. The same next revision from a later edit must not revive it.
+    var historyChangeId: UUID?
+    var mediaChangeId: UUID?
+
+    mutating func replace(with policy: JerkgramRetentionPolicy) -> Bool {
+        if self.accountPolicy.historyDuration != policy.historyDuration {
+            guard self.historyRevision < .max else { return false }
+            self.historyRevision += 1
+            self.historyChangeId = UUID()
+        }
+        if self.accountPolicy.mediaByteLimit != policy.mediaByteLimit {
+            guard self.mediaRevision < .max else { return false }
+            self.mediaRevision += 1
+            self.mediaChangeId = UUID()
+        }
+        self.accountPolicy = policy
+        return true
+    }
+}
+
+/// Keep both raw inputs. An absent personal document is valid even when a
+/// shared policy is active, but replacing it with an unreadable value is not.
+fileprivate struct JerkgramRetentionSource: Equatable {
+    let account: Int64
+    let prefix: String?
+    var personal: Data?
+    var shared: Data?
+
+    var historyKey: String {
+        (self.prefix ?? "") + JerkgramRetentionPreferences.historyKey(self.account)
+    }
+    var mediaKey: String {
+        (self.prefix ?? "") + JerkgramRetentionPreferences.mediaKey(self.account)
+    }
+
+    func historyApproval(_ shared: JerkgramSharedRetention?) -> JerkgramMaintenanceRevision? {
+        guard let prefix = self.prefix, let shared else { return nil }
+        return JerkgramMaintenanceRevision(profile: prefix, revision: shared.historyRevision, changeId: shared.historyChangeId)
+    }
+
+    func mediaApproval(_ shared: JerkgramSharedRetention?) -> JerkgramMaintenanceRevision? {
+        guard let prefix = self.prefix, let shared else { return nil }
+        return JerkgramMaintenanceRevision(profile: prefix, revision: shared.mediaRevision, changeId: shared.mediaChangeId)
+    }
+
+    func matchesPersonal(_ raw: Any?, account: Int64) -> Bool {
+        guard self.account == account else { return false }
+        if let personal = self.personal { return raw as? Data == personal }
+        return raw == nil
+    }
+
+    func isCurrent(in defaults: UserDefaults) -> Bool {
+        guard JerkgramSettingsProfile.sharedPrefix(accountId: self.account, defaults: defaults) == self.prefix else { return false }
+        if let prefix = self.prefix, defaults.data(forKey: prefix + "retention") != self.shared { return false }
+        let key = JerkgramRetentionPreferences.storageKey(self.account)
+        if let personal = self.personal { return defaults.data(forKey: key) == personal }
+        return defaults.object(forKey: key) == nil
+    }
+}
+
 /// An editor selection can have the same value as the default. Keep the two
 /// independent Build203 confirmations in the published snapshot as well.
 struct JerkgramRetentionState: Equatable {
@@ -200,24 +277,43 @@ struct JerkgramRetentionState: Equatable {
     private let rules: [Int64: JerkgramChatRetentionOverride]
     let historyConfirmed: Bool
     let mediaConfirmed: Bool
-    let rawPolicy: Data?
+    fileprivate let source: JerkgramRetentionSource
+    fileprivate let personalPolicy: JerkgramRetentionPolicy
+    fileprivate let shared: JerkgramSharedRetention?
     let historyProof: Data?
     let mediaProof: Data?
 
-    init(policy: JerkgramRetentionConfiguration, defaults: UserDefaults, raw: Data?) {
+    fileprivate init(personal: JerkgramRetentionConfiguration, defaults: UserDefaults, source: JerkgramRetentionSource, shared: JerkgramSharedRetention?, reusing previous: Self?) {
+        self.source = source
+        self.personalPolicy = personal.accountPolicy
+        self.shared = shared
+        var policy = personal
+        if let shared { policy.accountPolicy = shared.accountPolicy }
         self.policy = policy
-        self.rules = Dictionary(uniqueKeysWithValues: policy.chatOverrides.map { ($0.chatPeerId, $0) })
-        self.rawPolicy = raw
-        let history = defaults.data(forKey: JerkgramRetentionPreferences.historyKey(policy.accountPeerId))
-        let media = defaults.data(forKey: JerkgramRetentionPreferences.mediaKey(policy.accountPeerId))
+        self.rules = previous?.rules ?? Dictionary(uniqueKeysWithValues: policy.chatOverrides.map { ($0.chatPeerId, $0) })
+        let history = defaults.data(forKey: source.historyKey)
+        let media = defaults.data(forKey: source.mediaKey)
         self.historyProof = history
         self.mediaProof = media
-        self.historyConfirmed = raw != nil && history.flatMap {
-            jerkgramEditableObservation(JerkgramHistoryMaintenanceAuthorization.self, from: $0)
-        } == JerkgramHistoryMaintenanceAuthorization(policy)
-        self.mediaConfirmed = raw != nil && media.flatMap {
-            jerkgramEditableObservation(JerkgramMediaMaintenanceAuthorization.self, from: $0)
-        } == JerkgramMediaMaintenanceAuthorization(policy)
+        let persisted = source.personal != nil || shared != nil
+        let historyRevision = source.historyApproval(shared)
+        let mediaRevision = source.mediaApproval(shared)
+        if let previous, previous.historyProof == history, previous.policy.accountPolicy.historyDuration == policy.accountPolicy.historyDuration,
+           previous.source.historyApproval(previous.shared) == historyRevision {
+            self.historyConfirmed = previous.historyConfirmed
+        } else if persisted, let history, let proof = jerkgramEditableObservation(JerkgramHistoryMaintenanceAuthorization.self, from: history) {
+            self.historyConfirmed = proof == JerkgramHistoryMaintenanceAuthorization(policy, sharedRevision: historyRevision)
+        } else {
+            self.historyConfirmed = false
+        }
+        if let previous, previous.mediaProof == media, previous.policy.accountPolicy.mediaByteLimit == policy.accountPolicy.mediaByteLimit,
+           previous.source.mediaApproval(previous.shared) == mediaRevision {
+            self.mediaConfirmed = previous.mediaConfirmed
+        } else if persisted, let media, let proof = jerkgramEditableObservation(JerkgramMediaMaintenanceAuthorization.self, from: media) {
+            self.mediaConfirmed = proof == JerkgramMediaMaintenanceAuthorization(policy, sharedRevision: mediaRevision)
+        } else {
+            self.mediaConfirmed = false
+        }
     }
 
     var confirmationNeeded: Bool {
@@ -228,6 +324,12 @@ struct JerkgramRetentionState: Equatable {
             return self.rules.values.contains { $0.mediaByteLimit.map(finite) ?? false }
         }
         return false
+    }
+
+    fileprivate func isCurrent(in defaults: UserDefaults) -> Bool {
+        self.source.isCurrent(in: defaults)
+            && defaults.data(forKey: self.source.historyKey) == self.historyProof
+            && defaults.data(forKey: self.source.mediaKey) == self.mediaProof
     }
 
     func retainsExcluded(chat: Int64) -> Bool {
@@ -266,10 +368,44 @@ public final class JerkgramRetentionPreferences {
         return "jerkgram.retention.media-maintenance.production.\(id)"
     }
 
-    private static func state(_ defaults: UserDefaults, key: String, account: Int64) -> JerkgramRetentionState? {
+    private static func state(_ defaults: UserDefaults, key: String, account: Int64, reusing previous: JerkgramRetentionState? = nil) -> JerkgramRetentionState? {
         let raw = defaults.object(forKey: key)
-        guard let config = Self.read(raw, accountId: account) else { return nil }
-        return JerkgramRetentionState(policy: config, defaults: defaults, raw: raw as? Data)
+        // Share the validated array and its index within this account only.
+        // A missing value differs from a malformed value that fails a Data cast.
+        let cached = previous?.source.matchesPersonal(raw, account: account) == true ? previous : nil
+        let config: JerkgramRetentionConfiguration
+        if let cached {
+            config = JerkgramRetentionConfiguration(accountPeerId: account, accountPolicy: cached.personalPolicy, chatOverrides: cached.policy.chatOverrides)
+        } else {
+            guard let personal = Self.read(raw, accountId: account) else { return nil }
+            config = personal
+        }
+        let prefix = JerkgramSettingsProfile.sharedPrefix(accountId: account, defaults: defaults)
+        var source = JerkgramRetentionSource(account: account, prefix: prefix, personal: raw as? Data)
+        var shared: JerkgramSharedRetention?
+        if let prefix {
+            guard let bytes = defaults.data(forKey: prefix + "retention"),
+                  let value = jerkgramEditableObservation(JerkgramSharedRetention.self, from: bytes) else { return nil }
+            source.shared = bytes
+            shared = value
+        }
+        return JerkgramRetentionState(personal: config, defaults: defaults, source: source, shared: shared, reusing: cached)
+    }
+
+    public static func sharedSeed(accountId: Int64, defaults: UserDefaults, reusing preferences: JerkgramRetentionPreferences? = nil) -> Data? {
+        guard accountId > 0 else { return nil }
+        let raw = defaults.object(forKey: Self.storageKey(accountId))
+        let policy: JerkgramRetentionPolicy
+        if let preferences, preferences.defaults === defaults, let cached = preferences.state,
+           cached.source.matchesPersonal(raw, account: accountId) {
+            policy = cached.personalPolicy
+        } else {
+            guard let config = Self.read(raw, accountId: accountId) else { return nil }
+            policy = config.accountPolicy
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try? encoder.encode(JerkgramSharedRetention(accountPolicy: policy))
     }
 
     init(accountId: Int64, defaults: UserDefaults) {
@@ -331,11 +467,8 @@ public final class JerkgramRetentionPreferences {
     public var confirmationNeeded: Bool { self.state?.confirmationNeeded ?? false }
 
     func stillAuthorized(_ state: JerkgramRetentionState) -> Bool {
-        guard state.historyConfirmed || state.mediaConfirmed,
-              let raw = state.rawPolicy, self.defaults.data(forKey: self.key) == raw else { return false }
-        if self.defaults.data(forKey: Self.historyKey(self.accountId)) != state.historyProof { return false }
-        if self.defaults.data(forKey: Self.mediaKey(self.accountId)) != state.mediaProof { return false }
-        return self.state == state
+        (state.historyConfirmed || state.mediaConfirmed) && state.source.account == self.accountId
+            && state.isCurrent(in: self.defaults) && self.state == state
     }
 
     var authorizedHistory: Signal<JerkgramRetentionConfiguration?, NoError> {
@@ -349,15 +482,18 @@ public final class JerkgramRetentionPreferences {
     /// before the main queue publishes a refresh to observers.
     func authorizedState(_ policy: JerkgramRetentionConfiguration) -> JerkgramRetentionState? {
         guard let state = self.state, state.historyConfirmed, state.policy == policy,
-              let raw = state.rawPolicy, let proof = state.historyProof,
-              self.defaults.data(forKey: self.key) == raw,
-              self.defaults.data(forKey: Self.historyKey(self.accountId)) == proof else { return nil }
+              state.source.isCurrent(in: self.defaults), let proof = state.historyProof,
+              self.defaults.data(forKey: state.source.historyKey) == proof else { return nil }
         return state
     }
 
     public func refresh() {
         precondition(Thread.isMainThread)
-        let state = Self.state(self.defaults, key: self.key, account: self.accountId)
+        // Most profile notifications concern other preferences. Do not decode
+        // the complete personal chat map again on every unrelated switch.
+        let previous = self.state
+        if previous?.isCurrent(in: self.defaults) == true { return }
+        let state = Self.state(self.defaults, key: self.key, account: self.accountId, reusing: previous)
         _ = self.snapshot.swap(state)
         self.values.set(state)
     }
@@ -365,51 +501,124 @@ public final class JerkgramRetentionPreferences {
     @discardableResult
     public func update(confirming selection: Confirmation? = nil, _ change: (inout JerkgramRetentionConfiguration) -> Void) -> Bool {
         precondition(Thread.isMainThread)
-        guard var config = Self.read(self.defaults.object(forKey: self.key), accountId: self.accountId),
-              config == self.current else {
+        guard let initial = self.state, initial.source.isCurrent(in: self.defaults) else {
             self.refresh()
             return false
         }
+        var config = initial.policy
         change(&config)
+        guard config.accountPeerId == self.accountId, config.schemaVersion == initial.policy.schemaVersion else { return false }
+
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        guard let bytes = try? encoder.encode(config), Self.read(bytes, accountId: self.accountId) == config else { return false }
-        var proof: (key: String, bytes: Data)?
+        var target = initial.source
+        var shared = initial.shared
+        if var value = shared, value.accountPolicy != config.accountPolicy {
+            guard value.replace(with: config.accountPolicy), let bytes = try? encoder.encode(value) else { return false }
+            target.shared = bytes
+            shared = value
+        }
+        // In shared mode edit only the owner's overrides. The personal
+        // policy must reappear unchanged when the shared layer is removed.
+        var personal = config
+        if shared != nil { personal.accountPolicy = initial.personalPolicy }
+        if shared == nil || config.chatOverrides != initial.policy.chatOverrides {
+            guard let bytes = try? encoder.encode(personal), Self.read(bytes, accountId: self.accountId) == personal else { return false }
+            target.personal = bytes
+        }
+        typealias Write = (key: String, previous: Data?, bytes: Data)
+        var proof: Write?
         switch selection {
         case .history:
-            let key = Self.historyKey(self.accountId)
+            let key = target.historyKey
             if let stored = self.defaults.object(forKey: key) {
                 guard let raw = stored as? Data,
                       let previous = jerkgramEditableObservation(JerkgramHistoryMaintenanceAuthorization.self, from: raw),
-                      previous.accountPeerId == self.accountId else { return false }
+                      previous.accountPeerId == self.accountId, previous.sharedRevision?.profile == target.prefix else { return false }
             }
-            guard let value = try? encoder.encode(JerkgramHistoryMaintenanceAuthorization(config)) else { return false }
-            proof = (key, value)
+            let authorization = JerkgramHistoryMaintenanceAuthorization(config, sharedRevision: target.historyApproval(shared))
+            guard let value = try? encoder.encode(authorization) else { return false }
+            proof = (key, initial.historyProof, value)
         case .media:
-            let key = Self.mediaKey(self.accountId)
+            let key = target.mediaKey
             if let stored = self.defaults.object(forKey: key) {
                 guard let raw = stored as? Data,
                       let previous = jerkgramEditableObservation(JerkgramMediaMaintenanceAuthorization.self, from: raw),
-                      previous.accountPeerId == self.accountId else { return false }
+                      previous.accountPeerId == self.accountId, previous.sharedRevision?.profile == target.prefix else { return false }
             }
-            guard let value = try? encoder.encode(JerkgramMediaMaintenanceAuthorization(config)) else { return false }
-            proof = (key, value)
+            let authorization = JerkgramMediaMaintenanceAuthorization(config, sharedRevision: target.mediaApproval(shared))
+            guard let value = try? encoder.encode(authorization) else { return false }
+            proof = (key, initial.mediaProof, value)
         case nil:
             break
         }
-        self.defaults.set(bytes, forKey: self.key)
-        guard self.defaults.data(forKey: self.key) == bytes else {
+        // Stage and verify the owner's receipt first. The shared policy is
+        // the final write, so a refused receipt cannot change other accounts.
+        guard initial == self.state, initial.isCurrent(in: self.defaults) else {
             self.refresh()
             return false
         }
-        if let proof { self.defaults.set(proof.bytes, forKey: proof.key) }
-        self.refresh()
-        guard self.current == config else { return false }
-        switch selection {
-        case .history: return self.state?.historyConfirmed == true
-        case .media: return self.state?.mediaConfirmed == true
-        case nil: return true
+        var written = initial.source
+        var staged: [Write] = []
+        func write(_ edit: Write) -> Bool {
+            let current = self.defaults.object(forKey: edit.key)
+            guard edit.previous.map({ (current as? Data) == $0 }) ?? (current == nil) else { return false }
+            if edit.previous == edit.bytes { return true }
+            self.defaults.set(edit.bytes, forKey: edit.key)
+            staged.append(edit)
+            return self.defaults.data(forKey: edit.key) == edit.bytes
         }
+        func verified() -> Bool {
+            written.isCurrent(in: self.defaults) && (proof.map { self.defaults.data(forKey: $0.key) == $0.bytes } ?? true)
+        }
+        func abort() -> Bool {
+            // Synchronous defaults observers may have revoked an approval,
+            // switched profiles or installed a different document mid-write.
+            for edit in staged.reversed() where self.defaults.data(forKey: edit.key) == edit.bytes {
+                if let previous = edit.previous {
+                    self.defaults.set(previous, forKey: edit.key)
+                } else {
+                    self.defaults.removeObject(forKey: edit.key)
+                }
+            }
+            self.refresh()
+            return false
+        }
+        if let proof {
+            guard write(proof), verified() else { return abort() }
+        }
+        if let bytes = target.personal, bytes != written.personal {
+            guard write((self.key, written.personal, bytes)) else { return abort() }
+            written.personal = bytes
+            guard verified() else { return abort() }
+        }
+        if let prefix = target.prefix, let bytes = target.shared, bytes != written.shared {
+            guard write((prefix + "retention", written.shared, bytes)) else { return abort() }
+            written.shared = bytes
+            guard verified() else { return abort() }
+        }
+        // The exact personal and shared bytes were just checked. Publish
+        // their typed values without loading the complete document again.
+        let committed = JerkgramRetentionState(personal: personal, defaults: self.defaults, source: target, shared: shared,
+            reusing: target.personal == initial.source.personal ? initial : nil)
+        switch selection {
+        case .history: guard committed.historyConfirmed else { return abort() }
+        case .media: guard committed.mediaConfirmed else { return abort() }
+        case nil: break
+        }
+        _ = self.snapshot.swap(committed)
+        self.values.set(committed)
+        if let prefix = target.prefix, target.shared != initial.source.shared {
+            // A synchronous local subscriber can revoke consent before the
+            // other accounts are notified. Never undo a superseding policy.
+            guard verified() else {
+                if self.defaults.data(forKey: prefix + "retention") == target.shared { return abort() }
+                self.refresh()
+                return false
+            }
+            JerkgramSettingsProfile.didChange(defaults: self.defaults)
+        }
+        return committed.isCurrent(in: self.defaults) && self.state == committed
     }
 
     public func setRetainedChats(_ enabled: Bool) {

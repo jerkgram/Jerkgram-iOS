@@ -8,6 +8,7 @@ import Display
 import GlassBackgroundComponent
 import GlobalControlPanelsContext
 import JerkgramTide
+import SwiftSignalKit
 import TabBarLayout
 import TelegramCore
 import TelegramPresentationData
@@ -22,8 +23,13 @@ import UIKitRuntimeUtils
 
 enum MusicBarPhase: Equatable {
     case absent
+    // The global playlist can outlive a logout. Neither the old title
+    // nor a native control wired to another account belongs on screen.
+    case unavailable
     case checking
     case ready
+
+    var visible: Bool { self == .checking || self == .ready }
 
     static func resolve(enabled: Bool, verified: Bool, checking: Bool, header: Bool, previous: Self) -> Self {
         guard enabled else { return .absent }
@@ -40,6 +46,7 @@ enum MusicBarPhase: Equatable {
 public final class MusicTabAccessory: UIView, TabBarBottomAccessory {
     private enum Placement { case tabs, header, pane }
     private static let mounted = NSHashTable<MusicTabAccessory>.weakObjects()
+    private static let tabs = NSHashTable<MusicTabAccessory>.weakObjects()
     private static var nextMount: UInt64 = 0
     private static var reconciling = false
     private static var needsReconciliation = false
@@ -55,7 +62,9 @@ public final class MusicTabAccessory: UIView, TabBarBottomAccessory {
     private let search: () -> Void
     private var active = false
     private(set) var route: TideHeader?
-    private var source: (item: SharedMediaPlaylistItem, kind: MediaManagerPlayerType)?
+    private var source: (item: SharedMediaPlaylistItem, kind: MediaManagerPlayerType, account: Account)?
+    private var ownerBinding: MetaDisposable?
+    private weak var owner: AccountContext?
     private var snapshot: TideHeader.Panel?
     private var phase: MusicBarPhase = .absent
     private var hold: DispatchWorkItem?
@@ -70,7 +79,17 @@ public final class MusicTabAccessory: UIView, TabBarBottomAccessory {
 
     public var availabilityChanged: (() -> Void)?
     public var revealTabs: (() -> Void)?
-    public var isAvailable: Bool { self.phase != .absent }
+    public var isAvailable: Bool { self.phase.visible }
+    public var replacesNativePanel: Bool { self.phase != .absent }
+
+    // History preloading and the controller must use the same live login.
+    // Re-check the binding when the asynchronous preload finishes.
+    public static func nativeOwner(in presenter: AccountContext, source: Account, header: MusicTabAccessory?) -> AccountContext? {
+        if source === presenter.account { return presenter }
+        guard let header, header.context === presenter, header.active, header.source?.account === source,
+              let owner = header.owner, owner.account === source else { return nil }
+        return owner
+    }
 
     // Keep a verified panel painted during willResignActive, even before
     // UIApplication reports inactivity. A loading row still has tab shortcuts.
@@ -81,6 +100,7 @@ public final class MusicTabAccessory: UIView, TabBarBottomAccessory {
     public convenience init(context: AccountContext, list: ViewController, search: @escaping () -> Void) {
         self.init(context: context, placement: .tabs, search: search)
         self.list = list as? MusicTabListHost
+        Self.tabs.add(self)
     }
 
     private init(context: AccountContext, placement: Placement, search: @escaping () -> Void) {
@@ -102,6 +122,7 @@ public final class MusicTabAccessory: UIView, TabBarBottomAccessory {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     deinit {
+        self.ownerBinding?.dispose()
         self.hold?.cancel()
         if let coverage = self.coverage { NotificationCenter.default.removeObserver(coverage) }
     }
@@ -110,7 +131,8 @@ public final class MusicTabAccessory: UIView, TabBarBottomAccessory {
         // The global context and the verified session publish in independent
         // turns. A stale title, loading gap or renewed file reference must
         // not create a second presenter. Each command still checks identity.
-        hasTabPlayer && playback.account === context.account && TideHeader.supports(playback.kind, item: playback.item)
+        guard hasTabPlayer, TideHeader.supports(playback.kind, item: playback.item) else { return false }
+        return Self.tabs.allObjects.contains { $0.context === context && $0.owner?.account === playback.account }
     }
 
     /// Keep a lightweight host for a music source, including while its
@@ -118,13 +140,13 @@ public final class MusicTabAccessory: UIView, TabBarBottomAccessory {
     public static func header(_ previous: MusicTabAccessory?, in parent: UIView, context: AccountContext,
                               source: (item: SharedMediaPlaylistItem, kind: MediaManagerPlayerType, account: Account)?,
                               embedded: Bool, changed: @escaping () -> Void) -> MusicTabAccessory? {
-        guard let source, source.account === context.account, TideHeader.supports(source.kind, item: source.item) else {
+        guard let source, TideHeader.supports(source.kind, item: source.item) else {
             previous?.detachHeader()
             return nil
         }
         let placement: Placement = embedded ? .header : .pane
         let host: MusicTabAccessory
-        if let previous, previous.context === context, previous.placement == placement {
+        if let previous, previous.context === context, previous.source?.account === source.account, previous.placement == placement {
             host = previous
         } else {
             previous?.detachHeader()
@@ -136,7 +158,7 @@ public final class MusicTabAccessory: UIView, TabBarBottomAccessory {
         if let prior = host.source, updated, prior.kind != source.kind || !TideHeader.sameMusicItem(prior.item, source.item) {
             host.presentationGeneration &+= 1
         }
-        host.source = (source.item, source.kind)
+        host.source = source
         if host.superview !== parent { parent.addSubview(host) }
         if host.window == nil {
             // A component is measured before it enters the window. Reserve
@@ -166,17 +188,55 @@ public final class MusicTabAccessory: UIView, TabBarBottomAccessory {
     }
 
     @objc private func updateRoute() {
-        guard self.active && JerkgramMusicPlayer.isEnabled else {
-            if let coverage = self.coverage { NotificationCenter.default.removeObserver(coverage) }
-            self.coverage = nil
-            let previous = self.route
+        // Even the stock player needs the registry when a different login
+        // owns the track. Keep just the weak binding in that case, no Tide UI.
+        let foreign = self.source.map { $0.account !== self.context.account } ?? false
+        guard self.active && (JerkgramMusicPlayer.isEnabled || foreign) else {
+            self.ownerBinding?.dispose()
+            self.ownerBinding = nil
+            self.bind(nil)
+            return
+        }
+        guard self.ownerBinding == nil else {
+            if (self.route != nil) != (self.owner != nil && JerkgramMusicPlayer.isEnabled) {
+                self.bind(self.owner)
+            } else {
+                self.refresh()
+            }
+            return
+        }
+        let binding = MetaDisposable()
+        self.ownerBinding = binding
+        binding.set(TideHeader.musicOwner(in: self.context, source: self.source?.account).startStrict(next: { [weak self, weak binding] owner in
+            guard let self, let binding, self.ownerBinding === binding else { return }
+            self.bind(owner)
+        }))
+        // The registry can publish its first snapshot asynchronously.
+        if self.route == nil && self.source != nil { self.refresh() }
+    }
+
+    private func bind(_ owner: AccountContext?) {
+        if self.owner != nil && owner != nil && self.owner !== owner {
+            // A direct A -> B handoff can reach the list before this observer.
+            // Drop A's claim so that a ready B also invalidates the header.
+            // Both list implementations coalesce the two updates next turn.
+            self.list?.setMusicTabPlaying(false)
+        }
+        if let coverage = self.coverage { NotificationCenter.default.removeObserver(coverage) }
+        self.coverage = nil
+        self.covered = false
+        if let previous = self.route {
+            self.presentationGeneration &+= 1
             self.route = nil
-            previous?.setVisible(false)
+            self.removeContent()
+            previous.setVisible(false)
+        }
+        self.owner = owner
+        guard let owner, JerkgramMusicPlayer.isEnabled else {
             self.refresh()
             return
         }
-        guard self.route == nil else { return }
-        let route = TideHeader(context: self.context)
+        let route = TideHeader(context: owner, presenter: self.context)
         self.route = route
         route.panelChanged = { [weak self, weak route] in
             guard let self, self.route === route else { return }
@@ -195,7 +255,11 @@ public final class MusicTabAccessory: UIView, TabBarBottomAccessory {
 
     private func refresh() {
         let header = self.placement != .tabs
-        let enabled = self.active && self.route != nil && JerkgramMusicPlayer.isEnabled
+        // A foreign source without a verified owner must never fall back to
+        // the native row wired to the visible account's chat navigation.
+        let foreign = self.source.map { $0.account !== self.context.account } ?? false
+        let selected = self.active && JerkgramMusicPlayer.isEnabled
+        let enabled = selected && self.route != nil
         var next = enabled ? self.route?.panel : nil
         var checking = enabled && (UIApplication.shared.applicationState != .active || self.route?.checkingPanel == true)
         if let source, let panel = next,
@@ -213,6 +277,10 @@ public final class MusicTabAccessory: UIView, TabBarBottomAccessory {
         self.snapshot = next
         self.phase = .resolve(enabled: enabled, verified: next != nil, checking: checking,
                               header: header, previous: previous)
+        if header && self.phase == .absent &&
+            ((selected && (self.route == nil || foreign)) || (self.active && foreign && self.owner == nil)) {
+            self.phase = .unavailable
+        }
         if !header && self.phase == .checking {
             // Mirror GlobalControlPanelsContext's 200 ms grace period. Clear
             // data and disable controls immediately, keeping only the geometry.
@@ -246,7 +314,7 @@ public final class MusicTabAccessory: UIView, TabBarBottomAccessory {
         } else {
             self.removeContent()
         }
-        let availabilityChanged = (previous == .absent) != (self.phase == .absent)
+        let availabilityChanged = previous.visible != self.phase.visible || (previous == .absent) != (self.phase == .absent)
         if availabilityChanged || (self.placement == .header && identityChanged) {
             Self.reconcilePresenters()
         }
@@ -334,7 +402,7 @@ public final class MusicTabAccessory: UIView, TabBarBottomAccessory {
     // Paint the verified track underneath, without a second touch or VoiceOver target.
     private func canPreview(behind front: MusicTabAccessory) -> Bool {
         guard self.placement == .header, front.placement == .header,
-              self.context === front.context, self.window === front.window,
+              self.context === front.context, self.owner === front.owner, self.window === front.window,
               let panel = self.snapshot, let current = front.snapshot,
               panel.version == current.version, panel.playerIndex == current.playerIndex,
               panel.kind == current.kind, self.visibleDepth != nil else { return false }
@@ -664,7 +732,7 @@ private final class MusicTabContent: UIView, UIGestureRecognizerDelegate {
         self.inline = inline
         self.isDark = data.theme.overallDarkAppearance
         let ink = self.isDark ? UIColor.white : UIColor.black
-        let layout = TabBarAccessoryRow(width: size.width, inline: inline)
+        let layout = TabBarAccessoryRow(width: size.width, inline: inline, height: size.height)
         func platter(_ surface: GlassBackgroundView, frame: CGRect, visible: Bool) {
             surface.accessibilityElementsHidden = !visible
             surface.isUserInteractionEnabled = visible

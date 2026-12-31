@@ -232,11 +232,16 @@ struct DocumentImportJournal {
 
     struct Clear: Codable, Equatable {
         static let categories: Set<String> = ["messages", "profiles", "media", "verifiedMessages",
-                                              "unlinkedMessages", "unlinkedEntries", "verifiedMedia", "unlinkedMedia", "verifiedProfiles"]
+                                              "unlinkedMessages", "unlinkedEntries", "verifiedMedia", "unlinkedMedia",
+                                              "capturedMedia", "linkedAttachments", "verifiedProfiles"]
         let owner: Owner
         let operationId: UUID
         let pendingCategories: Set<String>
         let selectedCategories: Set<String>
+
+        var includesPendingProfiles: Bool {
+            self.pendingCategories.contains("profiles") || self.pendingCategories.contains("verifiedProfiles")
+        }
     }
 
     private func clearRecord(_ fd: Int32) throws -> (intent: Clear, info: stat)? {
@@ -279,11 +284,29 @@ struct DocumentImportJournal {
                                    ("messages", "unlinkedEntries"), ("unlinkedMessages", "unlinkedEntries"),
                                    ("verifiedMessages", "unlinkedEntries"), ("media", "verifiedMedia"),
                                    ("media", "unlinkedMedia"), ("verifiedMedia", "unlinkedMedia"),
+                                   ("media", "capturedMedia"), ("verifiedMedia", "capturedMedia"),
+                                   ("unlinkedMedia", "capturedMedia"), ("media", "linkedAttachments"),
+                                   ("verifiedMedia", "linkedAttachments"),
                                    ("profiles", "verifiedProfiles")] {
                 if categories.contains(full), pending.contains(subset) { selected.insert(subset) }
             }
             let value = Clear(owner: owner, operationId: UUID(), pendingCategories: pending, selectedCategories: selected)
             return (journal, try journal.save(value, directory: fd, replacing: current?.info, allowed: allowed))
+        }
+    }
+
+    // Dismiss only the outer notice. The marker is the
+    // only file this action can touch. Never retry a deletion, infer success,
+    // or create a replacement marker if the original disappeared.
+    static func dismissClear(owner: Owner, base: URL, expected: Clear, allowed: () -> Bool) throws {
+        guard expected.owner == owner, allowed(), let journal = try existing(clearRoot, owner: owner, base: base) else {
+            throw Failure.stale
+        }
+        try journal.withDirectory { fd in
+            guard let current = try journal.clearRecord(fd), current.intent == expected,
+                  journal.lease?.matches(journal.directory) == true,
+                  journal.matches(fd, name: journal.name, expected: current.info), allowed() else { throw Failure.stale }
+            guard unlinkat(fd, journal.name, 0) == 0 else { throw Failure.unavailable }
         }
     }
 

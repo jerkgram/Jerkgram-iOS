@@ -84,7 +84,7 @@ final class ProfileMessageActions: ProfileActionHandler {
     private func menuInput(message: EngineMessage, style: ProfileMessageMenuStyle, linkForCopying: String?, actions: ChatAvailableMessageActions, messagePeer: EnginePeer?) -> ProfileMessageMenuInput {
         var isScreenCopyProtected = false
         if let data = self.environment.data {
-            isScreenCopyProtected = peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: self.environment.controller?.sharedMediaFromForumTopic)
+            isScreenCopyProtected = peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: self.environment.controller?.sharedMediaFromForumTopic, options: self.context.account.jerkgramOptions)
         }
         let rawMessage = message._asMessage()
         let deleteNaming: ProfileDeleteNaming?

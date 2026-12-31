@@ -115,6 +115,7 @@ private func archiveRules(_ account: Account, _ config: JerkgramRetentionConfigu
 private func ruleSheet(context: AccountContext, controller: ViewController, chatId: Int64?, duration: Bool) {
     let store = context.account.jerkgramOptions.retention
     guard let config = archiveRules(context.account, store.current) else { return }
+    let profile = JerkgramSettingsProfile.sharedPrefix(accountId: config.accountPeerId)
     let data = context.sharedContext.currentPresentationData.with { $0 }
     let strings = data.strings.jerkgram
     let sheet = ActionSheetController(presentationData: data)
@@ -124,7 +125,9 @@ private func ruleSheet(context: AccountContext, controller: ViewController, chat
         choices.append(ActionSheetCheckboxItem(title: title, label: "", value: checked, action: { [weak sheet, weak controller] _ in
             sheet?.dismissAnimated()
             guard let controller, controller.navigationController != nil else { return }
-            guard context.account.jerkgramArchiveAccessAllowed, config == store.current, store.update(confirming: duration ? .history : .media, { value in
+            guard context.account.jerkgramArchiveAccessAllowed, config == store.current,
+                  profile == JerkgramSettingsProfile.sharedPrefix(accountId: config.accountPeerId),
+                  store.update(confirming: duration ? .history : .media, { value in
                 if let chatId {
                     value.updateChat(chatId) { rule in
                         if duration { rule.historyDuration = history } else { rule.mediaByteLimit = media }
@@ -193,13 +196,28 @@ private func transferPage(context: AccountContext, configureList: ((ItemListCont
             let labels = data.strings.jerkgram
             var rows: [Row] = []
             let unavailable = storage.ownerUnavailable || !context.account.jerkgramArchiveAccessAllowed
-            if !unavailable, let measured = storage.measurement {
+            if !unavailable, let display = storage.measurement {
+                let measured = display.selectable
                 rows.append(Row(0, 0, "", .storage(measured, cleaning)))
-                if measured.profileHistoryBytes > 0 {
+                let kept = [
+                    (strings.russian ? "медиа" : "media", display.keptMediaBytes),
+                    (strings.russian ? "история сообщений" : "message history", display.keptMessageBytes),
+                    (strings.russian ? "история профилей" : "profile history", display.keptProfileBytes)
+                ].compactMap { title, bytes in
+                    bytes > 0 ? "\(title) — \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))" : nil
+                }
+                if !kept.isEmpty {
+                    let sizes = kept.joined(separator: ", ")
+                    let text = strings.russian
+                        ? "Вне очистки остаются служебные или непроверенные данные (\(sizes)). Они не входят в выбранный объём."
+                        : "Service data and items that could not be verified (\(sizes)) are kept and excluded from the selected size."
+                    rows.append(Row(1, 0, text, .hint))
+                }
+                if measured.profileHistoryBytes > 0 || display.keptProfileBytes > 0 {
                     let database = ByteCountFormatter.string(fromByteCount: measured.profileDatabaseBytes, countStyle: .file)
                     let journal = ByteCountFormatter.string(fromByteCount: measured.profileJournalBytes, countStyle: .file)
                     let auxiliary = ByteCountFormatter.string(fromByteCount: measured.profileAuxiliaryBytes, countStyle: .file)
-                    rows.append(Row(1, 0, strings.russian ? "История профилей: база \(database), журнал SQLite \(journal), другие файлы \(auxiliary). Это размеры файлов на устройстве; размер экспортированного архива может отличаться." : "Profile history: database \(database), SQLite journal \(journal), other files \(auxiliary). These are local file sizes; the exported archive size can differ.", .hint))
+                    rows.append(Row(2, 0, strings.russian ? "История профилей: база \(database), журнал SQLite \(journal), другие файлы \(auxiliary). Это размеры файлов на устройстве; размер экспортированного архива может отличаться." : "Profile history: database \(database), SQLite journal \(journal), other files \(auxiliary). These are local file sizes; the exported archive size can differ.", .hint))
                 }
             }
             if !unavailable {
@@ -218,13 +236,18 @@ private func transferPage(context: AccountContext, configureList: ((ItemListCont
                     rows.append(Row(16, 1, labels.archiveErrorGeneric, .hint))
                 }
             }
-            if !unavailable, storage.measurement?.incomplete == true {
+            if !unavailable, storage.measurement?.selectable.incomplete == true {
                 rows.append(Row(20, 2, strings.russian ? "Часть файлов недоступна. Показан неполный объём." : "Some files are unavailable. The measured size is incomplete.", .hint))
             }
             rows.append(Row(30, 3, labels.backup, .header))
             rows.append(Row(31, 3, labels.exportArchive, .archiveAction))
             rows.append(Row(32, 3, labels.importArchive, .archiveAction))
             rows.append(Row(33, 3, labels.backupAccountHint(context.account.peerId.toInt64()), .hint))
+            if JerkgramSettingsProfile.sharedPrefix(accountId: context.account.jerkgramPreferenceId) != nil {
+                rows.append(Row(34, 3, strings.russian
+                    ? "Архив содержит личные настройки этого аккаунта. Чтобы увидеть их после импорта, выключите общие настройки."
+                    : "The archive contains this account’s personal settings. Turn off shared settings to see them after import.", .hint))
+            }
             if unavailable {
                 rows.append(Row(35, 4, strings.russian
                     ? "Локальный архив недоступен для этого сеанса. Сохранённые файлы не удалены."
@@ -292,17 +315,26 @@ private func transferPage(context: AccountContext, configureList: ((ItemListCont
                 if let pending = storage.pendingClear {
                     if !pending.isEmpty {
                         let names = PersonalSettingsTransfer.categoryNames(pending, russian: strings.russian)
-                        rows.append(Row(45, 8, strings.russian
-                            ? "Предыдущая очистка могла быть прервана: \(names). При необходимости повторите выбранную очистку; новые записи не удаляются автоматически из-за этого статуса."
-                            : "An earlier clear may have been interrupted: \(names). Repeat the selected clear if necessary; this status never automatically deletes newer records.", .hint))
+                        if storage.profileRecoveryUnresolved {
+                            rows.append(Row(45, 8, strings.russian
+                                ? "Очистка могла прерваться (\(names)). При следующем запуске Jerkgram может завершить ранее подтверждённое удаление истории профилей. До этого перенос профилей может быть недоступен."
+                                : "A clear may have been interrupted (\(names)). Jerkgram may finish the confirmed profile history deletion at the next launch. Profile transfers may be unavailable until then.", .hint))
+                        } else {
+                            rows.append(Row(45, 8, strings.russian
+                                ? "Предыдущая очистка могла прерваться (\(names)). При необходимости выберите данные для очистки заново."
+                                : "An earlier clear may have been interrupted (\(names)). If needed, select the data to clear again.", .hint))
+                        }
                         if !storage.emptyPending.isEmpty {
                             rows.append(Row(46, 8, strings.russian ? "Завершить прерванную очистку" : "Finish Interrupted Clear", .link("")))
+                        }
+                        if pending != storage.emptyPending && !storage.profileRecoveryUnresolved {
+                            rows.append(Row(47, 8, strings.russian ? "Закрыть уведомление об очистке" : "Dismiss Clear Notice", .link("")))
                         }
                     }
                 } else {
                     rows.append(Row(45, 8, strings.russian
-                        ? "Статус предыдущей очистки недоступен. Никакая дополнительная очистка не запускается автоматически."
-                        : "Previous clear status is unavailable. No extra clear is automatically started.", .hint))
+                        ? "Не удалось проверить статус предыдущей очистки."
+                        : "Could not check the status of the previous clear.", .hint))
                 }
             }
             return rows
@@ -335,6 +367,7 @@ private func transferPage(context: AccountContext, configureList: ((ItemListCont
         case 41: transfer.confirmRecovery(from: controller)
         case 42: transfer.confirmCleanup(from: controller)
         case 46: transfer.confirmEmptyClear(from: controller)
+        case 47: transfer.confirmDismissClear(from: controller)
         default: break
         }
     }, transfer: transfer, update: { _, enabled in
@@ -507,7 +540,7 @@ private func appearancePage(context: AccountContext) -> JerkgramPageController {
         case .seconds: seconds.setEnabled(value)
         case .phone: phone?.setHidden(value)
         case .memory: memory.setEnabled(value)
-        case .player, .automaticCovers, .blockedMessages, .blockedReactions, .retainChats, .secretChats, .chatCapture, .option, .ghost, .activity: break
+        case .player, .automaticCovers, .sharedSettings, .blockedMessages, .blockedReactions, .retainChats, .secretChats, .chatCapture, .option, .ghost, .activity: break
         }
     }, confirmed: { key in
         switch key {
@@ -516,7 +549,7 @@ private func appearancePage(context: AccountContext) -> JerkgramPageController {
         case .seconds: return seconds.current
         case .phone: return phone?.hidden
         case .memory: return memory.current
-        case .player, .automaticCovers, .blockedMessages, .blockedReactions, .retainChats, .secretChats, .chatCapture, .option, .ghost, .activity: return nil
+        case .player, .automaticCovers, .sharedSettings, .blockedMessages, .blockedReactions, .retainChats, .secretChats, .chatCapture, .option, .ghost, .activity: return nil
         }
     }, refresh: {
         glass.refresh()
@@ -528,7 +561,7 @@ private func appearancePage(context: AccountContext) -> JerkgramPageController {
 
 
 private enum SwitchKey: Equatable {
-    case player, automaticCovers
+    case player, automaticCovers, sharedSettings
     case glass, seconds, phone, memory, blockedMessages, blockedReactions
     case child(ProfileBackgroundOption)
     case option(JerkgramOption)
@@ -641,7 +674,30 @@ private struct Row: ItemListNodeEntry {
         case let .toggle(key, value, enabled):
             func submit(_ desired: Bool) {
                 guard enabled else { return }
-                if key == .automaticCovers && desired {
+                if key == .sharedSettings {
+                    let strings = presentationData.strings
+                    let ru = strings.jerkgram.languageCode.hasPrefix("ru")
+                    let owner = actions.context.account.jerkgramPreferenceId
+                    let expected = JerkgramSettingsProfile.sharedPrefix(accountId: owner)
+                    guard (expected == nil) == desired else { return }
+                    let title = desired
+                        ? (ru ? "Включить общие настройки?" : "Use Shared Settings?")
+                        : (ru ? "Вернуть личные настройки?" : "Restore Personal Settings?")
+                    let explanation = desired
+                        ? (ru ? "Все аккаунты на этом устройстве начнут использовать настройки Jerkgram из текущего аккаунта, включая режим призрака и сроки хранения. У каждого останутся свои исключения, скрытые авторы, правила чатов и разрешения."
+                              : "All accounts on this device will use this account’s Jerkgram settings, including Ghost Mode and retention periods. Exceptions, hidden authors, chat rules and permissions stay separate.")
+                        : (ru ? "У каждого аккаунта восстановятся прежние личные настройки. Изменения в общем профиле будут потеряны."
+                              : "Each account will return to its previous personal settings. Changes made in the shared profile will be discarded.")
+                    actions.present {
+                        textAlertController(context: actions.context, title: title, text: explanation, actions: [
+                            TextAlertAction(type: .genericAction, title: strings.Common_Cancel, action: {}),
+                            TextAlertAction(type: .defaultAction, title: desired ? (ru ? "Включить" : "Enable") : (ru ? "Вернуть" : "Restore"), action: {
+                                guard expected == JerkgramSettingsProfile.sharedPrefix(accountId: owner) else { return }
+                                actions.update?(key, desired)
+                            })
+                        ])
+                    }
+                } else if key == .automaticCovers && desired {
                     let strings = presentationData.strings
                     let ru = strings.jerkgram.languageCode.hasPrefix("ru")
                     let message = ru
@@ -660,7 +716,7 @@ private struct Row: ItemListNodeEntry {
                 }
             }
             let item = ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: self.title,
-                value: value, enableInteractiveChanges: key != .automaticCovers || value, enabled: enabled,
+                value: value, enableInteractiveChanges: key != .sharedSettings && (key != .automaticCovers || value), enabled: enabled,
                 maximumNumberOfLines: 0, sectionId: self.section, style: .blocks, updated: submit, action: { submit(!value) })
             item.confirmedValue = { actions.confirmed?(key) ?? value }
             return item
@@ -726,13 +782,74 @@ private func pageController(context: AccountContext, page: JerkgramSettingsPage,
     return controller
 }
 
+private final class SharedSettingsEditor {
+    weak var page: JerkgramPageController?
+    private var preparing: PersonalSettingsTransfer.ConfirmationAccess?
+
+    func cancel() {
+        self.preparing?.cancel()
+        self.preparing = nil
+    }
+
+    func set(_ enabled: Bool, context: AccountContext) {
+        let accountId = context.account.jerkgramPreferenceId
+        let record = context.account.id.int64
+        let expected = JerkgramSettingsProfile.sharedPrefix(accountId: accountId)
+        guard self.preparing == nil, accountId > 0, (expected == nil) == enabled else { return }
+        let access = PersonalSettingsTransfer.ConfirmationAccess()
+        self.preparing = access
+        let shared = context.sharedContext
+        let active = combineLatest(shared.activeAccountContexts, shared.appLockContext.isPasscodeLocked, shared.applicationBindings.applicationInForeground)
+        |> map { [weak context] accounts, locked, foreground -> Bool in
+            guard let context, foreground, !locked, accounts.primary === context else { return false }
+            return accounts.accounts.contains(where: { $0.0 == context.account.id && $0.1 === context })
+        }
+        let finish: (String?) -> Void = { [weak self, weak context] winter in
+            guard let self, self.preparing === access else { return }
+            defer { self.cancel() }
+            guard access.allowed, let page = self.page, let context, page.viewIfLoaded?.window != nil,
+                  (page.navigationController as? NavigationController)?.topViewController === page,
+                  context.account.id.int64 == record, context.account.jerkgramPreferenceId == accountId,
+                  JerkgramSettingsProfile.sharedPrefix(accountId: accountId) == expected else { return }
+            let appearance = context.jerkgramLocalAppearance.snapshot
+            let seed = winter.flatMap { choice -> [String: Any]? in
+                guard appearance.storageReadable else { return nil }
+                return PersonalSettingsArchive.sharedSeed(accountId: accountId, record: record, winter: choice,
+                    reusing: context.account.jerkgramOptions.retention,
+                    appearance: .init(emoji: appearance.settings.emojiEnabled, colors: appearance.settings.colorsEnabled))
+            }
+            guard access.allowed, (seed != nil) == enabled,
+                  JerkgramSettingsProfile.replace(accountId: accountId, expectedPrefix: expected, seed: seed) else {
+                let data = context.sharedContext.currentPresentationData.with { $0 }
+                let text = data.strings.jerkgram.languageCode.hasPrefix("ru")
+                    ? "Не удалось переключить профиль. Ваши личные настройки сохранены."
+                    : "Could not switch profiles. Your personal settings were kept."
+                page.present(textAlertController(context: context, title: "Jerkgram", text: text,
+                    actions: [TextAlertAction(type: .defaultAction, title: data.strings.Common_OK, action: {})]), in: .window(.root))
+                return
+            }
+        }
+        let _ = access.observe(active).startStandalone(next: { ready in
+            guard ready, enabled else { finish(nil); return }
+            // Read the potentially large winter document on its existing
+            // persistence queue. Capture current scalar values only at commit.
+            DispatchQueue.global(qos: .userInitiated).async {
+                let choice = access.allowed ? WinterSettings.sharedOwnerSeed(record: record, defaults: .standard) : nil
+                DispatchQueue.main.async { finish(choice) }
+            }
+        })
+    }
+}
+
 private func homePage(context: AccountContext, configureList: ((ItemListController) -> Void)?) -> JerkgramPageController {
+    let editor = SharedSettingsEditor()
     let details = ValuePromise(false, ignoreRepeated: true)
     let options = context.account.jerkgramOptions
     let accountId = context.account.jerkgramPreferenceId
     let revision = ValuePromise(false)
     let musicAccount = context.account.id.int64
     let music = Signal<Void, NoError> { subscriber in
+        let profile = JerkgramSettingsProfile.observe(.balances) { subscriber.putNext(()) }
         let center = NotificationCenter.default
         let player = center.addObserver(forName: JerkgramMusicPlayer.changed, object: nil, queue: .main) { _ in
             subscriber.putNext(())
@@ -744,16 +861,15 @@ private func homePage(context: AccountContext, configureList: ((ItemListControll
         return ActionDisposable {
             center.removeObserver(player)
             center.removeObserver(covers)
+            withExtendedLifetime(profile) {}
         }
     }
     let rows = combineLatest(options.changes, details.get(), revision.get(), music)
     |> map { enabled, expanded, _, _ -> RowBuilder in
-        let prefix = "jerkgram.account.\(accountId).setting.jerkgram.Stars.LocalBalance."
-        let defaults = UserDefaults.standard
-        let starsEnabled = defaults.bool(forKey: prefix + "Enabled")
-        let stars = defaults.string(forKey: prefix + "Amount") ?? "0"
-        let gramEnabled = JerkgramLocalGramBalance.enabled(accountPeerId: accountId)
-        let gram = JerkgramLocalGramBalance.amount(accountPeerId: accountId)
+        let starsSelection = JerkgramLocalStarsBalance.selection(accountPeerId: accountId)
+        let gramSelection = JerkgramLocalGramBalance.selection(accountPeerId: accountId)
+        let starsEnabled = starsSelection.enabled, stars = starsSelection.amount
+        let gramEnabled = gramSelection.enabled, gram = gramSelection.amount
         return { data in
             let strings = data.strings.jerkgram
             let ru = strings.languageCode.hasPrefix("ru")
@@ -784,11 +900,18 @@ private func homePage(context: AccountContext, configureList: ((ItemListControll
                 Row(20, 4, ru ? "Данные" : "Data", .header),
                 Row(21, 4, ru ? "Хранение и перенос данных" : "Storage and Data Transfer", .destination(.transfer, ""))
             ])
+            if accountId > 0 {
+                let shared = JerkgramSettingsProfile.sharedPrefix(accountId: accountId) != nil
+                result.append(Row(22, 5, ru ? "Общие настройки для всех аккаунтов" : "Share Settings Across Accounts", .toggle(.sharedSettings, shared)))
+                result.append(Row(23, 5, ru
+                    ? "У каждого аккаунта останутся свои исключения, скрытые авторы и правила чатов. При выключении вернутся прежние настройки."
+                    : "Each account keeps its exceptions, hidden authors and chat rules. Turn this off to restore each account’s previous settings.", .hint))
+            }
             return result
         }
     }
     var expanded = false
-    return pageController(context: context, page: .home, rows: rows, route: { id in
+    let page = pageController(context: context, page: .home, rows: rows, route: { id in
         let child: ViewController
         switch id {
         case 1:
@@ -805,6 +928,7 @@ private func homePage(context: AccountContext, configureList: ((ItemListControll
         return child
     }, update: { key, enabled in
         if key == .player { JerkgramMusicPlayer.isEnabled = enabled; return }
+        if key == .sharedSettings { editor.set(enabled, context: context); return }
         if key == .automaticCovers {
             JerkgramMusicPlayer.setAutomaticCovers(enabled, accountId: musicAccount)
             return
@@ -819,10 +943,14 @@ private func homePage(context: AccountContext, configureList: ((ItemListControll
         options.set(option, enabled: enabled)
     }, confirmed: { key in
         if key == .player { return JerkgramMusicPlayer.isEnabled }
+        if key == .sharedSettings { return JerkgramSettingsProfile.sharedPrefix(accountId: accountId) != nil }
         if key == .automaticCovers { return JerkgramMusicPlayer.automaticCovers(accountId: musicAccount) }
         guard case let .option(option) = key else { return nil }
         return options.current.contains(option)
     }, refresh: { revision.set(true) })
+    editor.page = page
+    page.didDisappear = { _ in editor.cancel() }
+    return page
 }
 
 private func ghostPage(context: AccountContext, configureList: ((ItemListController) -> Void)?) -> JerkgramPageController {

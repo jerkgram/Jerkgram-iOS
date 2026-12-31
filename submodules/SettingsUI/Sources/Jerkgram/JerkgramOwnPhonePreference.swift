@@ -1,6 +1,9 @@
 import Foundation
 import SwiftSignalKit
 import AccountContext
+#if canImport(TelegramCore)
+import TelegramCore
+#endif
 
 public protocol JerkgramOwnPhoneProviding: AnyObject {
     var jerkgramOwnPhone: JerkgramOwnPhonePreference { get }
@@ -10,17 +13,20 @@ public protocol JerkgramOwnPhoneProviding: AnyObject {
 /// The account owns the value, not the current theme or the optional background.
 public final class JerkgramOwnPhonePreference {
     private let defaults: UserDefaults
-    private let key: String
+    private let accountPeerId: Int64
+    private var observation: JerkgramSettingsProfile.Observation?
+    private var key: String { JerkgramSettingsProfile.prefix(accountId: self.accountPeerId, defaults: self.defaults) + "jerkgram.Appearance.HideOwnPhone" }
     private let value: ValuePromise<Bool>
     public private(set) var hidden: Bool
 
     public init(accountPeerId: Int64, defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        let key = "jerkgram.account.\(accountPeerId).setting.jerkgram.Appearance.HideOwnPhone"
-        self.key = key
+        let key = JerkgramSettingsProfile.prefix(accountId: accountPeerId, defaults: defaults) + "jerkgram.Appearance.HideOwnPhone"
+        self.accountPeerId = accountPeerId
         let hidden = defaults.object(forKey: key) as? Bool ?? false
         self.hidden = hidden
         self.value = ValuePromise(hidden, ignoreRepeated: true)
+        self.observation = JerkgramSettingsProfile.observe(.appearance, defaults: defaults) { [weak self] in self?.refresh() }
     }
 
     public static func preference(_ context: AccountContext) -> JerkgramOwnPhonePreference? {
@@ -49,8 +55,10 @@ public final class JerkgramOwnPhonePreference {
 
     func setHidden(_ hidden: Bool) {
         precondition(Thread.isMainThread)
-        if self.defaults.object(forKey: self.key) as? Bool != hidden {
-            self.defaults.set(hidden, forKey: self.key)
+        let key = self.key
+        if self.defaults.object(forKey: key) as? Bool != hidden {
+            self.defaults.set(hidden, forKey: key)
+            JerkgramSettingsProfile.didChange(defaults: self.defaults, group: .appearance)
         }
         self.refresh()
     }

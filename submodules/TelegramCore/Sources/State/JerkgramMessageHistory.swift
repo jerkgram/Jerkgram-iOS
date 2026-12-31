@@ -487,13 +487,17 @@ private struct ReviewedHistoryPage {
             }
             let id = MessageId(peerId: PeerId(key.getInt64(0)), namespace: key.getInt32(8), id: key.getInt32(12))
             guard let message = transaction.getMessage(id) else {
-                // Older interactive deletions left valid owner markers behind.
-                // A failed read or an intact index with a missing body is not
-                // proof of deletion. Export does not modify the source.
-                if !transaction.confirmedMissingHistoryIndex(id) {
-                    self.readFailed = true
+                // A dangling native index does not establish ownership. Keep
+                // that row and its marker, reject export and full cleanup, but
+                // finish checking independent rows for the verified subset.
+                switch transaction.checkedHistoryGap(id) {
+                case .missingIndex:
+                    // Older interactive deletions could leave a v2 marker.
+                    if winter { self.incomplete = true }
+                case .missingBody:
                     self.incomplete = true
-                } else if winter {
+                case nil:
+                    self.readFailed = true
                     self.incomplete = true
                 }
                 continue
@@ -626,6 +630,7 @@ func jerkgramHistorySelection(postbox: Postbox, options: JerkgramOptions, removi
 public struct JerkgramLocalDeletion: Equatable {
     fileprivate let instance: UUID
     public let id: MessageId
+    public let threadId: Int64?
     fileprivate let stableId: UInt32
     fileprivate let version: UInt32
 
@@ -637,15 +642,16 @@ public struct JerkgramLocalDeletion: Equatable {
               marker.historyGeneration == nil, marker.localHistoryMediaIntact else { return nil }
         self.instance = instance
         self.id = message.id
+        self.threadId = message.threadId
         self.stableId = message.stableId
         self.version = message.stableVersion
     }
 }
 
-func jerkgramDeleteLocalHistory(postbox: Postbox, options: JerkgramOptions, targets: [JerkgramLocalDeletion]) -> Signal<Bool, NoError> {
+func jerkgramDeleteLocalHistory(postbox: Postbox, options: JerkgramOptions, targets: [JerkgramLocalDeletion], allowed: @escaping () -> Bool = { true }) -> Signal<Bool, NoError> {
     guard let first = targets.first else { return .single(false) }
     return postbox.transaction { transaction -> [MessageHistoryRemoval] in
-        guard ownsHistory(transaction, options), transaction.jerkgramHistoryOwnerInstance == postbox.jerkgramHistoryOwnerInstance else { return [] }
+        guard allowed(), ownsHistory(transaction, options), transaction.jerkgramHistoryOwnerInstance == postbox.jerkgramHistoryOwnerInstance else { return [] }
         var removals = [MessageHistoryRemoval]()
         var attachments = [MessageId]()
         for target in targets {
@@ -666,6 +672,8 @@ func jerkgramDeleteLocalHistory(postbox: Postbox, options: JerkgramOptions, targ
             removals.append(MessageHistoryRemoval(item: item, message: message, removesMessage: true))
             if !message.media.isEmpty || jerkgramIsLocalHistoryCopy(message) { attachments.append(target.id) }
         }
+        // The account can change while a large selection is being checked.
+        guard allowed() else { return [] }
         for id in attachments {
             if let message = transaction.getMessage(id) {
                 removeJerkgramAttachment(transaction: transaction, mediaBox: postbox.mediaBox, options: options, message: message)
@@ -719,8 +727,9 @@ public extension Account {
         return JerkgramLocalDeletion(message, instance: self.postbox.jerkgramHistoryOwnerInstance)
     }
 
-    func jerkgramDeleteLocalCopies(_ targets: [JerkgramLocalDeletion]) -> Signal<Bool, NoError> {
-        return jerkgramDeleteLocalHistory(postbox: self.postbox, options: self.jerkgramOptions, targets: targets)
+    /// The optional admission check runs on the Postbox queue before any writes.
+    func jerkgramDeleteLocalCopies(_ targets: [JerkgramLocalDeletion], allowed: @escaping () -> Bool = { true }) -> Signal<Bool, NoError> {
+        return jerkgramDeleteLocalHistory(postbox: self.postbox, options: self.jerkgramOptions, targets: targets, allowed: allowed)
     }
 
     /// Re-evaluate the whole inventory immediately before handing it to

@@ -602,9 +602,15 @@ public func passcodeEntryController(
     modalPresentation: Bool = false,
     completion: @escaping (Bool) -> Void
 ) -> Signal<ViewController?, NoError> {
-    return accountManager.transaction { transaction -> PostboxAccessChallengeData in
-        return transaction.getAccessChallengeData()
+    let challenge: Signal<PostboxAccessChallengeData, NoError>
+    if applicationBindings.isMainApp {
+        challenge = accountManager.transaction { $0.getAccessChallengeData() }
+    } else {
+        // A temporary manager deliberately completes without a value if
+        // the lock cannot be verified. Never turn that into completion(true).
+        challenge = accountManager.accessChallengeData() |> take(1) |> map { $0.data }
     }
+    return challenge
     |> mapToSignal { accessChallengeData -> Signal<(PostboxAccessChallengeData, PresentationPasscodeSettings?), NoError> in
         return accountManager.transaction { transaction -> (PostboxAccessChallengeData, PresentationPasscodeSettings?) in
             let passcodeSettings = transaction.getSharedData(ApplicationSpecificSharedDataKeys.presentationPasscodeSettings)?.get(PresentationPasscodeSettings.self)

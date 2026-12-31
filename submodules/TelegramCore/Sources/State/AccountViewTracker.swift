@@ -192,6 +192,7 @@ private func fetchPoll(account: Account, messageId: MessageId) -> Signal<Void, N
 func _internal_refreshMessageReactions(account: Account, peerId: PeerId, messageIds: [MessageId]) -> Signal<Void, NoError> {
     return account.postbox.transaction { transaction -> Signal<Void, NoError> in
         if let peer = transaction.getPeer(peerId), let inputPeer = apiInputPeer(peer) {
+            let refresh = ReactionRefreshSnapshot(transaction: transaction, peerId: peerId, messageIds: messageIds)
             return account.network.request(Api.functions.messages.getMessagesReactions(peer: inputPeer, id: messageIds.map { $0.id }))
             |> map(Optional.init)
             |> `catch` { _ -> Signal<Api.Updates?, NoError> in
@@ -225,7 +226,10 @@ func _internal_refreshMessageReactions(account: Account, peerId: PeerId, message
                         switch update {
                         case let .updateMessageReactions(updateMessageReactionsData):
                             let (peer, msgId, reactions) = (updateMessageReactionsData.peer, updateMessageReactionsData.msgId, updateMessageReactionsData.reactions)
-                            transaction.updateMessage(MessageId(peerId: peer.peerId, namespace: Namespaces.Message.Cloud, id: msgId), update: { currentMessage in
+                            guard peer.peerId == peerId else { continue }
+                            let messageId = MessageId(peerId: peer.peerId, namespace: Namespaces.Message.Cloud, id: msgId)
+                            guard !refresh.deferred.contains(messageId) else { continue }
+                            transaction.updateMessage(messageId, update: { currentMessage in
                                 var updatedReactions = ReactionsMessageAttribute(apiReactions: reactions)
                                 
                                 let storeForwardInfo = currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init)
@@ -234,7 +238,9 @@ func _internal_refreshMessageReactions(account: Account, peerId: PeerId, message
                                 loop: for j in 0 ..< attributes.count {
                                     if let attribute = attributes[j] as? ReactionsMessageAttribute {
                                         added = true
-                                        updatedReactions = attribute.withUpdatedResults(reactions)
+                                        updatedReactions = reactionsAfterLocalRead(transaction: transaction, id: currentMessage.id,
+                                            threadId: currentMessage.threadId, previous: attribute, updated: attribute.withUpdatedResults(reactions),
+                                            refresh: refresh)
                                         
                                         if updatedReactions == attribute {
                                             return .skip
@@ -244,6 +250,12 @@ func _internal_refreshMessageReactions(account: Account, peerId: PeerId, message
                                     }
                                 }
                                 if !added {
+                                    if updatedReactions.hasUnseen && (refresh.recent[currentMessage.id] != nil || refresh.observed[currentMessage.id] != nil) {
+                                        let empty = ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [], recentPeers: [], topPeers: [])
+                                        updatedReactions = reactionsAfterLocalRead(transaction: transaction, id: currentMessage.id,
+                                            threadId: currentMessage.threadId, previous: empty, updated: updatedReactions, refresh: refresh)
+                                        if updatedReactions === empty { return .skip }
+                                    }
                                     attributes.append(updatedReactions)
                                 }
                                 let tags = currentMessage.tags
@@ -1832,44 +1844,16 @@ public final class AccountViewTracker {
     
     public func updateMarkReactionsAndVotesSeenForMessageIds(messageIds: Set<MessageId>) {
         self.queue.async {
-            let addedMessageIds: [MessageId] = Array(messageIds)
-            if !addedMessageIds.isEmpty {
-                if let account = self.account {
-                    let _ = (account.postbox.transaction { transaction -> Void in
-                        for id in addedMessageIds {
-                            if let _ = transaction.getMessage(id) {
-                                transaction.updateMessage(id, update: { currentMessage in
-                                    let hasUnseenReactions = currentMessage.attributes.contains(where: { ($0 as? ReactionsMessageAttribute)?.hasUnseen == true })
-                                    let hasUnseenPollVotes = currentMessage.media.contains(where: { ($0 as? TelegramMediaPoll)?.results.hasUnseenVotes == true })
-                                    if !hasUnseenReactions && !hasUnseenPollVotes {
-                                        return .skip
-                                    }
-                                    var attributes = currentMessage.attributes
-                                    loop: for j in 0 ..< attributes.count {
-                                        if let attribute = attributes[j] as? ReactionsMessageAttribute {
-                                            attributes[j] = attribute.withAllSeen()
-                                            break loop
-                                        }
-                                    }
-                                    var media = currentMessage.media
-                                    loop: for j in 0 ..< media.count {
-                                        if let poll = media[j] as? TelegramMediaPoll {
-                                            media[j] = poll.withoutUnreadResults()
-                                            break loop
-                                        }
-                                    }
-                                    let tags = currentMessage.tags
-                                    return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: media))
-                                })
-
-                                if transaction.getPendingMessageAction(type: .readReactionOrPollVote, id: id) == nil {
-                                    transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: ReadReactionAction())
-                                }
-                            }
-                        }
-                    }).start()
-                }
+            guard !messageIds.isEmpty, let account = self.account else {
+                return
             }
+            let _ = (account.postbox.transaction { transaction -> Void in
+                for id in messageIds {
+                    // Visibility can arrive after read-all. Only queue a new
+                    // command if the stored row still has an unread event.
+                    markUnseenReactionOrPollVotesMessage(transaction: transaction, id: id, addSynchronizeAction: true)
+                }
+            }).start()
         }
     }
     

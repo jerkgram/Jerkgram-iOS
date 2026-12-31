@@ -12,6 +12,18 @@ struct JerkgramLocalStorageMeasurement: Equatable {
     var profileJournalBytes: Int64 = 0
     var profileAuxiliaryBytes: Int64 = 0
     var incomplete = false
+    private(set) var onlyProfilesIncomplete = false
+    // When just one half of a conversation is selected its linked bytes
+    // must not be included in the chart, row or destructive action.
+    var standaloneMediaBytes: Int64?
+    var standaloneMessageBytes: Int64?
+
+    struct Display: Equatable {
+        let selectable: JerkgramLocalStorageMeasurement
+        let keptMediaBytes: Int64
+        let keptMessageBytes: Int64
+        let keptProfileBytes: Int64
+    }
 
     // Keep the user's selection separate from what was actually reviewed.
     // Only the latter may reach the confirmation, journal and deletion stages.
@@ -20,13 +32,20 @@ struct JerkgramLocalStorageMeasurement: Equatable {
         var limited = Set<String>()
         var stale = false
         var hasLinkedCopies = false
+        var messageBytes: Int64 = 0
+        var mediaBytes: Int64 = 0
+
+        var touchesDocuments: Bool {
+            !selected.isDisjoint(with: ["messages", "profiles", "media"])
+        }
 
         var clearsCopies: Bool {
-            selected.contains("media") && !selected.isDisjoint(with: ["messages", "verifiedMessages"])
+            !selected.isDisjoint(with: ["media", "capturedMedia"]) && !selected.isDisjoint(with: ["messages", "verifiedMessages"])
         }
 
         var journalCategories: Set<String> {
             var result = selected
+            if clearsCopies && result.contains("capturedMedia") { result.insert("linkedAttachments") }
             for (category, subset) in [("media", clearsCopies ? "verifiedMedia" : "unlinkedMedia"), ("profiles", "verifiedProfiles"),
                                        ("messages", "unlinkedMessages")] where limited.contains(category) {
                 if result.remove(category) != nil { result.insert(subset) }
@@ -41,55 +60,124 @@ struct JerkgramLocalStorageMeasurement: Equatable {
         }
     }
 
-    func clearPlan(requested: Set<String>, pending: Set<String>, logBytes: Int64?, eventMediaBytes: Int64,
-                   capturedBytes: Int64?, conversationBytes: Int64, hasImportedMedia: Bool,
-                   profilesVerified: Bool, hasObserver: Bool, hasProfileRecords: Bool,
-                   messagesComplete: Bool, hasVerifiedMessages: Bool, copiesOnly: Bool,
-                   hasUnverifiedCopies: Bool = false) -> ClearPlan {
-        var plan = ClearPlan()
-        plan.hasLinkedCopies = conversationBytes > 0 || hasUnverifiedCopies
-        let reviewed = !incomplete && logBytes == messageHistoryBytes
-        if requested.contains("messages") {
-            if reviewed && messagesComplete && !copiesOnly {
-                plan.selected.insert("messages")
-            } else {
-                if hasVerifiedMessages { plan.selected.insert("verifiedMessages") }
-                if !copiesOnly { plan.limited.insert("messages") }
-            }
+    // Snapshot of the independent readers. Nil means the reader failed, zero
+    // means it completed without finding any eligible data. Neither the chart
+    // nor the confirmation can grant ownership just from a folder's size.
+    struct Review {
+        typealias LegacyUsage = (messages: Int64, media: Int64?, profiles: Int64)
+        let disk: JerkgramLocalStorageMeasurement
+        let pending: Set<String>
+        let logBytes: Int64?
+        let eventMediaBytes: Int64
+        let legacyUsage: LegacyUsage?
+        let importsVerified: Bool
+        let capturedBytes: Int64?
+        let capturedComplete: Bool
+        let conversationBytes: Int64
+        let importedMediaBytes: Int64
+        let importedMessageBytes: Int64
+        let verifiedMessageBytes: Int64?
+        let messagesComplete: Bool
+        let linkedMessageBytes: Int64
+        let unavailableMessageBytes: Int64
+        let profilesVerified: Bool
+        let hasObserver: Bool
+        let hasProfileRecords: Bool
+        let observerHasHistory: Bool
+        var documentsVerified: Bool {
+            importsVerified && legacyUsage != nil && (!disk.incomplete || disk.onlyProfilesIncomplete) && logBytes == disk.messageHistoryBytes
         }
-        if requested.contains("media") {
-            // These three inventories are disjoint. Restored archive files
-            // live elsewhere and are not part of the on-disk legacy count.
-            if reviewed, let capturedBytes {
-                let remaining = recoveredMediaBytes - eventMediaBytes
-                if remaining < capturedBytes || remaining - capturedBytes < conversationBytes {
-                    plan.stale = true
-                    return plan
+
+        func journalMeasurement(_ raw: JerkgramLocalStorageMeasurement) -> JerkgramLocalStorageMeasurement {
+            var checked = raw
+            // An inaccessible profile directory is not an error in the
+            // independent message and media scans. Profile completion has
+            // its own guard and never infers emptiness from an unopened DB.
+            checked.incomplete = !documentsVerified
+            if hasObserver && !observerHasHistory {
+                checked.profileHistoryBytes -= disk.profileDatabaseBytes + disk.profileJournalBytes
+            }
+            return checked
+        }
+
+        func clearPlan(requested: Set<String>, copiesOnly: Bool = false) -> ClearPlan {
+            var plan = ClearPlan()
+            let reviewed = documentsVerified
+            let verified = verifiedMessageBytes ?? 0
+            plan.hasLinkedCopies = linkedMessageBytes > 0
+            if requested.contains("messages") {
+                if reviewed && messagesComplete && !copiesOnly {
+                    plan.selected.insert("messages")
+                } else {
+                    if verified > 0 { plan.selected.insert("verifiedMessages") }
+                    if !copiesOnly { plan.limited.insert("messages") }
                 }
-                let withCopies = !plan.selected.isDisjoint(with: ["messages", "verifiedMessages"])
-                let complete = remaining - capturedBytes == (withCopies ? conversationBytes : 0) && !hasUnverifiedCopies
-                if !complete { plan.limited.insert("media") }
-                if (complete || !pending.contains("media")) &&
-                    (eventMediaBytes > 0 || capturedBytes > 0 || (withCopies && conversationBytes > 0) || hasImportedMedia) {
-                    plan.selected.insert("media")
+            }
+            if requested.contains("media") {
+                if let capturedBytes {
+                    // Payloads and receipts are counted once. Imported files
+                    // live outside these two directories.
+                    let remaining = disk.recoveredMediaBytes - eventMediaBytes
+                    let withCopies = !plan.selected.isDisjoint(with: ["messages", "verifiedMessages"]) &&
+                        verified >= linkedMessageBytes && linkedMessageBytes > unavailableMessageBytes && conversationBytes > 0
+                    if reviewed && (remaining < capturedBytes || remaining - capturedBytes < conversationBytes) {
+                        plan.stale = true
+                    } else {
+                        let linked = withCopies ? conversationBytes : 0
+                        let complete = reviewed && capturedComplete && remaining - capturedBytes == linked && unavailableMessageBytes == 0
+                        if !complete { plan.limited.insert("media") }
+                        if reviewed, let eligibleEvents = legacyUsage?.media, complete || !pending.contains("media") {
+                            plan.mediaBytes = eligibleEvents + capturedBytes + linked + importedMediaBytes
+                            if plan.mediaBytes > 0 { plan.selected.insert("media") }
+                        } else {
+                            // Never acknowledge a broader interrupted operation
+                            // for a subset verified by the native readers alone.
+                            plan.limited.insert("media")
+                            plan.mediaBytes = capturedBytes + linked
+                            if plan.mediaBytes > 0 { plan.selected.insert("capturedMedia") }
+                        }
+                    }
+                } else {
+                    plan.limited.insert("media")
                 }
-            } else {
-                plan.limited.insert("media")
             }
-        }
-        if requested.contains("messages") && (hasUnverifiedCopies || (conversationBytes > 0 && !plan.clearsCopies)) {
-            plan.limited.insert("messages")
-        }
-        if requested.contains("profiles") {
-            // The profile owner clears recognized records, never auxiliary
-            // migration files. A narrower clear cannot finish a pending full one.
-            if reviewed && profilesVerified && (profileHistoryBytes == profileAuxiliaryBytes || hasObserver)
-                && (hasObserver || hasProfileRecords) && (profileAuxiliaryBytes == 0 || !pending.contains("profiles")) {
-                plan.selected.insert("profiles")
+            if requested.contains("messages") {
+                let preserved = plan.clearsCopies && conversationBytes > 0 && verified >= linkedMessageBytes ? unavailableMessageBytes : linkedMessageBytes
+                if preserved > 0 { plan.limited.insert("messages") }
+                plan.messageBytes = max(0, verified - preserved)
+                if plan.selected.contains("messages") {
+                    plan.messageBytes += (legacyUsage?.messages ?? 0) + importedMessageBytes
+                }
+                if plan.messageBytes == 0 {
+                    plan.selected.subtract(["messages", "verifiedMessages"])
+                }
             }
-            if !plan.selected.contains("profiles") || profileAuxiliaryBytes != 0 { plan.limited.insert("profiles") }
+            if requested.contains("profiles") {
+                if reviewed && !disk.incomplete && profilesVerified && (disk.profileHistoryBytes == disk.profileAuxiliaryBytes || hasObserver)
+                    && (observerHasHistory || hasProfileRecords || (legacyUsage?.profiles ?? 0) > 0)
+                    && (disk.profileAuxiliaryBytes == 0 || !pending.contains("profiles")) {
+                    plan.selected.insert("profiles")
+                }
+                if !plan.selected.contains("profiles") || disk.profileAuxiliaryBytes != 0 { plan.limited.insert("profiles") }
+            }
+            return plan
         }
-        return plan
+
+        // The journal and empty-category recovery use the raw measurement.
+        // Only publish selectable amounts after the full scan has settled.
+        func display(_ raw: JerkgramLocalStorageMeasurement) -> Display {
+            let plan = clearPlan(requested: ["media", "messages", "profiles"])
+            var result = raw
+            result.recoveredMediaBytes = plan.mediaBytes
+            result.messageHistoryBytes = plan.messageBytes
+            result.standaloneMediaBytes = clearPlan(requested: ["media"]).mediaBytes
+            result.standaloneMessageBytes = clearPlan(requested: ["messages"]).messageBytes
+            let reserved = observerHasHistory ? disk.profileAuxiliaryBytes : disk.profileHistoryBytes
+            result.profileHistoryBytes = plan.selected.contains("profiles") ? max(0, raw.profileHistoryBytes - reserved) : 0
+            return Display(selectable: result, keptMediaBytes: max(0, raw.recoveredMediaBytes - plan.mediaBytes),
+                keptMessageBytes: max(0, raw.messageHistoryBytes - plan.messageBytes),
+                keptProfileBytes: raw.profileHistoryBytes - result.profileHistoryBytes)
+        }
     }
 
     // A crash between the last deletion and finishing the journal can
@@ -97,7 +185,7 @@ struct JerkgramLocalStorageMeasurement: Equatable {
     func reviewedEmpty(in pending: Set<String>, historyComplete: Bool = true, profilesComplete: Bool = true,
                        verifiedMessageBytes: Int64? = nil, linkedMessageBytes: Int64 = 0,
                        unavailableMessageBytes: Int64 = 0,
-                       standaloneMediaEmpty: Bool = true, linkedMediaEmpty: Bool = true,
+                       capturedMediaEmpty: Bool = false, standaloneMediaEmpty: Bool = true, linkedMediaEmpty: Bool = true,
                        verifiedProfilesEmpty: Bool = false) -> Set<String> {
         // A bad history row must not hide an independently verified empty
         // media directory. An incomplete filesystem scan still gates all files.
@@ -105,6 +193,8 @@ struct JerkgramLocalStorageMeasurement: Equatable {
             // A partial clear deliberately preserves owners of unverified files.
             if category == "verifiedMessages" { return verifiedMessageBytes == unavailableMessageBytes }
             if category == "unlinkedEntries" { return verifiedMessageBytes == linkedMessageBytes }
+            if category == "capturedMedia" { return capturedMediaEmpty }
+            if category == "linkedAttachments" { return linkedMediaEmpty && verifiedMessageBytes != nil }
             guard !self.incomplete else { return false }
             switch category {
             case "messages": return historyComplete && self.messageHistoryBytes == 0
@@ -169,17 +259,20 @@ struct JerkgramLocalStorageMeasurement: Equatable {
             let relative = level == 1 ? url.lastPathComponent : url.pathComponents.suffix(level).joined(separator: "/")
             do { try reviewAccountFile(relative, bytes) } catch { result.incomplete = true }
             if relative.hasPrefix("media/") || relative.hasPrefix("recovered-media/") { result.recoveredMediaBytes += bytes }
-            else if url.lastPathComponent == "events.jsonl" { result.messageHistoryBytes += bytes }
+            else if relative == "events.jsonl" { result.messageHistoryBytes += bytes }
             else { result.otherBytes += bytes }
         }
         files(mediaDirectory) { _, _, bytes in result.recoveredMediaBytes += bytes }
         // Includes SQLite, its WAL/SHM and retained migration files in this account only.
-        files(profileDirectory) { url, _, bytes in
+        let otherScansFinished = !result.incomplete
+        files(profileDirectory) { url, level, bytes in
             result.profileHistoryBytes += bytes
-            if url.lastPathComponent == "history-v2.sqlite" { result.profileDatabaseBytes += bytes }
+            if level != 1 { result.profileAuxiliaryBytes += bytes }
+            else if url.lastPathComponent == "history-v2.sqlite" { result.profileDatabaseBytes += bytes }
             else if url.lastPathComponent == "history-v2.sqlite-wal" || url.lastPathComponent == "history-v2.sqlite-shm" { result.profileJournalBytes += bytes }
             else { result.profileAuxiliaryBytes += bytes }
         }
+        result.onlyProfilesIncomplete = otherScansFinished && result.incomplete
         return result
     }
 }

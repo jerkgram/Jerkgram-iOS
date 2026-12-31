@@ -62,6 +62,7 @@ func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManag
         }
         
         for id in Set(consumeMessageIds + readReactionOrPollVotesIds) {
+            var readAttribute: ReactionsMessageAttribute?
             transaction.updateMessage(id, update: { currentMessage in
                 var attributes = currentMessage.attributes
                 if consumeMessageIds.contains(id) {
@@ -77,6 +78,8 @@ func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManag
                 if readReactionOrPollVotesIds.contains(id) {
                     reactionsLoop: for j in 0 ..< attributes.count {
                         if let attribute = attributes[j] as? ReactionsMessageAttribute {
+                            transaction.noteReactionRead(id: id, attribute: attribute)
+                            readAttribute = attribute
                             attributes[j] = attribute.withAllSeen()
                             break reactionsLoop
                         }
@@ -95,7 +98,7 @@ func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManag
                 transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: id, action: ConsumePersonalMessageAction())
             }
             if readReactionOrPollVotesIds.contains(id) {
-                transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: ReadReactionAction())
+                enqueueReactionRead(transaction: transaction, id: id, reading: readAttribute)
             }
         }
         
@@ -215,11 +218,14 @@ private final class StoreOrUpdateMessageActionImpl: StoreOrUpdateMessageAction {
         }
         
         for id in Set(readReactionIds.keys).union(readPollVoteIds) {
+            var readAttribute: ReactionsMessageAttribute?
             transaction.updateMessage(id, update: { currentMessage in
                 var attributes = currentMessage.attributes
                 var media = currentMessage.media
                 reactionsLoop: for j in 0 ..< attributes.count {
                     if let attribute = attributes[j] as? ReactionsMessageAttribute {
+                        transaction.noteReactionRead(id: id, attribute: attribute)
+                        readAttribute = attribute
                         attributes[j] = attribute.withAllSeen()
                         break reactionsLoop
                     }
@@ -233,7 +239,7 @@ private final class StoreOrUpdateMessageActionImpl: StoreOrUpdateMessageAction {
                 let tags = currentMessage.tags
                 return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: media))
             })
-            transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: ReadReactionAction())
+            enqueueReactionRead(transaction: transaction, id: id, reading: readAttribute)
         }
         
         self.didReadReactionsInMessages(readReactionIds)

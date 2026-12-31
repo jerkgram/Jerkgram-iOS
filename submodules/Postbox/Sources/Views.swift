@@ -85,7 +85,7 @@ public enum PostboxViewKey: Hashable {
     case historyTagInfo(peerId: PeerId, tag: MessageTags)
     case mediaAccess(messages: Set<MessageId>, cached: Set<PeerId>)
     case peerDataValidation(PeerDataValidation)
-    case historyScan(through: MessageId)
+    case historyScan(through: MessageId, threadId: Int64? = nil)
     case historyInvalidation(peerIds: Set<PeerId>, cachedPeerIds: Set<PeerId> = [])
     case topChatMessage(peerIds: [PeerId])
     case contacts(accountPeerId: PeerId?, includePresences: Bool)
@@ -199,8 +199,9 @@ public enum PostboxViewKey: Hashable {
             hasher.combine(cached)
         case let .peerDataValidation(request):
             hasher.combine(ObjectIdentifier(request))
-        case let .historyScan(through):
+        case let .historyScan(through, threadId):
             hasher.combine(through)
+            hasher.combine(threadId)
         case let .historyInvalidation(ids, cachedPeerIds):
             hasher.combine(24)
             hasher.combine(ids)
@@ -468,9 +469,9 @@ public enum PostboxViewKey: Hashable {
         case let .peerDataValidation(request):
             if case let .peerDataValidation(other) = rhs { return request === other }
             return false
-        case let .historyScan(through):
-            if case .historyScan(through) = rhs { return true }
-            return false
+        case let .historyScan(through, threadId):
+            guard case let .historyScan(other, otherThread) = rhs else { return false }
+            return through == other && threadId == otherThread
         case let .historyInvalidation(ids, cachedPeerIds):
             if case .historyInvalidation(ids, cachedPeerIds) = rhs { return true }
             return false
@@ -700,8 +701,8 @@ func postboxViewForKey(postbox: PostboxImpl, key: PostboxViewKey) -> MutablePost
         return MutableMediaAccessView(postbox: postbox, messages: messages, cached: cached)
     case let .peerDataValidation(request):
         return MutablePeerDataValidationView(postbox: postbox, request: request)
-    case let .historyScan(through):
-        return MutableHistoryScanView(through: through)
+    case let .historyScan(through, threadId):
+        return MutableHistoryScanView(through: through, threadId: threadId)
     case let .historyInvalidation(ids, cachedPeerIds):
         return MutableHistoryInvalidationView(ids, cachedPeerIds: cachedPeerIds)
     case let .topChatMessage(peerIds):
@@ -872,8 +873,12 @@ final class MutableMediaAccessView: MutableExternalAccessView {
 /// retained local messages newer than the cloud snapshot.
 final class MutableHistoryScanView: MutableExternalAccessView {
     private let through: MessageId
+    private let threadId: Int64?
 
-    init(through: MessageId) { self.through = through }
+    init(through: MessageId, threadId: Int64?) {
+        self.through = through
+        self.threadId = threadId
+    }
 
     func replay(postbox: PostboxImpl, transaction: PostboxTransaction) -> Bool {
         guard let operations = transaction.currentOperationsByPeerId[self.through.peerId] else { return false }
@@ -881,9 +886,15 @@ final class MutableHistoryScanView: MutableExternalAccessView {
         return operations.contains { operation in
             switch operation {
             case let .InsertMessage(message):
-                return message.id.namespace == namespace && message.id.id <= self.through.id
+                return message.id.namespace == namespace && message.id.id <= self.through.id &&
+                    (self.threadId == nil || self.threadId == message.threadId)
             case let .Remove(records):
-                return records.contains { $0.0.id.namespace == namespace && $0.0.id.id <= self.through.id }
+                // Edits remove the old row first. Check both sides of a
+                // topic move. A missing old topic can also mean lost metadata.
+                return records.contains {
+                    $0.0.id.namespace == namespace && $0.0.id.id <= self.through.id &&
+                        (self.threadId == nil || $0.2 == nil || self.threadId == $0.2)
+                }
             case let .UpdateEmbeddedMedia(index, _), let .UpdateTimestamp(index, _):
                 return index.id.namespace == namespace && index.id.id <= self.through.id
             case .UpdateReadState, .UpdateGroupInfos:

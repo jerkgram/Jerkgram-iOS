@@ -126,7 +126,7 @@ public final class WinterTrioView: UIView {
         }
         let account = context.account.id.int64
         let own = context.account.peerId.toInt64()
-        selection.set((WinterPreferences.shared.changes
+        selection.set((WinterPreferences.shared.changes(profileId: context.account.jerkgramPreferenceId)
         |> map { settings -> TrioSelection? in
             return visit.resolve(enabled: settings.decorationsEnabled,
                 choice: settings.resolve(account: account, own: own, peer: peer))

@@ -885,6 +885,9 @@ public final class SharedAccountContextImpl: SharedAccountContext {
                 for accountRecord in addedAccounts {
                     if let account = accountRecord.1 {
                         if existingAccountPeerKeys.contains(AccountPeerKey(peerId: account.peerId, isTestingEnvironment: account.testingEnvironment)) {
+                            // Extensions may only select accounts from their temporary snapshot.
+                            // Persisting it could undo a newer change made by the main app.
+                            guard self.applicationBindings.isMainApp else { continue }
                             let _ = accountManager.transaction({ transaction in
                                 transaction.updateRecord(accountRecord.0, { _ in
                                     return nil
@@ -902,11 +905,13 @@ public final class SharedAccountContextImpl: SharedAccountContext {
 
                             self.activeAccountsValue!.accounts.append((account.id, context, accountRecord.2))
                             
-                            self.managedAccountDisposables.set(self.updateAccountBackupData(account: account).start(), forKey: account.id)
+                            if self.applicationBindings.isMainApp {
+                                self.managedAccountDisposables.set(self.updateAccountBackupData(account: account).start(), forKey: account.id)
+                            }
                             account.resetStateManagement()
                             hadUpdates = true
                         }
-                    } else {
+                    } else if self.applicationBindings.isMainApp {
                         Logger.shared.log("SharedAccountContext", "removing record \(accountRecord.0): its account opened unauthorized")
                         let _ = accountManager.transaction({ transaction in
                             transaction.updateRecord(accountRecord.0, { _ in
@@ -970,10 +975,12 @@ public final class SharedAccountContextImpl: SharedAccountContext {
                     self.activeAccountsValue!.accounts.sort(by: { $0.2 < $1.2 })
                     self.activeAccountsPromise.set(.single(self.activeAccountsValue!))
                     
-                    self.performAccountSettingsImportIfNecessary()
+                    if self.applicationBindings.isMainApp {
+                        self.performAccountSettingsImportIfNecessary()
+                    }
                 }
                 
-                if self.activeAccountsValue!.primary == nil && self.activeAccountsValue!.currentAuth == nil {
+                if self.applicationBindings.isMainApp && self.activeAccountsValue!.primary == nil && self.activeAccountsValue!.currentAuth == nil {
                     self.beginNewAuth(testingEnvironment: self.testingEnvironment)
                 }
             }))

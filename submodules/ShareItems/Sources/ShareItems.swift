@@ -36,7 +36,13 @@ public enum PreparedShareItems {
     case done([PreparedShareItemContent])
 }
 
+private func validShareDimensions(_ size: CGSize) -> Bool {
+    let range = CGFloat(1.0) ... CGFloat(Int32.max)
+    return range.contains(size.width) && range.contains(size.height)
+}
+
 private func scalePhotoImage(_ image: UIImage, dimensions: CGSize) -> UIImage? {
+    guard validShareDimensions(dimensions) else { return nil }
     let format = UIGraphicsImageRendererFormat()
     format.scale = 1.0
     let renderer = UIGraphicsImageRenderer(size: dimensions, format: format)
@@ -50,12 +56,40 @@ public enum PreparedShareItemError {
     case fileTooBig(Int64)
 }
 
-private func preparedShareItem(postbox: Postbox, network: Network, to peerId: PeerId, value: [String: Any]) -> Signal<PreparedShareItem, PreparedShareItemError> {
+// A provider owes one value. An error or completion before that value must stop
+// the whole batch, otherwise the next attachment can silently take its place.
+private func shareProviderResult<T>(_ source: MTSignal?, decode: @escaping (Any?) -> T?) -> Signal<T, PreparedShareItemError> {
+    guard let source else { return .fail(.generic) }
+    return Signal { subscriber in
+        let finished = Atomic(value: false)
+        let resolve: (Any?) -> Void = { value in
+            guard !finished.swap(true) else { return }
+            guard let result = decode(value) else {
+                subscriber.putError(.generic)
+                return
+            }
+            subscriber.putNext(result)
+            subscriber.putCompletion()
+        }
+        let disposable = source.start(next: { resolve($0) }, error: { _ in resolve(nil) }, completed: { resolve(nil) })
+        return ActionDisposable {
+            let _ = finished.swap(true)
+            disposable?.dispose()
+        }
+    }
+}
+
+// A nil preparation rejects a malformed attachment before subscribing to any uploads.
+private func preparedShareItem(postbox: Postbox, network: Network, to peerId: PeerId, value: [String: Any]) -> Signal<PreparedShareItem, PreparedShareItemError>? {
     if let imageData = value["scaledImageData"] as? Data, let dimensions = value["scaledImageDimensions"] as? NSValue {
-        let diminsionsSize = dimensions.cgSizeValue
+        guard !imageData.isEmpty, strcmp(dimensions.objCType, NSValue(cgSize: .zero).objCType) == 0 else {
+            return nil
+        }
+        let dimensionsSize = dimensions.cgSizeValue
+        guard validShareDimensions(dimensionsSize) else { return nil }
         return .single(.preparing(true))
         |> then(
-            standaloneUploadedImage(postbox: postbox, network: network, peerId: peerId, text: "", source: .data(imageData), dimensions: PixelDimensions(width: Int32(diminsionsSize.width), height: Int32(diminsionsSize.height)))
+            standaloneUploadedImage(postbox: postbox, network: network, peerId: peerId, text: "", source: .data(imageData), dimensions: PixelDimensions(width: Int32(dimensionsSize.width), height: Int32(dimensionsSize.height)))
             |> mapError { _ -> PreparedShareItemError in
                 return .generic
             }
@@ -71,7 +105,7 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
     } else if let image = value["image"] as? UIImage {
         let nativeImageSize = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
         let dimensions = nativeImageSize.fitted(CGSize(width: 1280.0, height: 1280.0))
-        if let scaledImage = scalePhotoImage(image, dimensions: dimensions), let imageData = scaledImage.jpegData(compressionQuality: 0.52) {
+        if let scaledImage = scalePhotoImage(image, dimensions: dimensions), let imageData = scaledImage.jpegData(compressionQuality: 0.52), !imageData.isEmpty {
             return .single(.preparing(true))
             |> then(
                 standaloneUploadedImage(postbox: postbox, network: network, peerId: peerId, text: "", source: .data(imageData), dimensions: PixelDimensions(width: Int32(dimensions.width), height: Int32(dimensions.height)))
@@ -88,7 +122,7 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
                 }
             )
         } else {
-            return .never()
+            return nil
         }
     } else if let asset = value["video"] as? AVURLAsset {
         var flags: TelegramMediaVideoFlags = [.supportsStreaming]
@@ -99,6 +133,7 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
             
             if let width = value["width"] as? CGFloat, let height = value["height"] as? CGFloat {
                 let size = CGSize(width: width, height: height)
+                guard validShareDimensions(size) else { return nil }
                 
                 var cropRect = CGRect(origin: CGPoint(), size: size)
                 if abs(width - height) < CGFloat.ulpOfOne {
@@ -112,12 +147,17 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
                 adjustments = TGVideoEditAdjustments(originalSize: size, cropRect: cropRect, cropOrientation: .up, cropRotation: 0.0, cropLockedAspectRatio: 1.0, cropMirrored: false, trimStartValue: 0.0, trimEndValue: 0.0, toolValues: nil, paintingData: nil, sendAsGif: false, preset: TGMediaVideoConversionPresetVideoMessage)
             }
         }
-        var finalDuration: Double = CMTimeGetSeconds(asset.duration)
-        
+
         func loadValues(_ avAsset: AVURLAsset) -> Signal<AVURLAsset, PreparedShareItemError> {
             return Signal { subscriber in
                 avAsset.loadValuesAsynchronously(forKeys: ["tracks", "duration", "playable"]) {
+                    guard avAsset.statusOfValue(forKey: "tracks", error: nil) == .loaded,
+                          avAsset.statusOfValue(forKey: "duration", error: nil) == .loaded else {
+                        subscriber.putError(.generic)
+                        return
+                    }
                     subscriber.putNext(avAsset)
+                    subscriber.putCompletion()
                 }
                 return EmptyDisposable
             }
@@ -147,7 +187,10 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
                 |> castError(PreparedShareItemError.self)
                 |> mapToSignal { thumbnail -> Signal<PreparedShareItem, PreparedShareItemError> in
                     let preset = adjustments?.preset ?? TGMediaVideoConversionPresetCompressedMedium
-                    let finalDimensions = TGMediaVideoConverter.dimensions(for: asset.originalSize, adjustments: adjustments, preset: preset)
+                    let originalSize = asset.originalSize
+                    guard validShareDimensions(originalSize) else { return .fail(.generic) }
+                    let finalDimensions = TGMediaVideoConverter.dimensions(for: originalSize, adjustments: adjustments, preset: preset)
+                    var finalDuration = CMTimeGetSeconds(asset.duration)
                     
                     var resourceAdjustments: VideoMediaResourceAdjustments?
                     if let adjustments = adjustments {
@@ -162,6 +205,9 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
                         }
                     }
                     
+                    guard validShareDimensions(finalDimensions), finalDuration.isFinite, finalDuration > 0 else {
+                        return .fail(.generic)
+                    }
                     let estimatedSize = TGMediaVideoConverter.estimatedSize(for: preset, duration: finalDuration, hasAudio: true)
                     
                     let thumbnailData = thumbnail?.jpegData(compressionQuality: 0.6)
@@ -183,6 +229,7 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
             }
         )
     } else if let data = value["data"] as? Data {
+        guard !data.isEmpty else { return nil }
         let fileName = value["fileName"] as? String
         let mimeType = (value["mimeType"] as? String) ?? "application/octet-stream"
         
@@ -193,7 +240,7 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
         
         if !treatAsFile, let image = UIImage(data: data) {
             var isGif = false
-            if data.count > 4 {
+            if data.count >= 10 {
                 data.withUnsafeBytes { buffer -> Void in
                     guard let bytes = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                         return
@@ -208,6 +255,7 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
                 }
             }
             if isGif {
+                guard validShareDimensions(image.size) else { return nil }
                 #if DEBUG
                 let signal = SSignal(generator: { _ in
                     return SBlockDisposable(block: {})
@@ -216,20 +264,23 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
                 #endif
                 
                 let convertedData = Signal<(Data, CGSize, Double, Bool), NoError> { subscriber in
-                    let disposable = MetaDisposable()
-                    let signalDisposable = TGGifConverter.convertGif(toMp4: data).start(next: { next in
-                        if let result = next as? NSDictionary, let path = result["path"] as? String, let convertedData = try? Data(contentsOf: URL(fileURLWithPath: path)), let duration = result["duration"] as? Double {
-                            subscriber.putNext((convertedData, image.size, duration, true))
-                            subscriber.putCompletion()
-                        }
-                    }, error: { _ in
+                    let useOriginal = {
                         subscriber.putNext((data, image.size, 0, false))
                         subscriber.putCompletion()
-                    }, completed: nil)
-                    disposable.set(ActionDisposable {
+                    }
+                    let signalDisposable = TGGifConverter.convertGif(toMp4: data).start(next: { next in
+                        if let result = next as? NSDictionary, let path = result["path"] as? String,
+                           let convertedData = try? Data(contentsOf: URL(fileURLWithPath: path)), !convertedData.isEmpty,
+                           let duration = result["duration"] as? Double, duration.isFinite, duration > 0 {
+                            subscriber.putNext((convertedData, image.size, duration, true))
+                            subscriber.putCompletion()
+                        } else {
+                            useOriginal()
+                        }
+                    }, error: { _ in useOriginal() }, completed: useOriginal)
+                    return ActionDisposable {
                         signalDisposable?.dispose()
-                    })
-                    return disposable
+                    }
                 }
                 
                 return .single(.preparing(true))
@@ -261,8 +312,11 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
                     }
                 )
             } else {
-                let scaledImage = scalePhotoImage(image, dimensions: CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale).fitted(CGSize(width: 1280.0, height: 1280.0)))!
-                let imageData = scaledImage.jpegData(compressionQuality: 0.54)!
+                let dimensions = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale).fitted(CGSize(width: 1280.0, height: 1280.0))
+                guard let scaledImage = scalePhotoImage(image, dimensions: dimensions),
+                      let imageData = scaledImage.jpegData(compressionQuality: 0.54), !imageData.isEmpty else {
+                    return nil
+                }
                 return .single(.preparing(true))
                 |> then(
                     standaloneUploadedImage(postbox: postbox, network: network, peerId: peerId, text: "", source: .data(imageData), dimensions: PixelDimensions(width: Int32(scaledImage.size.width), height: Int32(scaledImage.size.height)))
@@ -303,9 +357,10 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
             )
         }
     } else if let url = value["audio"] as? URL {
-        if let audioData = try? Data(contentsOf: url, options: [.mappedIfSafe]) {
+        if let audioData = try? Data(contentsOf: url, options: [.mappedIfSafe]), !audioData.isEmpty {
             let fileName = url.lastPathComponent
             let duration = (value["duration"] as? NSNumber)?.doubleValue ?? 0.0
+            guard duration >= 0.0, duration < Double(Int.max) else { return nil }
             let isVoice = ((value["isVoice"] as? NSNumber)?.boolValue ?? false)
             let title = value["title"] as? String
             let artist = value["artist"] as? String
@@ -333,34 +388,28 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
                 }
             )
         } else {
-            return .never()
+            return nil
         }
     } else if let text = value["text"] as? String {
+        guard !text.isEmpty else { return nil }
         return .single(.preparing(false))
         |> then(
             .single(.done(.text(text)))
         )
     } else if let url = value["url"] as? URL {
+        guard !url.absoluteString.isEmpty else { return nil }
         if TGShareLocationSignals.isLocationURL(url) {
-            return Signal<PreparedShareItem, PreparedShareItemError> { subscriber in
-                subscriber.putNext(.preparing(false))
-                let disposable = TGShareLocationSignals.locationMessageContent(for: url).start(next: { value in
-                    if let value = value as? TGShareLocationResult {
-                        if let title = value.title {
-                            subscriber.putNext(.done(.media(.media(.standalone(media: TelegramMediaMap(latitude: value.latitude, longitude: value.longitude, heading: nil, accuracyRadius: nil, venue: MapVenue(title: title, address: value.address, provider: value.provider, id: value.venueId, type: value.venueType), liveBroadcastingTimeout: nil, liveProximityNotificationRadius: nil))))))
-                        } else {
-                            subscriber.putNext(.done(.media(.media(.standalone(media: TelegramMediaMap(latitude: value.latitude, longitude: value.longitude, heading: nil, accuracyRadius: nil, venue: nil, liveBroadcastingTimeout: nil, liveProximityNotificationRadius: nil))))))
-                        }
-                        subscriber.putCompletion()
-                    } else if let value = value as? String {
-                        subscriber.putNext(.done(.text(value)))
-                        subscriber.putCompletion()
-                    }
-                })
-                return ActionDisposable {
-                    disposable?.dispose()
+            let location = shareProviderResult(TGShareLocationSignals.locationMessageContent(for: url)) { value -> PreparedShareItem? in
+                if let value = value as? TGShareLocationResult {
+                    let venue = value.title.map { MapVenue(title: $0, address: value.address, provider: value.provider, id: value.venueId, type: value.venueType) }
+                    let media = TelegramMediaMap(latitude: value.latitude, longitude: value.longitude, heading: nil, accuracyRadius: nil, venue: venue, liveBroadcastingTimeout: nil, liveProximityNotificationRadius: nil)
+                    return .done(.media(.media(.standalone(media: media))))
+                } else if let text = value as? String, !text.isEmpty {
+                    return .done(.text(text))
                 }
+                return nil
             }
+            return .single(.preparing(false)) |> then(location)
         } else {
             return .single(.preparing(false))
             |> then(
@@ -370,41 +419,64 @@ private func preparedShareItem(postbox: Postbox, network: Network, to peerId: Pe
     } else if let vcard = value["contact"] as? Data, let contactData = DeviceContactExtendedData(vcard: vcard) {
         return .single(.userInteractionRequired(.contact(contactData)))
     } else {
-        return .never()
+        return nil
     }
 }
 
 public func preparedShareItems(postbox: Postbox, network: Network, to peerId: PeerId, dataItems: [MTSignal]) -> Signal<PreparedShareItems, PreparedShareItemError> {
-    var dataSignals: Signal<[String: Any], PreparedShareItemError> = .complete()
-    for dataItem in dataItems {
-        let wrappedSignal: Signal<[String: Any], NoError> = Signal { subscriber in
-            let disposable = dataItem.start(next: { value in
-                subscriber.putNext(value as! [String : Any])
-            }, error: { _ in
-            }, completed: {
-                subscriber.putCompletion()
+    guard !dataItems.isEmpty else { return .fail(.generic) }
+    // Queue providers in selection order without building a nested chain of
+    // subscriptions or copying every preceding attachment on each response.
+    let requests = Signal<Signal<[String: Any], PreparedShareItemError>, PreparedShareItemError> { subscriber in
+        for dataItem in dataItems {
+            subscriber.putNext(shareProviderResult(dataItem) { value in
+                guard let item = value as? [String: Any], !item.isEmpty else { return nil }
+                return item
             })
-            return ActionDisposable {
-                disposable?.dispose()
-            }
         }
-        dataSignals = dataSignals
-        |> then(
-            wrappedSignal
-            |> castError(PreparedShareItemError.self)
-            |> take(1)
-        )
+        subscriber.putCompletion()
+        return EmptyDisposable
     }
-    
-    let shareItems = dataSignals
-    |> map { [$0] }
-    |> reduceLeft(value: [[String: Any]](), f: { list, rest in
-        return list + rest
-    })
-    |> mapToSignal { items -> Signal<[PreparedShareItem], PreparedShareItemError> in
-        return combineLatest(items.map {
-            preparedShareItem(postbox: postbox, network: network, to: peerId, value: $0)
+    let shareItems = Signal<[[String: Any]], PreparedShareItemError> { subscriber in
+        var items: [[String: Any]] = []
+        items.reserveCapacity(dataItems.count)
+        return (requests |> queue).start(next: { items.append($0) }, error: subscriber.putError, completed: {
+            guard items.count == dataItems.count else {
+                subscriber.putError(.generic)
+                return
+            }
+            subscriber.putNext(items)
+            subscriber.putCompletion()
         })
+    }
+    |> mapToSignal { items -> Signal<[PreparedShareItem], PreparedShareItemError> in
+        // The confirmation screen handles one contact. Never send just that
+        // contact when the user selected other attachments as well.
+        if items.count > 1 && items.contains(where: { $0["contact"] != nil }) {
+            return .fail(.generic)
+        }
+        var preparations: [Signal<PreparedShareItem, PreparedShareItemError>] = []
+        preparations.reserveCapacity(items.count)
+        for value in items {
+            guard let preparation = preparedShareItem(postbox: postbox, network: network, to: peerId, value: value) else {
+                return .fail(.generic)
+            }
+            preparations.append(Signal { subscriber in
+                return preparation.start(next: { item in
+                    subscriber.putNext(item)
+                    switch item {
+                    case .done, .userInteractionRequired:
+                        subscriber.putCompletion()
+                    case .preparing, .progress:
+                        break
+                    }
+                }, error: subscriber.putError, completed: {
+                    // A finished upload with no result must not end the share successfully.
+                    subscriber.putError(.generic)
+                })
+            })
+        }
+        return combineLatest(preparations)
     }
         
     return shareItems

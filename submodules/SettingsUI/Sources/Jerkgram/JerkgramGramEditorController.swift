@@ -1,6 +1,5 @@
 import Foundation
 import UIKit
-import Dispatch
 import Display
 import SwiftSignalKit
 import TelegramPresentationData
@@ -8,11 +7,8 @@ import ItemListUI
 import AccountContext
 import TelegramCore
 import TelegramStringFormatting
-
-private struct JerkgramGramDraftState: Equatable {
-    var enabled: Bool
-    var amount: String
-}
+import AlertUI
+import PresentationDataUtils
 
 private final class JerkgramGramEditorArguments {
     let context: AccountContext
@@ -106,72 +102,28 @@ private func jerkgramGramPreset(_ current: String, delta: Int64) -> String {
     return JerkgramEditorAmount.adding(delta, to: current, gram: true)
 }
 
-private final class JerkgramGramAutosave {
-    private var saved: JerkgramGramDraftState
-    private var latest: JerkgramGramDraftState
-    private var cancelPending: (() -> Void)?
-    private var generation: UInt64 = 0
-    private let commit: (JerkgramGramDraftState) -> Void
-    private let schedule: (@escaping () -> Void) -> (() -> Void)
-
-    init(initial: JerkgramGramDraftState, commit: @escaping (JerkgramGramDraftState) -> Void, schedule: @escaping (@escaping () -> Void) -> (() -> Void) = { action in
-        let item = DispatchWorkItem(block: action)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
-        return { item.cancel() }
-    }) {
-        self.saved = initial
-        self.latest = initial
-        self.commit = commit
-        self.schedule = schedule
+func jerkgramReportBalanceFailures(_ autosave: JerkgramBalanceAutosave, controller: ItemListController, context: AccountContext) {
+    autosave.didFail = { [weak controller] in
+        guard let controller, controller.viewIfLoaded?.window != nil else { return }
+        let data = context.sharedContext.currentPresentationData.with { $0 }
+        let text = data.strings.jerkgram.languageCode.hasPrefix("ru")
+            ? "Не удалось сохранить локальный баланс. Откройте настройки заново и повторите попытку."
+            : "Could not save the local balance. Reopen settings and try again."
+        controller.present(textAlertController(context: context, title: "Jerkgram", text: text,
+            actions: [TextAlertAction(type: .defaultAction, title: data.strings.Common_OK, action: {})]), in: .window(.root))
     }
-
-    func update(_ draft: JerkgramGramDraftState) {
-        let next = JerkgramGramDraftState(enabled: draft.enabled, amount: jerkgramSavedGramAmount(draft.amount) ?? self.latest.amount)
-        guard next != self.latest else { return }
-        self.latest = next
-        self.generation &+= 1
-        self.cancelPending?()
-        self.cancelPending = nil
-        guard next != self.saved else { return }
-        let generation = self.generation
-        self.cancelPending = self.schedule { [weak self] in
-            guard let self, self.generation == generation else { return }
-            self.flush()
-        }
-    }
-
-    func flush() {
-        self.generation &+= 1
-        self.cancelPending?()
-        self.cancelPending = nil
-        guard self.latest != self.saved else { return }
-        self.saved = self.latest
-        self.commit(self.saved)
-    }
-
-    deinit {
-        self.flush()
-    }
-}
-
-private func jerkgramCommitGramDraft(accountPeerId: Int64, state: JerkgramGramDraftState) {
-    JerkgramLocalGramBalance.commit(accountPeerId: accountPeerId, enabled: state.enabled, amount: state.amount)
 }
 
 public func jerkgramGramEditorController(context: AccountContext) -> ViewController {
     let accountPeerId = context.account.jerkgramPreferenceId
-    let initial = JerkgramGramDraftState(
-        enabled: JerkgramLocalGramBalance.enabled(accountPeerId: accountPeerId),
-        amount: JerkgramLocalGramBalance.amount(accountPeerId: accountPeerId)
-    )
-    let autosave = JerkgramGramAutosave(initial: initial, commit: { value in
-        jerkgramCommitGramDraft(accountPeerId: accountPeerId, state: value)
+    let initial = JerkgramLocalGramBalance.selection(accountPeerId: accountPeerId)
+    let autosave = JerkgramBalanceAutosave(initial: initial, normalize: jerkgramSavedGramAmount, commit: { previous, next in
+        JerkgramLocalGramBalance.commit(accountPeerId: accountPeerId, enabled: next.enabled, amount: next.amount, replacing: previous)
     })
     let stateValue = Atomic(value: initial)
     let statePromise = ValuePromise(initial, ignoreRepeated: true)
-    var controller: ItemListController?
 
-    func update(_ transform: (inout JerkgramGramDraftState) -> Void) {
+    func update(_ transform: (inout JerkgramLocalBalanceSelection) -> Void) {
         let value = stateValue.modify { current in
             var current = current
             transform(&current)
@@ -232,8 +184,9 @@ public func jerkgramGramEditorController(context: AccountContext) -> ViewControl
             ), arguments as Any)
         )
     }
-    controller = ItemListController(context: context, state: signal)
-    controller?.preparesInitialSettingsTheme = true
-    controller?.willDisappear = { _ in autosave.flush() }
-    return controller!
+    let controller = ItemListController(context: context, state: signal)
+    controller.preparesInitialSettingsTheme = true
+    jerkgramReportBalanceFailures(autosave, controller: controller, context: context)
+    controller.willDisappear = { _ in autosave.flush() }
+    return controller
 }

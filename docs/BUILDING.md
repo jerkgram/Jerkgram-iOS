@@ -1,11 +1,11 @@
-# Building Jerkgram 2.0.0
+# Building Jerkgram 2.0.1
 
-The public source tag is [v2.0.0](https://github.com/jerkgram/Jerkgram-iOS/tree/v2.0.0) for Build 243. It uses [Telegram for iOS 13.5](../UPSTREAM.md). The Xcode project is generated with the Telegram build system in this tree.
+The public source tag is [v2.0.1](https://github.com/jerkgram/Jerkgram-iOS/tree/v2.0.1) for Build 248. It uses [Telegram for iOS 13.5](../UPSTREAM.md). The Xcode project is generated with the Telegram build system in this tree.
 
 ### 1. Get the tagged source
 
 ```sh
-git clone --branch v2.0.0 --single-branch --recurse-submodules https://github.com/jerkgram/Jerkgram-iOS.git
+git clone --branch v2.0.1 --single-branch --recurse-submodules https://github.com/jerkgram/Jerkgram-iOS.git
 cd Jerkgram-iOS
 git submodule status --recursive
 ```
@@ -38,7 +38,7 @@ Select your development team and device in the generated project. The upstream a
 
 ### Scope
 
-This describes an independent developer build. Build 243 was compiled on a Linux host with host-specific build adaptations. The public tree keeps the original Xcode build definitions. See [Source transparency](SOURCE_TRANSPARENCY.md) for the recorded differences. Local signing, bundle configuration, packaging and toolchain differences affect the final bytes. Use the published IPA checksum only for the unmodified download.
+This describes an independent developer build. Build 248 was compiled on a Linux host with host-specific build adaptations. The public tree keeps the original Xcode build definitions. See [Source transparency](SOURCE_TRANSPARENCY.md) for the recorded differences. Local signing, bundle configuration, packaging and toolchain differences affect the final bytes. Use the published IPA checksum only for the unmodified download.
 
 ---
 

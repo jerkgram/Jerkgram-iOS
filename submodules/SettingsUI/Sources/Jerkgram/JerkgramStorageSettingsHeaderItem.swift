@@ -73,8 +73,8 @@ private final class JerkgramStorageSettingsHeaderNode: ListViewItemNode {
         // Original StorageUsageScreen palette, not theme text colors that
         // collapse the categories into blue/gray segments in either theme.
         let categories = [
-            JerkgramStorageChartCategory(id: "media", title: ru ? "Восстановленные медиа" : "Recovered Media", bytes: measurement.recoveredMediaBytes, color: UIColor(rgb: 0x5AC8FA)),
-            JerkgramStorageChartCategory(id: "messages", title: ru ? "История сообщений" : "Message History", bytes: measurement.messageHistoryBytes, color: UIColor(rgb: 0x34C759)),
+            JerkgramStorageChartCategory(id: "media", title: ru ? "Восстановленные медиа" : "Recovered Media", bytes: measurement.recoveredMediaBytes, standaloneBytes: measurement.standaloneMediaBytes, color: UIColor(rgb: 0x5AC8FA)),
+            JerkgramStorageChartCategory(id: "messages", title: ru ? "История сообщений" : "Message History", bytes: measurement.messageHistoryBytes, standaloneBytes: measurement.standaloneMessageBytes, color: UIColor(rgb: 0x34C759)),
             JerkgramStorageChartCategory(id: "profiles", title: ru ? "История профилей" : "Profile History", bytes: measurement.profileHistoryBytes, color: UIColor(rgb: 0xAF52DE)),
             JerkgramStorageChartCategory(id: "other", title: ru ? "Другие данные" : "Other Data", bytes: measurement.otherBytes, color: UIColor(rgb: 0xFF9500))
         ]

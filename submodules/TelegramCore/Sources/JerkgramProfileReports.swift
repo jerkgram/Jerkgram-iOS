@@ -15,6 +15,7 @@ public struct JerkgramProfileHistorySelection {
     fileprivate let token: JerkgramLegacyProfileHistoryToken
     fileprivate var observer: JerkgramProfileArchiveStore.Review?
     public var hasObserver: Bool { self.observer != nil }
+    public fileprivate(set) var observerHasHistory = false
     fileprivate var records: [String: Fingerprint] = [:]
     public fileprivate(set) var bytes: Int64 = 0
     public fileprivate(set) var incomplete = false
@@ -52,10 +53,20 @@ public struct JerkgramProfileHistorySelection {
 public func jerkgramReviewProfileHistory(_ account: Account, allowed: () -> Bool) -> JerkgramProfileHistorySelection? {
     guard let token = jerkgramLegacyProfileHistoryToken(account: account), allowed() else { return nil }
     let observer: JerkgramProfileArchiveStore.Review?
-    do { observer = try account.jerkgramProfileArchive?.review() } catch { return nil }
+    let hasRows: Bool
+    do {
+        observer = try account.jerkgramProfileArchive?.review()
+        if let observer, let store = account.jerkgramProfileArchive {
+            hasRows = try store.containsHistory(observer, allowed: allowed)
+        } else {
+            hasRows = false
+        }
+    } catch { return nil }
     guard observer == nil || observer?.token == token else { return nil }
     return JerkgramLegacyProfileHistoryLifecycle.shared.archiveSnapshot(token) {
-        return JerkgramProfileHistorySelection.capture(token, observer: observer, allowed: allowed)
+        var selection = JerkgramProfileHistorySelection.capture(token, observer: observer, allowed: allowed)
+        selection.observerHasHistory = hasRows
+        return selection
     }
 }
 

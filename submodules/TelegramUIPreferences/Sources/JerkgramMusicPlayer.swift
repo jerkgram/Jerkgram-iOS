@@ -8,9 +8,11 @@ public enum JerkgramMusicPlayer {
 
     /// Old builds had an implicit ON even when no key was ever written.
     /// Keep that interpretation on upgrades. Seed OFF before the first host.
-    public static func initializeNewInstallation(defaults: UserDefaults = .standard) {
-        guard defaults.object(forKey: key) == nil else { return }
+    @discardableResult
+    public static func initializeNewInstallation(defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: key) == nil else { return true }
         defaults.set(false, forKey: key)
+        return defaults.object(forKey: key) as? Bool == false
     }
 
     public static var isEnabled: Bool {

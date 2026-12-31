@@ -308,7 +308,7 @@ private func synchronizeReadMessageReactionsOrPollVotes(transaction: Transaction
             }
             return postbox.transaction { transaction -> Void in
                 acknowledgeMessageCounterRead(transaction: transaction, id: id)
-                transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: nil)
+                finishReactionView(transaction: transaction, id: id)
                 transaction.updateMessage(id, update: { currentMessage in
                     var storeForwardInfo: StoreMessageForwardInfo?
                     if let forwardInfo = currentMessage.forwardInfo {
@@ -342,7 +342,7 @@ private func synchronizeReadMessageReactionsOrPollVotes(transaction: Transaction
             |> mapToSignal { result -> Signal<Void, NoError> in
                 return postbox.transaction { transaction -> Void in
                     acknowledgeMessageCounterRead(transaction: transaction, id: id)
-                    transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: nil)
+                    finishReactionView(transaction: transaction, id: id)
                     transaction.updateMessage(id, update: { currentMessage in
                         var storeForwardInfo: StoreMessageForwardInfo?
                         if let forwardInfo = currentMessage.forwardInfo {

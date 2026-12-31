@@ -575,6 +575,9 @@ extension ReplayContext {
                     if readPending && updatedReactions.hasUnseen {
                         updatedReactions = updatedReactions.withAllSeen()
                         keptOutThreadId = .some(currentMessage.threadId)
+                    } else if !readPending {
+                        updatedReactions = reactionsAfterLocalRead(transaction: transaction, id: messageId,
+                            threadId: currentMessage.threadId, previous: attribute, updated: updatedReactions)
                     }
 
                     if updatedReactions == attribute {

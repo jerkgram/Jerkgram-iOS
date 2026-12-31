@@ -282,13 +282,14 @@ final class PersonalSettingsTransfer {
     struct Storage: Equatable {
         enum Verification { case matching, changed, unavailable }
         var bytes: Int64 = 0
-        var measurement: JerkgramLocalStorageMeasurement?
+        var measurement: JerkgramLocalStorageMeasurement.Display?
         var phase: DocumentImportJournal.Intent.Phase?
         var incomplete = false
         var verification: Verification?
         var canRecover = false
         var pendingClear: Set<String>? = []
         var emptyPending: Set<String> = []
+        var profileRecoveryUnresolved = false
         var legacyImportPending = false
         var ownerUnavailable = false
         var captureStatus: JerkgramHistoryCaptureStatus?
@@ -351,7 +352,7 @@ final class PersonalSettingsTransfer {
         let restoredMedia: [DocumentArchiveMedia.Stored]
         let profiles: JerkgramProfileHistorySelection?
         let attachments: JerkgramAttachmentSelection?
-        let legacy: JerkgramLocalStorageMeasurement
+        let review: JerkgramLocalStorageMeasurement.Review
         let events: DocumentHistoryStore.LegacyReview?
         let generation: JerkgramLegacyProfileHistoryToken?
         let clear: DocumentImportJournal.Clear?
@@ -453,21 +454,28 @@ final class PersonalSettingsTransfer {
                 result.legacyImportPending = true
             }
             let generation = jerkgramLegacyProfileHistoryToken(account: account)
+            if clear?.includesPendingProfiles == true {
+                result.profileRecoveryUnresolved = generation?.canDismissProfileClearNotice != true
+            }
             let attachments = jerkgramReviewAttachments(account, allowed: valid)
             if attachments == nil { result.incomplete = true }
             let profiles = jerkgramReviewProfileHistory(account, allowed: valid)
             var legacy = JerkgramLocalStorageMeasurement()
+            var legacyUsage: JerkgramLocalStorageMeasurement.Review.LegacyUsage?
             var events: DocumentHistoryStore.LegacyReview?
             let restored: DocumentHistoryStore.Review?
             let restoredMedia: [DocumentArchiveMedia.Stored]
+            let documentsRead: Bool
             do {
                 let store = Self.historyStore(account)
                 let mediaFiles = try store.media.review(allowed: valid)
                 restored = try store.review(allowed: valid)
                 restoredMedia = mediaFiles
+                documentsRead = true
             } catch {
                 restored = nil
                 restoredMedia = []
+                documentsRead = false
                 result.incomplete = true
             }
             if let media = attachments?.directory,
@@ -479,11 +487,20 @@ final class PersonalSettingsTransfer {
                     profileDirectory: root.appendingPathComponent("jerkgram-profile-history", isDirectory: true),
                     reviewAccountFile: { try review.record($0, bytes: $1) },
                     allowed: valid)
+                if review.logBytes == legacy.messageHistoryBytes,
+                   let usage = try? review.verifiedUsage(owner: owner, allowed: valid),
+                   usage.messages >= 0, usage.profiles >= 0, usage.messages <= review.logBytes,
+                   usage.profiles <= review.logBytes - usage.messages,
+                   usage.media.map({ $0 >= review.mediaBytes && $0 - review.mediaBytes == review.logBytes - usage.messages - usage.profiles }) ?? true {
+                    legacyUsage = usage
+                }
                 events = review
             } else {
                 legacy.incomplete = true
             }
-            if result.incomplete { legacy.incomplete = true }
+            // Import scratch space is not one of the storage categories.
+            // Its own scan can fail without invalidating the history readers.
+            if !documentsRead { legacy.incomplete = true }
             Queue.mainQueue().async { [weak self] in
                 guard let self, self.scan === token else { return }
                 guard self.storageVisible, token.with({ $0 }), !self.pendingScan else {
@@ -513,29 +530,51 @@ final class PersonalSettingsTransfer {
                     }
                     self.scratch = scratch
                     var measurement = legacy
+                    if let usage = legacyUsage {
+                        // The legacy event log interleaves messages, profile
+                        // events and removable media references. Count each
+                        // byte once, under the operation that can remove it.
+                        measurement.messageHistoryBytes = usage.messages
+                        measurement.profileHistoryBytes += usage.profiles
+                        measurement.profileAuxiliaryBytes += usage.profiles
+                        measurement.recoveredMediaBytes += legacy.messageHistoryBytes - usage.messages - usage.profiles
+                    }
                     measurement.profileHistoryBytes += profiles?.bytes ?? 0
                     measurement.profileAuxiliaryBytes += (profiles?.bytes ?? 0) + (restored?.footprint.profiles ?? 0)
                     measurement.messageHistoryBytes += messages.bytes + (restored?.footprint.messages ?? 0)
                     measurement.profileHistoryBytes += restored?.footprint.profiles ?? 0
-                    measurement.recoveredMediaBytes += restoredMedia.reduce(restored?.footprint.media ?? 0) { $0 + $1.bytes }
+                    let importedMediaBytes = restoredMedia.reduce(restored?.footprint.media ?? 0) { $0 + $1.bytes }
+                    measurement.recoveredMediaBytes += importedMediaBytes
+                    let postboxRead = messages.verifiedMessagesEmpty || messages.verifiedMessagesOnly != nil
+                    let review = JerkgramLocalStorageMeasurement.Review(disk: legacy,
+                        pending: clear?.pendingCategories ?? [], logBytes: events?.logBytes,
+                        eventMediaBytes: events?.mediaBytes ?? 0, legacyUsage: legacyUsage, importsVerified: documentsRead,
+                        capturedBytes: attachments?.bytes, capturedComplete: attachments?.complete == true,
+                        conversationBytes: conversationMedia.bytes, importedMediaBytes: importedMediaBytes,
+                        importedMessageBytes: restored?.footprint.messages ?? 0,
+                        verifiedMessageBytes: postboxRead ? messages.bytes : nil, messagesComplete: !messages.incomplete,
+                        linkedMessageBytes: conversationMedia.ownerBytes, unavailableMessageBytes: conversationMedia.unavailableBytes,
+                        profilesVerified: profiles?.incomplete == false, hasObserver: profiles?.hasObserver == true,
+                        hasProfileRecords: (profiles?.bytes ?? 0) > 0 || (restored?.footprint.profiles ?? 0) > 0,
+                        observerHasHistory: profiles?.observerHasHistory == true)
                     if let clear, generation != nil {
-                        var checked = measurement
-                        if events?.logBytes != legacy.messageHistoryBytes { checked.incomplete = true }
-                        let postboxRead = messages.verifiedMessagesEmpty || messages.verifiedMessagesOnly != nil
+                        let checked = review.journalMeasurement(measurement)
                         result.emptyPending = checked.reviewedEmpty(in: clear.pendingCategories,
-                            historyComplete: !messages.incomplete, profilesComplete: profiles?.incomplete == false,
+                            historyComplete: !messages.incomplete, profilesComplete: profiles?.incomplete == false && !legacy.incomplete,
                             verifiedMessageBytes: postboxRead ? messages.bytes : nil, linkedMessageBytes: conversationMedia.ownerBytes,
                             unavailableMessageBytes: conversationMedia.unavailableBytes,
-                            standaloneMediaEmpty: attachments?.bytes == 0 && restoredMedia.isEmpty &&
-                                (restored?.footprint.media ?? 0) == 0 && events?.mediaBytes == 0,
+                            capturedMediaEmpty: attachments?.verifiedEmpty == true,
+                            standaloneMediaEmpty: attachments?.verifiedEmpty == true && restoredMedia.isEmpty &&
+                                (restored?.footprint.media ?? 0) == 0 && legacyUsage?.media == 0,
                             linkedMediaEmpty: conversationMedia.bytes == 0 && (postboxRead || checked.recoveredMediaBytes == 0),
-                            verifiedProfilesEmpty: profiles?.bytes == 0 && profiles?.hasObserver == false &&
+                            verifiedProfilesEmpty: profiles?.bytes == 0 && profiles?.observerHasHistory == false && legacyUsage?.profiles == 0 &&
                                 (restored?.footprint.profiles ?? 0) == 0)
                     }
-                    if messages.incomplete || profiles?.incomplete != false { measurement.incomplete = true }
-                    self.selection = StorageSelection(messages: messages, conversationMedia: conversationMedia, restored: restored, restoredMedia: restoredMedia, profiles: profiles, attachments: attachments, legacy: legacy, events: events, generation: generation, clear: clear, emptyPending: result.emptyPending)
+                    if result.incomplete || messages.incomplete || profiles?.incomplete != false || !review.capturedComplete ||
+                        legacyUsage?.media == nil { measurement.incomplete = true }
+                    self.selection = StorageSelection(messages: messages, conversationMedia: conversationMedia, restored: restored, restoredMedia: restoredMedia, profiles: profiles, attachments: attachments, review: review, events: events, generation: generation, clear: clear, emptyPending: result.emptyPending)
                     result.captureStatus = messages.captureStatus
-                    result.measurement = measurement
+                    result.measurement = review.display(measurement)
                     self.storageValue.set(result)
                 })
             }
@@ -646,6 +685,8 @@ final class PersonalSettingsTransfer {
         return [
             categories.contains("profiles") ? (ru ? "История профилей" : "Profile History") : nil,
             categories.contains("media") ? (ru ? "Восстановленные медиа" : "Recovered Media") : nil,
+            categories.contains("capturedMedia") ? (ru ? "Проверенные вложения" : "Verified attachments") : nil,
+            categories.contains("linkedAttachments") ? (ru ? "Вложения копий переписок" : "Saved conversation attachments") : nil,
             categories.contains("messages") ? (ru ? "История сообщений" : "Message History") : nil,
             categories.contains("verifiedMessages") ? (ru ? "Проверенные записи истории" : "Verified history entries") : nil,
             categories.contains("unlinkedMessages") ? (ru ? "История без связанных копий" : "History excluding linked copies") : nil,
@@ -661,10 +702,18 @@ final class PersonalSettingsTransfer {
         self.confirmHistoryCleanup(from: page, categories: selection.emptyPending, finishOnly: true)
     }
 
-    func confirmHistoryCleanup(from page: ViewController, categories: Set<String>, finishOnly: Bool = false, copiesOnly: Bool = false) {
+    func confirmDismissClear(from page: ViewController) {
+        guard let selection = self.selection, let pending = selection.clear?.pendingCategories,
+              pending != selection.emptyPending else { return }
+        self.confirmHistoryCleanup(from: page, categories: pending, finishOnly: true, dismissing: true)
+    }
+
+    func confirmHistoryCleanup(from page: ViewController, categories: Set<String>, finishOnly: Bool = false,
+                               copiesOnly: Bool = false, dismissing: Bool = false) {
         guard !self.busy, self.storageVisible, !Self.writing.contains(self.peer),
               let selection = self.selection else { return }
-        guard !finishOnly || (selection.clear != nil && categories == selection.emptyPending) else { return }
+        guard !dismissing || (finishOnly && categories == selection.clear?.pendingCategories),
+              !finishOnly || (selection.clear != nil && (dismissing || categories == selection.emptyPending)) else { return }
         guard !categories.isEmpty, finishOnly || categories.isSubset(of: ["messages", "profiles", "media"]),
               !copiesOnly || (!finishOnly && categories == ["messages"]) else { return }
         self.page = page
@@ -680,23 +729,9 @@ final class PersonalSettingsTransfer {
             }
             let events = selection.events
             let subset = !finishOnly && categories.contains("messages") ? selection.messages.verifiedMessagesOnly : nil
-            var plan = finishOnly ? JerkgramLocalStorageMeasurement.ClearPlan(selected: categories) :
-                selection.legacy.clearPlan(requested: categories, pending: selection.clear?.pendingCategories ?? [],
-                    logBytes: events?.logBytes, eventMediaBytes: events?.mediaBytes ?? 0,
-                    capturedBytes: selection.attachments?.bytes, conversationBytes: selection.conversationMedia.bytes,
-                    hasImportedMedia: !selection.restoredMedia.isEmpty || (selection.restored?.footprint.media ?? 0) > 0,
-                    profilesVerified: selection.profiles?.incomplete == false, hasObserver: selection.profiles?.hasObserver == true,
-                    hasProfileRecords: (selection.profiles?.bytes ?? 0) > 0 || (selection.restored?.footprint.profiles ?? 0) > 0,
-                    messagesComplete: !selection.messages.incomplete, hasVerifiedMessages: subset != nil, copiesOnly: copiesOnly,
-                    hasUnverifiedCopies: !selection.conversationMedia.unavailable.isEmpty)
+            let plan = finishOnly ? JerkgramLocalStorageMeasurement.ClearPlan(selected: categories) :
+                selection.review.clearPlan(requested: categories, copiesOnly: copiesOnly)
             let copies = selection.conversationMedia
-            let preservedBytes = plan.clearsCopies ? copies.unavailableBytes : copies.ownerBytes
-            if !finishOnly && selection.messages.bytes <= preservedBytes {
-                plan.selected.remove("verifiedMessages")
-                if events?.hasEventData != true && (selection.restored?.footprint.messages ?? 0) == 0 {
-                    plan.selected.remove("messages")
-                }
-            }
             let paired = !finishOnly && !plan.clearsCopies && copies.ownerBytes > copies.unavailableBytes &&
                 !categories.isDisjoint(with: ["messages", "media"])
             let pairingNote = ru
@@ -709,26 +744,32 @@ final class PersonalSettingsTransfer {
                     owner.alert(pairingNote)
                     return
                 }
-                let skipped = Self.categoryNames(categories, russian: ru)
-                owner.alert(ru ? "Нет данных для безопасного удаления в выбранных категориях (\(skipped)). Список обновляется. Файлы сохранены." : "No data could be safely deleted in the selected categories (\(skipped)). Refreshing the list. Files were kept.")
+                owner.alert(ru ? "Список доступных данных изменился. Проверьте обновлённый объём перед удалением." : "The available data changed. Check the refreshed sizes before deleting.")
                 return
             }
             let names = Self.categoryNames(selected, russian: ru)
             let messages = selected.contains("messages") || selected.contains("verifiedMessages")
             let profiles = selected.contains("profiles")
-            let media = selected.contains("media")
+            let media = selected.contains("media") || selected.contains("capturedMedia")
             let verified = selected.contains("verifiedMessages") ? subset : nil
             let onlySubset = selected == ["verifiedMessages"]
             let reviewedMessages = verified ?? selection.messages
             let preserving = plan.clearsCopies ? copies.unavailable : copies.owners
             let journalCategories = plan.journalCategories
-            guard finishOnly || !messages || (events?.logBytes ?? 0) > 0 || reviewedMessages.bytes > 0 || (selection.restored?.footprint.messages ?? 0) > 0,
-                  finishOnly || !profiles || selection.profiles?.hasObserver == true || (selection.profiles?.bytes ?? 0) > 0 || (selection.restored?.footprint.profiles ?? 0) > 0 else { return }
+            guard finishOnly || !selected.contains("verifiedMessages") || verified != nil else { return }
             var text: String
-            if finishOnly {
+            if dismissing && selection.clear?.includesPendingProfiles == true {
+                text = ru
+                    ? "Закрыть уведомление о прерванной очистке (\(names))? Это не отменит уже подтверждённое удаление истории профилей. Оно может завершиться при следующем запуске. До этого перенос профилей может быть недоступен."
+                    : "Dismiss the interrupted clear notice (\(names))? This will not cancel a confirmed profile history deletion. It may finish at the next launch. Profile transfers may be unavailable until then."
+            } else if dismissing {
+                text = ru
+                    ? "Закрыть уведомление о прерванной очистке (\(names))? Это действие не удалит данные и не восстановит то, что уже удалено."
+                    : "Dismiss the interrupted clear notice (\(names))? This action will not delete data or restore anything already deleted."
+            } else if finishOnly {
                 text = ru ? "При проверке выбранные категории были пусты: \(names). Завершить запись о прерванной очистке? Данные не удаляются." : "These categories were empty when checked: \(names). Finish the interrupted clear record? No data will be deleted."
-            } else if onlySubset, let verified {
-                let size = owner.strings.byteCount(verified.bytes - preservedBytes)
+            } else if onlySubset {
+                let size = owner.strings.byteCount(plan.messageBytes)
                 let warning = !plan.limited.isEmpty ? (ru ? "Часть данных проверить не удалось. " : "Some data could not be verified. ") : ""
                 text = warning + (ru
                     ? "Удалить только проверенные локальные копии сообщений и историю правок (\(size))? Остальные записи, файлы и сообщения на сервере останутся."
@@ -741,6 +782,12 @@ final class PersonalSettingsTransfer {
             } else {
                 text = (ru ? "Очистить локальные данные Jerkgram: " : "Clear local Jerkgram data: ") + names +
                 (ru ? "? Будут очищены выбранные записи в хранилищах, охваченных этой операцией. Обычные сообщения на сервере не удаляются. Копии в других хранилищах, резервных копиях и экспортированных файлах могут остаться. Физическое стирание не гарантируется." : "? This clears selected records in the stores covered by this operation. Ordinary server messages are not deleted. Copies in other stores, backups and exported files may remain. Physical erasure is not guaranteed.")
+            }
+            if !finishOnly && !onlySubset {
+                var totals = [String]()
+                if messages { totals.append((ru ? "История сообщений · " : "Message history · ") + owner.strings.byteCount(plan.messageBytes)) }
+                if media { totals.append((ru ? "Медиа · " : "Media · ") + owner.strings.byteCount(plan.mediaBytes)) }
+                if !totals.isEmpty { text += "\n\n" + totals.joined(separator: "\n") }
             }
             if paired { text += "\n\n" + pairingNote }
             let confirm = TextAlertAction(type: finishOnly ? .defaultAction : .destructiveAction, title: finishOnly ? owner.data.strings.Common_OK : owner.data.strings.Common_Delete, action: { [weak owner] in
@@ -766,7 +813,7 @@ final class PersonalSettingsTransfer {
                         finishedStages += 1
                         progress.setClearProgress(completed: finishedStages, stages: stages)
                     }
-                    let completed: (Bool) -> Void = { complete in
+                    func completed(_ complete: Bool, failure: String? = nil) {
                         guard owner.clearProgress === progress else { return }
                         progress.finish(completed: complete)
                         owner.clearProgress = nil
@@ -774,13 +821,13 @@ final class PersonalSettingsTransfer {
                         owner.cleaningValue.set(false)
                         owner.refreshStorage()
                         if !complete && allowed() && owner.generation == ticket {
-                            let message = ru ? "Операция не завершена. Попробуйте ещё раз." : "The operation did not finish. Please try again."
+                            let message = failure ?? (ru ? "Операция не завершена. Попробуйте ещё раз." : "The operation did not finish. Please try again.")
                             owner.page?.present(textAlertController(context: owner.context, title: nil, text: message,
                                 actions: [TextAlertAction(type: .defaultAction, title: owner.data.strings.Common_OK, action: {})]), in: .window(.root))
                         }
                     }
                     let identity = Self.identity(account)
-                    let removal = DocumentMessageHistory.Removal(messages: selected.contains("messages"), profiles: profiles, media: media)
+                    let removal = DocumentMessageHistory.Removal(messages: selected.contains("messages"), profiles: profiles, media: selected.contains("media"))
                     func perform(_ journal: DocumentImportJournal, _ operation: DocumentImportJournal.Clear,
                                  explicit: JerkgramConversationMediaSelection.Removal?) {
                         guard allowed(), token == jerkgramLegacyProfileHistoryToken(account: account),
@@ -798,7 +845,7 @@ final class PersonalSettingsTransfer {
                                 if messages { advance() }
                                 Queue.concurrentDefaultQueue().async {
                                     do {
-                                        if !onlySubset, let review = selection.restored {
+                                        if plan.touchesDocuments, let review = selection.restored {
                                             try Self.historyStore(account).clear(review, categories: removal, allowed: current)
                                         }
                                         try journal.finishClear(operation, allowed: current)
@@ -828,14 +875,14 @@ final class PersonalSettingsTransfer {
                                 return
                             }
                             if media { advance() }
-                            if profiles, let records = selection.profiles, records.hasObserver || records.bytes > 0 {
+                            if profiles, let records = selection.profiles, records.observerHasHistory || records.bytes > 0 {
                                 jerkgramClearReviewedProfiles(account, selection: records, allowed: allowed, completion: clearMessages)
                             } else {
                                 clearMessages(token)
                             }
                         }
                         func clearRestoredMedia(_ previous: Bool) {
-                            guard previous && media && !selection.restoredMedia.isEmpty else { clearProfiles(previous); return }
+                            guard previous && selected.contains("media") && !selection.restoredMedia.isEmpty else { clearProfiles(previous); return }
                             guard token == jerkgramLegacyProfileHistoryToken(account: account) else { completed(false); return }
                             let store = Self.historyStore(account).media
                             Queue.concurrentDefaultQueue().async {
@@ -857,15 +904,23 @@ final class PersonalSettingsTransfer {
                         else { clearCapturedMedia(true) }
                     }
                     let current = { allowed() && token == jerkgramLegacyProfileHistoryToken(account: account) }
-                    let needsExplicit = messages && !finishOnly && (copies.hasMissingCopies || (media && copies.bytes > 0))
+                    let needsExplicit = messages && !finishOnly && (copies.hasMissingCopies || (plan.clearsCopies && copies.bytes > 0))
                     let prepare: Signal<JerkgramConversationMediaSelection.Removal?, NoError> = needsExplicit
-                        ? copies.prepareRemoval(account: account, includeMedia: media, allowed: current) : .single(nil)
+                        ? copies.prepareRemoval(account: account, includeMedia: plan.clearsCopies, allowed: current) : .single(nil)
                     let journalQueue = Queue(name: "Jerkgram.Storage.Clear", qos: .utility)
                     let _ = (prepare |> take(1) |> deliverOn(journalQueue)).startStandalone(next: { explicit in
                         do {
                             guard current(), !needsExplicit || explicit != nil else { throw DocumentImportJournal.Failure.stale }
                             let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                                    appropriateFor: nil, create: true)
+                            if dismissing {
+                                guard let expected = selection.clear else { throw DocumentImportJournal.Failure.stale }
+                                try DocumentImportJournal.dismissClear(owner: identity, base: base, expected: expected, allowed: {
+                                    current() && (!expected.includesPendingProfiles || token.canDismissProfileClearNotice)
+                                })
+                                Queue.mainQueue().async { completed(current()) }
+                                return
+                            }
                             if finishOnly {
                                 // Recheck the exact journal generation. Never replay a
                                 // deletion against data written since the empty review.
@@ -876,7 +931,7 @@ final class PersonalSettingsTransfer {
                                 return
                             }
                             let rewrite: ((() -> Bool) throws -> Void)?
-                            if onlySubset {
+                            if !plan.touchesDocuments {
                                 rewrite = nil
                             } else {
                                 guard let events else { throw DocumentImportJournal.Failure.stale }
@@ -888,6 +943,12 @@ final class PersonalSettingsTransfer {
                             try rewrite?(current)
                             guard current() else { throw DocumentImportJournal.Failure.stale }
                             Queue.mainQueue().async { perform(journal, operation, explicit: explicit) }
+                        } catch is DocumentHistoryStore.LegacyReview.ReplacementTooLarge {
+                            Queue.mainQueue().async {
+                                completed(false, failure: ru
+                                    ? "Очистка не началась. Чтобы сохранить остальные данные, нужен журнал больше 64 МиБ. Измените выбор категорий. Все данные сохранены."
+                                    : "The clear did not start. Keeping the remaining data would exceed the 64 MiB history file limit. Change the selected categories. All data was kept.")
+                            }
                         } catch {
                             Queue.mainQueue().async { completed(false) }
                         }
@@ -895,7 +956,8 @@ final class PersonalSettingsTransfer {
                 }
             })
             var actions = [TextAlertAction(type: .genericAction, title: owner.data.strings.Common_Cancel, action: {})]
-            if categories == ["messages"], verified == nil, subset != nil, events?.hasEventData == true {
+            if categories == ["messages"], verified == nil, subset != nil,
+               (selection.review.legacyUsage?.messages ?? 0) > 0 || selection.review.importedMessageBytes > 0 {
                 actions.append(TextAlertAction(type: .genericAction, title: ru ? "Только копии и правки…" : "Copies and edits only…", action: { [weak owner, weak page] in
                     guard let owner, let page, owner.page === page, owner.generation == ticket,
                           owner.selection?.messages === selection.messages else { return }

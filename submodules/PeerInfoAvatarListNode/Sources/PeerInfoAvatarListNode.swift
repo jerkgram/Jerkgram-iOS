@@ -237,9 +237,33 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
         for changed in observers.copyItems() { changed() }
     }
 
+    private let settingsPlayback = SettingsAvatarPlayback()
+
+    public func acquireSettingsVideo() -> Disposable {
+        return self.settingsPlayback.acquire(start: {
+            self.setupVideoPlayback()
+            self.videoNode?.settingsAvatarVisible = true
+        }, stop: { [weak self] in
+            guard let self else { return }
+            self.videoNode?.settingsAvatarVisible = false
+            // A push or cancelled pop can transfer ownership in the same turn.
+            DispatchQueue.main.async { [weak self] in self?.releaseHiddenVideo() }
+        })
+    }
+
+    private func releaseHiddenVideo() {
+        guard !self.hierarchyTrackingLayer.isInHierarchy, !self.settingsPlayback.requested else { return }
+        self.stopVideoPlayback()
+        self.preloadDisposable.set(nil)
+    }
+
     private var videoNode: UniversalVideoNode? {
         didSet {
-            if oldValue !== self.videoNode { self.posterChanged() }
+            if oldValue !== self.videoNode {
+                oldValue?.settingsAvatarVisible = false
+                self.videoNode?.settingsAvatarVisible = self.settingsPlayback.requested
+                self.posterChanged()
+            }
         }
     }
 
@@ -269,7 +293,7 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
     
     public var item: PeerInfoAvatarListItem?
         
-    private var statusPromise = Promise<(MediaPlayerStatus?, Double?)?>()
+    private var statusPromise = Promise<(MediaPlayerStatus?, Double?)?>(nil)
     var mediaStatus: Signal<(MediaPlayerStatus?, Double?)?, NoError> {
         get {
             return self.statusPromise.get()
@@ -286,19 +310,8 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
                 self.setupVideoPlayback()
                 self.preloadDisposable.set(nil)
             } else {
-                if let videoNode = self.videoNode {
-                    self.playbackStartDisposable.set(nil)
-                    self.statusPromise.set(.single(nil))
-                    self.videoNode = nil
-                    if self.delayCentralityLose {
-                        Queue.mainQueue().after(0.5) {
-                            videoNode.removeFromSupernode()
-                        }
-                    } else {
-                        videoNode.removeFromSupernode()
-                    }
-                }
-                if let videoContent = self.videoContent {
+                self.stopVideoPlayback(delayRemoval: self.delayCentralityLose)
+                if self.hierarchyTrackingLayer.isInHierarchy, let videoContent = self.videoContent {
                     let duration: Double = (self.videoStartTimestamp ?? 0.0) + 4.0
                     self.preloadDisposable.set(preloadVideoResource(postbox: self.context.account.postbox, userLocation: .other, userContentType: .video, resourceReference: videoContent.fileReference.resourceReference(videoContent.fileReference.media.resource), duration: duration).startStrict())
                 }
@@ -362,12 +375,7 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
                 // A move to another superview (the chat ↔ profile expansion lends the photo, then returns it) leaves the
                 // hierarchy and re-enters it in one turn: the video goes only if the photo stays out.
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.hierarchyTrackingLayer.isInHierarchy else {
-                        return
-                    }
-                    self.videoNode?.removeFromSupernode()
-                    self.videoNode = nil
-                    self.videoContent = nil
+                    self?.releaseHiddenVideo()
                 }
             }
         }
@@ -420,11 +428,28 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
         }
     }
     
+    private func stopVideoPlayback(delayRemoval: Bool = false) {
+        guard let videoNode = self.videoNode else { return }
+        self.playbackStartDisposable.set(nil)
+        self.statusDisposable.set(nil)
+        self.playerStatus = nil
+        self.updateStatus()
+        self.statusPromise.set(.single(nil))
+        self.videoNode = nil
+        if delayRemoval {
+            Queue.mainQueue().after(0.5) {
+                videoNode.removeFromSupernode()
+            }
+        } else {
+            videoNode.removeFromSupernode()
+        }
+    }
+
     private func setupVideoPlayback() {
         guard let videoContent = self.videoContent, let isCentral = self.isCentral, isCentral, self.videoNode == nil else {
             return
         }
-        if !self.hierarchyTrackingLayer.isInHierarchy {
+        if !self.hierarchyTrackingLayer.isInHierarchy && !self.settingsPlayback.requested {
             return
         }
         
@@ -433,6 +458,13 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
         videoNode.isUserInteractionEnabled = false
         videoNode.canAttachContent = true
         videoNode.isHidden = true
+        self.videoNode = videoNode
+        // Re-entry can also reuse the poster's last layout indefinitely.
+        let frame = self.imageNode.frame
+        if !frame.isEmpty {
+            videoNode.updateLayout(size: frame.size, transition: .immediate)
+            videoNode.frame = frame
+        }
         
         if let videoStartTimestamp = self.videoStartTimestamp {
             self.playbackStartDisposable.set((videoNode.status
@@ -451,25 +483,21 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
                 return playing
             }
             |> take(1)
-            |> deliverOnMainQueue).startStrict(error: { [weak self] _ in
-                if let strongSelf = self {
-                    if let _ = strongSelf.videoNode {
-                        videoNode.seek(0.0)
-                        Queue.mainQueue().after(0.1) {
-                            strongSelf.videoNode?.layer.allowsGroupOpacity = true
-                            strongSelf.videoNode?.alpha = 0.0
-                            strongSelf.videoNode?.isHidden = false
-                            
-                            strongSelf.videoNode?.alpha = 1.0
-                            strongSelf.videoNode?.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.25, delay: 0.01)
-                        }
-                    }
+            |> deliverOnMainQueue).startStrict(error: { [weak self, weak videoNode] _ in
+                guard let videoNode, self?.videoNode === videoNode else { return }
+                videoNode.seek(0.0)
+                Queue.mainQueue().after(0.1) { [weak self, weak videoNode] in
+                    guard let videoNode, self?.videoNode === videoNode else { return }
+                    videoNode.layer.allowsGroupOpacity = true
+                    videoNode.alpha = 0.0
+                    videoNode.isHidden = false
+                    videoNode.alpha = 1.0
+                    videoNode.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.25, delay: 0.01)
                 }
-            }, completed: { [weak self] in
-                if let strongSelf = self {
-                    Queue.mainQueue().after(0.1) {
-                        strongSelf.videoNode?.isHidden = false
-                    }
+            }, completed: { [weak self, weak videoNode] in
+                Queue.mainQueue().after(0.1) { [weak self, weak videoNode] in
+                    guard let videoNode, self?.videoNode === videoNode else { return }
+                    videoNode.isHidden = false
                 }
             }))
         } else {
@@ -478,7 +506,6 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
         }
         videoNode.play()
         
-        self.videoNode = videoNode
         let videoStartTimestamp = self.videoStartTimestamp
         self.statusPromise.set(videoNode.status |> map { ($0, videoStartTimestamp) })
         
@@ -569,17 +596,15 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
         }
         self.imageNode.setSignal(chatAvatarGalleryPhoto(account: self.context.account, representations: representations, immediateThumbnailData: immediateThumbnailData, autoFetchFullSize: true, attemptSynchronously: synchronous, skipThumbnail: fullSizeOnly, skipBlurIfLarge: isMain), attemptSynchronously: synchronous, dispatchOnDisplayLink: false)
         
+        // The item owns its descriptor even while offscreen. A replacement
+        // must retire it even when there is currently no player to remove.
+        if videoPeer == nil {
+            self.stopVideoPlayback()
+            self.preloadDisposable.set(nil)
+            self.videoContent = nil
+            self.videoStartTimestamp = nil
+        }
         if let markup {
-            if let videoNode = self.videoNode {
-                self.videoContent = nil
-                self.videoStartTimestamp = nil
-                self.videoNode = nil
-                          
-                videoNode.removeFromSupernode()
-            }
-            self.statusPromise.set(.single(nil))
-            self.statusDisposable.set(nil)
-            
             let markupNode: AvatarVideoNode
             if let current = self.markupNode {
                 markupNode = current
@@ -595,26 +620,21 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
                 self.didSetReady = true
                 self.isReady.set(.single(true))
             }
-        } else if let video = videoRepresentations.last, let peerReference = videoPeer {
+        } else {
+            self.markupNode?.removeFromSupernode()
+            self.markupNode = nil
+        }
+        if let video = videoRepresentations.last, let peerReference = videoPeer {
             let videoFileReference = FileMediaReference.avatarList(peer: peerReference, media: TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: 0), partialReference: nil, resource: video.representation.resource, previewRepresentations: representations.map { $0.representation }, videoThumbnails: [], immediateThumbnailData: immediateThumbnailData, mimeType: "video/mp4", size: nil, attributes: [.Animated, .Video(duration: 0, size: video.representation.dimensions, flags: [], preloadSize: nil, coverTime: nil, videoCodec: nil)], alternativeRepresentations: []))
             let videoContent = NativeVideoContent(id: .profileVideo(id, nil), userLocation: .other, fileReference: videoFileReference, streamVideo: isMediaStreamable(resource: video.representation.resource) ? .conservative : .none, loopVideo: true, enableSound: false, fetchAutomatically: true, onlyFullSizeThumbnail: fullSizeOnly, useLargeThumbnail: true, autoFetchFullSizeThumbnail: true, startTimestamp: video.representation.startTimestamp, continuePlayingWithoutSoundOnLostAudioSession: false, placeholderColor: .clear, storeAfterDownload: nil)
             
-            if videoContent.id != self.videoContent?.id {
-                self.videoContent = videoContent
-                self.videoStartTimestamp = video.representation.startTimestamp
-                self.setupVideoPlayback()
+            if self.videoContent?.fileReference.media.resource.id != video.representation.resource.id {
+                self.stopVideoPlayback()
+                self.preloadDisposable.set(nil)
             }
-        } else {
-            if let videoNode = self.videoNode {
-                self.videoContent = nil
-                self.videoStartTimestamp = nil
-                self.videoNode = nil
-                          
-                videoNode.removeFromSupernode()
-            }
-            
-            self.statusPromise.set(.single(nil))
-            self.statusDisposable.set(nil)
+            self.videoContent = videoContent
+            self.videoStartTimestamp = video.representation.startTimestamp
+            self.setupVideoPlayback()
         }
     }
     

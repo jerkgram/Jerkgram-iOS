@@ -60,16 +60,20 @@ struct JerkgramRetainedMedia: Codable, Equatable {
             url.resolvingSymlinksInPath().standardizedFileURL.path == url.standardizedFileURL.path
     }
 
+    private static func readReceipt(_ marker: URL, owner: Int64, record: Int64) -> Self? {
+        guard let (length, _, _) = regularFile(marker), length <= 64 * 1024,
+              let data = try? Data(contentsOf: marker),
+              let proof = jerkgramEditableObservation(Self.self, from: data), proof.version == 1,
+              proof.id.owner == owner, proof.id.record == record, proof.name == proof.id.directory,
+              proof.id.observation > 0, !proof.id.resource.isEmpty, proof.bytes > 0 else { return nil }
+        return proof
+    }
+
     static func read(root: URL, name: String, owner: Int64, record: Int64) -> Self? {
         guard name.hasPrefix("jg2_"), !name.contains("/"), Self.directory(root) else { return nil }
         let folder = root.appendingPathComponent(name, isDirectory: true)
-        let marker = folder.appendingPathComponent(receipt)
         guard Self.directory(folder),
-              let (length, _, _) = regularFile(marker), length <= 64 * 1024,
-              let data = try? Data(contentsOf: marker),
-              let proof = jerkgramEditableObservation(Self.self, from: data), proof.version == 1,
-              proof.id.owner == owner, proof.id.record == record, proof.name == name, proof.id.directory == name,
-              proof.id.observation > 0, !proof.id.resource.isEmpty,
+              let proof = readReceipt(folder.appendingPathComponent(receipt), owner: owner, record: record), proof.name == name,
               let file = regularFile(folder.appendingPathComponent(payload)),
               file == (proof.bytes, proof.fileNumber, proof.modified) else { return nil }
         return proof
@@ -148,23 +152,156 @@ struct JerkgramRetainedMedia: Codable, Equatable {
         return bytes + size
     }
 
-    func remove(root: URL, allowed: () -> Bool) -> Bool {
-        let folder = root.appendingPathComponent(id.directory, isDirectory: true)
-        guard allowed(), Self.read(root: root, name: id.directory, owner: id.owner, record: id.record) == self,
-              let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path),
-              Set(names) == [Self.payload, Self.receipt], allowed() else { return false }
-        return unlink(folder.appendingPathComponent(Self.payload).path) == 0 &&
-            unlink(folder.appendingPathComponent(Self.receipt).path) == 0 && rmdir(folder.path) == 0
+    private func containsOnlyReceiptAndPayload(root: URL) -> Bool {
+        return self.containsOnlyReceiptAndPayload(in: root.appendingPathComponent(id.directory, isDirectory: true))
     }
 
-    static func review(root: URL, owner: Int64, record: Int64, allowed: () -> Bool) -> [Self]? {
+    private func containsOnlyReceiptAndPayload(in folder: URL) -> Bool {
+        var failed = false
+        guard let entries = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [],
+            options: [.skipsSubdirectoryDescendants], errorHandler: { _, _ in failed = true; return false }) else { return false }
+        var receipt = false
+        var payload = false
+        for case let file as URL in entries {
+            switch file.lastPathComponent {
+            case Self.payload where !payload: payload = true
+            case Self.receipt where !receipt: receipt = true
+            default: return false
+            }
+        }
+        return !failed && receipt && payload
+    }
+
+    // The directory rename is the point of no return. A crash can leave a
+    // retired copy, never a half-erased live slot that breaks the exporter.
+    // Keep the receipt until even the empty directory has been removed.
+    private static let retiring = ".jg2-removing-v1"
+
+    private static func moveExclusive(_ source: Int32, _ item: String, _ destination: Int32, _ target: String) -> Bool {
+        #if canImport(Darwin)
+        return renameatx_np(source, item, destination, target, UInt32(RENAME_EXCL)) == 0
+        #else
+        var metadata = stat()
+        return fstatat(destination, target, &metadata, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT &&
+            renameat(source, item, destination, target) == 0
+        #endif
+    }
+
+    private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+
+    private static func unchanged(_ descriptor: Int32, _ parent: Int32, _ name: String) -> Bool {
+        var before = stat(), after = stat()
+        return fstat(descriptor, &before) == 0 && fstatat(parent, name, &after, AT_SYMLINK_NOFOLLOW) == 0 &&
+            before.st_dev == after.st_dev && before.st_ino == after.st_ino
+    }
+
+    private static func absent(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) != 0 && errno == ENOENT
+    }
+
+    private static func node(_ url: URL) -> UInt64? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
+        return UInt64(info.st_ino)
+    }
+
+    func stageRemoval(root: URL, allowed: () -> Bool) -> URL? {
+        let folder = root.appendingPathComponent(id.directory, isDirectory: true)
+        let holding = root.appendingPathComponent(Self.retiring, isDirectory: true)
+        guard allowed(), Self.directory(root), name == id.directory else { return nil }
+        let parent = open(root.path, Self.directoryFlags)
+        guard parent >= 0 else { return nil }
+        defer { close(parent) }
+        let slot = openat(parent, name, Self.directoryFlags)
+        guard slot >= 0 else { return nil }
+        defer { close(slot) }
+        let marker = openat(slot, Self.receipt, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard marker >= 0 else { return nil }
+        defer { close(marker) }
+        var dirInfo = stat(), proofInfo = stat()
+        guard fstat(slot, &dirInfo) == 0, fstat(marker, &proofInfo) == 0,
+              proofInfo.st_mode & S_IFMT == S_IFREG,
+              mkdirat(parent, Self.retiring, 0o700) == 0 || errno == EEXIST else { return nil }
+        let destination = openat(parent, Self.retiring, Self.directoryFlags)
+        guard destination >= 0 else { return nil }
+        defer { close(destination) }
+        let folderNode = UInt64(dirInfo.st_ino), markerNode = UInt64(proofInfo.st_ino)
+        let target = holding.appendingPathComponent("\(folderNode)-\(markerNode)", isDirectory: true)
+        // A permission check can yield to another owner. Validate the entire
+        // record after that last callback and move between pinned directories.
+        guard allowed(), Self.unchanged(parent, AT_FDCWD, root.path),
+              Self.unchanged(destination, parent, Self.retiring), Self.unchanged(slot, parent, name),
+              Self.unchanged(marker, slot, Self.receipt), Self.absent(target.appendingPathExtension("json")),
+              Self.read(root: root, name: name, owner: id.owner, record: id.record) == self,
+              self.containsOnlyReceiptAndPayload(in: folder), Self.unchanged(marker, slot, Self.receipt),
+              Self.unchanged(slot, parent, name), Self.unchanged(destination, parent, Self.retiring),
+              Self.moveExclusive(parent, name, destination, target.lastPathComponent) else { return nil }
+        return target
+    }
+
+    private static func finishRemoval(_ folder: URL, owner: Int64, record: Int64, expected: Self? = nil) -> Bool {
+        let parts = folder.lastPathComponent.split(separator: "-")
+        guard parts.count == 2, let directoryID = UInt64(parts[0]), let markerID = UInt64(parts[1]),
+              folder.lastPathComponent == "\(directoryID)-\(markerID)", directory(folder.deletingLastPathComponent()) else { return false }
+        let end = folder.appendingPathExtension("json")
+        if absent(end) {
+            let marker = folder.appendingPathComponent(receipt)
+            let file = folder.appendingPathComponent(payload)
+            guard node(folder) == directoryID, regularFile(marker)?.1 == markerID,
+                  let receipt = readReceipt(marker, owner: owner, record: record),
+                  expected == nil || expected == receipt else { return false }
+            if !absent(file) {
+                guard let actual = regularFile(file), actual == (receipt.bytes, receipt.fileNumber, receipt.modified),
+                      receipt.containsOnlyReceiptAndPayload(in: folder), unlink(file.path) == 0 else { return false }
+            }
+            guard (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) == [Self.receipt],
+                  regularFile(marker)?.1 == markerID, moveExclusive(AT_FDCWD, marker.path, AT_FDCWD, end.path) else { return false }
+        } else {
+            guard regularFile(end)?.1 == markerID, let receipt = readReceipt(end, owner: owner, record: record),
+                  expected == nil || expected == receipt else { return false }
+        }
+        if !absent(folder) {
+            guard node(folder) == directoryID, rmdir(folder.path) == 0 else { return false }
+        }
+        return regularFile(end)?.1 == markerID && unlink(end.path) == 0
+    }
+
+    func remove(root: URL, allowed: () -> Bool) -> Bool {
+        guard let folder = stageRemoval(root: root, allowed: allowed) else { return false }
+        return Self.finishRemoval(folder, owner: id.owner, record: id.record, expected: self)
+    }
+
+    // Called on the serial attachment queue when the account opens. Never
+    // infer a deletion from a filename or an incomplete legacy directory.
+    static func resumeRemovals(root: URL, owner: Int64, record: Int64, allowed: () -> Bool) {
+        let holding = root.appendingPathComponent(retiring, isDirectory: true)
+        guard allowed(), directory(root), directory(holding),
+              let files = FileManager.default.enumerator(at: holding, includingPropertiesForKeys: [],
+                  options: [.skipsSubdirectoryDescendants]) else { return }
+        for case let file as URL in files {
+            guard allowed() else { return }
+            let folder = file.pathExtension == "json" ? file.deletingPathExtension() : file
+            _ = finishRemoval(folder, owner: owner, record: record)
+        }
+    }
+
+    static func review(root: URL, owner: Int64, record: Int64, skipped: (() -> Void)? = nil, allowed: () -> Bool) -> [Self]? {
         guard allowed() else { return nil }
-        if !FileManager.default.fileExists(atPath: root.path) { return [] }
+        var info = stat()
+        guard lstat(root.path, &info) == 0 else { return errno == ENOENT ? [] : nil }
         guard directory(root), let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return nil }
         var result: [Self] = []
         for name in names where name.hasPrefix("jg2_") {
             guard allowed() else { return nil }
-            if let file = read(root: root, name: name, owner: owner, record: record) { result.append(file) }
+            // A manual selection must satisfy the same folder contract as
+            // removal. Preserve unrelated entries without blocking siblings.
+            guard let file = read(root: root, name: name, owner: owner, record: record),
+                  skipped == nil || file.containsOnlyReceiptAndPayload(root: root) else {
+                skipped?()
+                continue
+            }
+            result.append(file)
         }
         return result
     }

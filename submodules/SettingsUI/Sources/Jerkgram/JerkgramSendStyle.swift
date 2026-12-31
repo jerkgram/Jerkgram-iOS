@@ -120,12 +120,14 @@ public final class JerkgramSendStylePreference {
     private let accountPeerId: Int64
     private let selected: ValuePromise<String>
 
-    private static func key(_ id: Int64) -> String {
-        return "jerkgram.account.\(id).setting.jerkgram.Messages.SendTextStyle"
+    private var observation: JerkgramSettingsProfile.Observation?
+
+    private static func key(_ id: Int64, defaults: UserDefaults) -> String {
+        return JerkgramSettingsProfile.prefix(accountId: id, defaults: defaults) + "jerkgram.Messages.SendTextStyle"
     }
 
     static func read(accountPeerId: Int64, defaults: UserDefaults) -> String {
-        return defaults.object(forKey: self.key(accountPeerId)) as? String ?? JerkgramSendStyle.normal.rawValue
+        return defaults.object(forKey: self.key(accountPeerId, defaults: defaults)) as? String ?? JerkgramSendStyle.normal.rawValue
     }
 
     public init(accountPeerId: Int64, defaults: UserDefaults = .standard) {
@@ -134,6 +136,7 @@ public final class JerkgramSendStylePreference {
         let raw = Self.read(accountPeerId: accountPeerId, defaults: defaults)
         self.current = JerkgramSendStyle(rawValue: raw) ?? .normal
         self.selected = ValuePromise(raw, ignoreRepeated: true)
+        self.observation = JerkgramSettingsProfile.observe(.appearance, defaults: defaults) { [weak self] in self?.refresh() }
     }
 
     var changes: Signal<String, NoError> {
@@ -149,9 +152,10 @@ public final class JerkgramSendStylePreference {
 
     func select(_ value: JerkgramSendStyle) {
         precondition(Thread.isMainThread)
-        let key = Self.key(self.accountPeerId)
+        let key = Self.key(self.accountPeerId, defaults: self.defaults)
         if self.defaults.object(forKey: key) as? String != value.rawValue {
             self.defaults.set(value.rawValue, forKey: key)
+            JerkgramSettingsProfile.didChange(defaults: self.defaults, group: .appearance)
         }
         self.refresh()
     }

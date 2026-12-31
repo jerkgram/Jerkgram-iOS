@@ -90,6 +90,29 @@ public final class ProfilePrimaryMaterial {
 
     private let context: AccountContext
     private let settings: Bool
+    private let settingsChild: Bool
+    private weak var videoOwner: AnyObject?
+    private var videoUse: Disposable?
+    private var requestedOwner = false
+
+    private func releaseVideoOwner() {
+        self.videoOwner = nil
+        let use = self.videoUse
+        self.videoUse = nil
+        use?.dispose()
+    }
+
+    public func useSettingsVideo(owner: AnyObject, acquire: () -> Disposable) {
+        guard self.settingsChild, self.active, let style = self.style,
+              style.animated, !style.reduced, !UIAccessibility.isReduceMotionEnabled,
+              !UIAccessibility.isReduceTransparencyEnabled, !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        self.requestedOwner = true
+        if self.videoOwner !== owner {
+            self.releaseVideoOwner()
+            self.videoOwner = owner
+            self.videoUse = acquire()
+        }
+    }
     private let sourcePeerId: EnginePeer.Id?
 
     // Ordinary settings belong to the current account. A decoration or
@@ -115,8 +138,8 @@ public final class ProfilePrimaryMaterial {
     public private(set) var allowsPaneBlur = false
     public var isMounted: Bool { self.surface != nil || self.wallpaperSurface != nil }
     public private(set) var mountedView: UIView?
-    // Hidden pages and suspended scenes have no backdrop to show through
-    // a transparent cover. A pending wallpaper already has a themed fill.
+    // A visible page keeps its static backdrop while the app is suspended.
+    // A pending wallpaper already has a themed fill.
     public var mountedStyle: JerkgramGlassPreference.Style? {
         return self.isMounted ? self.style : nil
     }
@@ -150,10 +173,11 @@ public final class ProfilePrimaryMaterial {
         self.avatarVideo = source()
     }
 
-    public init(context: AccountContext, settings: Bool = false, settingsImages: ProfileSettingsImageSource? = nil, sourcePeerId: EnginePeer.Id? = nil, refresh: @escaping (ProfilePrimaryMaterial) -> Void) {
+    public init(context: AccountContext, settings: Bool = false, settingsChild: Bool = false, settingsImages: ProfileSettingsImageSource? = nil, sourcePeerId: EnginePeer.Id? = nil, refresh: @escaping (ProfilePrimaryMaterial) -> Void) {
         self.context = context
         self.refresh = refresh
         self.settings = settings
+        self.settingsChild = settingsChild
         self.sourcePeerId = sourcePeerId
         self.settingsImages = settingsImages
         let styles = settings ? context.jerkgramGlass.settingsStyles : context.jerkgramGlass.styles
@@ -174,6 +198,10 @@ public final class ProfilePrimaryMaterial {
             let wasMounted = self.isMounted
             self.style = style
             if let previous {
+                if !self.active && previous != style {
+                    self.suspend()
+                    return
+                }
                 self.refreshIfNeeded()
                 if previous.avatar != style.avatar, wasMounted, self.isMounted {
                     self.onMountedChanged?()
@@ -194,7 +222,7 @@ public final class ProfilePrimaryMaterial {
                 if visible {
                     self.refreshIfNeeded()
                 } else {
-                    self.suspend()
+                    self.suspend(keepingBackdrop: true)
                 }
             })
         } else {
@@ -210,20 +238,35 @@ public final class ProfilePrimaryMaterial {
         }
     }
 
-    private func suspend() {
+    private func suspend(keepingBackdrop: Bool = false) {
+        self.releaseVideoOwner()
+        self.avatarVideo = nil
         self.compactVideo?.removeFromSuperview()
         self.compactVideo = nil
         self.settingsObservation?.dispose()
         self.settingsObservation = nil
-        self.clear()
+        guard keepingBackdrop, self.isMounted, self.style != nil, !UIAccessibility.isReduceTransparencyEnabled else {
+            self.clear()
+            return
+        }
+        // The list and cover are still translucent in the app switcher.
+        // Keep their host and static colors, never a live output or request.
+        self.stopWatchingPage()
+        self.stopWatchingCompact()
+        self.wallpaperTheme = nil
+        if self.wallpaperStill?.image == nil { self.wallpaperStill = nil }
+        self.mountedView?.layer.removeAnimation(forKey: "profile.dissolve")
+        self.surface?.suspend()
+        self.wallpaperSurface?.suspend()
     }
 
     public func refreshIfNeeded() {
-        guard self.active, self.style != nil else { return }
+        guard self.style != nil else { return }
         guard !UIAccessibility.isReduceTransparencyEnabled else {
             self.suspend()
             return
         }
+        guard self.active else { return }
         // Keep this alive while the peer is still loading, even if there
         // is not yet a surface to mount. Re-read the current source once.
         if self.settingsObservation == nil, let settingsImages = self.settingsImages {
@@ -323,6 +366,7 @@ public final class ProfilePrimaryMaterial {
     }
 
     private func unmount() {
+        self.releaseVideoOwner()
         let mounted = self.isMounted
         self.mountedPeerId = nil
         self.mountedView?.removeFromSuperview()
@@ -351,6 +395,8 @@ public final class ProfilePrimaryMaterial {
         }
         if let anchor {
             host.insertSubview(view, belowSubview: anchor)
+            // The classic profile and ambient effects share the scroll anchor.
+            JerkgramAmbientPlane.invalidate()
         } else {
             host.addSubview(view)
         }
@@ -447,6 +493,7 @@ public final class ProfilePrimaryMaterial {
         }
 
         self.avatarVideo = nil
+        self.requestedOwner = false
         let photo = personal ? self.wallpaperStill?.image : (style.avatar || palette == nil ? avatar() : nil)
         let colors: (UIColor, UIColor)
         if photo != nil {
@@ -487,6 +534,9 @@ public final class ProfilePrimaryMaterial {
         Self.mount(surface, in: backdrop, below: nil)
         surface.update(photo: photo, colors: colors, theme: theme, tint: style.tint, reduced: reduced, animated: animate)
         let animated = ProfileMaterialSurface.allowsAnimation(enabled: style.animated, hasPoster: photo != nil, reduced: reduced, reduceMotion: UIAccessibility.isReduceMotionEnabled)
+        if !self.requestedOwner || !animated || peer.isDeleted || peer.isCopyProtectionEnabled {
+            self.releaseVideoOwner()
+        }
         surface.setVideo(animated ? self.avatarVideo : nil, context: self.context, peer: peer)
         self.avatarVideo = nil
     }
@@ -529,6 +579,17 @@ final class ProfileWallpaperSurface: UIView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func suspend() {
+        if let pattern = self.pattern, pattern.imageView.image == nil {
+            pattern.imageView.removeFromSuperview()
+            self.pattern = nil
+        }
+        if let wallpaper = self.wallpaper, let still = Self.generated(wallpaper, staticOnly: true), still != wallpaper {
+            self.wallpaper = still
+            self.node.update(wallpaper: still, animated: false)
+        }
+    }
 
     func update(context: AccountContext, wallpaper: TelegramWallpaper, pattern file: TelegramWallpaper.File?, theme: PresentationTheme, tint: Bool, animated: Bool) {
         let intensity = file.map { ProfilePatternOverlay.intensity($0.settings) } ?? 0
@@ -599,12 +660,14 @@ private final class ProfileAvatarVideoView: UIView {
     private var sceneObservers: [NSObjectProtocol] = []
 
     static func mount(_ previous: ProfileAvatarVideoView?, in host: UIView?, source: UniversalVideoNode?, context: AccountContext, peer: EnginePeer?, circular: Bool) -> ProfileAvatarVideoView? {
-        guard let host, let source, let peer, let reference = PeerReference(peer) else {
+        guard let host, let source, let peer, !peer.isDeleted, !peer.isCopyProtectionEnabled, let reference = PeerReference(peer) else {
             previous?.removeFromSuperview()
             return nil
         }
         if let previous, previous.superview === host, previous.video === source, previous.videoContext === context,
            previous.videoPeer == reference, previous.circular == circular {
+            // A window can acquire its scene after the first attachment.
+            if previous.sceneObservers.isEmpty { previous.observeScene() }
             return previous
         }
         previous?.removeFromSuperview()
@@ -798,6 +861,37 @@ final class ProfileMaterialSurface: UIView {
         blur.contentView.backgroundColor = UIColor(red: color.red, green: color.green, blue: color.blue, alpha: color.alpha)
     }
 
+    private static func colorField(_ photo: UIImage, size: CGSize = CGSize(width: 3.0, height: 3.0)) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        return UIGraphicsImageRenderer(size: size, format: format).image { context in
+            context.cgContext.interpolationQuality = .high
+            photo.draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+
+    func suspend() {
+        self.videoView?.removeFromSuperview()
+        self.videoView = nil
+        self.sampling?.cancel()
+        self.sampling = nil
+        self.sampleID &+= 1
+        self.layer.removeAnimation(forKey: "profile.dissolve")
+        self.image.layer.removeAnimation(forKey: "profile.dissolve")
+        self.gradient.removeAnimation(forKey: "profile.dissolve")
+        // The 3×3 low-power field leaves barely one column after aspect fill
+        // on a phone. Keep the poster's proportions and local colors under
+        // the existing blur without retaining a full portrait in the view.
+        if !self.reduced, let photo = self.image.image {
+            let scale = 24.0 / max(1.0, photo.size.width, photo.size.height)
+            let size = CGSize(width: max(1.0, (photo.size.width * scale).rounded()),
+                              height: max(1.0, (photo.size.height * scale).rounded()))
+            self.image.image = Self.colorField(photo, size: size)
+            self.source = nil
+            self.reduced = true
+        }
+    }
+
     static func allowsAnimation(enabled: Bool, hasPoster: Bool, reduced: Bool, reduceMotion: Bool) -> Bool {
         return enabled && hasPoster && !reduced && !reduceMotion
     }
@@ -870,13 +964,7 @@ final class ProfileMaterialSurface: UIView {
             if reduced, let photo {
                 // A tiny static colour field instead of a live backdrop effect.
                 // Never remove the blur while a sharp portrait is still mounted.
-                let format = UIGraphicsImageRendererFormat()
-                format.scale = 1.0
-                let size = CGSize(width: 3.0, height: 3.0)
-                self.image.image = UIGraphicsImageRenderer(size: size, format: format).image { context in
-                    context.cgContext.interpolationQuality = .high
-                    photo.draw(in: CGRect(origin: .zero, size: size))
-                }
+                self.image.image = Self.colorField(photo)
             } else {
                 self.image.image = photo
             }

@@ -38,25 +38,25 @@ public struct TabBarAccessoryRow {
     public let next: CGRect
     public let close: CGRect
 
-    public init(width: CGFloat, inline: Bool) {
+    public init(width: CGFloat, inline: Bool, height: CGFloat = 48) {
         let edge: CGFloat = inline ? 48 + (width >= 346 ? 14 : 8) : 0
         current = inline ? CGRect(x: 0, y: 0, width: 48, height: 48) : .zero
         search = inline ? CGRect(x: width - 48, y: 0, width: 48, height: 48) : .zero
         let band = max(0, width - 2 * edge)
-        capsule = CGRect(x: edge, y: 0, width: band, height: 48)
+        capsule = CGRect(x: edge, y: 0, width: band, height: height)
         // The same row can occupy a narrower header in a split view.
         // Leave the transport targets at 44 pt and drop optional items first.
         let showNext = !inline && band >= 232
         let showClose = !inline && band >= 188
         let trailing: CGFloat = showNext ? 132 : showClose ? 88 : 44
         let buttonX = max(0, band - 4 - trailing)
-        open = CGRect(x: 0, y: 0, width: buttonX, height: 48)
-        cover = buttonX >= 96 ? CGRect(x: 8, y: 8, width: 32, height: 32) : .zero
+        open = CGRect(x: 0, y: 0, width: buttonX, height: height)
+        cover = buttonX >= 96 ? CGRect(x: 8, y: (height - 32) / 2, width: 32, height: 32) : .zero
         let textX: CGFloat = cover.isEmpty ? 12 : 51
-        text = CGRect(x: textX, y: 7, width: max(0, buttonX - textX - 2), height: 34)
-        play = CGRect(x: buttonX, y: 0, width: min(44, band), height: 48)
-        next = showNext ? CGRect(x: buttonX + 44, y: 0, width: 44, height: 48) : .zero
-        close = showClose ? CGRect(x: buttonX + trailing - 44, y: 0, width: 44, height: 48) : .zero
+        text = CGRect(x: textX, y: (height - 34) / 2, width: max(0, buttonX - textX - 2), height: 34)
+        play = CGRect(x: buttonX, y: 0, width: min(44, band), height: height)
+        next = showNext ? CGRect(x: buttonX + 44, y: 0, width: 44, height: height) : .zero
+        close = showClose ? CGRect(x: buttonX + trailing - 44, y: 0, width: 44, height: height) : .zero
     }
 }
 

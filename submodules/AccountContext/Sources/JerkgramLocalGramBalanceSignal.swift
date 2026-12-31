@@ -60,8 +60,10 @@ public enum JerkgramLocalStarsBalance {
     public static let changed = Notification.Name("JerkgramLocalStarsBalanceChanged")
     public static let enabledKey = "jerkgram.Stars.LocalBalance.Enabled"
     public static let amountKey = "jerkgram.Stars.LocalBalance.Amount"
+    private static let store = JerkgramLocalBalanceStore(enabledKey: enabledKey, amountKey: amountKey, changed: changed, normalize: savedAmount)
 
     public static func savedAmount(_ text: String) -> String? {
+        guard text.utf8.count <= 64 else { return nil }
         let value = JerkgramLocalGramBalance.sanitize(text)
         guard !value.isEmpty, value.count <= 20, !value.hasSuffix("."),
               value.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ".") }) else { return nil }
@@ -70,11 +72,22 @@ public enum JerkgramLocalStarsBalance {
         return String(whole) + (parts.count == 2 ? "." + String(parts[1].prefix(9)) : "")
     }
 
+    public static func selection(accountPeerId: Int64, defaults: UserDefaults = .standard) -> JerkgramLocalBalanceSelection {
+        return store.selection(accountPeerId: accountPeerId, defaults: defaults)
+    }
+
+    public static func personalValues(accountPeerId: Int64, defaults: UserDefaults) -> (enabled: Bool?, amount: String?)? {
+        return store.personalValues(accountPeerId: accountPeerId, defaults: defaults)
+    }
+
+    @discardableResult
+    public static func commit(accountPeerId: Int64, enabled: Bool, amount: String, defaults: UserDefaults = .standard,
+                              replacing previous: JerkgramLocalBalanceSelection? = nil) -> Bool {
+        return store.commit(accountPeerId: accountPeerId, enabled: enabled, amount: amount, defaults: defaults, replacing: previous)
+    }
+
     public static func visualBalance(accountPeerId: Int64, defaults: UserDefaults = .standard) -> StarsAmount? {
-        let enabled = JerkgramLocalGramBalance.scopedKey(accountPeerId: accountPeerId, key: enabledKey)
-        let amount = JerkgramLocalGramBalance.scopedKey(accountPeerId: accountPeerId, key: amountKey)
-        guard defaults.object(forKey: enabled) as? Bool == true,
-              let raw = defaults.object(forKey: amount) as? String, let canonical = savedAmount(raw) else { return nil }
+        guard let canonical = store.visibleAmount(accountPeerId: accountPeerId, defaults: defaults) else { return nil }
         let parts = canonical.split(separator: ".")
         guard let whole = Int64(parts[0]) else { return nil }
         let fraction = parts.count == 2 ? String(parts[1]) : ""

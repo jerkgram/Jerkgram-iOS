@@ -1,6 +1,6 @@
 # Install and verify · Установка и проверка
 
-[**Jerkgram 2.0.0 · Build 243**](https://github.com/jerkgram/Jerkgram-iOS/releases/tag/v2.0.0) · iOS 15+ · Telegram 13.5
+[**Jerkgram 2.0.1 · Build 248**](https://github.com/jerkgram/Jerkgram-iOS/releases/tag/v2.0.1) · iOS 15+ · Telegram 13.5
 
 Download the unsigned IPA from the release page and verify it **before signing**. Install with your signing tool or add the [official source](https://jerkgram.app/altstore-source.json) to AltStore Classic or SideStore. Keep the official Telegram app installed for push notifications. The apps can coexist.
 
@@ -8,32 +8,32 @@ Download the unsigned IPA from the release page and verify it **before signing**
 
 | File · Файл | Purpose · Назначение |
 |---|---|
-| [Jerkgram-2.0.0.ipa](https://github.com/jerkgram/Jerkgram-iOS/releases/download/v2.0.0/Jerkgram-2.0.0.ipa) | App for signing · Приложение для подписи |
-| [Jerkgram-2.0.0-source.tar.xz](https://github.com/jerkgram/Jerkgram-iOS/releases/download/v2.0.0/Jerkgram-2.0.0-source.tar.xz) | Source snapshot · Архив исходников |
+| [Jerkgram-2.0.1.ipa](https://github.com/jerkgram/Jerkgram-iOS/releases/download/v2.0.1/Jerkgram-2.0.1.ipa) | App for signing · Приложение для подписи |
+| [Jerkgram-2.0.1-source.tar.xz](https://github.com/jerkgram/Jerkgram-iOS/releases/download/v2.0.1/Jerkgram-2.0.1-source.tar.xz) | Source snapshot · Архив исходников |
 | [public-source-manifest.json](../public-source-manifest.json) | Per-file hashes · Контрольные суммы файлов |
 | [JERKGRAM_RELEASE.json](../JERKGRAM_RELEASE.json) | Release record · Описание сборки |
-| [SHA256SUMS.txt](https://github.com/jerkgram/Jerkgram-iOS/releases/download/v2.0.0/SHA256SUMS.txt) | SHA-256 for the four files above · SHA-256 четырёх файлов выше |
+| [SHA256SUMS.txt](https://github.com/jerkgram/Jerkgram-iOS/releases/download/v2.0.1/SHA256SUMS.txt) | SHA-256 for the four files above · SHA-256 четырёх файлов выше |
 
 ## IPA · SHA-256
 
-`02a5d27b2121d04226eb917a587f895a1f1f73facf3bc56686f659bd4b6017bf`
+`96a42d30b67e6b84cb4786277571f964d4336f56d41a5b74286350a761986757`
 
 **macOS**
 
 ```sh
-shasum -a 256 Jerkgram-2.0.0.ipa
+shasum -a 256 Jerkgram-2.0.1.ipa
 ```
 
 **Linux**
 
 ```sh
-sha256sum Jerkgram-2.0.0.ipa
+sha256sum Jerkgram-2.0.1.ipa
 ```
 
 **Windows PowerShell**
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Jerkgram-2.0.0.ipa
+Get-FileHash -Algorithm SHA256 .\Jerkgram-2.0.1.ipa
 ```
 
 Compare all 64 characters, ignoring case. Signing changes the file and its hash. GitHub’s automatically generated ZIP and TAR.GZ archives have their own contents and checksums. The source hash in the release record applies to the attached `.tar.xz` only.

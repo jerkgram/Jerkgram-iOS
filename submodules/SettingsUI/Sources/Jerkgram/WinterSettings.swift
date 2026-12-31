@@ -52,6 +52,21 @@ public struct WinterSettings: Codable, Equatable {
     }
     public private(set) var decoration: Decoration? = nil
     private var ownerChoices: [String: String] = [:]
+    // A render snapshot can carry an installation-wide choice. The v1 document
+    // and personal transfers must never contain it.
+    var sharedOwner: String?
+    private enum CodingKeys: String, CodingKey {
+        case snow, flight, decorationsEnabled, profileDecoration, decoration, ownerChoices
+        case intensity, flightIntensity, areas, others, explicitMine, overrides
+    }
+
+    static func validOwnerValue(_ value: String) -> Bool {
+        value == "off" || value == "auto" || Decoration(rawValue: value) != nil
+    }
+
+    func personalOwnerValue(record: Int64) -> String {
+        ownerChoices[String(record)] ?? decoration?.rawValue ?? "auto"
+    }
 
     // AccountRecordId owns persistence. The packed CloudUser id owns entitlement.
     static func rawUser(_ id: Int64) -> Int64 {
@@ -62,11 +77,13 @@ public struct WinterSettings: Codable, Equatable {
     public func ownerChoice(account: Int64, own: Int64) -> Decoration? {
         let user = Self.rawUser(own)
         let options = Decoration.automatic(user)
-        if let value = ownerChoices[String(account)] {
+        let shared = own > 0 ? sharedOwner : nil
+        let value = shared ?? ownerChoices[String(account)]
+        if let value {
             if value == "off" { return nil }
             if let art = Decoration(rawValue: value), Decoration.catalog(user).contains(art) { return art }
         }
-        if ownerChoices[String(account)] != "auto", let legacy = decoration, Decoration.allCases.contains(legacy) {
+        if shared == nil, value != "auto", let legacy = decoration, Decoration.allCases.contains(legacy) {
             return legacy
         }
         if options.count == 2 { return .pair }
@@ -217,7 +234,11 @@ public struct WinterSettings: Codable, Equatable {
     func profileState(account: Int64, own: Int64, peer: Int64? = nil) -> WinterSettings {
         var result = WinterSettings()
         result.apply(.decoration(ownerChoice(account: account, own: own)))
-        result.ownerChoices[String(account)] = self.ownerChoices[String(account)]
+        if own > 0, sharedOwner != nil {
+            result.sharedOwner = result.decoration?.rawValue ?? "off"
+        } else {
+            result.ownerChoices[String(account)] = self.ownerChoices[String(account)]
+        }
         result.decorationsEnabled = decorationsEnabled
         result.others = others
         result.explicitMine = explicitMine
@@ -325,14 +346,15 @@ public struct WinterSettings: Codable, Equatable {
     static let key = "jerkgram.seasonalEffects.v1"
 
     /// Runs once before WinterPreferences can start a read. The master stays off until enabled.
-    public static func initializeNewInstallation(defaults: UserDefaults = .standard) {
-        guard defaults.object(forKey: key) == nil else { return }
+    @discardableResult
+    public static func initializeNewInstallation(defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: key) == nil else { return true }
         var initial = Self()
         initial.apply(.decorationsEnabled(false))
         initial.apply(.global(false))
-        if let encoded = try? JSONEncoder().encode(initial) {
-            defaults.set(encoded, forKey: key)
-        }
+        guard let encoded = try? JSONEncoder().encode(initial) else { return false }
+        defaults.set(encoded, forKey: key)
+        return defaults.object(forKey: key) as? Data == encoded
     }
 
     // Only the local store can retain the original. Ordinary Decodable imports
@@ -353,6 +375,7 @@ public struct WinterSettings: Codable, Equatable {
     // AccountRecordId. Only the current account travels, under namespace 0.
     func portable(account: Int64) -> Self {
         var value = self
+        value.sharedOwner = nil
         value.ownerChoices = [:]
         if ownerChoices[String(account)] == "auto" {
             // Export automatic as the original v1 absence. The marker is local.
@@ -527,7 +550,7 @@ extension WinterSettings {
             if saved == nil { recovery?.unreadableOwners = true }
             for (key, entry) in saved ?? [:] {
                 guard let value = entry.value, let id = Int64(key), String(id) == key,
-                      value == "off" || value == "auto" || Decoration(rawValue: value) != nil else {
+                      Self.validOwnerValue(value) else {
                     recovery?.damaged = true
                     continue
                 }

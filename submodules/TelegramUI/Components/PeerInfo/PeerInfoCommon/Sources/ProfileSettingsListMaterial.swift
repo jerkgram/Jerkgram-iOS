@@ -48,7 +48,7 @@ extension ProfilePrimaryMaterial {
                 return
             }
             var host: UIView?
-            let material = ProfilePrimaryMaterial(context: context, settings: true, settingsImages: images, sourcePeerId: sourcePeerId) { material in
+            let material = ProfilePrimaryMaterial(context: context, settings: true, settingsChild: true, settingsImages: images, sourcePeerId: sourcePeerId) { material in
                 let view = host ?? UIView()
                 host = view
                 update(material, view)

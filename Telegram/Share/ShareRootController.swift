@@ -28,7 +28,7 @@ class ShareRootController: UIViewController {
             guard let appBundleIdentifier = Bundle.main.bundleIdentifier,
                   let lastDotRange = appBundleIdentifier.range(of: ".", options: [.backwards]),
                   lastDotRange.lowerBound > appBundleIdentifier.startIndex else {
-                self.showStorageUnavailable()
+                self.showStorageUnavailable(.unavailable)
                 return
             }
             
@@ -42,32 +42,39 @@ class ShareRootController: UIViewController {
             do {
                 try PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension, keychainScope: appGroupName == "group.\(baseAppBundleId)" ? nil : baseAppBundleId))
             } catch {
-                self.showStorageUnavailable()
+                self.showStorageUnavailable(.unavailable)
                 return
             }
             let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
             
             guard let appGroupUrl = maybeAppGroupUrl else {
-                self.showStorageUnavailable()
+                self.showStorageUnavailable(.missingGroup)
                 return
             }
             
+            guard let isStorageCurrent = JerkgramGroupStorage.shareAccess(application: baseAppBundleId,
+                      group: appGroupName, system: appGroupUrl) else {
+                self.showStorageUnavailable(.noSharedAccess)
+                return
+            }
             guard case let .success(rootPath) = preparedAppGroupRoot(appGroupUrl.path),
                   let deviceSpecificEncryptionParameters = BuildConfig.existingDeviceSpecificEncryptionParameters(rootPath),
                   let key = EngineValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key),
-                  let salt = EngineValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt) else {
-                self.showStorageUnavailable()
+                  let salt = EngineValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt),
+                  isStorageCurrent() else {
+                self.showStorageUnavailable(.unavailable)
                 return
             }
             let encryptionParameters: (Data, Data) = (deviceSpecificEncryptionParameters.key, deviceSpecificEncryptionParameters.salt)
             
             let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
             
-            self.impl = ShareRootControllerImpl(initializationData: ShareRootControllerInitializationData(appBundleId: baseAppBundleId, appBuildType: buildConfig.isAppStoreBuild ? .public : .internal, appGroupPath: appGroupUrl.path, apiId: buildConfig.apiId, apiHash: buildConfig.apiHash, languagesCategory: languagesCategory, encryptionParameters: encryptionParameters, appVersion: appVersion, bundleData: buildConfig.bundleData(withAppToken: nil, tokenType: nil, tokenEnvironment: nil, signatureDict: nil), useBetaFeatures: !buildConfig.isAppStoreBuild, makeTempContext: { accountManager, appLockContext, applicationBindings, InitialPresentationDataAndSettings, networkArguments in
+            self.impl = ShareRootControllerImpl(initializationData: ShareRootControllerInitializationData(appBundleId: baseAppBundleId, appBuildType: buildConfig.isAppStoreBuild ? .public : .internal, appGroupPath: appGroupUrl.path, apiId: buildConfig.apiId, apiHash: buildConfig.apiHash, languagesCategory: languagesCategory, encryptionParameters: encryptionParameters, appVersion: appVersion, bundleData: buildConfig.bundleData(withAppToken: nil, tokenType: nil, tokenEnvironment: nil, signatureDict: nil), useBetaFeatures: !buildConfig.isAppStoreBuild, isStorageCurrent: isStorageCurrent, makeTempContext: { accountManager, appLockContext, applicationBindings, InitialPresentationDataAndSettings, networkArguments in
                 return makeTempContext(
                     sharedContainerPath: appGroupUrl.path,
                     rootPath: rootPath,
                     appGroupPath: appGroupUrl.path,
+                    isStorageCurrent: isStorageCurrent,
                     accountManager: accountManager,
                     appLockContext: appLockContext,
                     encryptionParameters: EngineValueBoxEncryptionParameters(
@@ -95,32 +102,66 @@ class ShareRootController: UIViewController {
         self.impl?.loadView()
     }
     
-    private func showStorageUnavailable() {
+    private enum StorageNotice {
+        case missingGroup
+        case noSharedAccess
+        case unavailable
+
+        func text(for language: String) -> String {
+            let ru = language.prefix(while: { $0 != "-" && $0 != "_" }).lowercased() == "ru"
+            switch self {
+            case .missingGroup:
+                return ru
+                    ? "Для «Поделиться» приложение Jerkgram и его расширение должны быть подписаны с доступом к одной группе App Groups. Данные не сброшены."
+                    : "To use Share, sign Jerkgram and its extension with access to the same App Group. Your data was not reset."
+            case .noSharedAccess:
+                return ru
+                    ? "Расширение не видит чаты. Откройте Jerkgram на разблокированном устройстве и повторите попытку. Для «Поделиться» приложению и расширению нужно общее хранилище (App Group)."
+                    : "The extension can’t access your chats. Open Jerkgram on your unlocked device and try again. To share, the app and extension must use the same App Group for storage."
+            case .unavailable:
+                return ru
+                    ? "Не удалось открыть чаты. Откройте Jerkgram на разблокированном устройстве и повторите попытку. Данные не сброшены."
+                    : "Couldn’t open your chats. Open Jerkgram on your unlocked device and try again. Your data was not reset."
+            }
+        }
+    }
+
+    private func showStorageUnavailable(_ reason: StorageNotice) {
         guard let root = self.viewIfLoaded else { return }
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.contentInsetAdjustmentBehavior = .never
         let label = UILabel()
         label.numberOfLines = 0
         label.textAlignment = .center
         label.textColor = .secondaryLabel
         label.font = .preferredFont(forTextStyle: .body)
         label.adjustsFontForContentSizeCategory = true
-        label.text = StorageUnavailableText.message(language: Locale.preferredLanguages.first ?? "en")
+        label.text = reason.text(for: Locale.preferredLanguages.first ?? "en")
         label.translatesAutoresizingMaskIntoConstraints = false
         root.backgroundColor = .systemBackground
-        root.addSubview(label)
+        root.addSubview(scroll)
+        scroll.addSubview(label)
         let close = UIButton(type: .close)
         close.translatesAutoresizingMaskIntoConstraints = false
         close.addTarget(self, action: #selector(self.cancelUnavailableShare(_:)), for: .touchUpInside)
         root.addSubview(close)
         let guide = root.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 24.0),
-            label.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -24.0),
+            scroll.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 24.0),
+            scroll.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -24.0),
             close.topAnchor.constraint(equalTo: guide.topAnchor, constant: 8.0),
             close.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12.0),
             close.widthAnchor.constraint(equalToConstant: 44.0),
             close.heightAnchor.constraint(equalToConstant: 44.0),
-            label.topAnchor.constraint(equalTo: close.bottomAnchor, constant: 8.0),
-            label.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -12.0)
+            scroll.topAnchor.constraint(equalTo: close.bottomAnchor, constant: 8.0),
+            scroll.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -12.0),
+            label.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            label.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            label.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            label.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            label.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
+            label.heightAnchor.constraint(greaterThanOrEqualTo: scroll.frameLayoutGuide.heightAnchor)
         ])
     }
 

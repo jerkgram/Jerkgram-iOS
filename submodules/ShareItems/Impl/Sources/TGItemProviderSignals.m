@@ -10,39 +10,39 @@
 
 #import <MimeTypes/MimeTypes.h>
 
+static void TGShareLoadData(NSItemProvider *provider, MTSubscriber *subscriber) {
+    [provider loadItemForTypeIdentifier:UTTypeData.identifier options:nil completionHandler:^(NSData *data, NSError *error) {
+        if (error != nil || ![data isKindOfClass:NSData.class] || data.length == 0) {
+            [subscriber putError:nil];
+            return;
+        }
+        [subscriber putNext:@{@"data": data}];
+        [subscriber putCompletion];
+    }];
+}
+
 @implementation TGItemProviderSignals
 
 + (NSArray<MTSignal *> *)itemSignalsForInputItems:(NSArray *)inputItems
 {
     NSMutableArray *itemSignals = [[NSMutableArray alloc] init];
     NSMutableArray *providers = [[NSMutableArray alloc] init];
-    
+    bool hasContact = false;
+
     for (NSExtensionItem *item in inputItems)
     {
+        if (![item isKindOfClass:NSExtensionItem.class])
+            return @[[MTSignal fail:nil]];
         for (NSItemProvider *provider in item.attachments)
         {
-            if ([provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier])
-                [providers addObject:provider];
-            else if ([provider hasItemConformingToTypeIdentifier:UTTypeAudio.identifier])
-                [providers addObject:provider];
-            else if ([provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier])
-                [providers addObject:provider];
-            else if ([provider hasItemConformingToTypeIdentifier:UTTypeFileURL.identifier])
-                [providers addObject:provider];
-            else if ([provider hasItemConformingToTypeIdentifier:UTTypeURL.identifier]) {
-                [providers removeAllObjects];
-                
-                [providers addObject:provider];
-                break;
-            }
-            else if ([provider hasItemConformingToTypeIdentifier:UTTypeVCard.identifier])
-                [providers addObject:provider];
-            else if ([provider hasItemConformingToTypeIdentifier:UTTypeText.identifier])
-                [providers addObject:provider];
-            else if ([provider hasItemConformingToTypeIdentifier:UTTypeData.identifier])
-                [providers addObject:provider];
-            else if ([provider hasItemConformingToTypeIdentifier:@"com.apple.pkpass"])
-                [providers addObject:provider];
+            if (![provider isKindOfClass:NSItemProvider.class])
+                return @[[MTSignal fail:nil]];
+            // Each provider is a separate attachment. A URL's alternate types
+            // and preview belong to that provider, never to its neighbours.
+            hasContact = hasContact || [provider hasItemConformingToTypeIdentifier:UTTypeVCard.identifier];
+            if (hasContact && providers.count != 0)
+                return @[[MTSignal fail:nil]];
+            [providers addObject:provider];
         }
     }
     
@@ -52,7 +52,11 @@
         providerIndex++;
         
         MTSignal *dataSignal = nil;
-        if ([provider hasItemConformingToTypeIdentifier:UTTypeAudio.identifier])
+        // The preflight above allows exactly one provider for a contact.
+        // Its file and media representations must never bypass field selection.
+        if (hasContact)
+            dataSignal = [self signalForVCardItemProvider:provider];
+        else if ([provider hasItemConformingToTypeIdentifier:UTTypeAudio.identifier])
             dataSignal = [self signalForAudioItemProvider:provider];
         else if ([provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier])
             dataSignal = [self signalForVideoItemProvider:provider];
@@ -77,8 +81,6 @@
                 return [MTSignal single:@{@"data": data, @"fileName": fileName, @"mimeType": mimeType}];
             }];
         }
-        else if ([provider hasItemConformingToTypeIdentifier:UTTypeVCard.identifier])
-            dataSignal = [self signalForVCardItemProvider:provider];
         else if ([provider hasItemConformingToTypeIdentifier:UTTypeText.identifier])
             dataSignal = [self signalForTextItemProvider:provider];
         else if ([provider hasItemConformingToTypeIdentifier:UTTypeURL.identifier])
@@ -114,8 +116,9 @@
             dataSignal = [self signalForPassKitItemProvider:provider];
         }
 
-        if (dataSignal != nil)
-            [itemSignals addObject:dataSignal];
+        if (dataSignal == nil)
+            return @[[MTSignal fail:nil]];
+        [itemSignals addObject:dataSignal];
     }
     
     return itemSignals;
@@ -125,17 +128,7 @@
 {
     return [[MTSignal alloc] initWithGenerator:^id<MTDisposable>(MTSubscriber *subscriber)
     {
-        [itemProvider loadItemForTypeIdentifier:UTTypeData.identifier options:nil completionHandler:^(NSData *data, NSError *error)
-        {
-            if (error != nil)
-                [subscriber putError:nil];
-            else
-            {
-                [subscriber putNext:@{@"data": data}];
-                [subscriber putCompletion];
-            }
-        }];
-        
+        TGShareLoadData(itemProvider, subscriber);
         return nil;
     }];
 }
@@ -183,19 +176,15 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
         }
         if ([itemProvider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) {
             [itemProvider loadItemForTypeIdentifier:UTTypeImage.identifier options:imageOptions completionHandler:^(id<NSSecureCoding> _Nullable item, NSError * _Null_unspecified error) {
-                if (error != nil && ![(NSObject *)item respondsToSelector:@selector(CGImage)] && ![(NSObject *)item respondsToSelector:@selector(absoluteString)]) {
-                    [itemProvider loadItemForTypeIdentifier:UTTypeData.identifier options:nil completionHandler:^(NSData *data, NSError *error)
-                     {
-                         if (error != nil)
-                             [subscriber putError:nil];
-                         else
-                         {
-                             [subscriber putNext:@{@"data": data}];
-                             [subscriber putCompletion];
-                         }
-                     }];
+                if (![(NSObject *)item isKindOfClass:UIImage.class] && ![(NSObject *)item isKindOfClass:NSURL.class]) {
+                    if (error == nil && [(NSObject *)item isKindOfClass:NSData.class] && [(NSData *)item length] != 0) {
+                        [subscriber putNext:@{@"data": item}];
+                        [subscriber putCompletion];
+                    } else {
+                        TGShareLoadData(itemProvider, subscriber);
+                    }
                 } else {
-                    if ([(NSObject *)item respondsToSelector:@selector(absoluteString)]) {
+                    if ([(NSObject *)item isKindOfClass:NSURL.class]) {
                         NSURL *url = (NSURL *)item;
                         
                         if (preferAsFile) {
@@ -217,6 +206,10 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
                             [subscriber putCompletion];
                         } else {
                             CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef) url, NULL);
+                            if (src == NULL) {
+                                [subscriber putError:nil];
+                                return;
+                            }
 
                             CFDictionaryRef options = (__bridge CFDictionaryRef) @{
                                 (id) kCGImageSourceCreateThumbnailWithTransform : @YES,
@@ -232,25 +225,28 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
                                 return;
                             }
                             
-                            NSString *tempPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[[NSString alloc] initWithFormat:@"img%d", (int)arc4random()]];
+                            NSString *tempPath = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
                             CFURLRef tempUrl = (__bridge CFURLRef)[NSURL fileURLWithPath:tempPath];
                             CGImageDestinationRef destination = CGImageDestinationCreateWithURL(tempUrl, (__bridge CFStringRef)UTTypeJPEG.identifier, 1, NULL);
+                            if (destination == NULL) {
+                                CGImageRelease(image);
+                                [[NSFileManager defaultManager] removeItemAtPath:tempPath error:nil];
+                                [subscriber putError:nil];
+                                return;
+                            }
                             NSDictionary *properties = @{ (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(0.52)};
 
                             CGImageDestinationSetProperties(destination, (__bridge CFDictionaryRef)properties);
                             CGImageDestinationAddImage(destination, image, nil);
                             
-                            if (!CGImageDestinationFinalize(destination)) {
-                                CFRelease(destination);
-                                
-                                [subscriber putError:nil];
-                                return;
-                            }
-                            
+                            CGSize size = CGSizeMake(CGImageGetWidth(image), CGImageGetHeight(image));
+                            BOOL saved = CGImageDestinationFinalize(destination);
                             CFRelease(destination);
-                            NSData *resultData = [[NSData alloc] initWithContentsOfFile:tempPath options:NSDataReadingMappedIfSafe error:nil];
-                            if (resultData != nil) {
-                                [subscriber putNext:@{@"scaledImageData": resultData, @"scaledImageDimensions": [NSValue valueWithCGSize:CGSizeMake(CGImageGetWidth(image), CGImageGetHeight(image))]}];
+                            CGImageRelease(image);
+                            NSData *resultData = saved ? [[NSData alloc] initWithContentsOfFile:tempPath options:NSDataReadingMappedIfSafe error:nil] : nil;
+                            [[NSFileManager defaultManager] removeItemAtPath:tempPath error:nil];
+                            if (resultData.length != 0) {
+                                [subscriber putNext:@{@"scaledImageData": resultData, @"scaledImageDimensions": [NSValue valueWithCGSize:size]}];
                                 [subscriber putCompletion];
                             } else {
                                 [subscriber putError:nil];
@@ -263,16 +259,7 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
                 }
             }];
         } else {
-            [itemProvider loadItemForTypeIdentifier:UTTypeData.identifier options:nil completionHandler:^(NSData *data, NSError *error)
-             {
-                 if (error != nil)
-                     [subscriber putError:nil];
-                 else
-                 {
-                     [subscriber putNext:@{@"data": data}];
-                     [subscriber putCompletion];
-                 }
-             }];
+            TGShareLoadData(itemProvider, subscriber);
         }
         
         return nil;
@@ -285,7 +272,7 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
     {
         [itemProvider loadItemForTypeIdentifier:UTTypeAudio.identifier options:nil completionHandler:^(NSURL *url, NSError *error)
         {
-            if (error != nil)
+            if (error != nil || ![url isKindOfClass:NSURL.class])
                [subscriber putError:nil];
             else
             {
@@ -296,7 +283,7 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
         return nil;
     }];
     
-    return [itemSignal map:^id(NSURL *url)
+    return [itemSignal mapToSignal:^MTSignal *(NSURL *url)
     {
         AVAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
         if (asset == nil)
@@ -333,7 +320,7 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
         }
         
         NSString *titleString = @"";
-        if ([artist respondsToSelector:@selector(characterAtIndex:)]) {
+        if ([title respondsToSelector:@selector(characterAtIndex:)]) {
             titleString = title;
         } else if ([title isKindOfClass:[AVMetadataItem class]]) {
             titleString = [(AVMetadataItem *)title stringValue];
@@ -344,7 +331,7 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
         if (titleString.length > 0)
             result[@"title"] = titleString;
         
-        return result;
+        return [MTSignal single:result];
     }];
 }
 
@@ -356,7 +343,7 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
         imageGenerator.appliesPreferredTrackTransform = true;
         [imageGenerator generateCGImagesAsynchronouslyForTimes:@[ [NSValue valueWithCMTime:kCMTimeZero] ] completionHandler:^(CMTime requestedTime, CGImageRef  _Nullable image, CMTime actualTime, AVAssetImageGeneratorResult result, NSError * _Nullable error)
         {
-            if (error != nil)
+            if (error != nil || image == NULL)
             {
                 [subsriber putError:nil];
             }
@@ -375,12 +362,24 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
     
     return [imageSignal map:^NSNumber *(UIImage *image)
     {
-        CFDataRef pixelData = CGDataProviderCopyData(CGImageGetDataProvider(image.CGImage));
+        CGImageRef frame = image.CGImage;
+        if (frame == NULL || CGImageGetBitsPerPixel(frame) != 32 || CGImageGetDataProvider(frame) == NULL)
+            return @NO;
+        CFDataRef pixelData = CGDataProviderCopyData(CGImageGetDataProvider(frame));
+        if (pixelData == NULL)
+            return @NO;
         const UInt8 *data = CFDataGetBytePtr(pixelData);
+        size_t width = CGImageGetWidth(frame);
+        size_t height = CGImageGetHeight(frame);
+        size_t stride = CGImageGetBytesPerRow(frame);
+        if (data == NULL || width == 0 || height == 0 || width > stride / 4 || height > (size_t)CFDataGetLength(pixelData) / stride) {
+            CFRelease(pixelData);
+            return @NO;
+        }
         
-        bool (^isWhitePixel)(NSInteger, NSInteger) = ^bool(NSInteger x, NSInteger y)
+        bool (^isWhitePixel)(size_t, size_t) = ^bool(size_t x, size_t y)
         {
-            int pixelInfo = ((image.size.width  * y) + x ) * 4;
+            size_t pixelInfo = y * stride + x * 4;
             
             UInt8 red = data[pixelInfo];
             UInt8 green = data[(pixelInfo + 1)];
@@ -389,9 +388,9 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
             return (red > 250 && green > 250 && blue > 250);
         };
         
+        bool whiteCorners = isWhitePixel(0, 0) && isWhitePixel(width - 1, 0) && isWhitePixel(0, height - 1) && isWhitePixel(width - 1, height - 1);
         CFRelease(pixelData);
-
-        return @(isWhitePixel(0, 0) && isWhitePixel(image.size.width - 1, 0) && isWhitePixel(0, image.size.height - 1) && isWhitePixel(image.size.width - 1, image.size.height - 1));
+        return @(whiteCorners);
     }];
 }
 
@@ -401,13 +400,17 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
     {
         [itemProvider loadItemForTypeIdentifier:UTTypeMovie.identifier options:nil completionHandler:^(NSURL *url, NSError *error)
         {
-            if (error != nil)
+            if (error != nil || ![url isKindOfClass:NSURL.class])
             {
                 [subscriber putError:nil];
             }
             else
             {
                 AVURLAsset *asset = [[AVURLAsset alloc] initWithURL:url options:nil];
+                if (asset == nil) {
+                    [subscriber putError:nil];
+                    return;
+                }
                 [subscriber putNext:asset];
                 [subscriber putCompletion];
             }
@@ -461,7 +464,7 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
     {
         [itemProvider loadItemForTypeIdentifier:UTTypeFileURL.identifier options:nil completionHandler:^(NSURL *url, NSError *error)
         {
-            if (error != nil)
+            if (error != nil || ![url isKindOfClass:NSURL.class])
                 [subscriber putError:nil];
             else
             {
@@ -480,7 +483,7 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
     {
         [itemProvider loadItemForTypeIdentifier:UTTypeText.identifier options:nil completionHandler:^(NSString *text, NSError *error)
         {
-            if (error != nil)
+            if (error != nil || ![text isKindOfClass:NSString.class] || text.length == 0)
                 [subscriber putError:nil];
             else
             {
@@ -499,7 +502,7 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
     {
         [itemProvider loadItemForTypeIdentifier:UTTypeURL.identifier options:nil completionHandler:^(NSURL *url, NSError *error)
         {
-            if (error != nil)
+            if (error != nil || ![url isKindOfClass:NSURL.class])
                 [subscriber putError:nil];
             else
             {
@@ -516,9 +519,10 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
 {
     return [[MTSignal alloc] initWithGenerator:^id<MTDisposable>(MTSubscriber *subscriber)
     {
-        [itemProvider loadItemForTypeIdentifier:UTTypeVCard.identifier options:nil completionHandler:^(NSData *vcard, NSError *error)
+        // Ask for the vCard bytes once, including for a file-backed representation.
+        NSProgress *progress = [itemProvider loadDataRepresentationForTypeIdentifier:UTTypeVCard.identifier completionHandler:^(NSData *vcard, NSError *error)
         {
-            if (error != nil)
+            if (error != nil || ![vcard isKindOfClass:NSData.class] || vcard.length == 0)
                 [subscriber putError:nil];
             else
             {
@@ -526,8 +530,11 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
                 [subscriber putCompletion];
             }
         }];
-        
-        return nil;
+
+        return [[MTBlockDisposable alloc] initWithBlock:^{
+            if (!progress.isFinished)
+                [progress cancel];
+        }];
     }];
 }
 
@@ -537,15 +544,15 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
     {
         [itemProvider loadItemForTypeIdentifier:@"com.apple.pkpass" options:nil completionHandler:^(id data, NSError *error)
         {
-            if (error != nil)
+            if (error != nil || ![data isKindOfClass:NSData.class] || [(NSData *)data length] == 0)
             {
                 [subscriber putError:nil];
             }
             else
             {
-                NSError *parseError;
+                NSError *parseError = nil;
                 PKPass *pass = [[PKPass alloc] initWithData:data error:&parseError];
-                if (parseError != nil)
+                if (parseError != nil || pass == nil)
                 {
                     [subscriber putError:nil];
                 }
@@ -562,12 +569,12 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
     }];
 }
 
-static void set_bits(uint8_t *bytes, int32_t bitOffset, int32_t numBits, int32_t value) {
-    numBits = (unsigned int)pow(2, numBits) - 1; //this will only work up to 32 bits, of course
-    uint8_t *data = bytes;
-    data += bitOffset / 8;
-    bitOffset %= 8;
-    *((int32_t *)data) |= ((value) << bitOffset);
+static inline void TGShareWritePeak(uint8_t *bytes, int index, uint8_t value) {
+    // The last five bits can end at the very last byte of the waveform.
+    for (int bit = 0; bit < 5; bit++) {
+        int offset = index * 5 + bit;
+        bytes[offset / 8] |= ((value >> bit) & 1) << (offset % 8);
+    }
 }
 
 + (NSData *)audioWaveform:(NSURL *)url {
@@ -616,19 +623,23 @@ static void set_bits(uint8_t *bytes, int32_t bitOffset, int32_t numBits, int32_t
         CMSampleBufferRef nextBuffer = [readerOutput copyNextSampleBuffer];
         
         if (nextBuffer) {
-            AudioBufferList abl;
+            AudioBufferList abl = {0};
             CMBlockBufferRef blockBuffer = NULL;
-            CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(nextBuffer, NULL, &abl, sizeof(abl), NULL, NULL, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &blockBuffer);
+            OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(nextBuffer, NULL, &abl, sizeof(abl), NULL, NULL, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &blockBuffer);
             UInt64 size = CMSampleBufferGetTotalSampleSize(nextBuffer);
+            if (status != noErr || abl.mNumberBuffers != 1 || size > abl.mBuffers[0].mDataByteSize || (size != 0 && abl.mBuffers[0].mData == NULL)) {
+                CFRelease(nextBuffer);
+                if (blockBuffer != NULL)
+                    CFRelease(blockBuffer);
+                [iPodAssetReader cancelReading];
+                return nil;
+            }
             if (size != 0) {
                 int16_t *samples = (int16_t *)(abl.mBuffers[0].mData);
-                int count = (int)size / 2;
+                int count = (int)(size / 2);
                 
                 for (int i = 0; i < count; i++) {
-                    int16_t sample = samples[i];
-                    if (sample < 0) {
-                        sample = -sample;
-                    }
+                    int16_t sample = MIN(INT16_MAX, abs((int)samples[i]));
                     
                     if (_waveformPeak < sample) {
                         _waveformPeak = sample;
@@ -656,10 +667,10 @@ static void set_bits(uint8_t *bytes, int32_t bitOffset, int32_t numBits, int32_t
     int16_t scaledSamples[100];
     memset(scaledSamples, 0, 100 * 2);
     int16_t *samples = _waveformSamples.mutableBytes;
-    int count = (int)_waveformSamples.length / 2;
-    for (int i = 0; i < count; i++) {
+    size_t count = _waveformSamples.length / sizeof(int16_t);
+    for (size_t i = 0; i < count; i++) {
         int16_t sample = samples[i];
-        int index = i * 100 / count;
+        size_t index = i * 100 / count;
         if (scaledSamples[index] < sample) {
             scaledSamples[index] = sample;
         }
@@ -674,6 +685,8 @@ static void set_bits(uint8_t *bytes, int32_t bitOffset, int32_t numBits, int32_t
         }
         sumSamples += sample;
     }
+    if (peak == 0)
+        return nil;
     uint16_t calculatedPeak = 0;
     calculatedPeak = (uint16_t)(sumSamples * 1.8f / 100);
     
@@ -681,7 +694,7 @@ static void set_bits(uint8_t *bytes, int32_t bitOffset, int32_t numBits, int32_t
         calculatedPeak = 2500;
     }
     
-    for (int i = 0; i < 100; i++) {
+    for (size_t i = 0; i < MIN(count, 100u); i++) {
         uint16_t sample = (uint16_t)((int64_t)samples[i]);
         if (sample > calculatedPeak) {
             scaledSamples[i] = calculatedPeak;
@@ -698,7 +711,7 @@ static void set_bits(uint8_t *bytes, int32_t bitOffset, int32_t numBits, int32_t
         
         for (int i = 0; i < numSamples; i++) {
             int32_t value = MIN(31, ABS((int32_t)samples[i]) * 31 / maxSample);
-            set_bits(bytes, i * 5, 5, value & 31);
+            TGShareWritePeak(bytes, i, value);
         }
     }
     

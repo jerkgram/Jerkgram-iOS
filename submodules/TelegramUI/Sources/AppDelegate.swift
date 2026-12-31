@@ -329,16 +329,14 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     private let firebaseRequestVerificationSecretStream = Promise<[String: String]>([:])
     
     private var urlSessions: [URLSession] = []
+    private var sharedStorageGroup: String?
     private func urlSession(identifier: String) -> URLSession {
         if let existingSession = self.urlSessions.first(where: { $0.configuration.identifier == identifier }) {
             return existingSession
         }
         
-        let baseAppBundleId = Bundle.main.bundleIdentifier!
-        let appGroupName = jerkgramResolvedApplicationGroupIdentifier(fallback: "group.\(baseAppBundleId)")
-
         let configuration = URLSessionConfiguration.background(withIdentifier: identifier)
-        configuration.sharedContainerIdentifier = appGroupName.isEmpty ? nil : appGroupName
+        configuration.sharedContainerIdentifier = self.sharedStorageGroup
         configuration.isDiscretionary = false
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
         self.urlSessions.append(session)
@@ -374,14 +372,42 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         precondition(!testIsLaunched)
         testIsLaunched = true
         let startupGroupName = Bundle.main.bundleIdentifier.map { jerkgramResolvedApplicationGroupIdentifier(fallback: "group.\($0)") }
-        let maybeAppGroupUrl = startupGroupName.flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
-        let installation = JerkgramInstallationProbe.atLaunch(appGroupURL: maybeAppGroupUrl,
+        let systemGroupURL = startupGroupName.flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
+        let privateURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("AppGroup")
+        // Capture existing-install evidence before creating any directories.
+        let launchEvidence = JerkgramInstallationProbe.atLaunch(appGroupURL: systemGroupURL ?? privateURL,
             protectedDataAvailable: application.isProtectedDataAvailable, domain: Bundle.main.bundleIdentifier)
-        if JerkgramInstallationProbe.beginInitialDefaults(installation, domain: Bundle.main.bundleIdentifier) {
-            JerkgramMusicPlayer.initializeNewInstallation()
-            WinterSettings.initializeNewInstallation()
+        let isUITest = CommandLine.arguments.contains("--ui-test")
+        let canPrepareStorage = isUITest || JerkgramInstallationProbe.prepareForStorage(launchEvidence, domain: Bundle.main.bundleIdentifier)
+        let storage: JerkgramGroupStorage?
+        var storageFailure: JerkgramGroupStorage.Failure?
+        if !isUITest, canPrepareStorage, let identifier = Bundle.main.bundleIdentifier, let group = startupGroupName {
+            do {
+                storage = try JerkgramGroupStorage.atLaunch(application: identifier, group: group, system: systemGroupURL,
+                    protectedDataAvailable: application.isProtectedDataAvailable, freshInstallation: launchEvidence == .fresh,
+                    privateCredential: { checkSharing in
+                        try PasscodeEnvironment.privatePasscodeProfile(group: group, hasGroup: checkSharing,
+                            privateAccessGroup: { BuildConfig.keychainAccessGroup(baseAppBundleId: identifier) })
+                    }, existingStore: { root in
+                        BuildConfig.existingDeviceSpecificEncryptionParameters(root) != nil
+                    })
+            } catch {
+                storageFailure = (error as? JerkgramGroupStorage.Failure) ?? .unavailable
+                storage = nil
+            }
+        } else {
+            storage = nil
         }
-        JerkgramAnalyticsV3Bridge.shared.bootstrap(evidence: installation)
+        let maybeAppGroupUrl = isUITest ? systemGroupURL : storage?.container
+        self.sharedStorageGroup = (isUITest || storage?.isShared == true) ? startupGroupName : nil
+        let installation = maybeAppGroupUrl == nil ? JerkgramInstallationProbe.Evidence.unknown : launchEvidence
+        let settingsReady = JerkgramInstallationProbe.prepareInitialDefaults(installation, domain: Bundle.main.bundleIdentifier) { defaults in
+            JerkgramMusicPlayer.initializeNewInstallation(defaults: defaults) &&
+                WinterSettings.initializeNewInstallation(defaults: defaults)
+        }
+        if canPrepareStorage && settingsReady && maybeAppGroupUrl != nil {
+            JerkgramAnalyticsV3Bridge.shared.bootstrap(evidence: installation)
+        }
         CrashReportCollector.shared.start()
         // Before any account asks for the speech model list: the library's version and this build.
         ChatInputDictationModels.registerClient()
@@ -630,17 +656,49 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             return true
         }
 
-        func containerUnavailable() -> Bool {
-            return unavailable("Групповой контейнер приложения недоступен с текущей подписью. Данные не сброшены. Не удаляйте приложение; проверьте совместимость подписи и App Groups.", "The shared app container is unavailable with this signature. No data reset was performed. Do not delete the app; verify compatible signing and App Groups.")
+        func containerUnavailable(_ code: String) -> Bool {
+            return unavailable("Не удалось открыть хранилище. Не удаляйте приложение. Код для поддержки — \(code).",
+                               "Could not open storage. Do not delete the app. Support code — \(code).")
         }
 
         let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
         guard let baseAppBundleId = Bundle.main.bundleIdentifier, let appGroupName = startupGroupName else {
-            return containerUnavailable()
+            return containerUnavailable("APP")
         }
-        let passcodeConfigured = (try? PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .mainApp, biometricKeychainService: walletBiometricKeychainService, keychainScope: appGroupName == "group.\(baseAppBundleId)" ? nil : baseAppBundleId), privateAccessGroup: {
-            BuildConfig.keychainAccessGroup(baseAppBundleId: baseAppBundleId)
-        })) != nil
+        guard canPrepareStorage && settingsReady else {
+            return unavailable("Не удалось сохранить начальные настройки. Проверьте свободное место и снова откройте приложение.", "Could not save initial settings. Check available storage and reopen the app.")
+        }
+        guard let appGroupUrl = maybeAppGroupUrl else {
+            switch storageFailure {
+            case .needsGroup:
+                return unavailable("Ранее использовавшаяся общая папка недоступна. Сохраните приложение и восстановите доступ к прежней App Group. Код GROUP.",
+                                   "The previous shared folder is unavailable. Keep the app installed and restore access to the original App Group. Code GROUP.")
+            case .protectedData:
+                return unavailable("Разблокируйте устройство и заново откройте приложение. Код LOCKED.",
+                                   "Unlock the device and reopen the app. Code LOCKED.")
+            case .missingStore:
+                return unavailable("Не удалось найти прежнее хранилище. Новая база не создана. Не удаляйте приложение. Код MISSING.",
+                                   "Previous storage could not be located. No replacement database was created. Do not delete the app. Code MISSING.")
+            default:
+                return containerUnavailable(storageFailure?.rawValue ?? "URL")
+            }
+        }
+        let scope: String?
+        if let storage {
+            scope = storage.keychainScope
+        } else {
+            scope = appGroupName == "group.\(baseAppBundleId)" ? nil : baseAppBundleId
+        }
+        let configuration = PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .mainApp,
+            biometricKeychainService: walletBiometricKeychainService, keychainScope: scope,
+            privateStorage: storage?.usesPrivateKeychain == true)
+        do {
+            try PasscodeEnvironment.shared.configure(configuration, privateAccessGroup: {
+                BuildConfig.keychainAccessGroup(baseAppBundleId: baseAppBundleId)
+            })
+        } catch {
+            return containerUnavailable("CONFIG")
+        }
 
         let buildConfig = BuildConfig(baseAppBundleId: baseAppBundleId)
         self.buildConfig = buildConfig
@@ -763,10 +821,6 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             networkEngineFactory: RustNetworkEngineFactory()
         )
         
-        guard let appGroupUrl = maybeAppGroupUrl, passcodeConfigured else {
-            return containerUnavailable()
-        }
-
         var isDebugConfiguration = false
         #if DEBUG
         isDebugConfiguration = true
@@ -782,7 +836,6 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             LoggingSettings.defaultSettings = LoggingSettings(logToFile: false, logToConsole: false, redactSensitiveData: true)
         }
         
-        let isUITest = CommandLine.arguments.contains("--ui-test")
         var base = appGroupUrl.path
         if isUITest {
             base += "/telegram-ui-tests-data"
@@ -790,12 +843,16 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                 do {
                     try FileManager.default.removeItem(atPath: base)
                 } catch {
-                    return containerUnavailable()
+                    return containerUnavailable("UITEST")
                 }
             }
         }
-        guard case let .success(rootPath) = preparedAppGroupRoot(base, createIfMissing: true) else {
-            return containerUnavailable()
+        let rootPath: String
+        switch preparedAppGroupRoot(base, createIfMissing: isUITest) {
+        case let .success(path): rootPath = path
+        case .failure(.identity): return containerUnavailable("ROOT-ID")
+        case .failure(.backupExclusion): return containerUnavailable("ROOT-BACKUP")
+        case .failure(.unavailable): return containerUnavailable("ROOT-IO")
         }
         guard let parameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId),
               let key = ValueBoxEncryptionParameters.Key(data: parameters.key),
@@ -1033,36 +1090,12 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                 }
             })
         }, requestSiriAuthorization: { completion in
-            if #available(iOS 10, *) {
-                INPreferences.requestSiriAuthorization { status in
-                    if case .authorized = status {
-                        completion(true)
-                    } else {
-                        completion(false)
-                    }
-                }
-            } else {
-                completion(false)
-            }
+            // Jerkgram is distributed for re-signing. The build flag cannot
+            // establish whether the installed app has the Siri entitlement.
+            completion(false)
         }, siriAuthorization: {
-            if buildConfig.isSiriEnabled {
-                if #available(iOS 10, *) {
-                    switch INPreferences.siriAuthorizationStatus() {
-                    case .authorized:
-                        return .allowed
-                    case .denied, .restricted:
-                        return .denied
-                    case .notDetermined:
-                        return .notDetermined
-                    @unknown default:
-                        return .notDetermined
-                    }
-                } else {
-                    return .denied
-                }
-            } else {
-                return .denied
-            }
+            // Even the status lookup can raise on account startup.
+            return .denied
         }, getWindowHost: {
             return self.nativeWindow
         }, presentNativeController: { controller in
@@ -1145,11 +1178,23 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         telegramUIDeclareEncodables()
         initializeAccountManagement()
         guard let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManagerPreservingData(basePath: rootPath + "/accounts-metadata", useCaches: true, resetLocalSecrets: {
-            try resetWalletLocalSecrets()
+            if isUITest || storage?.allowsFreshSetup == true {
+                try resetWalletLocalSecrets()
+            }
         }) else {
             return unavailable("Не удалось безопасно открыть данные аккаунта. Существующие файлы не сбрасываются. Разблокируйте устройство, проверьте подпись и повторно откройте приложение.", "Account data could not be opened safely. Existing files are not reset. Unlock the device, verify compatible signing and reopen the app.")
         }
         self.accountManager = accountManager
+        if !isUITest { JerkgramSettingsProfile.resumeCleanup() }
+        if let storage, storage.isShared {
+            do {
+                try storage.publishForSharing { publish in
+                    try PasscodeCredentialStore.shared.publishPrivateSharing(revoke: storage.revokeSharing, publish: publish)
+                }
+            } catch {
+                Logger.shared.log("App", "Share storage could not be published")
+            }
+        }
 
         if isUITest,
            let deleteIdx = CommandLine.arguments.firstIndex(of: "--delete-test-account"),
@@ -1593,6 +1638,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                 self.refreshMemoryOverlay()
             }
             self.contextValue = context
+            JerkgramOptions.activateHotSettings(context?.context.account.jerkgramOptions)
             if let context = context {
                 JerkgramPreferenceMigration.activate(accountId: context.context.account.jerkgramPreferenceId)
                 let memory = context.context.jerkgramMemory

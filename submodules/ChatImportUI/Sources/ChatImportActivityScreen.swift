@@ -902,9 +902,10 @@ public final class ChatImportTempController: ViewController {
     }
     
     private let activityIndicator: ActivityIndicator
+    private var cancel: (() -> Void)?
     
-    public init(presentationData: PresentationData) {
-        let presentationData = presentationData
+    public init(presentationData: PresentationData, cancel: @escaping () -> Void) {
+        self.cancel = cancel
         
         self.activityIndicator = ActivityIndicator(type: .custom(presentationData.theme.list.itemAccentColor, 22.0, 1.0, false))
         
@@ -919,7 +920,9 @@ public final class ChatImportTempController: ViewController {
     }
     
     @objc private func cancelPressed() {
-        //self?.getExtensionContext()?.completeRequest(returningItems: nil, completionHandler: nil)
+        let cancel = self.cancel
+        self.cancel = nil
+        cancel?()
     }
     
     override public func displayNodeDidLoad() {

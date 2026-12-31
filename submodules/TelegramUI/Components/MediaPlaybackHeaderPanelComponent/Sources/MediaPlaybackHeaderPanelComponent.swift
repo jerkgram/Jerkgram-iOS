@@ -107,13 +107,16 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
                 source: (data.item, data.kind, data.account), embedded: true, changed: { [weak self] in
                     self?.state?.updated(transition: .immediate)
                 })
-            if let music = self.music, music.isAvailable {
+            if let music = self.music, music.replacesNativePanel {
                 self.playlistPreloadDisposable?.dispose()
                 self.playlistPreloadDisposable = nil
                 self.panel?.view.removeFromSuperview()
                 self.panel = nil
+                guard music.isAvailable else { return CGSize(width: availableSize.width, height: 0.0) }
                 music.shouldPerformAction = component.shouldPerformAction
-                let size = CGSize(width: availableSize.width, height: 48.0)
+                // The native row also measures 40 pt. Keep its separator
+                // fixed when playback verification switches the renderer.
+                let size = CGSize(width: availableSize.width, height: 40.0)
                 music.layoutHeader(frame: CGRect(origin: .zero, size: size), transition: transition.containedViewLayoutTransition)
                 return size
             }
@@ -304,6 +307,7 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
                             return
                         }
 
+                        let nativeOwner = MusicTabAccessory.nativeOwner(in: component.context, source: component.data.account, header: self.music)
                         if let instantPageLocation = component.data.playlistLocation as? InstantPagePlaylistLocation {
                             // An Instant View page has no message to open — leave it inert, as before.
                             guard let messageId = instantPageLocation.messageId else {
@@ -311,15 +315,11 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
                             }
                             guard case .music = component.data.kind else {
                                 // Voice / instant video: jump to the message, mirroring the non-music arm below.
-                                component.context.sharedContext.navigateToChat(accountId: component.context.account.id, peerId: messageId.peerId, messageId: messageId)
+                                if component.data.kind == .file && nativeOwner == nil { return }
+                                component.context.sharedContext.navigateToChat(accountId: component.data.kind == .file ? component.data.account.id : component.context.account.id, peerId: messageId.peerId, messageId: messageId)
                                 return
                             }
-                            let controllerContext: AccountContext
-                            if component.data.account.id == component.context.account.id {
-                                controllerContext = component.context
-                            } else {
-                                controllerContext = component.context.sharedContext.makeTempAccountContext(account: component.data.account)
-                            }
+                            guard let controllerContext = nativeOwner else { return }
                             // The queue is built from synthesized Local-id rows, one per track, so it
                             // must be anchored on the PLAYING track's synthesized id — the rich
                             // message's own id is not among those rows.
@@ -336,20 +336,15 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
 
                         if let id = component.data.item.id as? PeerMessagesMediaPlaylistItemId, let playlistLocation = component.data.playlistLocation as? PeerMessagesPlaylistLocation {
                             if case .music = component.data.kind {
+                                guard let controllerContext = nativeOwner else { return }
                                 switch playlistLocation {
                                 case .custom, .savedMusic, .singleMessage, .recentActions:
-                                    let controllerContext: AccountContext
-                                    if component.data.account.id == component.context.account.id {
-                                        controllerContext = component.context
-                                    } else {
-                                        controllerContext = component.context.sharedContext.makeTempAccountContext(account: component.data.account)
-                                    }
                                     let playerController = component.context.sharedContext.makeOverlayAudioPlayerController(context: controllerContext, chatLocation: .peer(id: id.messageId.peerId), type: component.data.kind, initialMessageId: id.messageId, initialOrder: component.data.playbackOrder, playlistLocation: playlistLocation, parentNavigationController: navigationController)
                                     self.window?.endEditing(true)
                                     playerController.navigationPresentation = .flatModal
                                     controller.push(playerController)
                                 case let .messages(chatLocation, _, _):
-                                    let signal = component.context.sharedContext.messageFromPreloadedChatHistoryViewForLocation(id: id.messageId, location: ChatHistoryLocationInput(content: .InitialSearch(subject: MessageHistoryInitialSearchSubject(location: .id(id.messageId)), count: 60, highlight: true, setupReply: false), id: 0), context: component.context, chatLocation: chatLocation, subject: nil, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>(value: nil), tag: .tag(EngineMessage.Tags.music))
+                                    let signal = component.context.sharedContext.messageFromPreloadedChatHistoryViewForLocation(id: id.messageId, location: ChatHistoryLocationInput(content: .InitialSearch(subject: MessageHistoryInitialSearchSubject(location: .id(id.messageId)), count: 60, highlight: true, setupReply: false), id: 0), context: controllerContext, chatLocation: chatLocation, subject: nil, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>(value: nil), tag: .tag(EngineMessage.Tags.music))
 
                                     var cancelImpl: (() -> Void)?
                                     let presentationData = component.context.sharedContext.currentPresentationData.with { $0 }
@@ -385,12 +380,7 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
                                               component.data.item.id.isEqual(to: tappedItem.id),
                                               TideHeader.sameMusicItem(component.data.item, tappedItem) else { return }
                                         if let _ = index.0 {
-                                            let controllerContext: AccountContext
-                                            if component.data.account.id == component.context.account.id {
-                                                controllerContext = component.context
-                                            } else {
-                                                controllerContext = component.context.sharedContext.makeTempAccountContext(account: component.data.account)
-                                            }
+                                            guard MusicTabAccessory.nativeOwner(in: component.context, source: component.data.account, header: self.music) === controllerContext else { return }
                                             let playerController = component.context.sharedContext.makeOverlayAudioPlayerController(context: controllerContext, chatLocation: chatLocation, type: component.data.kind, initialMessageId: id.messageId, initialOrder: component.data.playbackOrder, playlistLocation: nil, parentNavigationController: navigationController)
                                             self.window?.endEditing(true)
                                             playerController.navigationPresentation = .flatModal
@@ -408,7 +398,8 @@ public final class MediaPlaybackHeaderPanelComponent: Component {
                                     }
                                 }
                             } else {
-                                component.context.sharedContext.navigateToChat(accountId: component.context.account.id, peerId: id.messageId.peerId, messageId: id.messageId)
+                                if component.data.kind == .file && nativeOwner == nil { return }
+                                component.context.sharedContext.navigateToChat(accountId: component.data.kind == .file ? component.data.account.id : component.context.account.id, peerId: id.messageId.peerId, messageId: id.messageId)
                             }
                         }
                     })

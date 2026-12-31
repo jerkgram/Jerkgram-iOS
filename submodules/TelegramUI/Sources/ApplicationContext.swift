@@ -928,29 +928,30 @@ final class AuthorizedApplicationContext {
             }
             
             if visiblePeerId != peerId || messageId != nil {
-                let isOutgoingMessage: Signal<Bool, NoError>
+                let target: Signal<(outgoing: Bool, topic: Int64?), NoError>
                 if let messageId {
                     let accountPeerId = self.context.account.peerId
-                    isOutgoingMessage = self.context.engine.data.get(TelegramEngine.EngineData.Item.Messages.Message(id: messageId))
-                    |> map { message -> Bool in
-                        if let message {
-                            return !message._asMessage().effectivelyIncoming(accountPeerId)
-                        } else {
-                            return false
-                        }
+                    // This lookup runs on the destination account after a switch.
+                    // Keep the topic of an explicit jump to an individual message.
+                    target = self.context.engine.data.get(TelegramEngine.EngineData.Item.Messages.Message(id: messageId))
+                    |> map { message -> (outgoing: Bool, topic: Int64?) in
+                        guard let message = message?._asMessage(), message.id == messageId else { return (false, nil) }
+                        return (!message.effectivelyIncoming(accountPeerId),
+                                alwaysKeepMessageId && message.id.peerId == peerId ? message.threadId : nil)
                     }
                 } else {
-                    isOutgoingMessage = .single(false)
+                    target = .single((false, nil))
                 }
                 let _ = combineLatest(
                     queue: Queue.mainQueue(),
                     self.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId)),
-                    isOutgoingMessage
-                ).start(next: { peer, isOutgoingMessage in
+                    target
+                ).start(next: { peer, target in
                     guard let peer = peer else {
                         completion(nil)
                         return
                     }
+                    let isOutgoingMessage = target.outgoing
                     
                     let chatLocation: NavigateToChatControllerParams.Location
                     if let threadId = threadId {
@@ -958,7 +959,7 @@ final class AuthorizedApplicationContext {
                             peerId: peerId, threadId: threadId, channelMessageId: nil, isChannelPost: false, isForumPost: true, isMonoforumPost: false, maxMessage: nil, maxReadIncomingMessageId: nil, maxReadOutgoingMessageId: nil, unreadCount: 0, initialFilledHoles: IndexSet(), initialAnchor: .automatic, isNotAvailable: false
                         ))
                     } else {
-                        chatLocation = .peer(peer)
+                        chatLocation = forumAwareNavigateLocation(peer: peer, threadId: target.topic)
                     }
                     
                     if openAppIfAny, case let .user(user) = peer, let botInfo = user.botInfo, botInfo.flags.contains(.hasWebApp), let parentController = self.rootController.viewControllers.last as? ViewController {

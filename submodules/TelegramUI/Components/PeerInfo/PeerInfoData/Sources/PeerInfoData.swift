@@ -2587,7 +2587,7 @@ public func peerInfoScreenData(
 /// of the profile. A profile opened from a channel's direct messages lists that channel's thread,
 /// not the private chat, so it follows the direct-messages channel's own protection (which cannot
 /// be enabled today) and never the private chat's.
-public func peerInfoIsCopyProtected(data: PeerInfoScreenData, sharedMediaFromForumTopic: (EnginePeer.Id, Int64)?) -> Bool {
+public func peerInfoIsCopyProtected(data: PeerInfoScreenData, sharedMediaFromForumTopic: (EnginePeer.Id, Int64)?, options: JerkgramOptions) -> Bool {
     if sharedMediaFromForumTopic != nil {
         return data.sharedMediaPeer?.isCopyProtectionEnabled ?? false
     }
@@ -2597,7 +2597,7 @@ public func peerInfoIsCopyProtected(data: PeerInfoScreenData, sharedMediaFromFor
     } else if let peer = data.peer, peer.isCopyProtectionEnabled {
         isCopyProtected = true
     }
-    return isCopyProtected && !JerkgramProtectedContentPolicy.allowsCapture()
+    return isCopyProtected && !JerkgramProtectedContentPolicy.allowsCapture(options: options)
 }
 
 public func canEditPeerInfo(context: AccountContext, peer: EnginePeer?, chatLocation: ChatLocation, threadData: MessageHistoryThreadData?) -> Bool {

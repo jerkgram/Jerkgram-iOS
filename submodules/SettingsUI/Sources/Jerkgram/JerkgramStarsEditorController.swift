@@ -1,18 +1,10 @@
 import Foundation
-import Dispatch
 import Display
 import SwiftSignalKit
 import TelegramPresentationData
 import ItemListUI
 import AccountContext
-
-private let jerkgramStarsEnabledKey = JerkgramLocalStarsBalance.enabledKey
-private let jerkgramStarsAmountKey = JerkgramLocalStarsBalance.amountKey
-
-private struct JerkgramStarsDraftState: Equatable {
-    var enabled: Bool
-    var amount: String
-}
+import TelegramCore
 
 private final class JerkgramStarsEditorArguments {
     let context: AccountContext
@@ -102,79 +94,16 @@ private func jerkgramStarsPreset(_ current: String, delta: Int64) -> String {
     return JerkgramEditorAmount.adding(delta, to: current, gram: false)
 }
 
-private final class JerkgramStarsAutosave {
-    private var saved: JerkgramStarsDraftState
-    private var latest: JerkgramStarsDraftState
-    private var cancelPending: (() -> Void)?
-    private var generation: UInt64 = 0
-    private let commit: (JerkgramStarsDraftState) -> Void
-    private let schedule: (@escaping () -> Void) -> (() -> Void)
-
-    init(initial: JerkgramStarsDraftState, commit: @escaping (JerkgramStarsDraftState) -> Void, schedule: @escaping (@escaping () -> Void) -> (() -> Void) = { action in
-        let item = DispatchWorkItem(block: action)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
-        return { item.cancel() }
-    }) {
-        self.saved = initial
-        self.latest = initial
-        self.commit = commit
-        self.schedule = schedule
-    }
-
-    func update(_ draft: JerkgramStarsDraftState) {
-        let next = JerkgramStarsDraftState(enabled: draft.enabled, amount: JerkgramLocalStarsBalance.savedAmount(draft.amount) ?? self.latest.amount)
-        guard next != self.latest else { return }
-        self.latest = next
-        self.generation &+= 1
-        self.cancelPending?()
-        self.cancelPending = nil
-        guard next != self.saved else { return }
-        let generation = self.generation
-        self.cancelPending = self.schedule { [weak self] in
-            guard let self, self.generation == generation else { return }
-            self.flush()
-        }
-    }
-
-    func flush() {
-        self.generation &+= 1
-        self.cancelPending?()
-        self.cancelPending = nil
-        guard self.latest != self.saved else { return }
-        self.saved = self.latest
-        self.commit(self.saved)
-    }
-
-    deinit {
-        self.flush()
-    }
-}
-
-private func jerkgramCommitStarsDraft(accountPeerId: Int64, state: JerkgramStarsDraftState) {
-    let defaults = UserDefaults.standard
-    let amount = jerkgramSanitizeStarsDraft(state.amount)
-    defaults.set(state.enabled, forKey: "jerkgram.account.\(accountPeerId).setting.\(jerkgramStarsEnabledKey)")
-    defaults.set(amount, forKey: "jerkgram.account.\(accountPeerId).setting.\(jerkgramStarsAmountKey)")
-    NotificationCenter.default.post(name: JerkgramLocalStarsBalance.changed, object: nil, userInfo: ["accountPeerId": NSNumber(value: accountPeerId)])
-}
-
 public func jerkgramStarsEditorController(context: AccountContext) -> ViewController {
     let accountPeerId = context.account.jerkgramPreferenceId
-    let scopedEnabled = "jerkgram.account.\(accountPeerId).setting.\(jerkgramStarsEnabledKey)"
-    let scopedAmount = "jerkgram.account.\(accountPeerId).setting.\(jerkgramStarsAmountKey)"
-    let defaults = UserDefaults.standard
-    let initial = JerkgramStarsDraftState(
-        enabled: (defaults.object(forKey: scopedEnabled) as? Bool) ?? false,
-        amount: (defaults.string(forKey: scopedAmount)).flatMap(JerkgramLocalStarsBalance.savedAmount) ?? "0"
-    )
-    let autosave = JerkgramStarsAutosave(initial: initial, commit: { value in
-        jerkgramCommitStarsDraft(accountPeerId: accountPeerId, state: value)
+    let initial = JerkgramLocalStarsBalance.selection(accountPeerId: accountPeerId)
+    let autosave = JerkgramBalanceAutosave(initial: initial, normalize: JerkgramLocalStarsBalance.savedAmount, commit: { previous, next in
+        JerkgramLocalStarsBalance.commit(accountPeerId: accountPeerId, enabled: next.enabled, amount: next.amount, replacing: previous)
     })
     let stateValue = Atomic(value: initial)
     let statePromise = ValuePromise(initial, ignoreRepeated: true)
-    var controller: ItemListController?
 
-    func update(_ transform: (inout JerkgramStarsDraftState) -> Void) {
+    func update(_ transform: (inout JerkgramLocalBalanceSelection) -> Void) {
         let value = stateValue.modify { current in
             var current = current
             transform(&current)
@@ -219,8 +148,9 @@ public func jerkgramStarsEditorController(context: AccountContext) -> ViewContro
             ), arguments as Any)
         )
     }
-    controller = ItemListController(context: context, state: signal)
-    controller?.preparesInitialSettingsTheme = true
-    controller?.willDisappear = { _ in autosave.flush() }
-    return controller!
+    let controller = ItemListController(context: context, state: signal)
+    controller.preparesInitialSettingsTheme = true
+    jerkgramReportBalanceFailures(autosave, controller: controller, context: context)
+    controller.willDisappear = { _ in autosave.flush() }
+    return controller
 }

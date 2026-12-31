@@ -22,6 +22,78 @@ fileprivate struct InitialBannedRights {
     var value: TelegramChatBannedRights?
 }
 
+// Only an explicitly selected set of local copies may outlive its topic screen.
+// Revocation is permanent, including a switch away and back during the countdown.
+private final class JerkgramTopicCopyAccess {
+    private enum State { case unknown, waitingForAccounts, allowed, revoked }
+    private let validity = Atomic<State>(value: .unknown)
+    private let watch = MetaDisposable()
+    private var profile: JerkgramSettingsProfile.Observation?
+    private weak var panel: UndoOverlayController?
+    private weak var account: Account?
+    private let revision: UInt64?
+
+    init(context: AccountContext) {
+        let account = context.account
+        let shared = context.sharedContext
+        self.account = account
+        self.revision = account.jerkgramArchiveRevision
+        self.profile = JerkgramSettingsProfile.observe(.mode) { [weak self] in self?.revoke() }
+        let current = shared.activeAccountContexts
+        |> map { [weak context, weak account] accounts -> State in
+            guard let context, let account, accounts.primary === context, context.account === account,
+                  accounts.accounts.contains(where: { $0.0 == account.id && $0.1 === context }) else { return .revoked }
+            return .allowed
+        }
+        // A cold start can show the primary chat before the first full account snapshot.
+        let access = combineLatest(.single(.waitingForAccounts) |> then(current),
+                                   shared.applicationBindings.applicationInForeground,
+                                   shared.applicationBindings.applicationIsActive, shared.appLockContext.isPasscodeLocked)
+        |> map { current, foreground, active, locked in foreground && active && !locked ? current : .revoked }
+        |> distinctUntilChanged
+        |> then(.single(.revoked))
+        self.watch.set(access.start(next: { [weak self] state in
+            if state == .revoked {
+                self?.revoke()
+            } else {
+                _ = self?.validity.modify { $0 == .revoked ? .revoked : state }
+            }
+        }))
+    }
+
+    deinit {
+        self.watch.dispose()
+    }
+
+    func attach(_ panel: UndoOverlayController) {
+        self.panel = panel
+    }
+
+    var allowed: Bool {
+        guard let revision = self.revision else { return false }
+        return self.validity.with { $0 == .allowed } && self.account?.jerkgramArchiveRevision == revision
+    }
+
+    var canShowAccessError: Bool {
+        // Without an archive revision, only the confirmed primary account can show the alert.
+        return self.validity.with { $0 == .allowed || ($0 == .waitingForAccounts && self.revision != nil) }
+    }
+
+    private func revoke() {
+        guard self.validity.swap(.revoked) != .revoked else { return }
+        Queue.mainQueue().async { [weak self] in
+            self?.panel?.dismiss()
+        }
+    }
+
+    func finish() {
+        _ = self.validity.swap(.revoked)
+        self.panel = nil
+        self.watch.dispose()
+        self.profile = nil
+    }
+}
+
 extension ChatControllerImpl {
     fileprivate func applyAdminUserActionsResult(messageIds: Set<EngineMessage.Id>, reactionPeerId: EnginePeer.Id? = nil, result: AdminUserActionsSheet.ChatResult, initialUserBannedRights: [EnginePeer.Id: InitialBannedRights]) {
         guard let messagesPeerId = self.chatLocation.peerId else {
@@ -421,6 +493,59 @@ extension ChatControllerImpl {
         }))
     }
         
+    private func beginTopicCopyRemoval(_ copies: [JerkgramLocalDeletion], messageIds: Set<EngineMessage.Id>) -> Bool {
+        guard case let .replyThread(thread) = self.chatLocation, thread.isForumPost, !thread.isMonoforumPost,
+              thread.peerId.namespace == Namespaces.Peer.CloudChannel, thread.threadId > 0,
+              !copies.isEmpty, copies.count == messageIds.count else { return false }
+        let context = self.context
+        guard self.isOnScreen, !self.isUpdatingChatLocationThread, self.viewIfLoaded?.window != nil, self.window != nil,
+              copies.allSatisfy({ $0.id.peerId == thread.peerId && $0.threadId == thread.threadId }),
+              Set(copies.lazy.map { $0.id }) == messageIds else { return true }
+
+        let access = JerkgramTopicCopyAccess(context: context)
+        let ru = self.presentationData.strings.baseLanguageCode.lowercased().hasPrefix("ru")
+        guard access.allowed else {
+            if access.canShowAccessError {
+                self.present(textAlertController(context: context, title: nil,
+                    text: ru ? "Не удалось проверить доступ. Попробуйте ещё раз." : "Could not verify access. Try again.",
+                    actions: [TextAlertAction(type: .defaultAction, title: self.presentationData.strings.Common_OK, action: {})]), in: .current)
+            }
+            return true
+        }
+        let history = self.chatDisplayNode.historyNode
+        let title = ru ? "Удаление локальных копий (\(copies.count))" : "Deleting local copies (\(copies.count))"
+        let panel = UndoOverlayController(presentationData: self.presentationData,
+            content: .removedChat(context: context, title: NSAttributedString(string: title), text: nil),
+            elevatedLayout: false, position: .top, action: { [weak history, weak context] value in
+                guard value != .info else { return false }
+                guard value == .commit, let context, access.allowed else {
+                    access.finish()
+                    history?.ignoreMessageIds.subtract(messageIds)
+                    return true
+                }
+                let _ = (context.account.jerkgramDeleteLocalCopies(copies, allowed: { access.allowed })
+                |> deliverOnMainQueue).startStandalone(next: { [weak history, weak context] success in
+                    defer { access.finish() }
+                    history?.ignoreMessageIds.subtract(messageIds)
+                    guard !success, access.allowed, let context else { return }
+                    let strings = context.sharedContext.currentPresentationData.with { $0.strings }
+                    context.sharedContext.mainWindow?.present(textAlertController(context: context, title: nil,
+                        text: ru ? "Не удалось подтвердить удаление локальных копий. Выберите сообщения снова." : "Could not verify local removal. Select the messages again.",
+                        actions: [TextAlertAction(type: .defaultAction, title: strings.Common_OK, action: {})]), on: .root)
+                })
+                return true
+            })
+        panel.cancelOnInterruption = true
+        panel.keepOnParentDismissal = true
+        // Release the previous panel's hidden ids before taking this selection.
+        self.topicCopyUndoController?.dismiss()
+        access.attach(panel)
+        self.topicCopyUndoController = panel
+        history.ignoreMessageIds.formUnion(messageIds)
+        self.present(panel, in: .window(.root))
+        return true
+    }
+
     func beginDeleteMessagesWithUndo(messageIds: Set<EngineMessage.Id>, type: InteractiveMessagesDeletionType, localCopies: [JerkgramLocalDeletion]? = nil) {
         var deleteImmediately = false
         if case .forEveryone = type {
@@ -435,34 +560,58 @@ extension ChatControllerImpl {
             let _ = self.context.engine.messages.deleteMessagesInteractively(messageIds: Array(messageIds), type: type).startStandalone()
             return
         }
+        if case .forLocalPeer = type, let localCopies, self.beginTopicCopyRemoval(localCopies, messageIds: messageIds) {
+            return
+        }
         
-        self.chatDisplayNode.historyNode.ignoreMessageIds.formUnion(messageIds)
+        let history = self.chatDisplayNode.historyNode
+        let location = self.chatLocation
+        history.ignoreMessageIds.formUnion(messageIds)
         
-        let undoTitle = self.presentationData.strings.Chat_MessagesDeletedToast_Text(Int32(messageIds.count))
-        let overlay = UndoOverlayController(presentationData: self.context.sharedContext.currentPresentationData.with { $0 }, content: .removedChat(context: self.context, title: NSAttributedString(string: undoTitle), text: nil), elevatedLayout: false, position: .top, action: { [weak self] value in
+        let undoTitle: String
+        let detail: String?
+        if localCopies != nil {
+            let ru = self.presentationData.strings.baseLanguageCode.lowercased().hasPrefix("ru")
+            undoTitle = ru ? "Удаление сообщений (\(messageIds.count))" : "Deleting messages (\(messageIds.count))"
+            detail = ru ? "Останьтесь в чате до конца отсчёта. При выходе удаление отменится." : "Stay in the chat until the countdown ends. Leaving cancels deletion."
+        } else {
+            undoTitle = self.presentationData.strings.Chat_MessagesDeletedToast_Text(Int32(messageIds.count))
+            detail = nil
+        }
+        let overlay = UndoOverlayController(presentationData: self.context.sharedContext.currentPresentationData.with { $0 }, content: .removedChat(context: self.context, title: NSAttributedString(string: undoTitle), text: detail), elevatedLayout: false, position: .top, action: { [weak self, weak history] value in
             guard let self else {
                 return false
             }
             if value == .commit {
                 let engine = self.context.engine
-                let finish: (Set<EngineMessage.Id>) -> Void = { [weak self] ids in
+                let finish: (Set<EngineMessage.Id>) -> Void = { [weak history] ids in
                     guard !ids.isEmpty else { return }
                     let _ = (engine.messages.deleteMessagesInteractively(messageIds: Array(ids), type: type)
-                    |> deliverOnMainQueue).startStandalone(completed: { [weak self] in
-                        self?.chatDisplayNode.historyNode.ignoreMessageIds.subtract(ids)
+                    |> deliverOnMainQueue).startStandalone(completed: { [weak history] in
+                        history?.ignoreMessageIds.subtract(ids)
                     })
                 }
                 if let localCopies {
                     let liveIds = messageIds.subtracting(localCopies.map { $0.id })
+                    // A forum can switch topics in place, without viewWillDisappear.
+                    guard self.isOnScreen, !self.isUpdatingChatLocationThread, self.chatLocation == location,
+                          self.chatDisplayNode.historyNode === history else {
+                        history?.ignoreMessageIds.subtract(messageIds)
+                        return true
+                    }
                     let _ = (self.context.account.jerkgramDeleteLocalCopies(localCopies)
-                    |> deliverOnMainQueue).startStandalone(next: { [weak self] success in
+                    |> deliverOnMainQueue).startStandalone(next: { [weak self, weak history] success in
+                        guard let self, self.isOnScreen, !self.isUpdatingChatLocationThread, self.chatLocation == location,
+                              self.chatDisplayNode.historyNode === history else {
+                            history?.ignoreMessageIds.subtract(messageIds)
+                            return
+                        }
                         if success {
-                            self?.chatDisplayNode.historyNode.ignoreMessageIds.subtract(localCopies.map { $0.id })
+                            history?.ignoreMessageIds.subtract(localCopies.map { $0.id })
                             finish(liveIds)
                             return
                         }
-                        guard let self else { return }
-                        self.chatDisplayNode.historyNode.ignoreMessageIds.subtract(messageIds)
+                        history?.ignoreMessageIds.subtract(messageIds)
                         let ru = self.presentationData.strings.baseLanguageCode.lowercased().hasPrefix("ru")
                         self.present(textAlertController(context: self.context, title: nil,
                             text: ru ? "Не удалось подтвердить удаление локальных копий. Выберите сообщения снова." : "Could not verify local removal. Select the messages again.",
@@ -473,7 +622,7 @@ extension ChatControllerImpl {
                 finish(messageIds)
                 return true
             } else if value == .undo {
-                self.chatDisplayNode.historyNode.ignoreMessageIds.subtract(messageIds)
+                history?.ignoreMessageIds.subtract(messageIds)
                 return true
             }
             return false

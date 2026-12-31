@@ -140,31 +140,27 @@ func _internal_markReactionsOrPollVotesAsSeenInteractively(postbox: Postbox, mes
             var updateMessage = false
             var updatedAttributes = message.attributes
             var updatedMedia = message.media
+            var readAttribute: ReactionsMessageAttribute?
             
             for i in 0 ..< updatedAttributes.count {
                 if let attribute = updatedAttributes[i] as? ReactionsMessageAttribute, attribute.hasUnseen {
+                    transaction.noteReactionRead(id: messageId, attribute: attribute)
+                    readAttribute = attribute
                     updatedAttributes[i] = attribute.withAllSeen()
                     updateMessage = true
-                    
-                    if message.id.peerId.namespace == Namespaces.Peer.SecretChat {
-                    } else {
-                        transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: messageId, action: ReadReactionAction())
-                    }
                 }
             }
             for i in 0 ..< updatedMedia.count {
                 if let poll = updatedMedia[i] as? TelegramMediaPoll {
                     updatedMedia[i] = poll.withoutUnreadResults()
                     updateMessage = true
-                    
-                    if message.id.peerId.namespace == Namespaces.Peer.SecretChat {
-                    } else {
-                        transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: messageId, action: ReadReactionAction())
-                    }
                 }
             }
             
             if updateMessage {
+                if message.id.peerId.namespace != Namespaces.Peer.SecretChat {
+                    enqueueReactionRead(transaction: transaction, id: messageId, reading: readAttribute)
+                }
                 transaction.updateMessage(message.id, update: { currentMessage in
                     var storeForwardInfo: StoreMessageForwardInfo?
                     if let forwardInfo = currentMessage.forwardInfo {
@@ -213,6 +209,7 @@ func markMessageContentAsConsumedRemotely(transaction: Transaction, messageId: M
                 updatedAttributes[i] = ConsumablePersonalMentionMessageAttribute(consumed: true, pending: false)
                 updateMessage = true
             } else if clearsReactionsAndVotes, let attribute = updatedAttributes[i] as? ReactionsMessageAttribute, attribute.hasUnseen {
+                transaction.noteReactionRead(id: messageId, attribute: attribute)
                 updatedAttributes[i] = attribute.withAllSeen()
                 updateMessage = true
             }

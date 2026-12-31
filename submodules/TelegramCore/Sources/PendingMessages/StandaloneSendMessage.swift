@@ -753,7 +753,9 @@ private func sendUploadedMessageContent(
                 return StandaloneSendMessagesError(peerId: peerId, reason: nil)
             }
         } else {
-            return .complete()
+            // The recipient may have disappeared while the item uploaded.
+            // Completing here would make the caller report an unsent item as done.
+            return .fail(StandaloneSendMessagesError(peerId: peerId, reason: .none))
         }
     }
     |> castError(StandaloneSendMessagesError.self)

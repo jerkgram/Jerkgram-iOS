@@ -51,12 +51,30 @@ public final class JerkgramProfileArchiveStore {
         fileprivate let files: [String: File]
     }
 
-    /// The storage screen only records file identities. Opening the encrypted
-    /// database or checkpointing its WAL while measuring would change the selection.
+    /// File identities, also used to fence a separate read-only history probe.
     func review() throws -> Review? {
         guard let token = JerkgramLegacyProfileHistoryLifecycle.shared.token(instance: self.instance, accountPeerId: self.owner),
               token.recordId == self.record, !token.testingEnvironment else { throw Failure.unavailable }
         return try self.review(token)
+    }
+
+    // The database survives a clear. Its page size, metadata and list of
+    // watched peers do not establish that it still contains history.
+    func containsHistory(_ reviewed: Review, allowed: () -> Bool) throws -> Bool {
+        guard allowed(), reviewed.token.instance == self.instance,
+              JerkgramLegacyProfileHistoryLifecycle.shared.isCurrent(reviewed.token),
+              try self.review(reviewed.token) == reviewed else { throw Failure.interrupted }
+        let url = self.directory.appendingPathComponent("history-v2.sqlite")
+        let database = try Connection(path: url.path, key: self.key, create: false, readOnly: true)
+        try database.verifyOwner(self.owner)
+        let found = try Row.layout.contains { table in
+            guard allowed() else { throw Failure.interrupted }
+            guard table.name != "metadata", table.name != "watched" else { return false }
+            return try database.scalar("SELECT 1 FROM \(table.name) LIMIT 1") != nil
+        }
+        guard allowed(), JerkgramLegacyProfileHistoryLifecycle.shared.isCurrent(reviewed.token),
+              try self.review(reviewed.token) == reviewed else { throw Failure.interrupted }
+        return found
     }
 
     private func review(_ token: JerkgramLegacyProfileHistoryToken) throws -> Review? {

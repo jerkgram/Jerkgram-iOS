@@ -147,6 +147,34 @@ public enum TidePlayingDetails {
 }
 
 public extension TideHeader {
+    /// A fixed header supplies its own account. The root follows the global
+    /// transport, resolving only owner changes, never an item or clock tick.
+    static func musicOwner(in presenter: AccountContext, source: Account?) -> Signal<AccountContext?, NoError> {
+        let account: Signal<Account?, NoError>
+        if let source {
+            account = .single(source)
+        } else {
+            account = presenter.sharedContext.mediaManager.globalMediaPlayerState
+            |> map { value -> Account? in
+                guard let (account, _, kind) = value, kind == .music || kind == .file else { return nil }
+                return account
+            }
+            |> distinctUntilChanged(isEqual: { $0 === $1 })
+        }
+        return account
+        |> mapToSignal { [weak presenter] account -> Signal<AccountContext?, NoError> in
+            guard let presenter, let account else { return .single(nil) }
+            // An account record id alone can survive a replaced session.
+            return presenter.sharedContext.activeAccountContexts
+            |> map { [weak presenter] contexts -> AccountContext? in
+                guard let presenter, contexts.primary === presenter else { return nil }
+                return contexts.accounts.first(where: { $0.0 == account.id && $0.1.account === account })?.1
+            }
+        }
+        |> distinctUntilChanged(isEqual: { $0 === $1 })
+        |> deliverOnMainQueue
+    }
+
     struct Panel {
         public let version: Int
         public let playerIndex: Int32
